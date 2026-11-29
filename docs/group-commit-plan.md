@@ -483,3 +483,70 @@ from a crashed generation never being replayed.
   sweep `page_cache_pages`, `max_batch_tx` and `max_wait_us`.
 - For a fair durable comparison, run Cassandra with `commitlog_sync: batch` (or `group`) against
   plexdb `group`, and Cassandra's default `periodic` against plexdb `periodic`.
+
+---
+
+## 7. Implementation status (2026-11-30)
+
+Branch `group-commit`: Phases 1–4 are implemented: `55c6a9b` (config, versioned cache, read
+transactions), `c776994` (group commit), `710fb70` (pager-owned flush loop). The single-fsync
+WAL was merged earlier.
+
+### Deviations from §2
+
+- **One transaction at a time, still.** A reader runs exclusively, like a writer, so the pager
+  holds the active transaction's snapshot itself (`tx_snap`) instead of threading a snapshot
+  handle through every page access (see re-architecture issue 1). The rules of §2.1 still hold:
+  readers read the durable snapshot and never wait for an fsync. Writers release the lock before
+  the fsync, so a reader waits only for other transactions' in-memory work and their cache misses.
+- **Transactions declare their mode.** A transaction is `TxMode::Read` or `Write` at begin. SELECT
+  and the iterator / blob short transactions are reads; everything else is a write.
+- **DDL keeps the lock until durable** (`Transaction::hold_lock_until_durable`) instead of
+  versioning `engine.schema`. DDL is rare.
+- **Eviction is a batch sweep with a second-chance bit** (down to 7/8 of `page_cache_pages`) rather
+  than a CLOCK hand. Writers copy each page on first access.
+- **Not yet done:**
+  - flush-failure poisoning (I/O errors still assert);
+  - `group_commit_max_wait_us` / `min_batch_tx`;
+  - `commit_mode` sync/periodic switch;
+  - `max_retained_version_bytes` and reader restarts (they only matter once readers run
+    concurrently);
+  - `checkpoint_wal_bytes`;
+  - incremental checkpoint.
+
+### Measured (Ryzen 5 9600X, cassandra-stress natively over Docker host networking)
+
+`tmpfs` is `/tmp`; `disk` is btrfs on the Crucial P3 NVMe. The baseline is `master` at `9d33b5a`,
+which already has the single-fsync WAL but still checkpoints every commit.
+
+| Run | baseline | + cache, config fix (`55c6a9b`) | + group commit (`710fb70`) |
+|---|---|---|---|
+| tmpfs write, 16 threads | 19.5k op/s, p50 0.8 ms | 27.4k, p50 0.5 ms | 24.3k–28.7k, p50 0.5 ms |
+| tmpfs read, 16 threads | 28.1k, p50 0.4 ms | 29.6k | 25.5k–33.3k, p50 0.5 ms |
+| disk write, 16 threads (driver default connections) | **180 op/s, p50 87 ms** | 512, p50 30 ms | **2.1k, p50 7.5 ms** |
+| disk write, 16 threads, 16 connections | — | — | **3.9k, p50 3.9 ms** |
+| disk write, 64 threads, 64 connections | — | — | **10.7k, p50 5.3 ms** |
+| disk read, 16 threads | — | — | 31.3k, p50 0.4 ms |
+
+- tmpfs runs vary by about ±15% between identical runs; the stress client is the limit there.
+- Server-side counters on the 16-thread disk run:
+  - flush (WAL write + fsync) 1.9 ms;
+  - batch 4.0 tx (12 tx at 64 connections);
+  - writer body under the lock **6 µs**;
+  - no lock contention.
+
+### Re-architecture issues found
+
+1. **Lock-free concurrent readers.** `rpage` / `rwpage` take only a `Pager&`. The btree, blob,
+   iterator and engine layers pass a bare `Pager*` (46 sites in 12 files), and iterators open their
+   own short transactions. Letting several readers run at once, each at its own snapshot, means
+   threading a transaction/snapshot handle through all of them. The pager side (version chains,
+   `min_active_snap`) is ready for it.
+2. **Per-connection request serialization in `cql/native`.** `connection_loop` reads one envelope
+   and awaits its handler before reading the next, although CQL allows many streams in flight
+   per connection. Group commit therefore batches across *connections*, not requests: with the
+   driver's default connection count, 16 client threads give batches of ~4 and 2.1k op/s. One
+   connection per thread gives 3.9k; 64 gives 10.7k.
+   - Fix: handle envelopes concurrently per connection (bounded in-flight count; responses
+     are already tagged by stream; serialized frame writes; drain before close).
+   - That is the single largest remaining win for durable writes.
