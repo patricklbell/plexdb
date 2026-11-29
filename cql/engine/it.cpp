@@ -62,17 +62,12 @@ namespace cql {
         }
     }
 
-    coroutine::Task<> load(ColumnIterator& it, Pager* pager, const schema::Table* table, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes) {
+    coroutine::Task<> load(ColumnIterator& it, pager::Tx tx, const schema::Table* table, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes) {
         it.table = table;
         assert_true(it.table->cols.length != 0, "column cannot be empty, it must at least have a PK");
 
         // Open cursors and read all mask words. Opens its own short transaction
         // if none is currently active; otherwise uses the caller's transaction.
-        bool               own_tx = !pager->transaction_active;
-        pager::Transaction tx{pager, pager::TxMode::Read};
-        if (own_tx) {
-            co_await tx.begin();
-        }
 
         it.row_column_count   = table->cols.length;
         it.metadata           = {};
@@ -84,7 +79,7 @@ namespace cql {
         // per-partition page count for such tables.
         bool ck_less = !schema::has_clustering_keys(*table);
         if (page_idx != 0) {
-            it.row_cursor = co_await blob::create_cursor(pager, page_idx);
+            it.row_cursor = co_await blob::create_cursor(tx, page_idx);
             if (ck_less) {
                 auto pk_r_fn = [&it](U8* dst, U64 size) -> coroutine::Task<void> {
                     co_await blob::read(it.row_cursor, dst, size);
@@ -98,7 +93,7 @@ namespace cql {
         }
 
         if (static_page_idx != 0 && !ck_less) {
-            it.static_cursor = co_await blob::create_cursor(pager, static_page_idx);
+            it.static_cursor = co_await blob::create_cursor(tx, static_page_idx);
             // Every live partition's static page starts with a partition-key preamble (one
             // io::write_column_value cell per partition-key column, in key_position order, no
             // mask — pk values are never null). The static-row-header section (RowMetadata +
@@ -121,9 +116,6 @@ namespace cql {
             }
         }
 
-        if (own_tx) {
-            co_await tx.commit();
-        }
 
         // Empty for clustering-less tables (decode_clustering is then a no-op) or when the
         // caller only wants the static/pk-preamble portion, not a specific clustering row.
@@ -228,12 +220,12 @@ namespace cql {
         ColumnIterator col_it;
         if (schema::has_clustering_keys(*table)) {
             if (static_only_row) {
-                co_await load(col_it, this->pager, this->table, 0, partition_entry.static_page);
+                co_await load(col_it, this->tx, this->table, 0, partition_entry.static_page);
             } else {
-                co_await load(col_it, this->pager, this->table, *clustering_it, partition_entry.static_page, clustering_it.key());
+                co_await load(col_it, this->tx, this->table, *clustering_it, partition_entry.static_page, clustering_it.key());
             }
         } else {
-            co_await load(col_it, this->pager, this->table, partition_entry.data_page, partition_entry.static_page);
+            co_await load(col_it, this->tx, this->table, partition_entry.data_page, partition_entry.static_page);
         }
         co_return ColumnRange{
             .start = move(col_it),
@@ -248,9 +240,9 @@ namespace cql {
         return bound.length == 0 || os::memory_compare(key.ptr, bound.ptr, bound.length) == 0;
     }
 
-    static coroutine::Task<void> setup_clustering_for_partition(RowIterator& it, Pager* pager, const schema::PartitionEntry& entry) {
+    static coroutine::Task<void> setup_clustering_for_partition(RowIterator& it, pager::Tx tx, const schema::PartitionEntry& entry) {
         it.clustering_btree = ClusteringBTree{
-            pager, entry.data_page,
+            tx, entry.data_page,
             schema::make_clustering_key_policy(*it.table), btree::FixedValuePolicy<sizeof(U64)>{}
         };
 
@@ -332,20 +324,15 @@ namespace cql {
     }
 
     coroutine::Task<void> RowIterator::advance(const RowIterator& stop) {
-        bool               own_tx = !this->pager->transaction_active;
-        pager::Transaction tx{this->pager, pager::TxMode::Read};
-        if (own_tx) {
-            co_await tx.begin();
-        }
         if (!schema::has_clustering_keys(*table)) {
             co_await this->partition_it.advance();
         } else if (this->static_only_row) {
             this->static_only_row = false;
             co_await this->partition_it.advance();
-            auto end_it = btree::end<schema::PartitionEntry>(table->btree);
+            auto end_it = btree::end<schema::PartitionEntry>(this->partition_btree);
             if (partition_it != end_it) {
                 auto entry = *partition_it;
-                co_await setup_clustering_for_partition(*this, pager, entry);
+                co_await setup_clustering_for_partition(*this, this->tx, entry);
             }
         } else {
             co_await this->clustering_it.advance();
@@ -373,198 +360,130 @@ namespace cql {
                 }
             }
             if (clustering_it == clustering_end_it) {
-                auto end_it = btree::end<schema::PartitionEntry>(table->btree);
+                auto end_it = btree::end<schema::PartitionEntry>(this->partition_btree);
                 do {
                     co_await this->partition_it.advance();
                     if (partition_it != end_it) {
                         auto entry = *partition_it;
-                        co_await setup_clustering_for_partition(*this, pager, entry);
+                        co_await setup_clustering_for_partition(*this, this->tx, entry);
                     }
                 } while (partition_it != end_it && partition_it != stop.partition_it && !static_only_row && clustering_it == clustering_end_it);
             }
         }
-        if (own_tx) {
-            co_await tx.commit();
-        }
     }
 
-    static coroutine::Task<void> create_clustering(RowIterator& it, Pager* pager, schema::Table* table) {
-        if (schema::has_clustering_keys(*table) && it.partition_it != btree::end<schema::PartitionEntry>(table->btree)) {
+    static coroutine::Task<void> create_clustering(RowIterator& it, pager::Tx tx, schema::Table* table) {
+        if (schema::has_clustering_keys(*table) && it.partition_it != btree::end<schema::PartitionEntry>(it.partition_btree)) {
             auto entry = *it.partition_it;
-            co_await setup_clustering_for_partition(it, pager, entry);
+            co_await setup_clustering_for_partition(it, tx, entry);
         }
     }
 
     coroutine::Task<void> RowIterator::advance_partition() {
-        bool               own_tx = !this->pager->transaction_active;
-        pager::Transaction tx{this->pager, pager::TxMode::Read};
-        if (own_tx) {
-            co_await tx.begin();
-        }
         co_await this->partition_it.advance();
-        co_await create_clustering(*this, pager, table);
-        if (own_tx) {
-            co_await tx.commit();
-        }
+        co_await create_clustering(*this, this->tx, table);
     }
 
     coroutine::Task<void> apply_ck_bounds_on_clustering(RowIterator& it) {
         if (!schema::has_clustering_keys(*it.table)) {
             co_return;
         }
-        if (it.partition_it == btree::end<schema::PartitionEntry>(it.table->btree)) {
+        if (it.partition_it == btree::end<schema::PartitionEntry>(it.partition_btree)) {
             co_return;
         }
-        bool               own_tx = !it.pager->transaction_active;
-        pager::Transaction tx{it.pager, pager::TxMode::Read};
-        if (own_tx) {
-            co_await tx.begin();
-        }
         auto entry = *it.partition_it;
-        co_await setup_clustering_for_partition(it, it.pager, entry);
-        if (own_tx) {
-            co_await tx.commit();
-        }
+        co_await setup_clustering_for_partition(it, it.tx, entry);
     }
 
     coroutine::Task<void> advance_past_empty_ck_partitions(RowIterator& it, const RowIterator& stop) {
         if (!schema::has_clustering_keys(*it.table)) {
             co_return;
         }
-        auto part_end = btree::end<schema::PartitionEntry>(it.table->btree);
+        auto part_end = btree::end<schema::PartitionEntry>(it.partition_btree);
         while (it.partition_it != part_end && it.partition_it != stop.partition_it && !it.static_only_row && it.clustering_it == it.clustering_end_it) {
-            bool               own_tx = !it.pager->transaction_active;
-            pager::Transaction tx{it.pager, pager::TxMode::Read};
-            if (own_tx) {
-                co_await tx.begin();
-            }
             co_await it.partition_it.advance();
             if (it.partition_it != part_end) {
                 auto entry = *it.partition_it;
-                co_await setup_clustering_for_partition(it, it.pager, entry);
-            }
-            if (own_tx) {
-                co_await tx.commit();
+                co_await setup_clustering_for_partition(it, it.tx, entry);
             }
         }
     }
 
-    RowIterator create_table_end_it(Pager* pager, schema::Table* table) {
+    RowIterator create_table_end_it(pager::Tx tx, schema::Table* table) {
         RowIterator it;
-        it.pager        = pager;
+        it.tx              = tx;
+        it.partition_btree = btree::bind(table->btree, tx);
         it.table        = table;
-        it.partition_it = btree::end<schema::PartitionEntry>(table->btree);
+        it.partition_it = btree::end<schema::PartitionEntry>(it.partition_btree);
         return it;
     }
 
-    coroutine::Task<RowIterator> create_table_begin_it(Pager* pager, schema::Table* table) {
+    coroutine::Task<RowIterator> create_table_begin_it(pager::Tx tx, schema::Table* table) {
         RowIterator it;
-        it.pager = pager;
+        it.tx              = tx;
+        it.partition_btree = btree::bind(table->btree, tx);
         it.table = table;
         {
-            bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager, pager::TxMode::Read};
-            if (own_tx) {
-                co_await tx.begin();
-            }
-            it.partition_it = co_await btree::begin<schema::PartitionEntry>(table->btree);
-            co_await create_clustering(it, pager, table);
-            if (own_tx) {
-                co_await tx.commit();
-            }
+            it.partition_it = co_await btree::begin<schema::PartitionEntry>(it.partition_btree);
+            co_await create_clustering(it, tx, table);
         }
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_eq_it(Pager* pager, schema::Table* table, S64 pk_key) {
+    coroutine::Task<RowIterator> create_table_eq_it(pager::Tx tx, schema::Table* table, S64 pk_key) {
         RowIterator it;
-        it.pager = pager;
+        it.tx              = tx;
+        it.partition_btree = btree::bind(table->btree, tx);
         it.table = table;
         {
-            bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager, pager::TxMode::Read};
-            if (own_tx) {
-                co_await tx.begin();
-            }
-            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::RequireEquality>(table->btree, pk_key);
-            co_await create_clustering(it, pager, table);
-            if (own_tx) {
-                co_await tx.commit();
-            }
+            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::RequireEquality>(it.partition_btree, pk_key);
+            co_await create_clustering(it, tx, table);
         }
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_lt_it(Pager* pager, schema::Table* table, S64 pk_key) {
+    coroutine::Task<RowIterator> create_table_lt_it(pager::Tx tx, schema::Table* table, S64 pk_key) {
         RowIterator it;
-        it.pager = pager;
+        it.tx              = tx;
+        it.partition_btree = btree::bind(table->btree, tx);
         it.table = table;
         {
-            bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager, pager::TxMode::Read};
-            if (own_tx) {
-                co_await tx.begin();
-            }
-            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreaterEqual>(table->btree, pk_key);
-            if (own_tx) {
-                co_await tx.commit();
-            }
+            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreaterEqual>(it.partition_btree, pk_key);
         }
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_le_it(Pager* pager, schema::Table* table, S64 pk_key) {
+    coroutine::Task<RowIterator> create_table_le_it(pager::Tx tx, schema::Table* table, S64 pk_key) {
         RowIterator it;
-        it.pager = pager;
+        it.tx              = tx;
+        it.partition_btree = btree::bind(table->btree, tx);
         it.table = table;
         {
-            bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager, pager::TxMode::Read};
-            if (own_tx) {
-                co_await tx.begin();
-            }
-            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreater>(table->btree, pk_key);
-            if (own_tx) {
-                co_await tx.commit();
-            }
+            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreater>(it.partition_btree, pk_key);
         }
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_gt_it(Pager* pager, schema::Table* table, S64 pk_key) {
+    coroutine::Task<RowIterator> create_table_gt_it(pager::Tx tx, schema::Table* table, S64 pk_key) {
         RowIterator it;
-        it.pager = pager;
+        it.tx              = tx;
+        it.partition_btree = btree::bind(table->btree, tx);
         it.table = table;
         {
-            bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager, pager::TxMode::Read};
-            if (own_tx) {
-                co_await tx.begin();
-            }
-            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreater>(table->btree, pk_key);
-            co_await create_clustering(it, pager, table);
-            if (own_tx) {
-                co_await tx.commit();
-            }
+            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreater>(it.partition_btree, pk_key);
+            co_await create_clustering(it, tx, table);
         }
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_ge_it(Pager* pager, schema::Table* table, S64 pk_key) {
+    coroutine::Task<RowIterator> create_table_ge_it(pager::Tx tx, schema::Table* table, S64 pk_key) {
         RowIterator it;
-        it.pager = pager;
+        it.tx              = tx;
+        it.partition_btree = btree::bind(table->btree, tx);
         it.table = table;
         {
-            bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager, pager::TxMode::Read};
-            if (own_tx) {
-                co_await tx.begin();
-            }
-            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreaterEqual>(table->btree, pk_key);
-            co_await create_clustering(it, pager, table);
-            if (own_tx) {
-                co_await tx.commit();
-            }
+            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreaterEqual>(it.partition_btree, pk_key);
+            co_await create_clustering(it, tx, table);
         }
         co_return it;
     }

@@ -35,7 +35,7 @@ export namespace cql {
             return !(*this == other);
         }
 
-        friend coroutine::Task<> load(ColumnIterator& it, Pager* pager, const schema::Table* table, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes);
+        friend coroutine::Task<> load(ColumnIterator& it, pager::Tx tx, const schema::Table* table, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes);
 
         // @note row-blob metadata loaded by load(); inspect after load to enforce TTL expiry.
         io::RowMetadata metadata{};
@@ -98,7 +98,7 @@ export namespace cql {
     // meaningful for clustering tables reading a specific row (it decodes into
     // injected_ck_values); pass {} to read just the static/pk-preamble portion, or for
     // clustering-less tables where there's no clustering key to decode.
-    coroutine::Task<> load(ColumnIterator& it, Pager* pager, const schema::Table* table, U64 page_idx, U64 static_page_idx = 0, TArrayView<const U8, U16> ck_bytes = TArrayView<const U8, U16>(nullptr, 0));
+    coroutine::Task<> load(ColumnIterator& it, pager::Tx tx, const schema::Table* table, U64 page_idx, U64 static_page_idx = 0, TArrayView<const U8, U16> ck_bytes = TArrayView<const U8, U16>(nullptr, 0));
 
     struct ColumnRange {
         ColumnIterator start;
@@ -115,10 +115,13 @@ export namespace cql {
     using PartitionBTree  = schema::PartitionBTree;
     using ClusteringBTree = schema::ClusteringBTree;
 
+    // Iterates a table's rows through one transaction. Holds its own copy of the table's
+    // partition tree bound to that transaction, which partition_it points at.
     struct RowIterator {
-        Pager*         pager = nullptr;
+        pager::Tx      tx    = {};
         schema::Table* table = nullptr;
 
+        PartitionBTree                                          partition_btree;
         btree::Iterator<PartitionBTree, schema::PartitionEntry> partition_it;
 
         ClusteringBTree                       clustering_btree;
@@ -140,8 +143,9 @@ export namespace cql {
         RowIterator& operator=(const RowIterator&) = delete;
 
         RowIterator(RowIterator&& other) noexcept
-            : pager(other.pager)
+            : tx(other.tx)
             , table(other.table)
+            , partition_btree(other.partition_btree)
             , partition_it(move(other.partition_it))
             , clustering_btree(other.clustering_btree)
             , clustering_it(move(other.clustering_it))
@@ -149,13 +153,14 @@ export namespace cql {
             , static_only_row(other.static_only_row)
             , ck(move(other.ck))
             , reverse_clustering(other.reverse_clustering) {
-            fix_clustering_btree_ptr(other);
+            fix_btree_ptrs(other);
         }
 
         RowIterator& operator=(RowIterator&& other) noexcept {
             if (this != &other) {
-                pager              = other.pager;
+                tx                 = other.tx;
                 table              = other.table;
+                partition_btree    = other.partition_btree;
                 partition_it       = move(other.partition_it);
                 clustering_btree   = other.clustering_btree;
                 clustering_it      = move(other.clustering_it);
@@ -163,7 +168,7 @@ export namespace cql {
                 static_only_row    = other.static_only_row;
                 ck                 = move(other.ck);
                 reverse_clustering = other.reverse_clustering;
-                fix_clustering_btree_ptr(other);
+                fix_btree_ptrs(other);
             }
             return *this;
         }
@@ -181,7 +186,10 @@ export namespace cql {
         }
 
     private:
-        void fix_clustering_btree_ptr(const RowIterator& src) {
+        void fix_btree_ptrs(const RowIterator& src) {
+            if (partition_it.btree == &src.partition_btree) {
+                partition_it.btree = &partition_btree;
+            }
             if (clustering_it.btree == &src.clustering_btree) {
                 clustering_it.btree = &clustering_btree;
             }
@@ -197,14 +205,14 @@ export namespace cql {
     // @note skips leading partitions whose CK range contains no rows and no static data
     coroutine::Task<void> advance_past_empty_ck_partitions(RowIterator& it, const RowIterator& stop);
 
-    RowIterator create_table_end_it(Pager* pager, schema::Table* table);
+    RowIterator create_table_end_it(pager::Tx tx, schema::Table* table);
 
-    coroutine::Task<RowIterator> create_table_begin_it(Pager* pager, schema::Table* table);
-    coroutine::Task<RowIterator> create_table_eq_it(Pager* pager, schema::Table* table, S64 pk_key);
-    coroutine::Task<RowIterator> create_table_lt_it(Pager* pager, schema::Table* table, S64 pk_key);
-    coroutine::Task<RowIterator> create_table_le_it(Pager* pager, schema::Table* table, S64 pk_key);
-    coroutine::Task<RowIterator> create_table_gt_it(Pager* pager, schema::Table* table, S64 pk_key);
-    coroutine::Task<RowIterator> create_table_ge_it(Pager* pager, schema::Table* table, S64 pk_key);
+    coroutine::Task<RowIterator> create_table_begin_it(pager::Tx tx, schema::Table* table);
+    coroutine::Task<RowIterator> create_table_eq_it(pager::Tx tx, schema::Table* table, S64 pk_key);
+    coroutine::Task<RowIterator> create_table_lt_it(pager::Tx tx, schema::Table* table, S64 pk_key);
+    coroutine::Task<RowIterator> create_table_le_it(pager::Tx tx, schema::Table* table, S64 pk_key);
+    coroutine::Task<RowIterator> create_table_gt_it(pager::Tx tx, schema::Table* table, S64 pk_key);
+    coroutine::Task<RowIterator> create_table_ge_it(pager::Tx tx, schema::Table* table, S64 pk_key);
 
     struct RowRange {
         RowIterator start;

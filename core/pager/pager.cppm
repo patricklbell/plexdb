@@ -23,9 +23,9 @@ export namespace plexdb::pager {
     //   - writers run one at a time on S(visible_seq) plus private copies of the pages they touch
     //   - readers see exactly S(snap), snap = durable_seq at begin, for their whole life
     //   - committed page versions are immutable; a flush only advances durable_seq
-    //   - a writer releases the transaction lock once its versions are published to the open
-    //     batch, then its commit returns when the batch is durable (group commit)
-    // @note one transaction is active at a time, so the active transaction's snapshot lives here
+    //   - a writer releases the writer lock once its versions are published to the open batch,
+    //     then its commit returns when the batch is durable (group commit)
+    //   - readers take no lock; any number run alongside each other and the writer
     struct PageVersion {
         U8*          data  = nullptr;
         U64          seq   = 0; // commit that produced it; 0 = loaded from disk
@@ -61,6 +61,41 @@ export namespace plexdb::pager {
         Read,
     };
 
+    struct Pager;
+
+    inline constexpr U32 NO_TX_SLOT     = MAX_U32;
+    inline constexpr U32 WRITER_TX_SLOT = MAX_U32 - 1;
+
+    // Handle to a transaction, passed to every page access. A value type: safe to copy into
+    // cursors, iterators and results. Using it after its transaction ends asserts.
+    // @note the writer slot with generation 0 names whichever write transaction is active, for
+    // structures that outlive transactions (an engine's table trees); writers are exclusive
+    struct Tx {
+        Pager* pager      = nullptr;
+        U32    slot       = NO_TX_SLOT;
+        U32    generation = 0;
+    };
+
+    inline Tx writer(Pager& pager) {
+        return Tx{.pager = &pager, .slot = WRITER_TX_SLOT, .generation = 0};
+    }
+
+    // a read transaction's state, owned by the pager
+    struct ReaderState {
+        U32                      slot       = 0;
+        U32                      generation = 1;
+        bool                     active     = false;
+        U64                      snap       = 0; // durable_seq at begin
+        U64                      ticket     = 0; // begin order, for reclaiming evicted versions
+        Header                   header     = {}; // durable header at begin
+        Deque<ReaderState*>::Node node{};        // registry, oldest first
+    };
+
+    struct RetiredVersions {
+        PageVersion* chain;
+        U64          ticket; // last reader ticket issued when evicted
+    };
+
     struct Pager {
         aio::FileIOContext* file_io_ctx = nullptr;
 
@@ -72,17 +107,26 @@ export namespace plexdb::pager {
 
         Header                         header              = {}; // writer view: S(visible_seq) + active writer
         Header                         saved_header        = {};
-        Header                         durable_header      = {}; // reader view: S(durable_seq)
+        Header                         durable_header      = {}; // S(durable_seq), copied by readers at begin
         bool                           header_in_write_set = false;
-        bool                           transaction_active  = false;
-        Deque<std::coroutine_handle<>> tx_waiters;
+        bool                           writer_active       = false;
+        U32                            writer_generation   = 0;
+        Deque<std::coroutine_handle<>> tx_waiters; // writers waiting for the writer lock
 
-        TxMode tx_mode                    = TxMode::Write;
-        bool   tx_hold_lock_until_durable = false;
-        U64    tx_snap                    = 0; // reader: durable_seq at begin
-        U64    tx_base_seq                = 0; // writer: visible_seq at begin
-        U64    visible_seq                = 0;
-        U64    durable_seq                = 0;
+        bool tx_hold_lock_until_durable = false;
+        U64  tx_base_seq                = 0; // writer: visible_seq at begin
+        U64  visible_seq                = 0;
+        U64  durable_seq                = 0;
+
+        // readers
+        DynamicArray<ReaderState*>     reader_states; // by slot
+        DynamicArray<U32>              free_reader_slots;
+        Deque<ReaderState*>            readers; // active, oldest first
+        U64                            reader_ticket = 0;
+        DynamicArray<RetiredVersions>  retired;
+        bool                           exclusive_writer = false; // a writer that excludes readers holds or awaits the lock
+        Deque<std::coroutine_handle<>> reader_gate_waiters;
+        Deque<std::coroutine_handle<>> readers_drained_waiters;
 
         CommitBatch                     open_batch;
         U64                             open_batch_first_seq = 1;
@@ -132,16 +176,24 @@ export namespace plexdb::pager {
 
     coroutine::Task<> checkpoint(Pager& pager);
 
-    // @note require an active write transaction
-    coroutine::Task<> set_root(Pager& pager, U64 page);
-
     // @note a returned pointer is valid until the transaction ends; within a write transaction
     // every access to a page returns the same buffer
+    coroutine::Task<const U8*> rpage(Tx tx, U64 idx);
+    coroutine::Task<U8*>       rwpage(Tx tx, U64 idx);
+    coroutine::Task<U64>       new_page(Tx tx);
+    coroutine::Task<>          delete_page(Tx tx, U64 idx);
+    coroutine::Task<>          set_root(Tx tx, U64 page);
+
+    // the same operations on the only active transaction of `pager`
+    // @note asserts when several transactions are active
+    Tx                         sole_transaction(Pager& pager);
     coroutine::Task<const U8*> rpage(Pager& pager, U64 idx);
     coroutine::Task<U8*>       rwpage(Pager& pager, U64 idx);
+    coroutine::Task<U64>       new_page(Pager& pager);
+    coroutine::Task<>          delete_page(Pager& pager, U64 idx);
+    coroutine::Task<>          set_root(Pager& pager, U64 page);
 
-    coroutine::Task<U64> new_page(Pager& pager);
-    coroutine::Task<>    delete_page(Pager& pager, U64 idx);
+    bool any_transaction_active(const Pager& pager);
 
     // ========================================================================
     // Transaction RAII
@@ -150,9 +202,14 @@ export namespace plexdb::pager {
         bool   started_transaction = false;
         Pager* p                   = nullptr;
         TxMode mode                = TxMode::Write;
-        // keep other transactions out until this commit is durable, for writers whose effects
-        // are also held outside the pager (e.g. an engine's in-memory schema)
+        // keep readers out from begin until this commit is durable, for writers whose effects are
+        // also held outside the pager (e.g. an engine's in-memory schema)
         bool hold_lock_until_durable = false;
+        Tx   handle                  = {};
+
+        Tx tx() const {
+            return handle;
+        }
 
         Transaction();
         explicit Transaction(Pager* in_pager, TxMode mode = TxMode::Write);

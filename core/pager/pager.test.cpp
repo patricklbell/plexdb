@@ -1070,7 +1070,7 @@ PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are
     for (U64 i = 0; i < 8; i++) {
         REQUIRE(!writers[i].done());
     }
-    REQUIRE(!p.transaction_active);
+    REQUIRE(!p.writer_active);
 
     // a reader during the flush sees the durable state and never waits
     auto reader = gc_read(&p, pages[0], pager::TxMode::Read);
@@ -1179,7 +1179,7 @@ PAGER_TEST_CASE("group commit: hold_lock_until_durable keeps readers out until d
     auto writer = gc_write(&p, pages[0], 0x55, true);
     writer.resume();
     REQUIRE(!writer.done());
-    REQUIRE(p.transaction_active);
+    REQUIRE(p.writer_active);
 
     auto reader = gc_read(&p, pages[0], pager::TxMode::Read);
     reader.resume();
@@ -1551,7 +1551,7 @@ PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue
     // Drive task1 until it pauses at the artificial yield inside the transaction
     task1.resume();
     REQUIRE(!task1.done());
-    REQUIRE(pager.transaction_active);
+    REQUIRE(pager.writer_active);
 
     // Drive task2: it tries to begin_transaction, finds it active, and queues
     task2.resume();
@@ -1565,7 +1565,7 @@ PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue
     REQUIRE(task1.done());
     REQUIRE(task2.done());
     REQUIRE(p2 > 0);
-    REQUIRE(!pager.transaction_active);
+    REQUIRE(!pager.writer_active);
     REQUIRE(pager.tx_waiters.length == 0);
 
     destroy_test_pager(pager);

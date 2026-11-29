@@ -1,6 +1,7 @@
 module;
 #include <plexdb/macros/macros.h>
 #include <coroutine>
+#include <new>
 #include <plexdb/support/tracy/tracy.hpp>
 
 static_assert(PLEXDB_ARCH_LITTLE_ENDIAN, "storage format assumes little-endian byte order");
@@ -78,8 +79,30 @@ namespace plexdb::pager {
 
     // the oldest snapshot any reader can select a version for
     static U64 min_active_snap(const Pager& pager) {
-        bool reader_active = pager.transaction_active && pager.tx_mode == TxMode::Read;
-        return reader_active ? min(pager.tx_snap, pager.durable_seq) : pager.durable_seq;
+        return pager.readers.length > 0 ? pager.readers.head->value->snap : pager.durable_seq;
+    }
+
+    // An evicted entry's versions may still be pointed at by readers that began before the
+    // eviction, so they are freed once every such reader has ended.
+    static void retire_versions(Pager& pager, PageVersion* chain) {
+        if (pager.readers.length == 0) {
+            free_versions(pager, chain);
+            return;
+        }
+        push_back(pager.retired, RetiredVersions{.chain = chain, .ticket = pager.reader_ticket});
+    }
+
+    static void release_retired(Pager& pager) {
+        U64 oldest = pager.readers.length > 0 ? pager.readers.head->value->ticket : MAX_U64;
+        for (U64 i = 0; i < pager.retired.length;) {
+            if (pager.retired[i].ticket < oldest) {
+                free_versions(pager, pager.retired[i].chain);
+                pager.retired[i] = pager.retired[pager.retired.length - 1];
+                pop_back(pager.retired);
+            } else {
+                i++;
+            }
+        }
     }
 
     static PageVersion* version_at(const PageCacheEntry& entry, U64 snap) {
@@ -108,6 +131,15 @@ namespace plexdb::pager {
 
     static void free_cache(Pager& pager) {
         release_private_pages(pager);
+        for (U64 i = 0; i < pager.retired.length; i++) {
+            free_versions(pager, pager.retired[i].chain);
+        }
+        clear(pager.retired);
+        for (U64 i = 0; i < pager.reader_states.length; i++) {
+            os::deallocate(pager.reader_states[i]);
+        }
+        clear(pager.reader_states);
+        clear(pager.free_reader_slots);
         for (auto& pair : pager.page_cache) {
             free_versions(pager, pair.second.newest);
         }
@@ -154,7 +186,7 @@ namespace plexdb::pager {
             }
             for (U64 i = 0; i < evict_count; i++) {
                 PageCacheEntry* entry = find(pager.page_cache, evict[i]);
-                free_versions(pager, entry->newest);
+                retire_versions(pager, entry->newest);
                 remove(pager.page_cache, evict[i]);
             }
             plugin::stat(stat_cache_evicted, evict_count);
@@ -446,7 +478,8 @@ namespace plexdb::pager {
 
     coroutine::Task<> destroy(Pager& p) {
         assert_true(p.file_io_ctx != nullptr, "destroy requires file_io_ctx");
-        if (p.transaction_active) {
+        assert_true(p.readers.length == 0, "pager destroyed with read transactions active");
+        if (p.writer_active) {
             rollback_transaction(p);
         }
         while (p.flush_in_progress) {
@@ -466,10 +499,9 @@ namespace plexdb::pager {
         , saved_header(other.saved_header)
         , durable_header(other.durable_header)
         , header_in_write_set(other.header_in_write_set)
-        , transaction_active(other.transaction_active)
+        , writer_active(other.writer_active)
+        , writer_generation(other.writer_generation)
         , tx_waiters(move(other.tx_waiters))
-        , tx_mode(other.tx_mode)
-        , tx_snap(other.tx_snap)
         , visible_seq(other.visible_seq)
         , durable_seq(other.durable_seq)
         , open_batch(move(other.open_batch))
@@ -481,10 +513,11 @@ namespace plexdb::pager {
         , version_count(other.version_count)
         , wal(move(other.wal)) {
         assert_true(!other.flush_in_progress && other.durable_waiters.length == 0, "pager moved during a flush");
-        other.file               = os::zero_handle();
-        other.file_io_ctx        = nullptr;
-        other.transaction_active = false;
-        other.version_count      = 0;
+        assert_true(other.readers.length == 0 && other.reader_states.length == 0, "pager moved with read transactions");
+        other.file          = os::zero_handle();
+        other.file_io_ctx   = nullptr;
+        other.writer_active = false;
+        other.version_count = 0;
     }
 
     Pager::~Pager() {
@@ -507,10 +540,9 @@ namespace plexdb::pager {
         saved_header          = other.saved_header;
         durable_header        = other.durable_header;
         header_in_write_set   = other.header_in_write_set;
-        transaction_active    = other.transaction_active;
+        writer_active         = other.writer_active;
+        writer_generation     = other.writer_generation;
         tx_waiters            = move(other.tx_waiters);
-        tx_mode               = other.tx_mode;
-        tx_snap               = other.tx_snap;
         visible_seq           = other.visible_seq;
         durable_seq           = other.durable_seq;
         open_batch            = move(other.open_batch);
@@ -522,10 +554,11 @@ namespace plexdb::pager {
         version_count         = other.version_count;
         wal                   = move(other.wal);
 
-        other.file               = os::zero_handle();
-        other.file_io_ctx        = nullptr;
-        other.transaction_active = false;
-        other.version_count      = 0;
+        assert_true(other.readers.length == 0 && other.reader_states.length == 0, "pager moved with read transactions");
+        other.file          = os::zero_handle();
+        other.file_io_ctx   = nullptr;
+        other.writer_active = false;
+        other.version_count = 0;
 
         return *this;
     }
@@ -536,8 +569,11 @@ namespace plexdb::pager {
 
     static void finish_transaction(Pager& pager) {
         evict_if_needed(pager);
-        pager.transaction_active         = false;
-        pager.tx_mode                    = TxMode::Write;
+        if (pager.tx_hold_lock_until_durable) {
+            pager.exclusive_writer = false;
+            wake_all(pager.reader_gate_waiters);
+        }
+        pager.writer_active              = false;
         pager.tx_hold_lock_until_durable = false;
         if (pager.tx_waiters.length > 0) {
             auto h = *front(pager.tx_waiters);
@@ -546,8 +582,8 @@ namespace plexdb::pager {
         }
     }
 
-    static coroutine::Task<> begin_transaction(Pager& pager, TxMode mode, bool hold_lock_until_durable) {
-        if (pager.transaction_active) {
+    static coroutine::Task<> begin_write(Pager& pager, bool exclusive) {
+        if (pager.writer_active) {
             // Block scope ensures node outlives ~Awaitable (reverse construction order).
             Deque<std::coroutine_handle<>>::Node node{};
             co_await coroutine::Awaitable{
@@ -558,12 +594,69 @@ namespace plexdb::pager {
                 }
             };
         }
-        pager.saved_header               = pager.header;
-        pager.transaction_active         = true;
-        pager.tx_mode                    = mode;
-        pager.tx_hold_lock_until_durable = hold_lock_until_durable;
-        pager.tx_snap                    = pager.durable_seq;
-        pager.tx_base_seq                = pager.visible_seq;
+        pager.writer_active = true;
+        pager.writer_generation++;
+        pager.tx_hold_lock_until_durable = exclusive;
+        if (exclusive) {
+            pager.exclusive_writer = true;
+            while (pager.readers.length > 0) {
+                co_await wait_on(pager.readers_drained_waiters);
+            }
+        }
+        pager.saved_header = pager.header;
+        pager.tx_base_seq  = pager.visible_seq;
+    }
+
+    static coroutine::Task<Tx> begin_read(Pager& pager) {
+        while (pager.exclusive_writer) {
+            co_await wait_on(pager.reader_gate_waiters);
+        }
+        if (pager.free_reader_slots.length == 0) {
+            auto* fresh = new (os::allocate_zero(sizeof(ReaderState))) ReaderState{};
+            fresh->slot = U32(pager.reader_states.length);
+            push_back(pager.reader_states, fresh);
+            push_back(pager.free_reader_slots, fresh->slot);
+        }
+        U32 slot = pager.free_reader_slots[pager.free_reader_slots.length - 1];
+        pop_back(pager.free_reader_slots);
+
+        ReaderState& state = *pager.reader_states[slot];
+        state.active       = true;
+        state.snap         = pager.durable_seq;
+        state.ticket       = ++pager.reader_ticket;
+        state.header       = pager.durable_header;
+        state.node.value   = &state;
+        push_back(pager.readers, &state.node);
+        co_return Tx{.pager = &pager, .slot = slot, .generation = state.generation};
+    }
+
+    static ReaderState& reader_state(Tx tx) {
+        Pager& pager = *tx.pager;
+        assert_true(tx.slot < pager.reader_states.length, "invalid transaction handle");
+        ReaderState& state = *pager.reader_states[tx.slot];
+        assert_true(state.active && state.generation == tx.generation, "transaction handle used after its transaction ended");
+        return state;
+    }
+
+    static void end_read(Tx tx) {
+        Pager&       pager = *tx.pager;
+        ReaderState& state = reader_state(tx);
+        remove(pager.readers, &state.node);
+        state.active = false;
+        state.generation++;
+        push_back(pager.free_reader_slots, state.slot);
+        release_retired(pager);
+        evict_if_needed(pager);
+        if (pager.readers.length == 0) {
+            wake_all(pager.readers_drained_waiters);
+        }
+    }
+
+    static void check_writer(Tx tx) {
+        Pager& pager = *tx.pager;
+        assert_true(tx.slot == WRITER_TX_SLOT, "operation requires a write transaction");
+        assert_true(pager.writer_active, "no active write transaction");
+        assert_true(tx.generation == 0 || tx.generation == pager.writer_generation, "write transaction handle used after its transaction ended");
     }
 
     // writes sealed batches until none is open: one WAL write and one fsync per batch
@@ -628,12 +721,7 @@ namespace plexdb::pager {
     }
 
     static coroutine::Task<> commit_transaction(Pager& pager) {
-        assert_true(pager.transaction_active, "no active transaction");
-
-        if (pager.tx_mode == TxMode::Read) {
-            finish_transaction(pager);
-            co_return;
-        }
+        assert_true(pager.writer_active, "no active write transaction");
 
         // @note gathering does not suspend so page state cannot change
         U64 dirty_count = 0;
@@ -708,10 +796,8 @@ namespace plexdb::pager {
     }
 
     static void rollback_transaction(Pager& pager) {
-        if (pager.tx_mode == TxMode::Write) {
-            plugin::message(pager_producer, plugin::Level::Error, "pager: transaction rolled back");
-            plugin::stat(stat_tx_rolled_back, 1);
-        }
+        plugin::message(pager_producer, plugin::Level::Error, "pager: transaction rolled back");
+        plugin::stat(stat_tx_rolled_back, 1);
         pager.header              = pager.saved_header;
         pager.header_in_write_set = false;
         // committed versions are never modified by a writer, so dropping its private copies is the whole rollback
@@ -736,7 +822,8 @@ namespace plexdb::pager {
         : started_transaction(other.started_transaction)
         , p(other.p)
         , mode(other.mode)
-        , hold_lock_until_durable(other.hold_lock_until_durable) {
+        , hold_lock_until_durable(other.hold_lock_until_durable)
+        , handle(other.handle) {
         other.started_transaction = false;
         other.p                   = nullptr;
     }
@@ -746,13 +833,14 @@ namespace plexdb::pager {
         this->p                       = other.p;
         this->mode                    = other.mode;
         this->hold_lock_until_durable = other.hold_lock_until_durable;
+        this->handle                  = other.handle;
         other.started_transaction     = false;
         other.p                       = nullptr;
         return *this;
     }
 
     Transaction::~Transaction() {
-        if (started_transaction && p && p->transaction_active) {
+        if (started_transaction && p) {
             if (mode == TxMode::Write) {
                 plugin::message(pager_producer, plugin::Level::Error, "pager: Transaction destroyed with active transaction — rolling back");
             }
@@ -763,20 +851,32 @@ namespace plexdb::pager {
     coroutine::Task<> Transaction::begin() {
         assert_true(p != nullptr, "Transaction::begin called with null pager");
         assert_true(!started_transaction, "Transaction::begin called on already-started transaction (double-begin)");
-        co_await begin_transaction(*p, mode, hold_lock_until_durable);
+        if (mode == TxMode::Read) {
+            handle = co_await begin_read(*p);
+        } else {
+            co_await begin_write(*p, hold_lock_until_durable);
+            handle = Tx{.pager = p, .slot = WRITER_TX_SLOT, .generation = p->writer_generation};
+        }
         started_transaction = true;
-        plugin::message(pager_producer, plugin::Level::Debug, fmt("pager: transaction begun, page_count=%" PRIu64, p->header.page_count));
     }
 
     coroutine::Task<> Transaction::commit() {
         assert_true(started_transaction, "Transaction::commit called before begin");
-        co_await commit_transaction(*p);
         started_transaction = false;
+        if (mode == TxMode::Read) {
+            end_read(handle);
+            co_return;
+        }
+        co_await commit_transaction(*p);
     }
 
     void Transaction::rollback() {
-        rollback_transaction(*p);
         started_transaction = false;
+        if (mode == TxMode::Read) {
+            end_read(handle);
+            return;
+        }
+        rollback_transaction(*p);
     }
 
     // ========================================================================
@@ -869,38 +969,71 @@ namespace plexdb::pager {
     // ========================================================================
     // page operations
     // ========================================================================
-    coroutine::Task<> set_root(Pager& pager, U64 page) {
-        assert_true(pager.transaction_active && pager.tx_mode == TxMode::Write, "set_root requires an active write transaction");
-        pager.header.root_page    = page;
-        pager.header_in_write_set = true;
+    coroutine::Task<> set_root(Tx tx, U64 page) {
+        check_writer(tx);
+        tx.pager->header.root_page    = page;
+        tx.pager->header_in_write_set = true;
         co_return;
     }
 
-    coroutine::Task<const U8*> rpage(Pager& pager, U64 idx) {
-        assert_true(pager.transaction_active, "rpage requires an active transaction");
+    coroutine::Task<const U8*> rpage(Tx tx, U64 idx) {
+        Pager& pager = *tx.pager;
         assert_true(pager.file_io_ctx != nullptr, "rpage requires file_io_ctx");
         assert_true(idx > 0, "page index must be > 0");
 
-        if (pager.tx_mode == TxMode::Write) {
+        if (tx.slot == WRITER_TX_SLOT) {
+            check_writer(tx);
             assert_true(idx < pager.header.page_count, "page out of range");
             co_return co_await writer_page(pager, idx, false);
         }
 
-        assert_true(idx < pager.durable_header.page_count, "page out of range for reader snapshot");
+        U64 snap = reader_state(tx).snap;
+        assert_true(idx < reader_state(tx).header.page_count, "page out of range for reader snapshot");
         co_await ensure_cached(pager, idx);
         PageCacheEntry* entry = find(pager.page_cache, idx);
         entry->referenced     = true;
-        PageVersion* v        = version_at(*entry, pager.tx_snap);
+        PageVersion* v        = version_at(*entry, snap);
         assert_true(v != nullptr, "no page version visible to reader snapshot");
         co_return v->data;
     }
 
-    coroutine::Task<U8*> rwpage(Pager& pager, U64 idx) {
-        assert_true(pager.transaction_active && pager.tx_mode == TxMode::Write, "rwpage requires an active write transaction");
+    coroutine::Task<U8*> rwpage(Tx tx, U64 idx) {
+        check_writer(tx);
+        Pager& pager = *tx.pager;
         assert_true(idx > 0, "page index must be > 0");
         assert_true(idx < pager.header.page_count, "page out of range");
         assert_true(pager.file_io_ctx != nullptr, "rwpage requires file_io_ctx");
         co_return co_await writer_page(pager, idx, true);
+    }
+
+    bool any_transaction_active(const Pager& pager) {
+        return pager.writer_active || pager.readers.length > 0;
+    }
+
+    Tx sole_transaction(Pager& pager) {
+        if (pager.writer_active) {
+            assert_true(pager.readers.length == 0, "several transactions are active: pass a transaction handle");
+            return Tx{.pager = &pager, .slot = WRITER_TX_SLOT, .generation = pager.writer_generation};
+        }
+        assert_true(pager.readers.length == 1, "page access requires exactly one active transaction");
+        ReaderState* state = pager.readers.head->value;
+        return Tx{.pager = &pager, .slot = state->slot, .generation = state->generation};
+    }
+
+    coroutine::Task<const U8*> rpage(Pager& pager, U64 idx) {
+        co_return co_await rpage(sole_transaction(pager), idx);
+    }
+    coroutine::Task<U8*> rwpage(Pager& pager, U64 idx) {
+        co_return co_await rwpage(sole_transaction(pager), idx);
+    }
+    coroutine::Task<U64> new_page(Pager& pager) {
+        co_return co_await new_page(sole_transaction(pager));
+    }
+    coroutine::Task<> delete_page(Pager& pager, U64 idx) {
+        co_await delete_page(sole_transaction(pager), idx);
+    }
+    coroutine::Task<> set_root(Pager& pager, U64 page) {
+        co_await set_root(sole_transaction(pager), page);
     }
 
     // bitset is stored as a page of U64s at the beginning of a block eg.
@@ -923,10 +1056,10 @@ namespace plexdb::pager {
         return sizeof(U64) * 8;
     }
     inline static coroutine::Task<const U64*> rbitset(Pager& pager, U64 idx) {
-        co_return reinterpret_cast<const U64*>(co_await rpage(pager, idx));
+        co_return reinterpret_cast<const U64*>(co_await writer_page(pager, idx, false));
     }
     inline static coroutine::Task<U64*> rwbitset(Pager& pager, U64 idx) {
-        co_return reinterpret_cast<U64*>(co_await rwpage(pager, idx));
+        co_return reinterpret_cast<U64*>(co_await writer_page(pager, idx, true));
     }
 
     // @note in WAL mode the db file only grows at checkpoint; pages past it live in the WAL or cache
@@ -936,9 +1069,10 @@ namespace plexdb::pager {
         }
     }
 
-    coroutine::Task<U64> new_page(Pager& pager) {
+    coroutine::Task<U64> new_page(Tx tx) {
         ZoneScopedN("pager::new_page");
-        assert_true(pager.transaction_active && pager.tx_mode == TxMode::Write, "new_page requires an active write transaction");
+        check_writer(tx);
+        Pager& pager = *tx.pager;
         const U64 ENTRIES_PER_BITSET = get_bitset_entry_count(pager);
         const U64 BITSET_PAGE_STRIDE = ENTRIES_PER_BITSET * get_pages_per_entry() + 1;
         auto&     h                  = pager.header;
@@ -978,9 +1112,10 @@ namespace plexdb::pager {
         co_return free_page;
     }
 
-    coroutine::Task<> delete_page(Pager& pager, U64 idx) {
+    coroutine::Task<> delete_page(Tx tx, U64 idx) {
         ZoneScopedN("pager::delete_page");
-        assert_true(pager.transaction_active && pager.tx_mode == TxMode::Write, "delete_page requires an active write transaction");
+        check_writer(tx);
+        Pager& pager = *tx.pager;
         assert_true(idx < pager.header.page_count && idx > 0, "page out of range");
         const U64 PAGES_PER_BITSET = get_bitset_entry_count(pager) * get_pages_per_entry() + 1;
         auto&     h                = pager.header;
