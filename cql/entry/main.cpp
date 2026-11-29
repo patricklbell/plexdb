@@ -28,7 +28,6 @@ static volatile sig_atomic_t g_signal_count = 0;
 static void                                         assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number);
 static void                                         crash_handler(int signal_number);
 static void                                         signal_handler(int);
-static Optional<String8>                            load_credentials(String8 path, native::ServerConfig& config);
 static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override = {});
 
 int main(int argc, char* argv[]) {
@@ -105,7 +104,7 @@ int main(int argc, char* argv[]) {
     native::ServerConfig server_config{};
     server_config.max_in_flight_per_connection = u64_from_str(argparse::get_option(args, max_in_flight_arg));
     if (String8 auth_file_path = argparse::get_option(args, auth_file_arg); auth_file_path.length > 0) {
-        Optional<String8> err = load_credentials(auth_file_path, server_config);
+        Optional<String8> err = native::load_credentials(auth_file_path, server_config.credentials);
         if (err) {
             println(*err);
             return 1;
@@ -252,46 +251,4 @@ static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(Tagge
                                return true;
                            }}}
     };
-}
-
-// One credential per line as `username:password`; blank lines and lines starting with '#' are skipped.
-static Optional<String8> load_credentials(String8 path, native::ServerConfig& config) {
-    if (!os::file_exists(path)) {
-        return {"auth file does not exist"};
-    }
-    os::File         file{os::file_open(path, os::AccessFlags(os::READ))};
-    U64              size = os::file_get_stats(file).byte_count;
-    DynamicArray<U8> bytes{};
-    resize(bytes, size);
-    if (size > 0) {
-        os::file_read(file, {.start = 0, .end = size}, bytes.ptr);
-    }
-
-    U64 line_start = 0;
-    for (U64 i = 0; i <= size; i++) {
-        if (i < size && bytes[i] != '\n') {
-            continue;
-        }
-        U64 line_end = i;
-        if (line_end > line_start && bytes[line_end - 1] == '\r') {
-            line_end--;
-        }
-        String8 line(reinterpret_cast<const char*>(bytes.ptr + line_start), line_end - line_start);
-        line_start = i + 1;
-        if (line.length == 0 || line.data[0] == '#') {
-            continue;
-        }
-        Optional<U64> colon = find(line, ':');
-        if (!colon || *colon == 0) {
-            return {"auth file lines must be 'username:password'"};
-        }
-        push_back(config.credentials, native::AuthCredential{
-            .username = AutoString8(String8(line.data, *colon)),
-            .password = AutoString8(String8(line.data + *colon + 1, line.length - *colon - 1)),
-        });
-    }
-    if (config.credentials.length == 0) {
-        return {"auth file contains no credentials"};
-    }
-    return {};
 }
