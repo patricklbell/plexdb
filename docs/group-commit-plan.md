@@ -352,7 +352,7 @@ the current tmpfs harness to confirm the 12–15 → 3–4 estimate.
 
 **Phase 1: correctness fixes + `pager::Config` (½ day).**
 - `pager::Config` threaded through `Pager{}`, all `init` overloads, `cql/entry/main.cpp`,
-  `keyvalue` entry, and the tests. Honour `checkpoint_interval` (defect 1).
+  (flags), and the tests. Honour `checkpoint_interval` (defect 1).
 - Read-only commit skips `wal::commit` and does not count towards the checkpoint (defect 2).
 - Tests: interval honoured on the create and reopen paths; a read-only tx issues no sync (count
   `ctx.sync` calls with a wrapping `FileIOContext`).
