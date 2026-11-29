@@ -9,6 +9,7 @@ import plexdb.base;
 import plexdb.arena;
 import plexdb.threads;
 import plexdb.coroutine.base;
+import plexdb.coroutine.fiber;
 
 export namespace plexdb::coroutine {
     // ========================================================================
@@ -39,9 +40,6 @@ export namespace plexdb::coroutine {
     // What actually gets resumed for each fanned-out slot. Not the generic
     // Task<T, Start::Eager>: its final_suspend must arrive() the latch and
     // transfer into the waiter itself, which nobody co_awaits a Runner to set up.
-    //
-    // @note each runner is its own tracy fiber: sibling runners (and the
-    // joiner) interleave in time, so their zones cannot share one zone stack.
     struct Runner {
         struct promise_type {
             Latch* latch = nullptr;

@@ -390,17 +390,8 @@ TEST_CASE("when_all: a throwing task still lets the joiner complete", "[coroutin
     REQUIRE(joiner.done());
 }
 
-// ============================================================================
-// tracy fiber discipline
-//   Tracy attributes each ZoneEnd to whichever fiber is current and pops that
-//   fiber's zone stack, so a zone held across a suspension must end with the
-//   same fiber current and still on top of that fiber's stack (otherwise:
-//   "Zone is ended twice." / "Invalid order of zone begin and end events.").
-//   ZoneProbe mirrors that check against fiber::g_current next to a real
-//   tracy zone. Only checked in PLEXDB_ENABLE_TRACY_PROFILER builds: without
-//   fibers every strand shares the one thread context, so there is no
-//   per-strand stack to check (and nothing for tracy to reject).
-// ============================================================================
+// ZoneProbe sits next to a real tracy zone and checks what tracy would: the zone ends in the
+// fiber it began in, on top of that fiber's stack. Only checked when tracy is enabled.
 namespace {
     struct ZoneProbe {
         static std::map<const char*, std::vector<ZoneProbe*>>& stacks() {
@@ -427,7 +418,6 @@ namespace {
         }
     };
 
-    // every resume level must have been unwound back to the thread
     void require_fiber_state_balanced() {
         REQUIRE(fiber::g_current == nullptr);
         REQUIRE(fiber::g_resumer_depth == 0);
@@ -489,8 +479,6 @@ TEST_CASE("tracy fibers: inline resume from another coroutine restores the resum
     require_fiber_state_balanced();
 }
 
-// Sibling runners interleave in time, so each needs its own zone stack, and
-// the joiner must get its own fiber back after every runner suspension.
 TEST_CASE("tracy fibers: when_all children with zones complete out of order", "[coroutine][tracy][combinators]") {
     std::coroutine_handle<> handles[3]{};
 
@@ -526,7 +514,6 @@ TEST_CASE("tracy fibers: when_all children with zones complete out of order", "[
     require_fiber_state_balanced();
 }
 
-// destroying a suspended frame runs its open zones' destructors
 TEST_CASE("tracy fibers: destroying a suspended task ends its zones in its own fiber", "[coroutine][tracy]") {
     std::coroutine_handle<> parked{};
 
