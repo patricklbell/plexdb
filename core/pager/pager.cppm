@@ -84,14 +84,15 @@ export namespace plexdb::pager {
         U64    visible_seq                = 0;
         U64    durable_seq                = 0;
 
-        CommitBatch                    open_batch;
-        U64                            open_batch_first_seq   = 1;
-        bool                           flush_in_progress      = false;
-        bool                           checkpoint_in_progress = false;
-        U64                            wal_reads_in_flight    = 0;
-        Deque<DurableWaiter>           durable_waiters;
-        Deque<std::coroutine_handle<>> batch_space_waiters;
-        Deque<std::coroutine_handle<>> wal_read_waiters;
+        CommitBatch                     open_batch;
+        U64                             open_batch_first_seq = 1;
+        bool                            flush_in_progress    = false;
+        DynamicArray<coroutine::Task<>> flusher; // the running or last flush loop, at most one
+        bool                            checkpoint_in_progress = false;
+        U64                             wal_reads_in_flight    = 0;
+        Deque<DurableWaiter>            durable_waiters;
+        Deque<std::coroutine_handle<>>  batch_space_waiters;
+        Deque<std::coroutine_handle<>>  wal_read_waiters;
 
         U64 wal_transaction_count = 0;
 

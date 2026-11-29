@@ -1100,6 +1100,39 @@ PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are
     destroy_test_pager(reopened);
 }
 
+PAGER_TEST_CASE("group commit: a writer returns once its batch is durable while later batches flush", "[plexdb.pager.group_commit]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     p     = co_await cache_test_pager(db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
+    auto     pages = co_await gc_setup(p, 2);
+
+    GatedSync          gate{};
+    aio::FileIOContext gated = make_gated_sync_context(&gate);
+    p.file_io_ctx            = &gated;
+
+    auto first = gc_write(&p, pages[0], 0x01, false);
+    first.resume();
+    auto second = gc_write(&p, pages[1], 0x02, false);
+    second.resume();
+    REQUIRE(gate.pending.length == 1);
+
+    // release only the first batch's fsync; the flush moves on to the second batch and blocks
+    auto h = gate.pending[0];
+    pop_back(gate.pending);
+    h.resume();
+    REQUIRE(first.done());
+    REQUIRE(!second.done());
+    REQUIRE(p.flush_in_progress);
+    REQUIRE(gate.pending.length == 1);
+
+    open_gate(gate);
+    REQUIRE(second.done());
+    REQUIRE(!p.flush_in_progress);
+
+    p.file_io_ctx = &g_test_sync_file_io_ctx;
+    destroy_test_pager(p);
+}
+
 PAGER_TEST_CASE("group commit: a writer that writes nothing waits for the batch it read", "[plexdb.pager.group_commit]") {
     os::File db{os::file_tmp()};
     os::File wal_f{os::file_tmp()};

@@ -452,6 +452,7 @@ namespace plexdb::pager {
         while (p.flush_in_progress) {
             co_await wait_durable(p, p.visible_seq);
         }
+        clear(p.flusher);
         free_cache(p);
         p.file_io_ctx = nullptr;
     }
@@ -613,6 +614,14 @@ namespace plexdb::pager {
         pager.flush_in_progress = false;
     }
 
+    // @note the loop is owned by the pager rather than run inside the committing writer, so no
+    // writer's reply waits on batches that formed after its own became durable
+    static void start_flush(Pager& pager) {
+        clear(pager.flusher);
+        push_back(pager.flusher, flush_loop(pager));
+        pager.flusher[0].resume();
+    }
+
     static bool open_batch_full(const Pager& pager) {
         U64 bytes = length(pager.open_batch.pages) * pager.header.page_size;
         return pager.open_batch.tx_count >= pager.config.group_commit_max_batch_tx || bytes >= pager.config.group_commit_max_batch_bytes;
@@ -688,7 +697,7 @@ namespace plexdb::pager {
             finish_transaction(pager);
         }
         if (!pager.flush_in_progress) {
-            co_await flush_loop(pager);
+            start_flush(pager);
         }
         co_await wait_durable(pager, seq);
         if (hold_lock) {
