@@ -1,12 +1,8 @@
-module;
-#include <coroutine>
-
 export module plexdb.os.uring;
 
 import plexdb.os;
 import plexdb.base;
 import plexdb.tagged_union;
-import plexdb.coroutine;
 
 using namespace plexdb;
 
@@ -31,18 +27,32 @@ export namespace plexdb::uring {
     // - IORING_OP_RECV: receive operation support
     // - IORING_OP_SEND: send operation support
     // - IORING_OP_CLOSE: close operation support
-    // - Multishot accept support (kernel 5.19+)
+    // - Multishot accept and provided buffer rings (kernel 5.19+)
+    //
+    // Registered: buffers are pinned and registered for *_fixed file I/O; the
+    //   caller picks a buffer per request.
+    // Provided: buffers form a provided buffer ring the kernel picks from only
+    //   once data arrives (sqe_push_recv), so idle receives hold no buffer.
+    //   Not pinned, so not charged against the mlock budget.
+    enum class RingBuffers : U8 {
+        Registered,
+        Provided,
+    };
+
     struct Ring {
-        os::Handle server       = os::zero_handle();
-        os::Handle event_fd     = os::zero_handle(); // readable when CQEs are available (for epoll integration)
-        void*      ring_vptr    = nullptr;
-        U8*        buffers      = nullptr;
-        void*      iovecs_vptr  = nullptr;
-        U64        buffer_size  = 0;
-        U32        buffer_count = 0;
+        os::Handle  server        = os::zero_handle();
+        os::Handle  event_fd      = os::zero_handle(); // readable when CQEs are available (for epoll integration)
+        void*       ring_vptr     = nullptr;
+        U8*         buffers       = nullptr;
+        void*       iovecs_vptr   = nullptr;
+        void*       buf_ring_vptr = nullptr;
+        U64         buffer_size   = 0;
+        U32         buffer_count  = 0;
+        RingBuffers buffer_kind   = RingBuffers::Registered;
 
         Ring() = default;
-        Ring(os::Handle server, U32 queue_depth, U64 buffer_size, U32 buffer_count);
+        // @note Provided requires a power of two buffer_count
+        Ring(os::Handle server, U32 queue_depth, U64 buffer_size, U32 buffer_count, RingBuffers kind = RingBuffers::Registered);
         ~Ring();
 
         Ring(const Ring&)            = delete;
@@ -60,22 +70,29 @@ export namespace plexdb::uring {
     // completion queue entry
     // ========================================================================
     enum class Error {
-        None = 0, // success
-        NotFound, // resource not found
-        Invalid,  // invalid argument
-        IO,       // generic I/O error
-        Unknown   // unmapped or unknown error
+        None = 0,  // success
+        NotFound,  // resource not found
+        Invalid,   // invalid argument
+        IO,        // generic I/O error
+        NoBuffers, // provided buffer ring was empty when data arrived
+        Cancelled, // cancelled before completion
+        Unknown    // unmapped or unknown error
     };
 
-    struct ReadEvent {
-        Error error;
-        U32   buffer_idx;
-        U32   bytes_read;
+    // @note `data` points into the provided buffer ring and is only valid
+    // until recv_buffer_recycle(buffer_id)
+    struct RecvEvent {
+        Error     error;
+        U64       token;
+        const U8* data;
+        U32       byte_count;
+        U32       buffer_id;
+        bool      has_buffer;
     };
-    struct WriteEvent {
+    struct SendEvent {
         Error error;
-        U32   buffer_idx;
-        U32   bytes_written;
+        U64   token;
+        U32   byte_count;
     };
     struct AcceptEvent {
         Error      error;
@@ -84,6 +101,8 @@ export namespace plexdb::uring {
     struct MultishotAcceptEvent {
         Error      error;
         os::Handle client;
+        // false once the kernel has terminated the request; it must be re-armed
+        bool more;
     };
     struct CloseEvent {
         Error      error;
@@ -107,21 +126,35 @@ export namespace plexdb::uring {
         U64   token;
     };
 
-    using CQE = TaggedUnion<ReadEvent, WriteEvent, AcceptEvent, MultishotAcceptEvent, CloseEvent, FileReadEvent, FileWriteEvent, FileSyncEvent>;
+    struct AcceptRetryEvent {};
+    // completion of the cancellation issued by sqe_push_close
+    struct CancelEvent {};
+
+    using CQE = TaggedUnion<RecvEvent, SendEvent, AcceptEvent, MultishotAcceptEvent, AcceptRetryEvent, CloseEvent, CancelEvent, FileReadEvent, FileWriteEvent, FileSyncEvent>;
 
     U32  cqe_get_size(const Ring& ring);
     CQE  cqe_top(Ring& ring);
     bool cqe_pop(Ring& ring, U32 count = 0);
+
+    // returns a provided buffer (RecvEvent::buffer_id) to the kernel
+    void recv_buffer_recycle(Ring& ring, U32 buffer_id);
 
     // ========================================================================
     // submission queue entry
     // ========================================================================
     bool sqe_push_accept(Ring& ring);
     bool sqe_push_multishot_accept(Ring& ring);
+    // completes as an AcceptRetryEvent after a short delay, for backing off
+    // re-arming an accept the kernel terminated with an error
+    bool sqe_push_accept_retry(Ring& ring);
+    // @note cancels any request still in flight on `client` first: a pending
+    // receive holds a reference to the socket, so it would otherwise never close
     bool sqe_push_close(Ring& ring, os::Handle client);
 
-    bool sqe_push_read(Ring& ring, os::Handle client, U32 buffer_idx, U32 byte_offset, U32 byte_count);
-    bool sqe_push_write(Ring& ring, os::Handle client, U32 buffer_idx, U32 byte_offset, U32 byte_count);
+    // `token` is caller-defined (60 bits) and returned in the event
+    bool sqe_push_recv(Ring& ring, os::Handle client, U64 token);
+    // @note `data` must stay valid until the SendEvent; may complete partially
+    bool sqe_push_send(Ring& ring, os::Handle client, const U8* data, U32 byte_count, U64 token);
 
     bool sqe_push_file_read(Ring& ring, os::Handle file, U32 buffer_idx, U64 file_offset, U32 count, U64 token);
     bool sqe_push_file_write(Ring& ring, os::Handle file, U32 buffer_idx, U64 file_offset, U32 count, U64 token);
@@ -171,61 +204,4 @@ export namespace plexdb::uring {
     // Reads from the ring's event_fd to clear its "readable" state.
     // Returns true if events were pending. Must be called after epoll fires on event_fd.
     bool ring_drain_event_fd(Ring& ring);
-
-    // ========================================================================
-    // buffer pool
-    // ========================================================================
-    constexpr U32 INVALID_BUFFER_IDX = MAX_U32;
-
-    // Manages a fixed pool of ring buffers with coroutine back-pressure.
-    // MaxWaiters bounds the number of coroutines that can simultaneously wait
-    // for a free buffer slot.
-    template<U64 MaxWaiters>
-    struct BufferPool {
-        U32                                           buffer_count = 0;
-        U32                                           next_free    = 0;
-        DynamicArray<bool>                            in_use;
-        RingFifo<std::coroutine_handle<>, MaxWaiters> waiters;
-
-        explicit BufferPool(U32 count)
-            : buffer_count(count)
-            , next_free(0)
-            , in_use(count) {
-        }
-
-        U32 try_acquire() {
-            U32 start = next_free;
-            U32 cur   = start;
-            do {
-                if (!in_use[cur]) {
-                    in_use[cur] = true;
-                    next_free   = (cur + 1) % buffer_count;
-                    return cur;
-                }
-                cur = (cur + 1) % buffer_count;
-            } while (cur != start);
-            return INVALID_BUFFER_IDX;
-        }
-
-        coroutine::Task<U32> acquire() {
-            while (true) {
-                U32 idx = try_acquire();
-                if (idx != INVALID_BUFFER_IDX) {
-                    co_return idx;
-                }
-                co_await coroutine::Awaitable{
-                    [this](std::coroutine_handle<> h) { push_front(waiters, h); },
-                    []() {
-                    }
-                };
-            }
-        }
-
-        void release(U32 idx) {
-            in_use[idx] = false;
-            if (!empty(waiters)) {
-                pop_front(waiters).resume();
-            }
-        }
-    };
 }

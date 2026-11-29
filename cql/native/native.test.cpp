@@ -239,6 +239,38 @@ CQL_NATIVE_TEST_CASE("Native protocol system.local virtual view", "[cql.native]"
     co_return;
 }
 
+// Drivers that negotiate protocol v5 ignore a host reporting a release before
+// 4.0 (the Java driver then routes nothing to it), and read
+// system_virtual_schema once the release is 4.0 or later.
+CQL_NATIVE_TEST_CASE("Native protocol release version is consistent with v5 and virtual schema exists", "[cql.native]") {
+    run_native_server_with_handshake(fixture, [](Socket& client, Notifier& interrupt) {
+        Frame local = send_query(client, "SELECT release_version, native_protocol_version FROM system.local;");
+        CHECK(result_kind(local) == result::ROWS);
+        CHECK(body_contains(local, "5.0.8"));
+
+        Frame vks = send_query(client, "SELECT * FROM system_virtual_schema.keyspaces;");
+        CHECK(result_kind(vks) == result::ROWS);
+        CHECK(body_contains(vks, "system_virtual_schema"));
+
+        Frame vtbls = send_query(client, "SELECT * FROM system_virtual_schema.tables;");
+        CHECK(result_kind(vtbls) == result::ROWS);
+        CHECK(body_contains(vtbls, "keyspaces"));
+        CHECK(body_contains(vtbls, "columns"));
+
+        Frame vcols = send_query(client, "SELECT * FROM system_virtual_schema.columns WHERE keyspace_name = 'system_virtual_schema';");
+        CHECK(result_kind(vcols) == result::ROWS);
+        CHECK(body_contains(vcols, "column_name_bytes"));
+        CHECK(body_contains(vcols, "clustering_order"));
+
+        Frame missing = send_query(client, "SELECT * FROM system.no_such_table;");
+        CHECK(missing.opcode == op::ERROR);
+        CHECK(body_contains(missing, "does not exist"));
+
+        signal_notify_safe(interrupt);
+    });
+    co_return;
+}
+
 CQL_NATIVE_TEST_CASE("Native protocol system_schema virtual views", "[cql.native]") {
     run_native_server_with_handshake(fixture, [](Socket& client, Notifier& interrupt) {
         CHECK(send_query(client, "CREATE KEYSPACE test_ks;").opcode == op::RESULT);

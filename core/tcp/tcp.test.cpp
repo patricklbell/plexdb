@@ -13,6 +13,7 @@ import plexdb.threads;
 import plexdb.aio;
 import plexdb.os.uring;
 import plexdb.tcp;
+import plexdb.tcp.detail;
 
 using namespace plexdb;
 using namespace plexdb::os;
@@ -75,10 +76,9 @@ TEST_CASE("receives request", "[cql.tcp]") {
 
     Poll poll{};
     auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
-        auto buf = co_await tcp::acquire(req);
-        CHECK(co_await tcp::read(req, &buf) == Error::None);
-        received = AutoString8{buf.view.ptr, buf.view.length};
-        tcp::release(req, &buf);
+        DynamicArray<U8> buf{};
+        CHECK(co_await tcp::receive(req, buf) == Error::None);
+        received = AutoString8{buf.ptr, buf.length};
 
         done.signal();
     };
@@ -114,10 +114,9 @@ TEST_CASE("receives large request", "[cql.tcp]") {
     auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
         U64 total = 0;
         while (total < DATA_SIZE) {
-            auto buf = co_await tcp::acquire(req);
-            CHECK(co_await tcp::read(req, &buf) == Error::None);
-            total += buf.view.length;
-            tcp::release(req, &buf);
+            DynamicArray<U8> buf{};
+            CHECK(co_await tcp::receive(req, buf) == Error::None);
+            total += buf.length;
         }
         total_received = total;
         done.signal();
@@ -149,9 +148,8 @@ TEST_CASE("handles multiple sequential connections", "[cql.tcp]") {
 
     Poll poll{};
     auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
-        auto buf = co_await tcp::acquire(req);
-        CHECK(co_await tcp::read(req, &buf) == Error::None);
-        tcp::release(req, &buf);
+        DynamicArray<U8> buf{};
+        CHECK(co_await tcp::receive(req, buf) == Error::None);
 
         connection_count++;
         connection_sem.signal();
@@ -193,9 +191,8 @@ TEST_CASE("handles concurrent connections", "[cql.tcp]") {
 
     Poll poll{};
     auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
-        auto buf = co_await tcp::acquire(req);
-        CHECK(co_await tcp::read(req, &buf) == Error::None);
-        tcp::release(req, &buf);
+        DynamicArray<U8> buf{};
+        CHECK(co_await tcp::receive(req, buf) == Error::None);
 
         request_count++;
         request_sem.signal();
@@ -223,9 +220,8 @@ TEST_CASE("handles client disconnect", "[cql.tcp]") {
 
     Poll poll{};
     auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
-        auto buf = co_await tcp::acquire(req);
-        CHECK(co_await tcp::read(req, &buf) == Error::ConnectionClosed);
-        tcp::release(req, &buf);
+        DynamicArray<U8> buf{};
+        CHECK(co_await tcp::receive(req, buf) == Error::ConnectionClosed);
 
         done.signal();
     };
@@ -251,9 +247,8 @@ TEST_CASE("tracks statistics correctly", "[cql.tcp]") {
 
     Poll poll{};
     auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
-        auto buf = co_await tcp::acquire(req);
-        CHECK(co_await tcp::read(req, &buf) == Error::None);
-        tcp::release(req, &buf);
+        DynamicArray<U8> buf{};
+        CHECK(co_await tcp::receive(req, buf) == Error::None);
 
         done.signal();
     };
@@ -284,10 +279,9 @@ TEST_CASE("binary data with null bytes", "[cql.tcp]") {
 
     Poll poll{};
     auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
-        auto buf = co_await tcp::acquire(req);
-        CHECK(co_await tcp::read(req, &buf) == Error::None);
-        received.assign(buf.view.ptr, buf.view.ptr + buf.length);
-        tcp::release(req, &buf);
+        DynamicArray<U8> buf{};
+        CHECK(co_await tcp::receive(req, buf) == Error::None);
+        received.assign(buf.ptr, buf.ptr + buf.length);
 
         done.signal();
     };
@@ -300,4 +294,201 @@ TEST_CASE("binary data with null bytes", "[cql.tcp]") {
     REQUIRE(received[1] == 0x00);
     REQUIRE(received[2] == 0x02);
     REQUIRE(received[4] == 0x03);
+}
+
+namespace {
+    // receives exactly `length` bytes, giving up at the deadline instead of blocking forever
+    bool receive_exactly_before(Handle socket, U8* out, U64 length, S64 deadline_us) {
+        socket_set_option(socket, SocketOption::NonBlocking, true);
+        U64 received = 0;
+        while (received < length && monotonic_us() < deadline_us) {
+            auto result = socket_receive(socket, out + received, U32(length - received));
+            if (result.error == SocketError::None && result.byte_count > 0) {
+                received += result.byte_count;
+            } else if (result.error == SocketError::WouldBlock) {
+                sleep_ms(1);
+            } else {
+                return false;
+            }
+        }
+        return received == length;
+    }
+
+    // echoes back the first `length` bytes received
+    auto make_echo_handler(U64 length) {
+        return [length](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
+            DynamicArray<U8> buf{};
+            while (buf.length < length) {
+                if (co_await tcp::receive(req, buf) != Error::None) {
+                    co_return;
+                }
+            }
+            co_await tcp::send(req, buf.ptr, buf.length);
+        };
+    }
+}
+
+TEST_CASE("idle connections beyond the receive buffer count do not block others", "[cql.tcp]") {
+    bool       try_uring = GENERATE(false, true);
+    TestServer server(get_unique_port());
+
+    // well past the smallest ring allowed below, so idle receives would exhaust
+    // every buffer if they held one while waiting
+    constexpr int     IDLE_COUNT = 32;
+    std::atomic<bool> echoed{false};
+
+    threads::Thread client_thread = threads::launch("test-client", [&]() {
+        Handle idle[IDLE_COUNT];
+        for (auto& h : idle) {
+            h = socket_open();
+            socket_connect(h, "127.0.0.1", server.port);
+        }
+        {
+            Socket client{socket_open()};
+            if (socket_connect(client, "127.0.0.1", server.port)) {
+                socket_send_all(client, "PING", 4);
+                U8 reply[4]{};
+                echoed = receive_exactly_before(client.handle, reply, 4, monotonic_us() + 5'000'000) && memcmp(reply, "PING", 4) == 0;
+            }
+        }
+        // idle connections are still open: shutdown must tear down their pending receives
+        server.stop();
+        for (auto& h : idle) {
+            socket_close(h);
+        }
+    });
+
+    Poll poll{};
+    auto handler           = make_echo_handler(4);
+    auto tcp               = create_tcp_server(server.socket, &handler, poll, try_uring, uring::IOBudgetOverride{.buffer_size = {}, .buffer_count = 8, .queue_depth = {}});
+    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
+    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer);
+    client_thread = {};
+
+    if (try_uring && get_kernel_features()->io_uring.supported) {
+        REQUIRE(type_matches_tag<UringListenerState>(tcp.state));
+    }
+    REQUIRE(echoed);
+}
+
+TEST_CASE("echoes a payload much larger than one receive or send", "[cql.tcp]") {
+    bool          try_uring = GENERATE(false, true);
+    TestServer    server(get_unique_port());
+    constexpr U64 DATA_SIZE = 4_mb;
+
+    std::vector<U8> sent(DATA_SIZE);
+    for (U64 i = 0; i < DATA_SIZE; i++) {
+        sent[i] = U8((i * 131) ^ (i >> 7));
+    }
+    std::vector<U8>   received(DATA_SIZE);
+    std::atomic<bool> complete{false};
+
+    threads::Thread client_thread = threads::launch("test-client", [&]() {
+        {
+            Socket client{socket_open()};
+            if (socket_connect(client, "127.0.0.1", server.port)) {
+                socket_send_all(client, sent.data(), U32(sent.size()));
+                complete = receive_exactly_before(client.handle, received.data(), DATA_SIZE, monotonic_us() + 10'000'000);
+            }
+        }
+        server.stop();
+    });
+
+    Poll poll{};
+    auto handler           = make_echo_handler(DATA_SIZE);
+    auto tcp               = create_tcp_server(server.socket, &handler, poll, try_uring);
+    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
+    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer);
+    client_thread = {};
+
+    if (try_uring && get_kernel_features()->io_uring.supported) {
+        REQUIRE(type_matches_tag<UringListenerState>(tcp.state));
+    }
+    REQUIRE(complete);
+    REQUIRE(received == sent);
+    REQUIRE(tcp.stats->total_bytes_read == DATA_SIZE);
+    REQUIRE(tcp.stats->total_bytes_written == DATA_SIZE);
+}
+
+// A connection with unread pipelined input while its handler is busy elsewhere
+// (e.g. waiting on a commit) must not wake the event loop until something changes.
+TEST_CASE("unread input on a busy connection does not spin the event loop", "[cql.tcp]") {
+    bool       try_uring = GENERATE(false, true);
+    TestServer server(get_unique_port());
+
+    Notifier          release;
+    std::atomic<bool> replied{false};
+
+    threads::Thread client_thread = threads::launch("test-client", [&]() {
+        {
+            Socket client{socket_open()};
+            if (socket_connect(client, "127.0.0.1", server.port)) {
+                socket_send_all(client, "ONE", 3);
+                sleep_ms(20);
+                socket_send_all(client, "TWO", 3);
+                sleep_ms(200);
+                signal_notify_safe(release);
+                U8 reply[3]{};
+                replied = receive_exactly_before(client.handle, reply, 3, monotonic_us() + 5'000'000) && memcmp(reply, "TWO", 3) == 0;
+            }
+        }
+        server.stop();
+    });
+
+    std::coroutine_handle<> parked{};
+    auto                    handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
+        DynamicArray<U8> first{};
+        if (co_await tcp::receive(req, first) != Error::None) {
+            co_return;
+        }
+        co_await coroutine::Awaitable{
+            [&](std::coroutine_handle<> h) { parked = h; },
+            []() {
+            }
+        };
+        DynamicArray<U8> second{};
+        while (second.length < 3) {
+            if (co_await tcp::receive(req, second) != Error::None) {
+                co_return;
+            }
+        }
+        co_await tcp::send(req, second.ptr, second.length);
+    };
+
+    Poll poll{};
+    auto tcp               = create_tcp_server(server.socket, &handler, poll, try_uring);
+    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
+
+    poll_unblock_on(poll, release);
+    aio::EventConsumer release_consumer{
+        .max_events = 1,
+        .on_unblock = aio::OnUnblockFunctor{[&](const TArrayView<PollEvent>& events) -> bool {
+            if (aio::has_event_for(events, release.read)) {
+                drain_notifier(release);
+                if (parked) {
+                    std::coroutine_handle<> h = parked;
+                    parked                    = {};
+                    h.resume();
+                }
+            }
+            return true;
+        }}
+    };
+
+    U64                wakeups = 0;
+    aio::EventConsumer counter{
+        .max_events = 0,
+        .on_unblock = aio::OnUnblockFunctor{[&](const TArrayView<PollEvent>&) -> bool {
+            wakeups++;
+            return true;
+        }}
+    };
+
+    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer, release_consumer, counter);
+    client_thread = {};
+
+    REQUIRE(replied);
+    // connect, two requests, release, reply, close and stop: a few dozen at most,
+    // versus hundreds of thousands while the unread request sat in the socket
+    CHECK(wakeups < 50);
 }

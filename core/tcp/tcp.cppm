@@ -51,10 +51,10 @@ export namespace plexdb::tcp {
         bool                          try_uring        = true,
         uring::IOBudgetOverride       network_override = {}
     ) {
-        if (try_uring && uring::get_ring_settings()->available) {
+        if (try_uring) {
             uring::NetworkIOBudget budget = uring::compute_network_io_budget(network_override);
             if (budget.buffer_count > 0 && budget.buffer_size > 0) {
-                uring::Ring ring{socket, budget.queue_depth, budget.buffer_size, budget.buffer_count};
+                uring::Ring ring{socket, budget.queue_depth, budget.buffer_size, budget.buffer_count, uring::RingBuffers::Provided};
                 if (ring && !os::is_zero_handle(ring.event_fd)) {
                     return TcpServer{UringListenerState{move(ring)}, in_handler, poll};
                 }

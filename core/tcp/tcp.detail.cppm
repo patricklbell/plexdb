@@ -15,29 +15,44 @@ import plexdb.tcp.types;
 using namespace plexdb;
 
 namespace plexdb::tcp {
-    // @note fat struct, not always meaningful depending on the handler
-    struct BufferInfo {
-        PLEXDB_DEBUG_X(U32 buffer_idx = -1;)
-        os::Handle client = os::zero_handle();
-    };
+    // bytes requested per socket receive
+    constexpr U32 IO_CHUNK_BYTE_COUNT = 64_kb;
+
+    // @note the generation is truncated to fit uring's 60 bit user data; it
+    // only needs to tell apart connections that reused the same handle
+    inline U64 encode_token(const Connection& conn) {
+        return (U64(conn.generation & 0x0FFF'FFFFu) << 32) | U64(conn.client.u32[0]);
+    }
+
+    inline Connection* find_by_token(MapFixedSentinel<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS, os::zero_handle()>& map, U64 token) {
+        os::Handle  client = os::Handle{.u32 = {U32(token & 0xFFFF'FFFFu)}};
+        Connection* conn   = find(map, client);
+        return conn != nullptr && (conn->generation & 0x0FFF'FFFFu) == U32(token >> 32) ? conn : nullptr;
+    }
+
+    // Spare capacity at the end of `out` for at least `byte_count` bytes, growing geometrically.
+    inline U8* reserve_tail(DynamicArray<U8>& out, U64 byte_count) {
+        if (out.capacity < out.length + byte_count) {
+            reserve(out, max(out.length + byte_count, out.capacity * 2));
+        }
+        return out.ptr + out.length;
+    }
 }
 
 export namespace plexdb::tcp {
+    // @note holds no per-connection network buffer: receives draw from the
+    // ring's provided buffers only once data has arrived, and sends go out
+    // from the caller's memory
     struct UringListenerState {
         uring::Ring                                                                                     ring;
         Stats                                                                                           stats;
         MapFixedSentinel<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS, os::zero_handle()> client_to_connection;
-        DynamicArray<BufferInfo>                                                                        buffer_infos;
-        uring::BufferPool<MAX_CONCURRENT_CONNECTIONS>                                                   buffer_pool;
-        AcquireBufferFunctor                                                                            acquire_fn;
-        ReleaseBufferFunctor                                                                            release_fn;
-        ReadToBufferFunctor                                                                             read_fn;
-        WriteFromBufferFunctor                                                                          write_fn;
+        U32                                                                                             next_generation = 0;
+        ReceiveFunctor                                                                                  receive_fn;
+        SendFunctor                                                                                     send_fn;
 
         UringListenerState(uring::Ring r)
-            : ring(move(r))
-            , buffer_infos(ring.buffer_count)
-            , buffer_pool(ring.buffer_count) {
+            : ring(move(r)) {
         }
 
         UringListenerState(UringListenerState&&) = default;
@@ -57,38 +72,26 @@ export namespace plexdb::tcp {
     };
 
     struct SocketListenerState {
-        static constexpr U32               BUFFER_SIZE  = 64_kb;
-        static constexpr U32               BUFFER_COUNT = MAX_CONCURRENT_CONNECTIONS;
-        static constexpr os::PollEventMask DEFAULT_EVENTS =
+        // @note the accept loop drains the backlog on every wake, so level triggering can't spin
+        static constexpr os::PollEventMask LISTEN_EVENTS =
             os::PollEventMask::Read | os::PollEventMask::Error | os::PollEventMask::HangUp;
-        static constexpr os::PollEventMask WRITE_EVENTS =
-            DEFAULT_EVENTS | os::PollEventMask::Write;
-
-        enum Op : U8 {
-            None      = 0,
-            WaitWrite = 1,
-            WaitRead  = 2,
-        };
+        // Edge triggered: a client socket with unread pipelined requests (or free send
+        // space) while its coroutine is busy elsewhere would otherwise wake the loop on
+        // every iteration. receive/send only wait after an operation would block, and the
+        // next readiness change after that is always reported, so no wake-up is lost.
+        static constexpr os::PollEventMask CLIENT_EVENTS =
+            os::PollEventMask::Read | os::PollEventMask::Write | os::PollEventMask::Error | os::PollEventMask::HangUp | os::PollEventMask::EdgeTriggered;
 
         os::Handle                                                                   socket;
         Stats                                                                        stats;
         os::Poll*                                                                    poll;
         MapFixedSentinel<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS> client_to_connection;
-        MapFixedSentinel<os::Handle, U8, 2_u64 * MAX_CONCURRENT_CONNECTIONS>         waiting_op; // bitmask of Op
-        DynamicArray<BufferInfo>                                                     buffer_infos;
-        uring::BufferPool<MAX_CONCURRENT_CONNECTIONS>                                buffer_pool;
-        UniquePtr<U8>                                                                socket_buffers{};
-        AcquireBufferFunctor                                                         acquire_fn;
-        ReleaseBufferFunctor                                                         release_fn;
-        ReadToBufferFunctor                                                          read_fn;
-        WriteFromBufferFunctor                                                       write_fn;
+        ReceiveFunctor                                                               receive_fn;
+        SendFunctor                                                                  send_fn;
 
         SocketListenerState(os::Handle s, os::Poll* p)
             : socket(s)
-            , poll(p)
-            , buffer_infos{BUFFER_COUNT}
-            , buffer_pool{BUFFER_COUNT}
-            , socket_buffers{os::allocate(U64(BUFFER_SIZE) * BUFFER_COUNT)} {
+            , poll(p) {
         }
 
         SocketListenerState(SocketListenerState&& o) noexcept
@@ -96,14 +99,8 @@ export namespace plexdb::tcp {
             , stats(move(o.stats))
             , poll(o.poll)
             , client_to_connection(move(o.client_to_connection))
-            , waiting_op(move(o.waiting_op))
-            , buffer_infos(move(o.buffer_infos))
-            , buffer_pool(move(o.buffer_pool))
-            , socket_buffers(plexdb::move(o.socket_buffers))
-            , acquire_fn(move(o.acquire_fn))
-            , release_fn(move(o.release_fn))
-            , read_fn(move(o.read_fn))
-            , write_fn(move(o.write_fn)) {
+            , receive_fn(move(o.receive_fn))
+            , send_fn(move(o.send_fn)) {
         }
 
         ~SocketListenerState() {
@@ -128,62 +125,58 @@ export namespace plexdb::tcp {
     ) {
         assert_true(static_cast<bool>(in_s->ring), "cannot listen to invalid uring");
         assert_true(!os::is_zero_handle(in_s->ring.event_fd), "uring ring missing event_fd");
+        assert_true(in_s->ring.buffer_kind == uring::RingBuffers::Provided, "network ring needs provided buffers");
 
-        in_s->acquire_fn = AcquireBufferFunctor{[in_s](Connection* connection) -> coroutine::Task<RWBuffer> {
-            U32 idx                        = co_await in_s->buffer_pool.acquire();
-            in_s->buffer_infos[idx].client = connection->client;
-            PLEXDB_DEBUG_X(in_s->buffer_infos[idx].buffer_idx = idx;)
-            co_return RWBuffer{
-                .view   = TArrayView<U8, U32>(in_s->ring.buffers + U64(idx) * in_s->ring.buffer_size, 0),
-                .length = in_s->ring.buffer_size,
-                .idx    = idx,
-            };
-        }};
-
-        in_s->release_fn = ReleaseBufferFunctor{[in_s]([[maybe_unused]] Connection*, const RWBuffer* buffer) {
-            in_s->buffer_infos[buffer->idx].client = os::zero_handle();
-            in_s->buffer_pool.release(bounds_checked_cast<U32>(buffer->idx));
-        }};
-
-        in_s->read_fn = ReadToBufferFunctor{[in_s](Connection* connection, RWBuffer* buffer) -> coroutine::Task<Error> {
-            assert_true(!os::is_zero_handle(connection->client), "invalid read on closed connection");
-            assert_true(!connection->read_waiter.handle, "connection already has a read pending");
-            assert_true(in_s->buffer_infos[buffer->idx].client == connection->client, "buffer not acquired for this connection");
-
-            U32 byte_offset    = bounds_checked_cast<U32>(buffer->view.ptr - (in_s->ring.buffers + buffer->idx * in_s->ring.buffer_size));
-            U32 max_byte_count = bounds_checked_cast<U32>(buffer->length);
+        in_s->receive_fn = ReceiveFunctor{[in_s](Connection* conn, DynamicArray<U8>* out) -> coroutine::Task<Error> {
+            assert_true(!os::is_zero_handle(conn->client), "receive on closed connection");
+            assert_true(!conn->read_waiter.handle, "connection already has a receive pending");
 
             co_return co_await coroutine::Awaitable{
-                [in_s, connection, buffer, byte_offset, max_byte_count](std::coroutine_handle<> h) {
-                    connection->read_waiter.handle = h;
-                    bool pushed                    = uring::sqe_push_read(in_s->ring, connection->client, bounds_checked_cast<U32>(buffer->idx), byte_offset, max_byte_count);
-                    assert_true_always(pushed, "failed to submit io_uring read SQE");
+                [in_s, conn](std::coroutine_handle<> h) {
+                    conn->read_waiter.handle = h;
+                    assert_true_always(uring::sqe_push_recv(in_s->ring, conn->client, encode_token(*conn)), "failed to submit io_uring recv SQE");
                 },
-                [connection, buffer]() -> Error {
-                    buffer->view.length = connection->read_waiter.count;
-                    return connection->read_waiter.error;
+                // @note runs before the completion handler recycles the provided buffer
+                [conn, out]() -> Error {
+                    IOWaiter& w = conn->read_waiter;
+                    if (w.error == Error::None) {
+                        os::memory_copy(reserve_tail(*out, w.count), w.received, w.count);
+                        out->length += w.count;
+                    }
+                    return w.error;
+                },
+                [conn]() {
+                    conn->read_waiter.handle = {};
                 }
             };
         }};
 
-        in_s->write_fn = WriteFromBufferFunctor{[in_s](Connection* connection, const RWBuffer* buffer) -> coroutine::Task<Error> {
-            assert_true(!os::is_zero_handle(connection->client), "invalid write on closed connection");
-            assert_true(!connection->write_waiter.handle, "connection already has a write pending");
+        in_s->send_fn = SendFunctor{[in_s](Connection* conn, const U8* data, U64 byte_count) -> coroutine::Task<Error> {
+            assert_true(!os::is_zero_handle(conn->client), "send on closed connection");
+            assert_true(!conn->write_waiter.handle, "connection already has a send pending");
 
-            U32 byte_offset       = bounds_checked_cast<U32>(buffer->view.ptr - (in_s->ring.buffers + buffer->idx * in_s->ring.buffer_size));
-            U32 target_byte_count = bounds_checked_cast<U32>(buffer->view.length);
-
-            co_return co_await coroutine::Awaitable{
-                [in_s, connection, buffer, byte_offset, target_byte_count](std::coroutine_handle<> h) {
-                    connection->write_waiter.handle = h;
-                    bool pushed                     = uring::sqe_push_write(in_s->ring, connection->client, bounds_checked_cast<U32>(buffer->idx), byte_offset, target_byte_count);
-                    assert_true_always(pushed, "failed to submit io_uring write SQE");
-                },
-                [connection, target_byte_count]() -> Error {
-                    assert_true(connection->write_waiter.error != Error::None || connection->write_waiter.count == target_byte_count, "unexpected partial write resumption");
-                    return connection->write_waiter.error;
+            while (byte_count > 0) {
+                U32   chunk = U32(min(byte_count, U64(MAX_U32)));
+                Error error = co_await coroutine::Awaitable{
+                    [in_s, conn, data, chunk](std::coroutine_handle<> h) {
+                        conn->write_waiter.handle = h;
+                        assert_true_always(uring::sqe_push_send(in_s->ring, conn->client, data, chunk, encode_token(*conn)), "failed to submit io_uring send SQE");
+                    },
+                    [conn]() -> Error {
+                        return conn->write_waiter.error;
+                    },
+                    [conn]() {
+                        conn->write_waiter.handle = {};
+                    }
+                };
+                if (error != Error::None) {
+                    co_return error;
                 }
-            };
+                assert_true(conn->write_waiter.count <= chunk, "sent more bytes than submitted");
+                data += conn->write_waiter.count;
+                byte_count -= conn->write_waiter.count;
+            }
+            co_return Error::None;
         }};
 
         assert_true_always(uring::sqe_push_multishot_accept(in_s->ring), "failed to submit io_uring multishot accept SQE");
@@ -191,26 +184,36 @@ export namespace plexdb::tcp {
         os::poll_unblock_on(poll, in_s->ring.event_fd);
 
         return aio::EventConsumer{
-            .max_events = U64(in_s->ring.buffer_count) + 2,
+            .max_events = 2,
             .on_unblock = aio::OnUnblockFunctor{
-                [in_s, in_handler]([[maybe_unused]] const TArrayView<os::PollEvent>& events) mutable -> bool {
-                    auto close_and_cleanup = [in_s](os::Handle client, bool is_in_close_handler) {
+                [in_s, in_handler](const TArrayView<os::PollEvent>& events) mutable -> bool {
+                    if (!aio::has_event_for(events, in_s->ring.event_fd)) {
+                        return true;
+                    }
+
+                    auto close_and_cleanup = [in_s](os::Handle client) {
                         auto it = find_it(in_s->client_to_connection, client);
                         if (it == in_s->client_to_connection.end()) {
-                            return false;
+                            return;
                         }
 
-                        Connection& connection = it->second;
-                        connection.client      = os::zero_handle();
                         in_s->stats.active_connections--;
+                        // @note cancels whatever is still in flight on the socket before closing it
+                        assert_true_always(uring::sqe_push_close(in_s->ring, client), "failed to submit io_uring close SQE");
 
-                        if (!is_in_close_handler) {
-                            assert_true_always(uring::sqe_push_close(in_s->ring, client), "failed to submit io_uring close SQE");
-                        }
-
-                        connection.task.reset();
+                        // @note other connections' coroutines may be suspended sending on this one
+                        Connection& conn = it->second;
+                        resume_waiter(conn.read_waiter, Error::ConnectionClosed);
+                        resume_waiter(conn.write_waiter, Error::ConnectionClosed);
+                        conn.client = os::zero_handle();
+                        conn.task.reset();
                         remove_it(in_s->client_to_connection, it);
-                        return true;
+                    };
+
+                    auto close_if_finished = [&close_and_cleanup](Connection* conn) {
+                        if (static_cast<bool>(conn->task) && conn->task->done()) {
+                            close_and_cleanup(conn->client);
+                        }
                     };
 
                     bool has_new_events = uring::ring_drain_event_fd(in_s->ring);
@@ -224,42 +227,54 @@ export namespace plexdb::tcp {
 
                         visit(cqe, [&](const auto& ev) {
                             using T = RemoveCVRef<decltype(ev)>;
-                            if constexpr (SameAs<T, uring::ReadEvent>) {
-                                Connection* conn;
-                                {
-                                    // @note info is only valid up to this lookup: resuming the
-                                    // connection's coroutine below may release the buffer, which
-                                    // clears BufferInfo::client.
-                                    BufferInfo& info = in_s->buffer_infos[ev.buffer_idx];
-                                    conn             = find(in_s->client_to_connection, info.client);
+                            if constexpr (SameAs<T, uring::RecvEvent>) {
+                                Connection* conn = find_by_token(in_s->client_to_connection, ev.token);
+                                if (conn == nullptr || !conn->read_waiter.handle) {
+                                    if (ev.has_buffer) {
+                                        uring::recv_buffer_recycle(in_s->ring, ev.buffer_id);
+                                    }
+                                    return;
                                 }
-                                assert_true(conn != nullptr, "connection dropped before read completion");
-                                in_s->stats.total_bytes_read += ev.bytes_read;
-                                resume_waiter(
-                                    conn->read_waiter,
-                                    ev.error != uring::Error::None ? Error::Other
-                                    : ev.bytes_read == 0           ? Error::ConnectionClosed
-                                                                   : Error::None,
-                                    ev.bytes_read
-                                );
-                                if (static_cast<bool>(conn->task) && conn->task->done()) {
-                                    close_and_cleanup(conn->client, /*is_in_close_handler=*/false);
+
+                                // @note every provided buffer belongs to a completion still queued in this
+                                // batch, and each is recycled before the retry is submitted in on_block
+                                if (ev.error == uring::Error::NoBuffers) {
+                                    assert_true_always(uring::sqe_push_recv(in_s->ring, conn->client, ev.token), "failed to resubmit io_uring recv SQE");
+                                    return;
                                 }
-                            } else if constexpr (SameAs<T, uring::WriteEvent>) {
-                                Connection* conn;
-                                {
-                                    // @note scope, see above
-                                    BufferInfo& info = in_s->buffer_infos[ev.buffer_idx];
-                                    conn             = find(in_s->client_to_connection, info.client);
+
+                                in_s->stats.total_bytes_read += ev.byte_count;
+                                Error error = ev.error != uring::Error::None ? Error::Other
+                                            : ev.byte_count == 0             ? Error::ConnectionClosed
+                                                                             : Error::None;
+                                resume_waiter(conn->read_waiter, error, ev.byte_count, ev.data);
+                                if (ev.has_buffer) {
+                                    uring::recv_buffer_recycle(in_s->ring, ev.buffer_id);
                                 }
-                                assert_true(conn != nullptr, "connection dropped before write completion");
-                                in_s->stats.total_bytes_written += ev.bytes_written;
-                                resume_waiter(conn->write_waiter, ev.error != uring::Error::None ? Error::Other : Error::None, ev.bytes_written);
-                                if (static_cast<bool>(conn->task) && conn->task->done()) {
-                                    close_and_cleanup(conn->client, /*is_in_close_handler=*/false);
+                                close_if_finished(conn);
+                            } else if constexpr (SameAs<T, uring::SendEvent>) {
+                                Connection* conn = find_by_token(in_s->client_to_connection, ev.token);
+                                if (conn == nullptr || !conn->write_waiter.handle) {
+                                    return;
                                 }
+
+                                in_s->stats.total_bytes_written += ev.byte_count;
+                                Error error = ev.error != uring::Error::None ? Error::Other
+                                            : ev.byte_count == 0             ? Error::ConnectionClosed
+                                                                             : Error::None;
+                                resume_waiter(conn->write_waiter, error, ev.byte_count);
+                                close_if_finished(conn);
                             } else if constexpr (Either<T, uring::AcceptEvent, uring::MultishotAcceptEvent>) {
-                                if constexpr (!SameAs<T, uring::MultishotAcceptEvent>) {
+                                if constexpr (SameAs<T, uring::MultishotAcceptEvent>) {
+                                    if (!ev.more) {
+                                        // @note an error that terminated the accept (e.g. out of fds) would
+                                        // recur immediately, so back off before re-arming
+                                        bool rearmed = ev.error == uring::Error::None
+                                                         ? uring::sqe_push_multishot_accept(in_s->ring)
+                                                         : uring::sqe_push_accept_retry(in_s->ring);
+                                        assert_true_always(rearmed, "failed to re-arm io_uring accept");
+                                    }
+                                } else {
                                     assert_true_always(uring::sqe_push_accept(in_s->ring), "failed to submit io_uring accept SQE");
                                 }
                                 // @note a failed accept only drops this one connection attempt;
@@ -267,23 +282,33 @@ export namespace plexdb::tcp {
                                 if (ev.error != uring::Error::None) {
                                     return;
                                 }
+
+                                if (in_s->stats.active_connections >= MAX_CONCURRENT_CONNECTIONS) {
+                                    in_s->stats.dropped_connections++;
+                                    assert_true_always(uring::sqe_push_close(in_s->ring, ev.client), "failed to submit io_uring close SQE");
+                                    return;
+                                }
+
                                 os::socket_set_option(ev.client, os::SocketOption::NoDelay, true);
-                                Connection& conn = find_or_insert(in_s->client_to_connection, ev.client);
-                                conn.client      = ev.client;
+                                Connection& conn  = find_or_insert(in_s->client_to_connection, ev.client);
+                                conn.client       = ev.client;
+                                conn.generation   = in_s->next_generation++;
+                                conn.read_waiter  = {};
+                                conn.write_waiter = {};
                                 in_s->stats.total_connections++;
                                 in_s->stats.active_connections++;
                                 conn.req = Request{
                                     .connection = &conn,
-                                    .acquire    = &in_s->acquire_fn,
-                                    .release    = &in_s->release_fn,
-                                    .read       = &in_s->read_fn,
-                                    .write      = &in_s->write_fn,
+                                    .receive    = &in_s->receive_fn,
+                                    .send       = &in_s->send_fn,
                                 };
                                 conn.task = (*in_handler)(conn.req);
-                            } else if constexpr (SameAs<T, uring::CloseEvent>) {
-                                // @note intentionally ignores a close error, the connection is gone anyways
-                                close_and_cleanup(ev.client, /*is_in_close_handler*/ true);
+                                close_if_finished(&conn);
+                            } else if constexpr (SameAs<T, uring::AcceptRetryEvent>) {
+                                assert_true_always(uring::sqe_push_multishot_accept(in_s->ring), "failed to re-arm io_uring multishot accept SQE");
                             }
+                            // @note CloseEvent/CancelEvent need nothing: only connections that were
+                            // already removed are ever closed
                         });
                     }
 
@@ -303,50 +328,31 @@ export namespace plexdb::tcp {
     ) {
         os::socket_set_option(in_s->socket, os::SocketOption::NonBlocking, true);
 
-        constexpr U32 BUFFER_SIZE = SocketListenerState::BUFFER_SIZE;
+        in_s->receive_fn = ReceiveFunctor{[in_s](Connection* conn, DynamicArray<U8>* out) -> coroutine::Task<Error> {
+            assert_true(!os::is_zero_handle(conn->client), "receive on closed connection");
+            assert_true(!conn->read_waiter.handle, "connection already has a receive pending");
 
-        in_s->acquire_fn = AcquireBufferFunctor{[in_s](Connection* conn) -> coroutine::Task<RWBuffer> {
-            U32 idx                        = co_await in_s->buffer_pool.acquire();
-            in_s->buffer_infos[idx].client = conn->client;
-            PLEXDB_DEBUG_X(in_s->buffer_infos[idx].buffer_idx = idx;)
-            co_return RWBuffer{
-                .view   = TArrayView<U8, U32>(in_s->socket_buffers.ptr + U64(idx) * BUFFER_SIZE, 0),
-                .length = BUFFER_SIZE,
-                .idx    = idx,
-            };
-        }};
-
-        in_s->release_fn = ReleaseBufferFunctor{[in_s]([[maybe_unused]] Connection*, const RWBuffer* buffer) {
-            in_s->buffer_infos[buffer->idx].client = os::zero_handle();
-            in_s->buffer_pool.release(bounds_checked_cast<U32>(buffer->idx));
-        }};
-
-        in_s->read_fn = ReadToBufferFunctor{[in_s](Connection* conn, RWBuffer* buffer) -> coroutine::Task<Error> {
-            assert_true(!os::is_zero_handle(conn->client), "invalid read on closed connection");
-            assert_true(!conn->read_waiter.handle, "connection already has a read pending");
-
-            const U32 max_byte_count = bounds_checked_cast<U32>(buffer->length);
             while (true) {
-                auto result = os::socket_receive(conn->client, buffer->view.ptr, max_byte_count);
+                auto result = os::socket_receive(conn->client, reserve_tail(*out, IO_CHUNK_BYTE_COUNT), IO_CHUNK_BYTE_COUNT);
                 if (result.byte_count > 0 && result.error == os::SocketError::None) {
-                    buffer->view.length = result.byte_count;
+                    out->length += result.byte_count;
                     in_s->stats.total_bytes_read += result.byte_count;
                     co_return Error::None;
                 }
 
-                buffer->length = 0;
                 switch (result.error) {
                     case os::SocketError::None:
                         co_return Error::ConnectionClosed;
                     case os::SocketError::WouldBlock: {
                         bool ready = co_await coroutine::Awaitable{
-                            [in_s, conn](std::coroutine_handle<> h) {
+                            [conn](std::coroutine_handle<> h) {
                                 conn->read_waiter.handle = h;
-                                U8& op                   = find_or_insert(in_s->waiting_op, conn->client);
-                                op                       = U8(op | SocketListenerState::WaitRead);
                             },
                             [conn]() -> bool {
                                 return !os::is_zero_handle(conn->client);
+                            },
+                            [conn]() {
+                                conn->read_waiter.handle = {};
                             }
                         };
                         if (!ready) {
@@ -367,38 +373,33 @@ export namespace plexdb::tcp {
             }
         }};
 
-        in_s->write_fn = WriteFromBufferFunctor{[in_s](Connection* conn, const RWBuffer* buffer) -> coroutine::Task<Error> {
-            assert_true(!os::is_zero_handle(conn->client), "invalid write on closed connection");
-            assert_true(!conn->write_waiter.handle, "connection already has a write pending");
+        in_s->send_fn = SendFunctor{[in_s](Connection* conn, const U8* data, U64 byte_count) -> coroutine::Task<Error> {
+            assert_true(!os::is_zero_handle(conn->client), "send on closed connection");
+            assert_true(!conn->write_waiter.handle, "connection already has a send pending");
 
-            U64 current_byte_count = 0;
-            U64 target_byte_count  = buffer->view.length;
-            while (current_byte_count < target_byte_count) {
-                auto result = os::socket_send(conn->client, buffer->view.ptr + current_byte_count, target_byte_count - current_byte_count);
+            while (byte_count > 0) {
+                auto result = os::socket_send(conn->client, data, U32(min(byte_count, U64(MAX_U32))));
                 if (result.byte_count > 0 && result.error == os::SocketError::None) {
-                    current_byte_count += result.byte_count;
+                    data += result.byte_count;
+                    byte_count -= result.byte_count;
                     in_s->stats.total_bytes_written += result.byte_count;
                     continue;
                 }
 
                 switch (result.error) {
                     case os::SocketError::None:
-                        assert_true(false, "zero-length write with no error");
-                        break;
+                        assert_true(false, "zero-length send with no error");
+                        co_return Error::Other;
                     case os::SocketError::WouldBlock: {
                         bool ready = co_await coroutine::Awaitable{
-                            [in_s, conn](std::coroutine_handle<> h) {
+                            [conn](std::coroutine_handle<> h) {
                                 conn->write_waiter.handle = h;
-                                U8& op                    = find_or_insert(in_s->waiting_op, conn->client);
-                                op                        = U8(op | SocketListenerState::WaitWrite);
-                                os::poll_update_mask(*in_s->poll, conn->client, SocketListenerState::WRITE_EVENTS);
                             },
-                            [in_s, conn]() -> bool {
-                                if (os::is_zero_handle(conn->client)) {
-                                    return false;
-                                }
-                                os::poll_update_mask(*in_s->poll, conn->client, SocketListenerState::DEFAULT_EVENTS);
-                                return true;
+                            [conn]() -> bool {
+                                return !os::is_zero_handle(conn->client);
+                            },
+                            [conn]() {
+                                conn->write_waiter.handle = {};
                             }
                         };
                         if (!ready) {
@@ -417,12 +418,10 @@ export namespace plexdb::tcp {
                 assert_true(false, "unhandled socket error");
                 co_return Error::Other;
             }
-
-            assert_true(current_byte_count == target_byte_count, "sent more bytes over socket than expected");
             co_return Error::None;
         }};
 
-        os::poll_unblock_on(poll, in_s->socket, SocketListenerState::DEFAULT_EVENTS);
+        os::poll_unblock_on(poll, in_s->socket, SocketListenerState::LISTEN_EVENTS);
 
         return aio::EventConsumer{
             .max_events = U64(MAX_CONCURRENT_CONNECTIONS) + 2,
@@ -443,11 +442,6 @@ export namespace plexdb::tcp {
 
                         if (in_s->stats.active_connections > 0) {
                             in_s->stats.active_connections--;
-                        }
-
-                        auto w_it = find_it(in_s->waiting_op, client);
-                        if (w_it != in_s->waiting_op.end()) {
-                            remove_it(in_s->waiting_op, w_it);
                         }
 
                         resume_waiter(conn.read_waiter, Error::ConnectionClosed);
@@ -478,19 +472,19 @@ export namespace plexdb::tcp {
 
                                 os::socket_set_option(client, os::SocketOption::NonBlocking, true);
                                 os::socket_set_option(client, os::SocketOption::NoDelay, true);
-                                os::poll_unblock_on(*in_s->poll, client, SocketListenerState::DEFAULT_EVENTS);
+                                os::poll_unblock_on(*in_s->poll, client, SocketListenerState::CLIENT_EVENTS);
 
-                                Connection& conn = find_or_insert(in_s->client_to_connection, client);
-                                conn.client      = client;
+                                Connection& conn  = find_or_insert(in_s->client_to_connection, client);
+                                conn.client       = client;
+                                conn.read_waiter  = {};
+                                conn.write_waiter = {};
                                 in_s->stats.total_connections++;
                                 in_s->stats.active_connections++;
 
                                 conn.req = Request{
                                     .connection = &conn,
-                                    .acquire    = &in_s->acquire_fn,
-                                    .release    = &in_s->release_fn,
-                                    .read       = &in_s->read_fn,
-                                    .write      = &in_s->write_fn,
+                                    .receive    = &in_s->receive_fn,
+                                    .send       = &in_s->send_fn,
                                 };
                                 conn.task = (*in_handler)(conn.req);
 
@@ -511,19 +505,10 @@ export namespace plexdb::tcp {
                             continue;
                         }
 
-                        auto waiting_it = find_it(in_s->waiting_op, event.handle);
-                        if (waiting_it == in_s->waiting_op.end()) {
-                            continue;
-                        }
-                        U8   op         = waiting_it->second;
-                        bool wake_read  = (op & SocketListenerState::WaitRead) && has_read && conn->read_waiter.handle;
-                        bool wake_write = (op & SocketListenerState::WaitWrite) && has_write && conn->write_waiter.handle;
-                        op              = U8(op & ~((wake_read ? SocketListenerState::WaitRead : 0) | (wake_write ? SocketListenerState::WaitWrite : 0)));
-                        if (op == SocketListenerState::None) {
-                            remove_it(in_s->waiting_op, waiting_it);
-                        } else {
-                            waiting_it->second = op;
-                        }
+                        // @note an edge with no waiter is dropped safely: the coroutine retries
+                        // the socket call before it next waits
+                        bool wake_read  = has_read && conn->read_waiter.handle;
+                        bool wake_write = has_write && conn->write_waiter.handle;
                         // @note resuming a waiter may close the connection, so the write
                         // waiter is re-looked-up after the read waiter runs.
                         os::Handle client = event.handle;

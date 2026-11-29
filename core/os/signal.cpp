@@ -168,6 +168,9 @@ namespace plexdb::os {
         if ((U32(events) & U32(PollEventMask::HangUp)) != 0) {
             out |= EPOLLHUP;
         }
+        if ((U32(events) & U32(PollEventMask::EdgeTriggered)) != 0) {
+            out |= EPOLLET;
+        }
         return out;
     }
 

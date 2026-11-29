@@ -443,7 +443,7 @@ export namespace plexdb {
     }
 
     template<typename T, U64 N>
-    void push_front(RingFifo<T, N>& fifo, T value) {
+    void push_back(RingFifo<T, N>& fifo, T value) {
         assert_true(!full(fifo), "ring fifo full");
         fifo.slots[fifo._tail] = value;
         fifo._tail             = (fifo._tail + 1) % N;

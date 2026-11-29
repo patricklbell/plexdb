@@ -318,7 +318,7 @@ export namespace cql::native {
     // Reads <query_parameters> and checks the bound values against `bind_specs`.
     QueryParameters read_query_parameters(Reader& r, const DynamicArray<engine::BindVariableSpec>& bind_specs, U8 version);
 
-    // Acquire a TCP buffer, read data into it, append to buf, then release.
+    // Appends whatever arrives next to buf; false once the connection is closed or failed.
     coroutine::Task<bool> try_append_tcp_read(const tcp::Request& req, DynamicArray<U8>& buf);
 
     // ========================================================================

@@ -60,7 +60,7 @@ export namespace cql::engine {
         U64         schema_version = MAX_U64; // MAX_U64 means never populated
         VirtualRows rows;
     };
-    constexpr U64 VIRTUAL_TABLE_CACHE_SIZE = 13;
+    constexpr U64 VIRTUAL_TABLE_CACHE_SIZE = 16;
 
     // ========================================================================
     // engine

@@ -67,6 +67,10 @@ export namespace plexdb::aio {
 
     EventConsumer create_notifier_consumer(os::Notifier& notifier, os::Poll& poll);
 
+    // Every consumer sees every wake-up; a consumer should only drain its own
+    // handle when it was reported, or it spends a syscall per foreign wake-up.
+    bool has_event_for(const TArrayView<os::PollEvent>& events, os::Handle handle);
+
     // ========================================================================
     // File I/O
     // ========================================================================

@@ -60,6 +60,9 @@ export namespace plexdb::os {
         Write  = 1 << 1,
         Error  = 1 << 2,
         HangUp = 1 << 3,
+        // registration only: report a readiness change once instead of while it
+        // persists, so the handle must be read/written until it would block
+        EdgeTriggered = 1 << 4,
     };
 
     constexpr PollEventMask operator|(PollEventMask a, PollEventMask b) {
