@@ -139,7 +139,7 @@ export namespace plexdb::blob {
     // Advances cursor.offset by 'size'.
     coroutine::Task<void> read(BlobCursor& cursor, U8* dst, U64 size) {
         bool               own_tx = !cursor.blob.pager->transaction_active;
-        pager::Transaction tx{cursor.blob.pager};
+        pager::Transaction tx{cursor.blob.pager, pager::TxMode::Read};
         if (own_tx) {
             co_await tx.begin();
         }
@@ -156,7 +156,7 @@ export namespace plexdb::blob {
     coroutine::Task<void> skip_varlen(BlobCursor& cursor) {
         U64                length;
         bool               own_tx = !cursor.blob.pager->transaction_active;
-        pager::Transaction tx{cursor.blob.pager};
+        pager::Transaction tx{cursor.blob.pager, pager::TxMode::Read};
         if (own_tx) {
             co_await tx.begin();
         }

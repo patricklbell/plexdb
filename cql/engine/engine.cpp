@@ -4217,7 +4217,8 @@ namespace cql::engine {
     }
 
     coroutine::Task<ExecutionResult> execute(Engine& engine, const Statement& statement, AutoString8& current_keyspace) {
-        pager::Transaction tx{engine.pager};
+        bool               is_select = visit(statement.value, []<typename T>(const T&) { return SameAs<T, Select>; });
+        pager::Transaction tx{engine.pager, is_select ? pager::TxMode::Read : pager::TxMode::Write};
         co_await tx.begin();
         auto result = co_await execute_inside_transaction(engine, statement, EvalContext{}, current_keyspace);
         if (result.kind == ResultKind::Rows && result.status == ExecutionStatus::Success) {

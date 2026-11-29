@@ -69,7 +69,7 @@ namespace cql {
         // Open cursors and read all mask words. Opens its own short transaction
         // if none is currently active; otherwise uses the caller's transaction.
         bool               own_tx = !pager->transaction_active;
-        pager::Transaction tx{pager};
+        pager::Transaction tx{pager, pager::TxMode::Read};
         if (own_tx) {
             co_await tx.begin();
         }
@@ -333,7 +333,7 @@ namespace cql {
 
     coroutine::Task<void> RowIterator::advance(const RowIterator& stop) {
         bool               own_tx = !this->pager->transaction_active;
-        pager::Transaction tx{this->pager};
+        pager::Transaction tx{this->pager, pager::TxMode::Read};
         if (own_tx) {
             co_await tx.begin();
         }
@@ -397,7 +397,7 @@ namespace cql {
 
     coroutine::Task<void> RowIterator::advance_partition() {
         bool               own_tx = !this->pager->transaction_active;
-        pager::Transaction tx{this->pager};
+        pager::Transaction tx{this->pager, pager::TxMode::Read};
         if (own_tx) {
             co_await tx.begin();
         }
@@ -416,7 +416,7 @@ namespace cql {
             co_return;
         }
         bool               own_tx = !it.pager->transaction_active;
-        pager::Transaction tx{it.pager};
+        pager::Transaction tx{it.pager, pager::TxMode::Read};
         if (own_tx) {
             co_await tx.begin();
         }
@@ -434,7 +434,7 @@ namespace cql {
         auto part_end = btree::end<schema::PartitionEntry>(it.table->btree);
         while (it.partition_it != part_end && it.partition_it != stop.partition_it && !it.static_only_row && it.clustering_it == it.clustering_end_it) {
             bool               own_tx = !it.pager->transaction_active;
-            pager::Transaction tx{it.pager};
+            pager::Transaction tx{it.pager, pager::TxMode::Read};
             if (own_tx) {
                 co_await tx.begin();
             }
@@ -463,7 +463,7 @@ namespace cql {
         it.table = table;
         {
             bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager};
+            pager::Transaction tx{pager, pager::TxMode::Read};
             if (own_tx) {
                 co_await tx.begin();
             }
@@ -482,7 +482,7 @@ namespace cql {
         it.table = table;
         {
             bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager};
+            pager::Transaction tx{pager, pager::TxMode::Read};
             if (own_tx) {
                 co_await tx.begin();
             }
@@ -501,7 +501,7 @@ namespace cql {
         it.table = table;
         {
             bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager};
+            pager::Transaction tx{pager, pager::TxMode::Read};
             if (own_tx) {
                 co_await tx.begin();
             }
@@ -519,7 +519,7 @@ namespace cql {
         it.table = table;
         {
             bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager};
+            pager::Transaction tx{pager, pager::TxMode::Read};
             if (own_tx) {
                 co_await tx.begin();
             }
@@ -537,7 +537,7 @@ namespace cql {
         it.table = table;
         {
             bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager};
+            pager::Transaction tx{pager, pager::TxMode::Read};
             if (own_tx) {
                 co_await tx.begin();
             }
@@ -556,7 +556,7 @@ namespace cql {
         it.table = table;
         {
             bool               own_tx = !pager->transaction_active;
-            pager::Transaction tx{pager};
+            pager::Transaction tx{pager, pager::TxMode::Read};
             if (own_tx) {
                 co_await tx.begin();
             }
