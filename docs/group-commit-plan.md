@@ -96,9 +96,33 @@ What clients observe, per shard:
   write has not completed. The read can lag the in-memory state by at most the in-flight batches
   (~1–2 fsyncs: ≈2–4 ms on this NVMe, µs on tmpfs), but never lags an acknowledged write.
 
-Requests that read and then write (`UPDATE`, `IF NOT EXISTS`, counters) are writers. They read the
-newest state under rule 1, and their ack waits on their own `seq`, which is later than anything
-they read.
+#### Read/write transactions
+
+Every request that can write is a writer, even when it also reads. That covers counters
+(`c = c + n`), collection updates, `BATCH`, deletes and DDL with `IF [NOT] EXISTS`. The CQL
+engine rejects LWT (`INSERT ... IF NOT EXISTS`) today, and keyvalue has no MULTI. Classification
+happens before execution: `SELECT` is a reader, everything else is a writer.
+
+- **Isolation:** a writer runs alone under the writer lock, on `S(visible_seq)` plus its own
+  private copies. A read-modify-write therefore sees no concurrent writer and commits on exactly
+  the state it read, which makes it serializable without validation or retries.
+- **Reading non-durable state is safe** when the writer writes: its ack waits for its own `seq`,
+  which is later than every version it read, so it cannot report anything a crash could undo.
+- **A writer that ends up writing nothing still waits.** A no-op `CREATE TABLE IF NOT EXISTS`,
+  or a `DELETE` that matched nothing, replies with a result derived from `S(visible_seq)`. If that
+  includes an unflushed commit, a crash could undo what the reply claimed. Each writer records
+  `base_seq = visible_seq` at begin. If it wrote nothing, it waits for `acked_seq ≥ base_seq`
+  before replying. That is a no-op unless a batch is in flight, and still costs no fsync of its own.
+- **State outside the page cache is versioned the same way.** `pager.header` (`root_page`,
+  `page_count`) and the engine's in-memory `schema` are changed by writers. A reader at an older
+  `snap` must see the header and schema of `S(snap)`, otherwise it pairs new schema with old pages,
+  for example after a `DROP` or `ALTER`.
+  - At publish, each commit that changes them pushes an immutable copy tagged with its `seq` onto
+    a short list. A reader takes the newest copy with `seq ≤ snap`, and old copies are reclaimed by
+    `min_active_snap` like page versions.
+  - Header copies are 40 bytes. Schema copies only happen on DDL, which is rare.
+  - Writers mutate a private copy of the schema and publish it on commit, so a rolled-back DDL
+    leaves the published schema untouched.
 
 ### 2.2 Why this is fast
 
@@ -223,8 +247,10 @@ one client the batch is one transaction.
 `group_commit_max_batch_tx` or `group_commit_max_batch_bytes`.
 
 **Failure:** a failed pwrite or fsync poisons the pager. Every waiter in `flushing` and `open`
-gets an error, new writers are refused, and `acked_seq` never advances past the failed batch, so
-no reader ever sees its versions. Never retry the fsync (Linux reports the error once).
+gets an error, **the writer currently executing is aborted** (it may have read the failed batch's
+versions), new writers are refused, and `acked_seq` never advances past the failed batch, so no
+reader ever sees its versions or anything built on them. Never retry the fsync (Linux reports the
+error once).
 
 **`commit_no_wal`** keeps its current semantics. Group commit needs the WAL's atomic commit point.
 
@@ -406,6 +432,7 @@ Phase 1 in the same PR or release (§1, defect 3). Commit is still inline here (
 before the pipeline exists.
 - `PageVersion` chains, writer private copies with a free-list, reader registry and
   `min_active_snap`, CLOCK with version trimming, `max_retained_version_bytes` restarts.
+- Versioned `pager.header` and engine `schema` (publish-on-commit, readers pick by `snap`).
 - Split engine execution into a reader path (SELECT: snapshot, no lock; replaces `deferred_tx`
   holding the tx lock) and a writer path (everything else).
 - Defer the db-file `ftruncate` to the checkpoint in WAL mode.
@@ -415,6 +442,8 @@ before the pipeline exists.
   - A writer's `rpage` pointer taken before an `rwpage` of the same page sees the written bytes
     (aliasing), and readers never see a writer's private copy, before or after a rollback.
   - Rollback leaves every cached version untouched.
+  - A reader started before a `DROP TABLE` / `ALTER` commit still resolves the old schema and
+    reads its pages, and a rolled-back DDL leaves the published schema unchanged.
   - Version trimming happens only once `min_active_snap` passes the newer version.
   - A miss with an older active reader never loads a newer version (eviction invariant, with
     `page_cache_pages = 1`).
@@ -430,7 +459,9 @@ before the pipeline exists.
   all batch members get errors, and nothing is acked); a torn batch loses the whole batch and nothing
   else; a reader started during a flush sees `S(durable_seq)`, not the batch being flushed, and
   never blocks; a reader started after the flush sees the batch; `max_wait_us` and `min_batch_tx`
-  honoured; coalescing frees the superseded open-batch version immediately.
+  honoured; coalescing frees the superseded open-batch version immediately; a writer that writes
+  nothing (`CREATE ... IF NOT EXISTS` on a table created in the in-flight batch) replies only after
+  that batch is durable; a failed fsync aborts the writer currently executing.
 
 **Phase 4: single-fsync WAL: done** (§2.6, branch `wal-single-sync`). Tests cover one sync per
 write commit and none per read-only commit, a torn frame dropping its transaction and all later ones,
