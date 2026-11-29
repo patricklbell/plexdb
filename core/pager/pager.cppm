@@ -9,6 +9,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
 import plexdb.coroutine;
+import plexdb.arena;
 
 export namespace plexdb::pager {
     struct Config {
@@ -18,33 +19,29 @@ export namespace plexdb::pager {
         U64 group_commit_max_batch_bytes = 8_mb;
     };
 
-    // Consistency model:
-    //   - every committed write transaction gets a sequence number; S(n) is the state after 1..n
-    //   - writers run one at a time on S(visible_seq) plus private copies of the pages they touch
-    //   - readers see exactly S(snap), snap = durable_seq at begin, for their whole life
-    //   - committed page versions are immutable; a flush only advances durable_seq
-    //   - a writer releases the writer lock once its versions are published to the open batch,
-    //     then its commit returns when the batch is durable (group commit)
-    //   - readers take no lock; any number run alongside each other and the writer
+    // Transactions:
+    //   - write transactions run one at a time; commit returns once the transaction is durable
+    //   - a read transaction sees the database as of the last durable commit when it began, for
+    //     its whole life, and never waits for writers
     struct PageVersion {
-        U8*          data  = nullptr;
-        U64          seq   = 0; // commit that produced it; 0 = loaded from disk
-        PageVersion* older = nullptr;
+        U8* data = nullptr;
+        U64 seq  = 0; // commit that produced it; 0 = read from disk
     };
+    using PageVersions = Stack<PageVersion>; // newest first
+    using VersionNode  = PageVersions::Node;
 
     struct PageCacheEntry {
-        PageVersion* newest     = nullptr; // newest → oldest
+        PageVersions versions;
         bool         referenced = false;
     };
 
     struct PrivatePage {
-        U8*  data  = nullptr;
-        bool dirty = false;
+        VersionNode* node  = nullptr;
+        bool         dirty = false;
     };
 
-    // pages committed since the last flush started, written together with one fsync
     struct CommitBatch {
-        DynamicMap<U64, PageVersion*> pages; // newest version of each page in the batch
+        DynamicMap<U64, VersionNode*> pages; // newest version of each page in the batch
         Header                        header     = {};
         bool                          has_header = false;
         U64                           tx_count   = 0;
@@ -80,20 +77,19 @@ export namespace plexdb::pager {
         return Tx{.pager = &pager, .slot = WRITER_TX_SLOT, .generation = 0};
     }
 
-    // a read transaction's state, owned by the pager
     struct ReaderState {
-        U32                      slot       = 0;
-        U32                      generation = 1;
-        bool                     active     = false;
-        U64                      snap       = 0; // durable_seq at begin
-        U64                      ticket     = 0; // begin order, for reclaiming evicted versions
-        Header                   header     = {}; // durable header at begin
-        Deque<ReaderState*>::Node node{};        // registry, oldest first
+        U32                       slot       = 0;
+        U32                       generation = 1;
+        bool                      active     = false;
+        U64                       snap       = 0;
+        U64                       ticket     = 0; // begin order
+        Header                    header     = {};
+        Deque<ReaderState*>::Node node{};
     };
 
     struct RetiredVersions {
-        PageVersion* chain;
-        U64          ticket; // last reader ticket issued when evicted
+        PageVersions versions;
+        U64          ticket; // last reader ticket issued when retired
     };
 
     struct Pager {
@@ -105,33 +101,32 @@ export namespace plexdb::pager {
 
         Config config = {};
 
-        Header                         header              = {}; // writer view: S(visible_seq) + active writer
+        Header                         header              = {}; // as the active writer sees it
         Header                         saved_header        = {};
-        Header                         durable_header      = {}; // S(durable_seq), copied by readers at begin
+        Header                         durable_header      = {};
         bool                           header_in_write_set = false;
         bool                           writer_active       = false;
         U32                            writer_generation   = 0;
-        Deque<std::coroutine_handle<>> tx_waiters; // writers waiting for the writer lock
+        Deque<std::coroutine_handle<>> tx_waiters; // writers
 
         bool tx_hold_lock_until_durable = false;
-        U64  tx_base_seq                = 0; // writer: visible_seq at begin
+        U64  tx_base_seq                = 0;
         U64  visible_seq                = 0;
         U64  durable_seq                = 0;
 
-        // readers
         DynamicArray<ReaderState*>     reader_states; // by slot
         DynamicArray<U32>              free_reader_slots;
         Deque<ReaderState*>            readers; // active, oldest first
         U64                            reader_ticket = 0;
         DynamicArray<RetiredVersions>  retired;
-        bool                           exclusive_writer = false; // a writer that excludes readers holds or awaits the lock
+        bool                           exclusive_writer = false;
         Deque<std::coroutine_handle<>> reader_gate_waiters;
         Deque<std::coroutine_handle<>> readers_drained_waiters;
 
         CommitBatch                     open_batch;
         U64                             open_batch_first_seq = 1;
         bool                            flush_in_progress    = false;
-        DynamicArray<coroutine::Task<>> flusher; // the running or last flush loop, at most one
+        DynamicArray<coroutine::Task<>> flusher; // at most one
         bool                            checkpoint_in_progress = false;
         U64                             wal_reads_in_flight    = 0;
         Deque<DurableWaiter>            durable_waiters;
@@ -142,7 +137,9 @@ export namespace plexdb::pager {
 
         DynamicMap<U64, PageCacheEntry> page_cache;
         DynamicMap<U64, PrivatePage>    tx_pages;
-        DynamicArray<U8*>               free_pages;
+        Arena                           arena{1_mb}; // version nodes and reader states
+        PageVersions                    free_versions;
+        U64                             spare_pages   = 0; // free nodes still holding a page buffer
         U64                             version_count = 0;
 
         // @note optional
@@ -184,17 +181,6 @@ export namespace plexdb::pager {
     coroutine::Task<>          delete_page(Tx tx, U64 idx);
     coroutine::Task<>          set_root(Tx tx, U64 page);
 
-    // the same operations on the only active transaction of `pager`
-    // @note asserts when several transactions are active
-    Tx                         sole_transaction(Pager& pager);
-    coroutine::Task<const U8*> rpage(Pager& pager, U64 idx);
-    coroutine::Task<U8*>       rwpage(Pager& pager, U64 idx);
-    coroutine::Task<U64>       new_page(Pager& pager);
-    coroutine::Task<>          delete_page(Pager& pager, U64 idx);
-    coroutine::Task<>          set_root(Pager& pager, U64 page);
-
-    bool any_transaction_active(const Pager& pager);
-
     // ========================================================================
     // Transaction RAII
     // ========================================================================
@@ -202,8 +188,8 @@ export namespace plexdb::pager {
         bool   started_transaction = false;
         Pager* p                   = nullptr;
         TxMode mode                = TxMode::Write;
-        // keep readers out from begin until this commit is durable, for writers whose effects are
-        // also held outside the pager (e.g. an engine's in-memory schema)
+        // excludes read transactions from begin until the commit is durable, for writers whose
+        // effects also live outside the pager (e.g. an engine's in-memory schema)
         bool hold_lock_until_durable = false;
         Tx   handle                  = {};
 

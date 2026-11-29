@@ -46,7 +46,7 @@ export namespace plexdb::tcp {
     struct UringListenerState {
         uring::Ring                                                                                     ring;
         Stats                                                                                           stats;
-        MapFixedChained<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS> client_to_connection;
+        MapFixedChained<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS>                     client_to_connection;
         U32                                                                                             next_generation = 0;
         ReceiveFunctor                                                                                  receive_fn;
         SendFunctor                                                                                     send_fn;
@@ -85,7 +85,7 @@ export namespace plexdb::tcp {
         os::Handle                                                                   socket;
         Stats                                                                        stats;
         os::Poll*                                                                    poll;
-        MapFixedChained<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS> client_to_connection;
+        MapFixedChained<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS>  client_to_connection;
         ReceiveFunctor                                                               receive_fn;
         SendFunctor                                                                  send_fn;
 

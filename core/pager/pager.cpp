@@ -1,7 +1,6 @@
 module;
 #include <plexdb/macros/macros.h>
 #include <coroutine>
-#include <new>
 #include <plexdb/support/tracy/tracy.hpp>
 
 static_assert(PLEXDB_ARCH_LITTLE_ENDIAN, "storage format assumes little-endian byte order");
@@ -15,6 +14,11 @@ import plexdb.aio;
 import plexdb.threads;
 import plexdb.arena;
 
+// Every committed write gets a sequence number; S(n) is the state after commits 1..n.
+// Committed page versions are never modified: a writer works on private copies that become new
+// versions at commit, readers select the newest version at or below their snapshot, and a
+// flush only advances durable_seq. A writer leaves the writer lock once its versions are in
+// the open batch; the flush loop writes each batch with one WAL commit.
 namespace plexdb::pager {
     static void rollback_transaction(Pager& pager);
 
@@ -36,45 +40,62 @@ namespace plexdb::pager {
     static plugin::Stat stat_commit_coalesced{&pager_producer, "commit.coalesced_pages", plugin::StatType::Counter};
 
     // ========================================================================
-    // page buffers and versions
+    // page versions
     // ========================================================================
-    static constexpr U64 MAX_FREE_PAGES = 1024;
+    // Nodes come from the pager's arena and are reused; there are never more than the peak
+    // number of versions. Page buffers are allocated individually so a transient peak (a large
+    // transaction, a long reader) is returned once its spares exceed MAX_SPARE_PAGES.
+    static constexpr U64 MAX_SPARE_PAGES = 1024;
 
-    static U8* alloc_page(Pager& pager, bool zero) {
-        if (pager.free_pages.length == 0) {
-            return os::allocate_zero(pager.header.page_size);
-        }
-        U8* data = pager.free_pages[pager.free_pages.length - 1];
-        pop_back(pager.free_pages);
-        if (zero) {
-            os::memory_zero(data, pager.header.page_size);
-        }
-        return data;
-    }
-
-    static void free_page(Pager& pager, U8* data) {
-        if (pager.free_pages.length < MAX_FREE_PAGES) {
-            push_back(pager.free_pages, data);
+    static VersionNode* alloc_version(Pager& pager, U64 seq, bool zero) {
+        VersionNode* node = pager.free_versions.top;
+        if (node) {
+            pop_front(pager.free_versions);
         } else {
-            os::deallocate(data);
+            node             = arena::push_array_no_zero<VersionNode>(pager.arena, 1);
+            node->value.data = nullptr;
         }
-    }
-
-    static PageVersion* new_version(Pager& pager, U8* data, U64 seq, PageVersion* older) {
-        auto* v = reinterpret_cast<PageVersion*>(os::allocate_zero(sizeof(PageVersion)));
-        *v      = PageVersion{.data = data, .seq = seq, .older = older};
+        if (node->value.data == nullptr) {
+            node->value.data = zero ? os::allocate_zero(pager.header.page_size) : os::allocate(pager.header.page_size);
+        } else {
+            pager.spare_pages--;
+            if (zero) {
+                os::memory_zero(node->value.data, pager.header.page_size);
+            }
+        }
+        node->value.seq = seq;
+        node->next      = nullptr;
         pager.version_count++;
-        return v;
+        return node;
     }
 
-    static void free_versions(Pager& pager, PageVersion* v) {
-        while (v) {
-            PageVersion* older = v->older;
-            free_page(pager, v->data);
-            os::deallocate(v);
-            pager.version_count--;
-            v = older;
+    static void free_version(Pager& pager, VersionNode* node) {
+        if (pager.spare_pages < MAX_SPARE_PAGES) {
+            pager.spare_pages++;
+        } else {
+            os::deallocate(node->value.data);
+            node->value.data = nullptr;
         }
+        push_front(pager.free_versions, node);
+        pager.version_count--;
+    }
+
+    static void deallocate_pages(PageVersions& versions) {
+        for (VersionNode* node = versions.top; node; node = node->next) {
+            os::deallocate(node->value.data);
+            node->value.data = nullptr;
+        }
+    }
+
+    static void free_versions(Pager& pager, PageVersions& versions) {
+        while (VersionNode* node = versions.top) {
+            pop_front(versions);
+            free_version(pager, node);
+        }
+    }
+
+    static VersionNode* newest(const PageCacheEntry& entry) {
+        return entry.versions.top;
     }
 
     // the oldest snapshot any reader can select a version for
@@ -84,19 +105,20 @@ namespace plexdb::pager {
 
     // An evicted entry's versions may still be pointed at by readers that began before the
     // eviction, so they are freed once every such reader has ended.
-    static void retire_versions(Pager& pager, PageVersion* chain) {
+    static void retire_versions(Pager& pager, PageVersions& versions) {
         if (pager.readers.length == 0) {
-            free_versions(pager, chain);
+            free_versions(pager, versions);
             return;
         }
-        push_back(pager.retired, RetiredVersions{.chain = chain, .ticket = pager.reader_ticket});
+        push_back(pager.retired, RetiredVersions{.versions = versions, .ticket = pager.reader_ticket});
+        versions = {};
     }
 
     static void release_retired(Pager& pager) {
         U64 oldest = pager.readers.length > 0 ? pager.readers.head->value->ticket : MAX_U64;
         for (U64 i = 0; i < pager.retired.length;) {
             if (pager.retired[i].ticket < oldest) {
-                free_versions(pager, pager.retired[i].chain);
+                free_versions(pager, pager.retired[i].versions);
                 pager.retired[i] = pager.retired[pager.retired.length - 1];
                 pop_back(pager.retired);
             } else {
@@ -105,49 +127,57 @@ namespace plexdb::pager {
         }
     }
 
-    static PageVersion* version_at(const PageCacheEntry& entry, U64 snap) {
-        PageVersion* v = entry.newest;
-        while (v && v->seq > snap) {
-            v = v->older;
+    static VersionNode* version_at(const PageCacheEntry& entry, U64 snap) {
+        VersionNode* node = entry.versions.top;
+        while (node && node->value.seq > snap) {
+            node = node->next;
         }
-        return v;
+        return node;
     }
 
     // drops versions older than the newest one visible at `min_snap`; no snapshot can select them
     static void trim_versions(Pager& pager, PageCacheEntry& entry, U64 min_snap) {
-        PageVersion* keep = version_at(entry, min_snap);
-        if (keep) {
-            free_versions(pager, keep->older);
-            keep->older = nullptr;
+        VersionNode* keep = version_at(entry, min_snap);
+        if (!keep) {
+            return;
+        }
+        VersionNode* node = keep->next;
+        keep->next        = nullptr;
+        while (node) {
+            VersionNode* next = node->next;
+            entry.versions.length--;
+            free_version(pager, node);
+            node = next;
         }
     }
 
     static void release_private_pages(Pager& pager) {
         for (auto& pair : pager.tx_pages) {
-            free_page(pager, pair.second.data);
+            free_version(pager, pair.second.node);
         }
         clear(pager.tx_pages);
     }
 
+    // @note nodes and reader states are the arena's, released with the pager
     static void free_cache(Pager& pager) {
-        release_private_pages(pager);
+        for (auto& pair : pager.tx_pages) {
+            os::deallocate(pair.second.node->value.data);
+        }
         for (U64 i = 0; i < pager.retired.length; i++) {
-            free_versions(pager, pager.retired[i].chain);
+            deallocate_pages(pager.retired[i].versions);
         }
+        for (auto& pair : pager.page_cache) {
+            deallocate_pages(pair.second.versions);
+        }
+        deallocate_pages(pager.free_versions);
+        pager.spare_pages = 0;
+        clear(pager.tx_pages);
         clear(pager.retired);
-        for (U64 i = 0; i < pager.reader_states.length; i++) {
-            os::deallocate(pager.reader_states[i]);
-        }
         clear(pager.reader_states);
         clear(pager.free_reader_slots);
-        for (auto& pair : pager.page_cache) {
-            free_versions(pager, pair.second.newest);
-        }
         clear(pager.page_cache);
-        for (U64 i = 0; i < pager.free_pages.length; i++) {
-            os::deallocate(pager.free_pages[i]);
-        }
-        clear(pager.free_pages);
+        pager.free_versions = {};
+        pager.version_count = 0;
     }
 
     // sweeps the cache down to 7/8 of its limit; a referenced entry gets a second chance
@@ -174,7 +204,7 @@ namespace plexdb::pager {
                 }
                 PageCacheEntry& entry = pair.second;
                 trim_versions(pager, entry, min_snap);
-                bool pinned = entry.newest->older != nullptr || entry.newest->seq > min_snap || find(pager.tx_pages, pair.first) != nullptr;
+                bool pinned = entry.versions.length > 1 || newest(entry)->value.seq > min_snap || find(pager.tx_pages, pair.first) != nullptr;
                 if (pinned) {
                     continue;
                 }
@@ -186,7 +216,7 @@ namespace plexdb::pager {
             }
             for (U64 i = 0; i < evict_count; i++) {
                 PageCacheEntry* entry = find(pager.page_cache, evict[i]);
-                retire_versions(pager, entry->newest);
+                retire_versions(pager, entry->versions);
                 remove(pager.page_cache, evict[i]);
             }
             plugin::stat(stat_cache_evicted, evict_count);
@@ -290,8 +320,9 @@ namespace plexdb::pager {
         }
         plugin::stat(stat_cache_miss, 1);
 
-        U8*  data   = alloc_page(pager, false);
-        bool loaded = false;
+        VersionNode* node   = alloc_version(pager, 0, false);
+        U8*          data   = node->value.data;
+        bool         loaded = false;
         if (pager.wal) {
             if (U64* frame_idx = find(pager.wal.wal_index, idx)) {
                 // @note counted so a checkpoint does not reset the WAL under an in-flight read
@@ -312,40 +343,41 @@ namespace plexdb::pager {
 
         // @note a concurrent load of the same page may have finished first
         if (find(pager.page_cache, idx)) {
-            free_page(pager, data);
+            free_version(pager, node);
             co_return;
         }
-        insert(pager.page_cache, idx, PageCacheEntry{.newest = new_version(pager, data, 0, nullptr), .referenced = false});
+        PageCacheEntry& entry = insert(pager.page_cache, idx, PageCacheEntry{});
+        push_front(entry.versions, node);
     }
 
     // a write transaction's private copy of `idx`; every access in the transaction returns it
     static coroutine::Task<U8*> writer_page(Pager& pager, U64 idx, bool write) {
         if (PrivatePage* page = find(pager.tx_pages, idx)) {
             page->dirty |= write;
-            co_return page->data;
+            co_return page->node->value.data;
         }
         co_await ensure_cached(pager, idx);
         if (PrivatePage* page = find(pager.tx_pages, idx)) {
             page->dirty |= write;
-            co_return page->data;
+            co_return page->node->value.data;
         }
 
         PageCacheEntry* entry = find(pager.page_cache, idx);
         entry->referenced     = true;
-        U8* data              = alloc_page(pager, false);
-        os::memory_copy(data, entry->newest->data, pager.header.page_size);
-        insert(pager.tx_pages, idx, PrivatePage{.data = data, .dirty = write});
-        co_return data;
+        VersionNode* node     = alloc_version(pager, 0, false);
+        os::memory_copy(node->value.data, newest(*entry)->value.data, pager.header.page_size);
+        insert(pager.tx_pages, idx, PrivatePage{.node = node, .dirty = write});
+        co_return node->value.data;
     }
 
     // gives `idx` a zeroed, dirty private copy without reading it
     static void private_page_zeroed(Pager& pager, U64 idx) {
         if (PrivatePage* page = find(pager.tx_pages, idx)) {
-            os::memory_zero(page->data, pager.header.page_size);
+            os::memory_zero(page->node->value.data, pager.header.page_size);
             page->dirty = true;
             return;
         }
-        insert(pager.tx_pages, idx, PrivatePage{.data = alloc_page(pager, true), .dirty = true});
+        insert(pager.tx_pages, idx, PrivatePage{.node = alloc_version(pager, 0, true), .dirty = true});
     }
 
     // publishes the active writer's dirty pages as versions `seq`, adding them to `batch` if given
@@ -355,26 +387,26 @@ namespace plexdb::pager {
         U64 min_snap = min_active_snap(pager);
         for (auto& pair : pager.tx_pages) {
             if (!pair.second.dirty || pair.first >= pager.header.page_count) {
-                free_page(pager, pair.second.data);
+                free_version(pager, pair.second.node);
                 continue;
             }
             PageCacheEntry* entry = find(pager.page_cache, pair.first);
             if (!entry) {
                 entry = &insert(pager.page_cache, pair.first, PageCacheEntry{});
             }
-            PageVersion* older = entry->newest;
-            if (batch && older && older->seq >= pager.open_batch_first_seq) {
-                PageVersion* replaced = older;
-                older                 = replaced->older;
-                replaced->older       = nullptr;
-                free_versions(pager, replaced);
+            VersionNode* replaced = newest(*entry);
+            if (batch && replaced && replaced->value.seq >= pager.open_batch_first_seq) {
+                pop_front(entry->versions);
+                free_version(pager, replaced);
                 plugin::stat(stat_commit_coalesced, 1);
             }
-            entry->newest     = new_version(pager, pair.second.data, seq, older);
+            VersionNode* node = pair.second.node;
+            node->value.seq   = seq;
+            push_front(entry->versions, node);
             entry->referenced = true;
             trim_versions(pager, *entry, min_snap);
             if (batch) {
-                insert(batch->pages, pair.first, entry->newest);
+                insert(batch->pages, pair.first, node);
             }
         }
         clear(pager.tx_pages);
@@ -509,7 +541,9 @@ namespace plexdb::pager {
         , wal_transaction_count(other.wal_transaction_count)
         , page_cache(move(other.page_cache))
         , tx_pages(move(other.tx_pages))
-        , free_pages(move(other.free_pages))
+        , arena(move(other.arena))
+        , free_versions(other.free_versions)
+        , spare_pages(other.spare_pages)
         , version_count(other.version_count)
         , wal(move(other.wal)) {
         assert_true(!other.flush_in_progress && other.durable_waiters.length == 0, "pager moved during a flush");
@@ -550,7 +584,9 @@ namespace plexdb::pager {
         wal_transaction_count = other.wal_transaction_count;
         page_cache            = move(other.page_cache);
         tx_pages              = move(other.tx_pages);
-        free_pages            = move(other.free_pages);
+        arena                 = move(other.arena);
+        free_versions         = other.free_versions;
+        spare_pages           = other.spare_pages;
         version_count         = other.version_count;
         wal                   = move(other.wal);
 
@@ -612,8 +648,8 @@ namespace plexdb::pager {
             co_await wait_on(pager.reader_gate_waiters);
         }
         if (pager.free_reader_slots.length == 0) {
-            auto* fresh = new (os::allocate_zero(sizeof(ReaderState))) ReaderState{};
-            fresh->slot = U32(pager.reader_states.length);
+            auto* fresh = arena::push_array_no_zero<ReaderState>(pager.arena, 1);
+            *fresh      = ReaderState{.slot = U32(pager.reader_states.length)};
             push_back(pager.reader_states, fresh);
             push_back(pager.free_reader_slots, fresh->slot);
         }
@@ -672,7 +708,7 @@ namespace plexdb::pager {
             // @note heap, not scratch: other transactions run while this suspends
             DynamicArray<wal::PageWrite> writes;
             for (auto& pair : batch.pages) {
-                push_back(writes, wal::PageWrite{.page_idx = pair.first, .data = pair.second->data});
+                push_back(writes, wal::PageWrite{.page_idx = pair.first, .data = pair.second->value.data});
             }
             if (batch.has_header) {
                 push_back(writes, wal::PageWrite{.page_idx = MAX_U64, .data = reinterpret_cast<const U8*>(&batch.header)});
@@ -707,8 +743,7 @@ namespace plexdb::pager {
         pager.flush_in_progress = false;
     }
 
-    // @note the loop is owned by the pager rather than run inside the committing writer, so no
-    // writer's reply waits on batches that formed after its own became durable
+    // @note owned by the pager, so a writer's commit waits only for its own batch
     static void start_flush(Pager& pager) {
         clear(pager.flusher);
         push_back(pager.flusher, flush_loop(pager));
@@ -746,7 +781,7 @@ namespace plexdb::pager {
             U64                        n = 0;
             for (auto& pair : pager.tx_pages) {
                 if (pair.second.dirty && pair.first < pager.header.page_count) {
-                    writes[n++] = wal::PageWrite{.page_idx = pair.first, .data = pair.second.data};
+                    writes[n++] = wal::PageWrite{.page_idx = pair.first, .data = pair.second.node->value.data};
                 }
             }
             if (pager.header_in_write_set) {
@@ -915,8 +950,8 @@ namespace plexdb::pager {
                 if (page_idx == MAX_U64) {
                     data = reinterpret_cast<const U8*>(&pager.durable_header);
                 } else if (PageCacheEntry* entry = find(pager.page_cache, page_idx)) {
-                    if (PageVersion* v = version_at(*entry, pager.durable_seq)) {
-                        data = v->data;
+                    if (VersionNode* v = version_at(*entry, pager.durable_seq)) {
+                        data = v->value.data;
                     }
                 }
                 writes[n++] = CheckpointWrite{
@@ -992,9 +1027,9 @@ namespace plexdb::pager {
         co_await ensure_cached(pager, idx);
         PageCacheEntry* entry = find(pager.page_cache, idx);
         entry->referenced     = true;
-        PageVersion* v        = version_at(*entry, snap);
+        VersionNode* v        = version_at(*entry, snap);
         assert_true(v != nullptr, "no page version visible to reader snapshot");
-        co_return v->data;
+        co_return v->value.data;
     }
 
     coroutine::Task<U8*> rwpage(Tx tx, U64 idx) {
@@ -1004,36 +1039,6 @@ namespace plexdb::pager {
         assert_true(idx < pager.header.page_count, "page out of range");
         assert_true(pager.file_io_ctx != nullptr, "rwpage requires file_io_ctx");
         co_return co_await writer_page(pager, idx, true);
-    }
-
-    bool any_transaction_active(const Pager& pager) {
-        return pager.writer_active || pager.readers.length > 0;
-    }
-
-    Tx sole_transaction(Pager& pager) {
-        if (pager.writer_active) {
-            assert_true(pager.readers.length == 0, "several transactions are active: pass a transaction handle");
-            return Tx{.pager = &pager, .slot = WRITER_TX_SLOT, .generation = pager.writer_generation};
-        }
-        assert_true(pager.readers.length == 1, "page access requires exactly one active transaction");
-        ReaderState* state = pager.readers.head->value;
-        return Tx{.pager = &pager, .slot = state->slot, .generation = state->generation};
-    }
-
-    coroutine::Task<const U8*> rpage(Pager& pager, U64 idx) {
-        co_return co_await rpage(sole_transaction(pager), idx);
-    }
-    coroutine::Task<U8*> rwpage(Pager& pager, U64 idx) {
-        co_return co_await rwpage(sole_transaction(pager), idx);
-    }
-    coroutine::Task<U64> new_page(Pager& pager) {
-        co_return co_await new_page(sole_transaction(pager));
-    }
-    coroutine::Task<> delete_page(Pager& pager, U64 idx) {
-        co_await delete_page(sole_transaction(pager), idx);
-    }
-    coroutine::Task<> set_root(Pager& pager, U64 page) {
-        co_await set_root(sole_transaction(pager), page);
     }
 
     // bitset is stored as a page of U64s at the beginning of a block eg.
@@ -1072,7 +1077,7 @@ namespace plexdb::pager {
     coroutine::Task<U64> new_page(Tx tx) {
         ZoneScopedN("pager::new_page");
         check_writer(tx);
-        Pager& pager = *tx.pager;
+        Pager&    pager              = *tx.pager;
         const U64 ENTRIES_PER_BITSET = get_bitset_entry_count(pager);
         const U64 BITSET_PAGE_STRIDE = ENTRIES_PER_BITSET * get_pages_per_entry() + 1;
         auto&     h                  = pager.header;

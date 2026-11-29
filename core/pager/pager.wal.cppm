@@ -31,8 +31,8 @@ export namespace plexdb::wal {
     //   [Frame][data] * n   (each frame is sizeof(Frame) + page_size bytes)
     //
     // A transaction is durable once its frames, the last carrying FRAME_FLAG_COMMIT, are written
-    // and fsynced: one fsync per commit. Recovery scans frames from 0, stops at the first frame
-    // whose checksum does not match, and keeps everything up to the last commit frame before it.
+    // and fsynced. Recovery scans frames from 0, stops at the first frame whose checksum does not
+    // match, and keeps everything up to the last commit frame before it.
     //
     // @note each salt generation is written once, sequentially from frame 0, by a single process;
     // opening an existing WAL therefore always resets it (see pager recovery) so that stale but
@@ -72,7 +72,7 @@ export namespace plexdb::wal {
     // writes frames that are not yet committed; a later commit makes them durable with it
     coroutine::Task<> append_frames(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> pages);
 
-    // writes frames with the last marked as a commit, then fsyncs once
+    // writes frames with the last marked as a commit and makes them durable
     coroutine::Task<> commit(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> pages);
 
     coroutine::Task<> read_frame(Wal& wal, aio::FileIOContext& ctx, U64 frame_idx, Frame& frame_out, U8* data_out);

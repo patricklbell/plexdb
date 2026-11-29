@@ -744,7 +744,7 @@ export namespace plexdb {
 
         struct Iterator {
             MapFixedChained* map;
-            U32            idx;
+            U32              idx;
 
             Iterator& operator++() {
                 idx++;
