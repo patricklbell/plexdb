@@ -291,8 +291,8 @@ namespace cql::native {
 
     // Duration: three signed vints (months, days, nanoseconds) with a common sign.
     static bool validate_duration(Reader& r, const U8* data, S32 len) {
-        const U8* p      = data;
-        const U8* end    = data + len;
+        const U8* p        = data;
+        const U8* end      = data + len;
         S64       parts[3] = {};
         for (int i = 0; i < 3; i++) {
             U64 raw = 0;
@@ -491,10 +491,10 @@ namespace cql::native {
                     reader_fail_invalid(r, "Vectors of non-scalar elements are not supported as bind values");
                     return Term{.value = Literal{.value = Null{}}};
                 }
-                const type::Basic eb    = get<type::Basic>(v.element.value);
-                S32               width = basic_fixed_width(eb);
-                const U8*         p     = data;
-                const U8*         end   = data + len;
+                const type::Basic   eb    = get<type::Basic>(v.element.value);
+                S32                 width = basic_fixed_width(eb);
+                const U8*           p     = data;
+                const U8*           end   = data + len;
                 ListOrVectorLiteral lit{};
                 // Each element is re-framed as [int len][body] so the scalar decoder can be reused.
                 DynamicArray<U8> scratch;

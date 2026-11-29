@@ -109,7 +109,7 @@ namespace cql::native {
     // Cassandra marshal class name, used for custom type options (v3 scalar types and vectors).
     static void append_marshal_class(AutoString8& out, const type::Type& t) {
         const String8 prefix = "org.apache.cassandra.db.marshal.";
-        auto              hex    = [&out](String8 s) {
+        auto          hex    = [&out](String8 s) {
             constexpr char digits[] = "0123456789abcdef";
             for (U64 i = 0; i < s.length; i++) {
                 push_back(out, digits[U8(s.data[i]) >> 4]);
@@ -122,29 +122,71 @@ namespace cql::native {
             if constexpr (SameAs<T, type::Basic>) {
                 String8 name = "BytesType";
                 switch (v) {
-                    case type::Basic::ascii: name = "AsciiType"; break;
-                    case type::Basic::bigint: name = "LongType"; break;
-                    case type::Basic::blob: name = "BytesType"; break;
-                    case type::Basic::boolean: name = "BooleanType"; break;
-                    case type::Basic::counter: name = "CounterColumnType"; break;
-                    case type::Basic::date: name = "SimpleDateType"; break;
-                    case type::Basic::decimal: name = "DecimalType"; break;
-                    case type::Basic::double_: name = "DoubleType"; break;
-                    case type::Basic::duration: name = "DurationType"; break;
-                    case type::Basic::float_: name = "FloatType"; break;
-                    case type::Basic::inet: name = "InetAddressType"; break;
-                    case type::Basic::int_: name = "Int32Type"; break;
-                    case type::Basic::smallint: name = "ShortType"; break;
+                    case type::Basic::ascii:
+                        name = "AsciiType";
+                        break;
+                    case type::Basic::bigint:
+                        name = "LongType";
+                        break;
+                    case type::Basic::blob:
+                        name = "BytesType";
+                        break;
+                    case type::Basic::boolean:
+                        name = "BooleanType";
+                        break;
+                    case type::Basic::counter:
+                        name = "CounterColumnType";
+                        break;
+                    case type::Basic::date:
+                        name = "SimpleDateType";
+                        break;
+                    case type::Basic::decimal:
+                        name = "DecimalType";
+                        break;
+                    case type::Basic::double_:
+                        name = "DoubleType";
+                        break;
+                    case type::Basic::duration:
+                        name = "DurationType";
+                        break;
+                    case type::Basic::float_:
+                        name = "FloatType";
+                        break;
+                    case type::Basic::inet:
+                        name = "InetAddressType";
+                        break;
+                    case type::Basic::int_:
+                        name = "Int32Type";
+                        break;
+                    case type::Basic::smallint:
+                        name = "ShortType";
+                        break;
                     case type::Basic::text:
-                    case type::Basic::varchar: name = "UTF8Type"; break;
-                    case type::Basic::time: name = "TimeType"; break;
-                    case type::Basic::timestamp: name = "TimestampType"; break;
-                    case type::Basic::tinyint: name = "ByteType"; break;
-                    case type::Basic::uuid: name = "UUIDType"; break;
-                    case type::Basic::timeuuid: name = "TimeUUIDType"; break;
-                    case type::Basic::varint: name = "IntegerType"; break;
+                    case type::Basic::varchar:
+                        name = "UTF8Type";
+                        break;
+                    case type::Basic::time:
+                        name = "TimeType";
+                        break;
+                    case type::Basic::timestamp:
+                        name = "TimestampType";
+                        break;
+                    case type::Basic::tinyint:
+                        name = "ByteType";
+                        break;
+                    case type::Basic::uuid:
+                        name = "UUIDType";
+                        break;
+                    case type::Basic::timeuuid:
+                        name = "TimeUUIDType";
+                        break;
+                    case type::Basic::varint:
+                        name = "IntegerType";
+                        break;
                     case type::Basic::hex:
-                    case type::Basic::COUNT: assert_true(false, "invalid basic type for marshal class"); break;
+                    case type::Basic::COUNT:
+                        assert_true(false, "invalid basic type for marshal class");
+                        break;
                 }
                 append(out, name);
             } else if constexpr (SameAs<T, type::List>) {

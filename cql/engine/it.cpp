@@ -414,7 +414,7 @@ namespace cql {
         it.tx              = tx;
         it.partition_btree = btree::bind(table->btree, tx);
         it.table        = table;
-        it.partition_it = btree::end<schema::PartitionEntry>(it.partition_btree);
+        it.partition_it    = btree::end<schema::PartitionEntry>(it.partition_btree);
         return it;
     }
 

@@ -69,11 +69,11 @@ namespace cql::native {
                 resize(cbuf, U64(bound));
                 S32 comp_len = lz4::compress(data + offset, cbuf.ptr, S32(chunk), bound);
                 // @note an uncompressed length of 0 marks the payload as sent uncompressed
-                bool        use_raw     = comp_len <= 0 || U64(comp_len) >= chunk;
-                const U8*   payload     = use_raw ? data + offset : cbuf.ptr;
-                U32         payload_len = use_raw ? U32(chunk) : U32(comp_len);
-                U32         u           = use_raw ? 0u : U32(chunk);
-                U8          bits[5]     = {
+                bool      use_raw     = comp_len <= 0 || U64(comp_len) >= chunk;
+                const U8* payload     = use_raw ? data + offset : cbuf.ptr;
+                U32       payload_len = use_raw ? U32(chunk) : U32(comp_len);
+                U32       u           = use_raw ? 0u : U32(chunk);
+                U8        bits[5]     = {
                     U8(payload_len),
                     U8(payload_len >> 8),
                     U8(U8(payload_len >> 16 & 0x01u) | U8((u & 0x7Fu) << 1)),

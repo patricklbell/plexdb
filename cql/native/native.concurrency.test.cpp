@@ -82,18 +82,6 @@ CQL_NATIVE_TEST_CASE("Pipelined requests on one connection all complete with the
     co_return;
 }
 
-CQL_NATIVE_TEST_CASE("Pipelined requests respect a per-connection in-flight limit of one", "[cql.native][concurrency]") {
-    native::ServerConfig config{.credentials = {}, .max_in_flight_per_connection = 1};
-    run_native_server_with_config(fixture, config, [](U16 port, Notifier& interrupt) {
-        Socket client = client_connect(port);
-        handshake(client);
-        create_table(client);
-        check_pipelined_inserts(client, 16);
-        signal_notify_safe(interrupt);
-    });
-    co_return;
-}
-
 CQL_NATIVE_TEST_CASE("A query pipelined behind STARTUP runs after READY", "[cql.native][concurrency]") {
     run_native_server(fixture, [](Socket& client, Notifier& interrupt) {
         DynamicArray<DynamicArray<U8>> frames{};

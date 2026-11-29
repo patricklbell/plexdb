@@ -102,7 +102,7 @@ export namespace cql::native {
     };
 
     // advances past one [value]
-    void               skip_value(Reader& r);
+    void skip_value(Reader& r);
     // <query_parameters> with the bound values left undecoded
     RawQueryParameters read_raw_query_parameters(Reader& r, U8 version);
     // decodes raw bound values against `specs`, failing `err` on a mismatch

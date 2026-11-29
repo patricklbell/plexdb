@@ -52,7 +52,7 @@ export namespace cql::native {
     void                  consume_front(DynamicArray<U8>& buf, U64 n);
     coroutine::Task<bool> fill_to(ConnectionState& c, DynamicArray<U8>& buf, U64 n);
     // total size of the envelope whose header starts at `header`, or 0 if its length is invalid
-    U64                   envelope_size(const U8* header);
+    U64 envelope_size(const U8* header);
     // appends one v5 outer frame's (decompressed) payload to `payload`
     coroutine::Task<bool> read_v5_frame(ConnectionState& c, DynamicArray<U8>& buf, DynamicArray<U8>& payload, bool& self_contained);
 

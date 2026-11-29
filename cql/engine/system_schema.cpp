@@ -748,7 +748,7 @@ namespace cql::engine {
 
         for (auto& tbl : virtual_schema_tables) {
             for (U64 ci = 0; ci < tbl.ncols; ci++) {
-                auto&  col = tbl.cols[ci];
+                auto&   col = tbl.cols[ci];
                 String8 name{col.name};
                 Blob    name_bytes;
                 for (U64 bi = 0; bi < name.length; bi++) {
