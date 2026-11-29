@@ -160,6 +160,7 @@ int main(int argc, char* argv[]) {
                 }
             }
 
+            pager.checkpoint_interval = checkpoint_interval;
             co_await engine::init(engine, &pager);
         };
 

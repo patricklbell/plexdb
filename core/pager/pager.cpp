@@ -337,7 +337,7 @@ namespace plexdb::pager {
             }
         }
 
-        if (pager.wal.header.frame_count > 0) {
+        if (write_count > 0) {
             {
                 ZoneScopedNC("wal::commit (fsync,write,fsync)", 0x4040C0);
                 co_await wal::commit(pager.wal, ctx);
