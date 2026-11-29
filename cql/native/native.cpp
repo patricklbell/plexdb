@@ -1,5 +1,6 @@
 module;
 #include <coroutine>
+#include <new>
 #include <plexdb/support/tracy/tracy.hpp>
 
 module cql.native;
@@ -1442,13 +1443,22 @@ namespace cql::native {
         }
     }
 
+    // Replaces the connection's keyspace. In-flight requests may hold views of the old one, so
+    // it is kept until the connection has no requests in flight.
+    static void set_keyspace(ConnectionState& c, AutoString8 keyspace) {
+        if (c.in_flight > 0) {
+            push_back(c.retired_keyspaces, move(c.keyspace));
+        }
+        c.keyspace = move(keyspace);
+    }
+
     // Executes with `keyspace` as the statement's current keyspace; a successful USE updates
     // the connection's keyspace.
     static coroutine::Task<engine::ExecutionResult> execute_in_keyspace(ConnectionState& c, Statement& stmt, DynamicArray<Term>&& values, String8 keyspace) {
         AutoString8 ks{keyspace};
         auto        result = co_await engine::execute(*c.server->engine, stmt, move(values), ks);
         if (result.status == engine::ExecutionStatus::Success && result.kind == engine::ResultKind::UseKeyspace) {
-            c.keyspace = ks;
+            set_keyspace(c, move(ks));
         }
         co_return result;
     }
@@ -1737,7 +1747,11 @@ namespace cql::native {
             co_await send_reader_error(c, stream, r);
             co_return;
         }
-        auto result = co_await engine::execute(engine, prepared_id, move(values), c.keyspace);
+        AutoString8 keyspace{String8(c.keyspace)};
+        auto        result = co_await engine::execute(engine, prepared_id, move(values), keyspace);
+        if (result.status == engine::ExecutionStatus::Success && result.kind == engine::ResultKind::UseKeyspace) {
+            set_keyspace(c, move(keyspace));
+        }
         co_await send_execution_result(c, stream, result);
     }
 
@@ -2086,6 +2100,129 @@ namespace cql::native {
         co_return true;
     }
 
+    // ========================================================================
+    // request concurrency
+    //   Responses carry their request's stream id and may be sent in any order, and the protocol
+    //   orders nothing between requests in flight together: a client that needs B to see A waits
+    //   for A's response. So once a connection is ready its requests run concurrently, except the
+    //   ones that change connection state (handshake, REGISTER), which wait for the others.
+    // ========================================================================
+    static coroutine::Task<> wait_on(Deque<std::coroutine_handle<>>& waiters) {
+        Deque<std::coroutine_handle<>>::Node node{};
+        co_await coroutine::Awaitable{
+            [w = &waiters, n = &node](std::coroutine_handle<> h) { n->value = h; push_back(*w, n); },
+            []() {},
+            [w = &waiters, n = &node]() {
+                remove(*w, n);
+            }
+        };
+    }
+
+    static void wake_all(Deque<std::coroutine_handle<>>& waiters) {
+        while (waiters.length > 0) {
+            auto h = *front(waiters);
+            pop_front(waiters);
+            h.resume();
+        }
+    }
+
+    static ConnectionState* retain(ConnectionState* c) {
+        c->refs++;
+        return c;
+    }
+
+    static void release(ConnectionState* c) {
+        assert_true(c->refs > 0, "connection state released more times than retained");
+        if (--c->refs == 0) {
+            c->~ConnectionState();
+            os::deallocate(c);
+        }
+    }
+
+    // One request's hold on its connection: keeps the state alive and counts it as in flight.
+    struct RequestHold {
+        ConnectionState* c;
+        bool             finished = false;
+
+        explicit RequestHold(ConnectionState* in)
+            : c(retain(in)) {
+        }
+        RequestHold(const RequestHold&)            = delete;
+        RequestHold& operator=(const RequestHold&) = delete;
+        ~RequestHold() {
+            if (!finished) {
+                c->in_flight--;
+            }
+            release(c);
+        }
+
+        // @note the last access to connection memory: waking may tear the connection down
+        void finish() {
+            finished = true;
+            c->in_flight--;
+            if (c->in_flight == 0) {
+                clear(c->retired_keyspaces);
+            }
+            wake_all(c->request_waiters);
+        }
+    };
+
+    static coroutine::Task<void, coroutine::Start::Eager> run_request(ConnectionState* c, DynamicArray<U8> envelope) {
+        RequestHold hold{c};
+        bool        keep = co_await handle_envelope(*c, envelope.ptr, envelope.ptr + V4_FRAME_HEADER_BYTE_COUNT, envelope.length - V4_FRAME_HEADER_BYTE_COUNT);
+        c->closing |= !keep;
+        hold.finish();
+    }
+
+    static void reap_requests(Server& server) {
+        for (U64 i = 0; i < server.requests.length;) {
+            if (server.requests[i].done()) {
+                if (i + 1 < server.requests.length) {
+                    server.requests[i] = move(server.requests[server.requests.length - 1]);
+                }
+                pop_back(server.requests);
+            } else {
+                i++;
+            }
+        }
+    }
+
+    static bool runs_alone(const ConnectionState& c, U8 op) {
+        bool ready = c.started && c.authenticated;
+        return !ready || op == op_codes::STARTUP || op == op_codes::AUTH_RESPONSE || op == op_codes::REGISTER;
+    }
+
+    // Runs one complete envelope: inline after draining for connection-state requests, otherwise
+    // as a concurrent request. Returns false once the connection must close.
+    static coroutine::Task<bool> dispatch_envelope(ConnectionState& c, const U8* envelope, U64 size) {
+        if (runs_alone(c, envelope[4])) {
+            while (c.in_flight > 0) {
+                co_await wait_on(c.request_waiters);
+            }
+            if (c.closing) {
+                co_return false;
+            }
+            co_return co_await handle_envelope(c, envelope, envelope + V4_FRAME_HEADER_BYTE_COUNT, size - V4_FRAME_HEADER_BYTE_COUNT);
+        }
+
+        U64 limit = max(c.server->config->max_in_flight_per_connection, U64(1));
+        while (c.in_flight >= limit) {
+            co_await wait_on(c.request_waiters);
+        }
+        if (c.closing || c.write_failed) {
+            co_return false;
+        }
+
+        // @note an owned copy: v5 frames and large envelopes reuse the loop's buffers
+        DynamicArray<U8> copy{};
+        resize(copy, size);
+        os::memory_copy(copy.ptr, envelope, size);
+        c.in_flight++;
+        reap_requests(*c.server);
+        push_back(c.server->requests, run_request(&c, move(copy)));
+        co_return !c.closing;
+    }
+
     static coroutine::Task<> connection_loop(ConnectionState& c) {
         DynamicArray<U8> buf{};
         DynamicArray<U8> payload{};
@@ -2117,7 +2254,7 @@ namespace cql::native {
                 resize(env, size);
                 os::memory_copy(env.ptr, buf.ptr, size);
                 consume_front(buf, size);
-                if (!co_await handle_envelope(c, env.ptr, env.ptr + V4_FRAME_HEADER_BYTE_COUNT, size - V4_FRAME_HEADER_BYTE_COUNT)) {
+                if (!co_await dispatch_envelope(c, env.ptr, size)) {
                     co_return;
                 }
                 continue;
@@ -2146,7 +2283,7 @@ namespace cql::native {
                         co_await send_error(c, read_be_s16(p + 2), error_codes::PROTOCOL_ERROR, "Envelope does not fit its self-contained frame");
                         co_return;
                     }
-                    if (!co_await handle_envelope(c, p, p + V4_FRAME_HEADER_BYTE_COUNT, size - V4_FRAME_HEADER_BYTE_COUNT)) {
+                    if (!co_await dispatch_envelope(c, p, size)) {
                         co_return;
                     }
                     p += size;
@@ -2166,7 +2303,7 @@ namespace cql::native {
                 co_return;
             }
             if (large.length == size) {
-                bool keep = co_await handle_envelope(c, large.ptr, large.ptr + V4_FRAME_HEADER_BYTE_COUNT, size - V4_FRAME_HEADER_BYTE_COUNT);
+                bool keep    = co_await dispatch_envelope(c, large.ptr, size);
                 large.length = 0;
                 if (!keep) {
                     co_return;
@@ -2175,24 +2312,51 @@ namespace cql::native {
         }
     }
 
-    coroutine::Task<void> handle_connection(Server& server, const tcp::Request& req) {
-        ConnectionState c{};
-        c.id     = server.next_connection_id++;
-        c.req    = &req;
-        c.server = &server;
-        push_back(server.connections, &c);
-
-        co_await connection_loop(c);
-
+    static void unlist_connection(Server& server, ConnectionState* c) {
         for (U64 i = 0; i < server.connections.length; i++) {
-            if (server.connections[i] == &c) {
+            if (server.connections[i] == c) {
                 server.connections[i] = server.connections[server.connections.length - 1];
                 pop_back(server.connections);
                 break;
             }
         }
+    }
+
+    // The connection coroutine's hold on its state. Also runs when the tcp layer destroys the
+    // coroutine early (socket error), so requests still in flight stop writing to the socket.
+    struct ConnectionHold {
+        ConnectionState* c;
+
+        explicit ConnectionHold(ConnectionState* in)
+            : c(retain(in)) {
+        }
+        ConnectionHold(const ConnectionHold&)            = delete;
+        ConnectionHold& operator=(const ConnectionHold&) = delete;
+        ~ConnectionHold() {
+            unlist_connection(*c->server, c);
+            c->write_failed = true;
+            c->closing      = true;
+            release(c);
+        }
+    };
+
+    coroutine::Task<void> handle_connection(Server& server, const tcp::Request& req) {
+        auto* c   = new (os::allocate_zero(sizeof(ConnectionState))) ConnectionState{};
+        c->id     = server.next_connection_id++;
+        c->req    = &req;
+        c->server = &server;
+        push_back(server.connections, c);
+        ConnectionHold hold{c};
+
+        co_await connection_loop(*c);
+        c->closing = true;
+        while (c->in_flight > 0) {
+            co_await wait_on(c->request_waiters);
+        }
+
+        unlist_connection(server, c);
         // @note waits out any event send another connection has in flight on this socket
-        co_await lock(c.write_lock);
-        unlock(c.write_lock);
+        co_await lock(c->write_lock);
+        unlock(c->write_lock);
     }
 }

@@ -48,6 +48,7 @@ int main(int argc, char* argv[]) {
     U64 port_arg                = argparse::add_option(arg_parser, "--port", "-p", "TCP port to listen on", "9042");
     U64 checkpoint_interval_arg = argparse::add_option(arg_parser, "--checkpoint-interval", "-c", "Maximum number of transactions held in-memory before writing to database", "1000");
     U64 page_cache_pages_arg    = argparse::add_option(arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536");
+    U64 max_in_flight_arg       = argparse::add_option(arg_parser, "--max-in-flight-per-connection", "", "Maximum requests of one connection executing concurrently", "128");
     U64 no_uring_arg            = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
     U64 no_wal_arg              = argparse::add_flag(arg_parser, "--no-wal", "-W", "Disable write-ahead-log (WAL)");
     U64 auth_file_arg           = argparse::add_option(arg_parser, "--auth-file", "-a", "Enable PasswordAuthenticator with credentials read from a file of 'username:password' lines", "");
@@ -102,6 +103,7 @@ int main(int argc, char* argv[]) {
     };
 
     native::ServerConfig server_config{};
+    server_config.max_in_flight_per_connection = u64_from_str(argparse::get_option(args, max_in_flight_arg));
     if (String8 auth_file_path = argparse::get_option(args, auth_file_arg); auth_file_path.length > 0) {
         Optional<String8> err = load_credentials(auth_file_path, server_config);
         if (err) {

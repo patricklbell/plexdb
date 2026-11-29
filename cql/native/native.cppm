@@ -228,6 +228,8 @@ export namespace cql::native {
     // @note an empty credential list disables authentication (AllowAllAuthenticator).
     struct ServerConfig {
         DynamicArray<AuthCredential> credentials;
+        // requests of one connection running at once; reading stops while the limit is reached
+        U64 max_in_flight_per_connection = 128;
     };
 
     // FIFO coroutine mutex serializing whole envelopes onto one socket.
@@ -256,6 +258,15 @@ export namespace cql::native {
 
         AutoString8 keyspace{""};
         WriteLock   write_lock;
+
+        // @note shared by the connection and each of its in-flight requests, so a request that
+        // outlives its connection (closed under it) never touches freed state
+        U32                            refs      = 0;
+        U64                            in_flight = 0;
+        bool                           closing   = false;
+        Deque<std::coroutine_handle<>> request_waiters;
+        // keyspaces replaced while requests were in flight; they may still hold views of them
+        DynamicArray<AutoString8> retired_keyspaces;
     };
 
     struct Server {
@@ -263,6 +274,8 @@ export namespace cql::native {
         const ServerConfig*            config = nullptr;
         DynamicArray<ConnectionState*> connections;
         U64                            next_connection_id = 1;
+        // in-flight and finished request tasks of every connection; finished ones are reaped lazily
+        DynamicArray<coroutine::Task<void, coroutine::Start::Eager>> requests;
     };
 
     coroutine::Task<void> handle_connection(Server& server, const tcp::Request& req);
@@ -368,7 +381,7 @@ export namespace cql::native {
         uring::IOBudgetOverride network_override = {},
         const ServerConfig&     config           = {}
     ) {
-        Server     server{.engine = &engine, .config = &config, .connections = {}, .next_connection_id = 1};
+        Server     server{.engine = &engine, .config = &config, .connections = {}, .next_connection_id = 1, .requests = {}};
         const auto connection_handler = [&server](const tcp::Request& req) -> coroutine::Task<void, coroutine::Start::Eager> {
             ZoneScopedN("request");
             co_await handle_connection(server, req);
