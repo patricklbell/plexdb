@@ -35,6 +35,7 @@ namespace cql::native {
             l.held = true;
             co_return;
         }
+        ZoneScopedNC("conn::write_lock_wait", 0xC04040);
         LockWaiter  w{};
         WriteLock*  lp = &l;
         LockWaiter* wp = &w;
@@ -1459,7 +1460,11 @@ namespace cql::native {
                 auto tbl = schema::read_table(*ks, result.table).value;
                 assert_true(tbl != nullptr, "table not found for rows result");
                 Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
-                S32   row_count = co_await append_result_rows(frame, result, tbl);
+                S32   row_count = 0;
+                {
+                    ZoneScopedN("select::iterate_rows (tx held)");
+                    row_count = co_await append_result_rows(frame, result, tbl);
+                }
                 if (result.deferred_tx.started_transaction) {
                     co_await result.deferred_tx.commit();
                 }
@@ -1480,6 +1485,7 @@ namespace cql::native {
     // the connection's keyspace.
     static coroutine::Task<engine::ExecutionResult> execute_in_keyspace(ConnectionState& c, Statement& stmt, DynamicArray<Term>&& values, String8 keyspace) {
         AutoString8 ks{keyspace};
+        ZoneScopedN("engine::execute");
         auto        result = co_await engine::execute(*c.server->engine, stmt, move(values), ks);
         if (result.status == engine::ExecutionStatus::Success && result.kind == engine::ResultKind::UseKeyspace) {
             c.keyspace = ks;
@@ -1771,6 +1777,7 @@ namespace cql::native {
             co_await send_reader_error(c, stream, r);
             co_return;
         }
+        ZoneScopedN("engine::execute(prepared)");
         auto result = co_await engine::execute(engine, prepared_id, move(values), c.keyspace);
         co_await send_execution_result(c, stream, result);
     }
@@ -2048,6 +2055,7 @@ namespace cql::native {
     }
 
     static coroutine::Task<bool> fill_to(ConnectionState& c, DynamicArray<U8>& buf, U64 n) {
+        ZoneScopedNC("conn::recv_wait", 0x808080);
         while (buf.length < n) {
             if (!co_await try_append_tcp_read(*c.req, buf)) {
                 co_return false;

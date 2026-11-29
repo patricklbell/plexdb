@@ -271,6 +271,8 @@ namespace plexdb::pager {
 
     static coroutine::Task<> begin_transaction(Pager& pager) {
         if (pager.transaction_active) {
+            ZoneScopedNC("pager::tx_lock_wait", 0xC04040);
+            TracyPlot("pager.tx_waiters", S64(pager.tx_waiters.length + 1));
             // Block scope ensures node outlives ~Awaitable (reverse construction order).
             Deque<std::coroutine_handle<>>::Node node{};
             co_await coroutine::Awaitable{
@@ -286,6 +288,7 @@ namespace plexdb::pager {
     }
 
     static coroutine::Task<> commit_transaction(Pager& pager) {
+        ZoneScopedN("pager::commit");
         assert_true(pager.transaction_active, "no active transaction");
 
         if (!pager.wal) {
@@ -325,6 +328,8 @@ namespace plexdb::pager {
             assert_true(n == write_count, "commit_transaction: dirty-page count changed between counting and gathering pass");
 
             U64 base_frame_idx = pager.wal.header.frame_count;
+            ZoneScopedN("wal::append_frames");
+            ZoneValue(write_count);
             co_await wal::append_frames(pager.wal, ctx, writes);
 
             for (U64 write_idx = 0; write_idx < write_count; write_idx++) {
@@ -333,7 +338,10 @@ namespace plexdb::pager {
         }
 
         if (pager.wal.header.frame_count > 0) {
-            co_await wal::commit(pager.wal, ctx);
+            {
+                ZoneScopedNC("wal::commit (fsync,write,fsync)", 0x4040C0);
+                co_await wal::commit(pager.wal, ctx);
+            }
             pager.wal_transaction_count++;
             if (pager.wal_transaction_count >= pager.checkpoint_interval) {
                 co_await checkpoint(pager);
@@ -504,6 +512,8 @@ namespace plexdb::pager {
         }
 
         plugin::stat(stat_cache_miss, 1);
+        ZoneScopedNC("pager::page_miss", 0xC0A040);
+        ZoneValue(idx);
         U8*  data   = os::allocate_zero(pager.header.page_size);
         bool loaded = false;
         if (pager.wal) {
@@ -546,6 +556,8 @@ namespace plexdb::pager {
         }
 
         plugin::stat(stat_cache_miss, 1);
+        ZoneScopedNC("pager::page_miss", 0xC0A040);
+        ZoneValue(idx);
         U8*  data   = os::allocate_zero(pager.header.page_size);
         bool loaded = false;
         if (pager.wal) {
