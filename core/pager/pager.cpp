@@ -119,20 +119,21 @@ namespace plexdb::pager {
             co_return;
         }
         if (!co_await wal::try_load(pager.wal, *pager.file_io_ctx, pager.header.page_size)) {
+            pager.wal.header = co_await wal::create(*pager.file_io_ctx, pager.wal.file, pager.header.page_size);
             co_return;
         }
-        if (pager.wal.header.frame_count == 0) {
+        // @note always reset, even with nothing committed, so a new generation never follows stale frames
+        if (pager.wal.frame_count == 0) {
+            co_await wal::reset(pager.wal, *pager.file_io_ctx);
             co_return;
         }
-
-        assert_true(pager.wal.header.magic == wal::MAGIC, "maybe_recover_wal: WAL header has invalid magic");
 
         U64 page_size = pager.wal.header.page_size;
         {
             U64            buf_size = max(page_size, static_cast<U64>(sizeof(Header)));
             threads::Scope sc       = threads::scratch();
             U8*            buf      = arena::push_array_no_zero<U8>(*sc.arena, buf_size);
-            for (U64 i = 0; i < pager.wal.header.frame_count; i++) {
+            for (U64 i = 0; i < pager.wal.frame_count; i++) {
                 wal::Frame frame{};
                 co_await wal::read_frame(pager.wal, *pager.file_io_ctx, i, frame, buf);
 
@@ -146,18 +147,7 @@ namespace plexdb::pager {
         }
 
         co_await aio::file_sync(*pager.file_io_ctx, pager.file);
-
-        pager.wal.header.frame_count = 0;
-        co_await aio::file_write(
-            *pager.file_io_ctx,
-            pager.wal.file,
-            Rng1U64{
-                .start = offsetof(wal::Header, frame_count),
-                .end   = offsetof(wal::Header, frame_count) + sizeof(U64)
-            },
-            &pager.wal.header.frame_count
-        );
-        co_await aio::file_sync(*pager.file_io_ctx, pager.wal.file);
+        co_await wal::reset(pager.wal, *pager.file_io_ctx);
 
         co_await read_header(pager);
         // truncate file to the page count recorded in the recovered header
@@ -324,16 +314,13 @@ namespace plexdb::pager {
             }
             assert_true(n == write_count, "commit_transaction: dirty-page count changed between counting and gathering pass");
 
-            U64 base_frame_idx = pager.wal.header.frame_count;
-            co_await wal::append_frames(pager.wal, ctx, writes);
+            U64 base_frame_idx = pager.wal.frame_count;
+            co_await wal::commit(pager.wal, ctx, writes);
 
             for (U64 write_idx = 0; write_idx < write_count; write_idx++) {
                 insert(pager.wal.wal_index, writes[write_idx].page_idx, base_frame_idx + write_idx);
             }
-        }
 
-        if (pager.wal.header.frame_count > 0) {
-            co_await wal::commit(pager.wal, ctx);
             pager.wal_transaction_count++;
             if (pager.wal_transaction_count >= pager.checkpoint_interval) {
                 co_await checkpoint(pager);
