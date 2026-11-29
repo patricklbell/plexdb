@@ -61,305 +61,193 @@ Two consequences:
 
 ## 2. Design
 
-### 2.1 Persistent page cache
+### 2.1 Consistency semantics
 
-**Policy in one sentence:** keep up to `page_cache_pages` pages in memory across transactions,
-and evict a page only when that can neither lose data nor invalidate a pointer someone still holds.
+Every committed write transaction gets a sequence number `seq` (1, 2, 3, …). `S(n)` is the
+database after commits `1..n`. The pager tracks two watermarks:
 
-#### What an entry holds
+- `visible_seq`: the newest commit in memory.
+- `acked_seq`: the newest commit clients may be told about. In group commit this is
+  `durable_seq`, the newest fsynced commit. In periodic mode (§2.7) it is `visible_seq`.
 
-Each entry is one page, keyed by page index. It holds the newest version of that page this
-process knows about, which is one of:
+`acked_seq ≤ visible_seq`. The gap between them is the in-flight batches. The rules:
 
-- the version in the db file;
-- a version in the WAL that hasn't been checkpointed yet;
-- a version staged in a commit batch whose fsync hasn't finished;
-- a version being modified by the running transaction.
+1. **Writers** run one at a time, on `S(visible_seq)` plus their own changes. A writer commits as
+   `visible_seq + 1` and is acknowledged once `acked_seq ≥ seq`.
+2. **Readers** take `snap = acked_seq` when they start and see exactly `S(snap)` for their whole
+   life, across any number of suspensions, concurrent commits and flushes. A reader takes no lock
+   and never waits for a writer or a flush.
+3. **Committed page versions are never modified after commit.** A writer only changes private
+   copies, which become new versions at commit. A buffer that a reader or the WAL write can
+   reference never changes.
+4. **A flush only advances `durable_seq`.** It moves or clears nothing in the cache. New readers see
+   newer versions simply because their snapshot is newer.
+5. **A version is garbage** once a newer version of the same page is visible to every active
+   reader. CLOCK reclaims it lazily, so older versions age out on their own.
 
-```cpp
-struct PageCacheEntry {
-    UniquePtr<U8> data;               // live buffer; every pointer handed to a tx points here
-    UniquePtr<U8> spare;              // pre-tx copy of `data` while the active tx writes it; else null
-    U64           staged_seq = 0;     // last batch this page was staged into; pinned while > durable_seq
-    U32           tx_epoch   = 0;     // last tx that touched it; pinned while == active epoch
-    bool          dirty      = false; // modified by the active tx, not yet staged
-    bool          referenced = false; // CLOCK bit, set on every hit
-    bool          created_in_tx = false; // inserted by the active tx; rollback erases it
-};
-```
+What clients observe, per shard:
 
-The pager also keeps a per-tx `touched` list (indices of entries the active tx wrote or created)
-and a free-list of spare buffers. Commit walks `touched` to gather dirty pages instead of
-scanning the whole cache, which matters once the cache holds ~65k entries.
+- An acknowledged write is durable, and every read that starts after the ack sees it
+  (read-your-writes and monotonic reads, across clients).
+- A read never returns data that a crash could erase, because `snap ≤ durable_seq`.
+- Writes are totally ordered by `seq`, and each read is ordered at its `snap`, so the shard is
+  strictly serializable for single-statement requests.
+- A read does not see a write that has not been acknowledged yet. That is correct, because the
+  write has not completed. The read can lag the in-memory state by at most the in-flight batches
+  (~1–2 fsyncs: ≈2–4 ms on this NVMe, µs on tmpfs), but never lags an acknowledged write.
 
-#### How a page gets in
+Requests that read and then write (`UPDATE`, `IF NOT EXISTS`, counters) are writers. They read the
+newest state under rule 1, and their ack waits on their own `seq`, which is later than anything
+they read.
 
-`rpage` / `rwpage` check the cache first. On a miss they read the newest durable copy: from the
-WAL if `wal_index` has the page, otherwise from the db file. `new_page` inserts a zeroed entry
-without reading. A page that is staged but not yet durable never needs to be read back, because
-the pin rules below keep it in the cache.
+### 2.2 Why this is fast
 
-`rpage` and `rwpage` already share a body; fold them into one `fetch_page(pager, idx, bool write)`
-while touching this code.
+- **Reads are never blocked and almost always hit memory.** There is no lock, no fsync wait and no
+  gated reply. Every page touched by a recent commit stays in the cache, both the version readers
+  need and the newer one, so everything between two syncs is served from memory. A miss only
+  happens for a page untouched since every active snapshot, and then the disk copy is exactly
+  the right version.
+- **Writers hold their lock only for in-memory work.** That is µs on a warm cache. The fsync is
+  outside the lock and shared by the whole batch (§2.4), so write throughput scales with the
+  number of concurrent clients rather than with fsync latency.
+- **A flush does O(1) cache work:** it publishes by bumping `durable_seq`. Because committed
+  versions never change, the WAL write reads straight from the version buffers while new writers
+  and readers continue.
+- **Checkpoints** read the durable version of each page from the cache and never stop readers
+  or writers (§2.5).
 
-#### Entry states
+**Costs, and where to push back:**
 
-An entry is always in exactly one state. Only **clean** entries can be evicted.
-
-| State | Condition | Evictable | Why |
-|---|---|---|---|
-| **Dirty** | `dirty` | no | the only copy of uncommitted changes |
-| **Staged, not durable** | `staged_seq > durable_seq` | no | re-reading would return an older version from the WAL/db file |
-| **In use by the active tx** | `tx_epoch == active epoch` | no | the tx holds a raw `U8*` into `data` and may use it after any `co_await` |
-| **Clean** | none of the above | yes | identical to the durable copy, so it can always be re-read |
-
-```
-            miss → read from WAL/db, or new_page
-                     │
-                     ▼
-   ┌──────────►   CLEAN   ◄─────────────────────────┐
-   │                 │ rwpage / new_page / delete_page│ batch fsync completes
-   │                 ▼                               │ (durable_seq ≥ staged_seq)
-   │               DIRTY                             │
-   │                 │ commit: copy into open batch  │
-   │                 ▼                               │
-   │       STAGED, NOT DURABLE ──────────────────────┘
-   │                 │
-   └─── rollback ────┘  (swap data ↔ spare, see below)
-```
-
-The "in use" pin is not a separate place in the lifecycle. It overlays any state while the active
-transaction has touched the entry, and it lifts when that transaction finishes.
-
-#### When eviction runs
-
-Eviction runs only **between transactions**, in `finish_transaction`, and only when
-`length(page_cache) > config.page_cache_pages`.
-
-That timing is what makes the "in use" pin free. The tx lock is exclusive, so at that point no
-transaction is running and no `U8*` returned by `rpage`/`rwpage` is held. That includes SELECTs,
-whose `deferred_tx` stays open until their rows are serialized. This keeps the existing contract
-("a returned page pointer is valid for the life of the tx") without reference counts.
-
-Consequence: a single transaction can push the cache past its limit while it runs, and the cache
-shrinks back when it ends.
-
-#### Which page is evicted: CLOCK
-
-A clock hand persists across eviction passes. Each pass:
-
-1. Advances over the entries in a circle, skipping pinned ones (dirty, staged, in use).
-2. For a clean entry with `referenced = 1`: clears the bit and moves on (second chance).
-3. For a clean entry with `referenced = 0`: frees it.
-4. Stops once the cache is back at `page_cache_pages`.
-
-CLOCK approximates LRU without reordering a list on every hit. For B-tree access it keeps the
-pages hit on almost every request (root, interior nodes, bitset pages, schema pages) and evicts
-the leaf and row-blob pages of random keys.
-
-If every entry is pinned (only possible inside one huge transaction, or with the limit set below
-the size of the in-flight batch), the pass frees nothing. The cache stays over its limit, logs a
-`Warn`, and fires `cache.over_limit`. Uncommitted pages cannot be spilled, because the WAL has no
-undo.
-
-#### Rollback
-
-Today rollback empties the cache. With a long-lived cache that would be wrong: a page may be
-staged but not durable, and dropping it would bring back an older version from disk.
-
-Instead each entry **ping-pongs between two buffers**. No separate undo storage is needed.
-
-On a transaction's **first write** to a page (`rwpage` / `new_page` / `delete_page`), push the
-index onto `touched`, then:
-
-- if the entry existed before this transaction: take a buffer from the spare free-list, memcpy
-  `data` into it as `spare`, and keep writing `data` **in place**;
-- if this transaction created the entry (a miss in this tx, or `new_page`): set
-  `created_in_tx`; it needs no spare.
-
-At the end of the transaction, walk `touched`:
-
-| | Entry existed before the tx | Entry created by the tx |
+| Cost | Size | Mitigation |
 |---|---|---|
-| **commit** | `spare` back to the free-list | clear `created_in_tx` |
-| **rollback** | swap `data` ↔ `spare` (pointer swap, no copy), then old `data` to the free-list | erase the entry |
+| Writer copies each page on first access (needed for rule 3 and for the btree's pointer aliasing, §2.3) | 4 KiB memcpy ≈ 100 ns; ≈0.6–1 µs per INSERT (6–8 pages) | Later, audit the btree so copies are taken on first *write* only. That is worth it for multi-page batch/blob writes, not for point INSERTs |
+| Retained old versions | pages written in the last ~2 flush cycles; a few MiB under the stress load | `max_retained_version_bytes`: when exceeded, restart the oldest reader (cheap for point reads) |
+| A long scan pins its snapshot | memory grows with the scan duration × write rate | the same cap; scans that are restarted take a new snapshot |
+| Read freshness | ≤ in-flight batches | none needed: never older than an acknowledged write |
 
-Rollback also restores `header` from `saved_header` as today. The hot-path cost is one 4 KiB
-memcpy per pre-existing page written, ≈100 ns, so ≈0.5 µs for the 3–5 pages an INSERT writes.
-The free-list means steady state does no allocation. A spare is held only while its page is being
-written, so the memory overhead is bounded by one transaction's write set, not by the cache size.
+The one thing to avoid is reading at `visible_seq` instead of `acked_seq`. That is fresher by a
+millisecond or two, but every reply would then have to wait for the fsync of the data it saw. That
+puts the fsync back on the read path, which is exactly what this design removes.
 
-**Why copy-to-spare and write in place, not write-to-spare and flip on commit:** the btree relies on
-a page's read and write pointers aliasing the same buffer. In `btree.algorithm.cppm`, `insert`
-holds `h0` from `read_header` while `update_header` writes `root` / `depth`. The descent also
-holds read pointers `n` and `child` while `split_child` modifies those pages through
-`update_node`. If writes went to a second buffer, those read pointers would silently see stale
-bytes. Writing in place keeps every pointer the tx holds valid, and rollback can swap freely
-because a rolled-back tx holds no pointers any more.
-
-`@profile`: a pre-existing page that is clean and not staged could skip the copy, because rollback
-could erase it and re-read it from disk. Not worth the extra state while rollback stays rare and
-the copy costs ≈100 ns.
-
-#### Interaction with checkpoints
-
-A checkpoint first drains the pipeline (§2.3), so no entry is staged-not-durable and no transaction
-is active. Every cached page then equals its durable version, and the checkpoint writes cached
-copies straight to the db file, falling back to `read_frame` only for pages that were evicted.
-Checkpointing does not change any entry's state.
-
-#### Sizing (`--page-cache-pages`)
-
-- Default 65536 pages (256 MiB at 4 KiB). That covers every interior node plus ~60% of the row
-  pages of the 100k-row stress table.
-- On tmpfs a miss costs a few µs, so the size barely matters there. On NVMe a miss costs ~100 µs,
-  so read-heavy deployments should size the cache to the working set.
-- The pin rules set a floor: the active transaction's pages plus everything staged but not durable.
-  A full batch is up to `group_commit_max_batch_bytes` (8 MiB ≈ 2k pages), so keep the limit well
-  above that.
-
-#### Stats
-
-`cache.hit` / `cache.miss` (existing), plus `cache.evicted` (counter), `cache.pages` (gauge),
-`cache.pinned` (gauge, sampled at eviction) and `cache.over_limit` (counter).
-
-### 2.2 Commit pipeline (group commit with early lock release)
-
-Split commit into **stage** (in memory, under the tx lock) and **flush** (I/O, not under the tx
-lock).
+### 2.3 Mechanics: versioned page cache
 
 ```cpp
-struct CommitBatch {
-    DynamicArray<U8>     frames;          // [Frame][page] * n, exactly the append_frames layout
-    DynamicMap<U64, U64> slot_of_page;    // page_idx → frame slot, coalesces repeated writes
-    Header               header;          // pager header as of the last tx staged
-    bool                 has_header = false;
-    U64                  tx_count   = 0;
-    U64                  seq        = 0;  // batch sequence number
-    Deque<std::coroutine_handle<>> waiters;
+struct PageVersion {
+    UniquePtr<U8> data;
+    U64           seq;            // commit that produced it; 0 = loaded from disk (base)
+    PageVersion*  older = nullptr;
 };
 
-struct CommitPipeline {
-    CommitBatch open;                     // being staged into
-    CommitBatch flushing;                 // being written + fsynced
-    bool        flush_in_progress = false;
-    U64         staged_seq  = 0;          // seq of `open`
-    U64         durable_seq = 0;          // last seq whose frame_count write is fsynced
-    Deque<std::coroutine_handle<>> backpressure_waiters;
+struct PageCacheEntry {
+    PageVersion* newest     = nullptr; // chain newest → oldest, usually 1–3 long
+    bool         referenced = false;   // CLOCK bit
 };
 ```
 
-**`commit_transaction` (WAL mode):**
+**Lookup.** A reader at `snap` walks the chain and takes the first version with
+`seq ≤ snap`. A writer uses its private copy of the page if it has one, otherwise it takes
+`newest` and makes a private copy (below).
 
-1. **Read-only fast path.** If no page is dirty and `!header_in_write_set`, release the lock and
-   return (fixes defect 2). With `read_durability = wait`, first wait for
-   `durable_seq >= tx.observed_seq` (see §2.4).
-2. **Stage.** Copy each dirty page into `open.frames`. If the page already has a slot in this
-   batch, overwrite that slot in place, so repeated writes to hot pages (bitset page, btree root,
-   interior nodes) produce one frame per batch, not one per tx. Snapshot `pager.header` into
-   `open.header`. Set `entry.staged_seq = open.seq`, clear `dirty`. The memcpy already happens
-   today in `append_frames`; it just moves earlier.
-3. **Release the tx lock** (`finish_transaction`). The next transaction's body now runs while
-   this batch flushes. That is safe because commit order equals staging order, and a batch is
-   all-or-nothing on disk.
-4. **Leader or follower.**
-   - If `!flush_in_progress`, this coroutine becomes the leader: run `flush_loop`.
-   - Otherwise suspend on `open.waiters` (follower). The tx's reply is sent only after wake-up,
-     so **no client is acked before its data is durable**.
+**Miss.** Load from the WAL (via `wal_index`) or the db file and insert it as the base version
+(`seq = 0`). This is safe because of one eviction invariant: **an entry whose newest version has
+`seq > min_active_snap` is never evicted**. So a page absent from the cache has not changed since
+every active snapshot, and its disk copy is correct for all of them. `wal_index` only gains entries
+after their fsync, so a miss never reads a non-durable frame.
 
-**`flush_loop` (leader):**
+**Writer private copies.** On a writer's first access to a page (`rpage` or `rwpage`), copy the
+version it sees into a buffer from a free-list, record it in the tx's `page_idx → buffer` map, and
+return that buffer for every later access in the tx. `rwpage` marks the copy dirty.
+
+- This preserves the btree's assumption that the read and write pointers of one page alias. In
+  `btree.algorithm.cppm`, `insert` holds `h0` from `read_header` while `update_header` writes
+  `root` / `depth`, and the descent holds `n` / `child` across `split_child`.
+- It also keeps every version that others can see unchanged (rule 3). Writing in place, as the
+  earlier ping-pong design did, would change a buffer a suspended reader may be holding.
+- **Commit:** each dirty copy becomes a new `PageVersion{seq = commit seq}` linked as `newest`.
+  Clean copies go back to the free-list.
+- **Rollback:** return every copy to the free-list. Nothing else to undo.
+
+**Coalescing.** If `newest` belongs to the batch that is still open (staged, not yet flushing),
+no reader can see it (`seq > acked_seq`) and no writer still points at it. The new version
+replaces it in the batch slot, and the old one is freed immediately. Hot pages (bitset, root,
+interior nodes) therefore cost one version and one WAL frame per batch, however many transactions
+touched them.
+
+**Reader registry and reclamation.** Active readers sit in an intrusive list in start order, so the
+front holds `min_active_snap` (`acked_seq` when there are none). That is O(1) to register,
+unregister and query. A version is garbage once a newer version in its chain has
+`seq ≤ min_active_snap`. A reader's chosen version is the newest with `seq ≤ snap`, and
+`snap ≥ min_active_snap`, so a version still in use is never garbage.
+
+The CLOCK sweep trims garbage versions from each chain it visits. It evicts a whole entry when
+the entry is down to one version with `seq ≤ min_active_snap`, is not part of an unflushed batch,
+and has `referenced == 0`. Neither readers nor writers can hold a pointer into anything the sweep
+frees, so eviction can run at any suspension point, not only between transactions.
+
+**Sizing.** The pin floor is the unflushed batches (≤ `group_commit_max_batch_bytes` each) plus
+the versions retained for active readers. `page_cache_pages` (default 65536 = 256 MiB) bounds
+everything else.
+
+**Stats.** `cache.hit`, `cache.miss`, `cache.evicted`, `cache.pages`, `cache.versions_retained`,
+`cache.reader_restarts`.
+
+### 2.4 Mechanics: commit pipeline (group commit)
+
+The **writer lock** is taken by writers only; readers never touch it.
+
+1. **Nothing written:** release the lock and return. No fsync, and no count towards the
+   checkpoint interval (already implemented, §2.6).
+2. **Publish:** `seq = ++visible_seq`. Link each dirty private copy as a version, and add the page to
+   the open batch, coalescing as described in §2.3. Snapshot `pager.header` into the batch.
+3. **Release the writer lock.** The next writer starts at once on `S(visible_seq)`.
+4. **Leader or follower:** if no flush is in progress, become the leader. Otherwise suspend on the
+   open batch's waiters.
 
 ```
-while open.tx_count > 0:
+leader:
+while open batch non-empty:
     if group_commit_max_wait_us > 0 and open.tx_count < group_commit_min_batch_tx:
-        timer wait (bounded)            # off by default: see §4
-    swap(open, flushing); open.seq = ++staged_seq
-    append frames + header frame        # 1 pwrite (one SQE)
-    wal::commit: frames (last flagged COMMIT) + 1 fdatasync   # §2.5
-    update wal_index for flushing slots
-    durable_seq = flushing.seq
-    wake flushing.waiters; wake backpressure_waiters
-    if checkpoint due: checkpoint (§2.3)
-flush_in_progress = false
+        timer wait (bounded)                           # off by default
+    seal open → flushing; start a new open batch
+    wal::commit(frames from flushing's version buffers) # 1 pwrite + 1 fdatasync (§2.6)
+    add flushing pages to wal_index
+    durable_seq = acked_seq = flushing.max_seq          # this is the whole "flush" for the cache
+    wake flushing's writers
+    if checkpoint due: checkpoint (§2.5)
 ```
 
-The leader keeps flushing while followers stage the next batch, so a batch forms naturally during
-each fsync with **no artificial delay**. At low concurrency the batch has one tx and
-latency equals today's minus the checkpoint (§3).
+A batch forms naturally while the previous fsync is in flight, so there is no artificial delay. At
+one client the batch is one transaction.
 
-**Backpressure:** staging blocks (on `backpressure_waiters`, before step 2 so the lock is not held
-while waiting) when `open.tx_count >= group_commit_max_batch_tx` or
-`open.frames.length >= group_commit_max_batch_bytes`. Memory stays bounded and batches stay
-under one large write.
+**Backpressure:** a writer blocks before taking the writer lock when the open batch reaches
+`group_commit_max_batch_tx` or `group_commit_max_batch_bytes`.
 
-**Failure handling:** an fsync/pwrite error during flush is unrecoverable for the batch: the
-in-memory cache now holds state that may not be on disk. Mark the pager failed, return an error
-to all waiters of `flushing` and `open`, and refuse new write transactions (PostgreSQL's
-fsync-panic stance). Do **not** retry fsync (Linux clears the error after it is reported once).
+**Failure:** a failed pwrite or fsync poisons the pager. Every waiter in `flushing` and `open`
+gets an error, new writers are refused, and `acked_seq` never advances past the failed batch, so
+no reader ever sees its versions. Never retry the fsync (Linux reports the error once).
 
-**`commit_no_wal`** keeps its current semantics. Group commit requires the WAL, because the db file
-has no atomic commit point.
+**`commit_no_wal`** keeps its current semantics. Group commit needs the WAL's atomic commit point.
 
-### 2.3 Checkpointing with a pipeline
+### 2.5 Mechanics: checkpoint
 
-The current checkpoint reads the page cache and the WAL under the tx lock. With early lock
-release, the cache may hold pages newer than the WAL's durable state, and a checkpoint must not
-write those into the db file.
+The checkpoint runs inside the flush leader between two flushes, so it never races a WAL append or
+reset. Readers continue, and writers keep executing and staging; only their acks wait until
+flushing resumes.
 
-- A checkpoint takes the tx lock as a pseudo-transaction and **drains** the pipeline
-  (`durable_seq == staged_seq`, no flush in progress). Every cached page is then exactly the
-  durable version, so the existing "prefer the cached copy, else `read_frame`" logic stays correct,
-  and the persistent cache makes nearly every page a hit.
-- Trigger on `checkpoint_wal_bytes` (WAL size) **or** `checkpoint_interval` (committed tx count),
-  whichever comes first. Counting transactions alone is misleading once batches coalesce frames.
-- Run the checkpoint from the leader *after* waking the batch's waiters, so the checkpoint never
-  adds to the latency of the transactions that triggered it. The next writers still block on the
-  lock, and that stall is the p99.9 cost (§3.3). `@todo` incremental checkpoint (write back
-  `checkpoint_pages_per_step` pages per flush) to spread the stall out.
-- In WAL mode, the db-file `ftruncate` moves from `new_page`/`delete_page` into the checkpoint
-  only. The db file is not read past the checkpointed `page_count`, so pages past it come from the
-  WAL or the cache. This removes one synchronous `ftruncate` syscall per row in the write benchmark.
+1. For each page in `wal_index`, write the version with `seq ≤ durable_seq`: from the cache
+   (nearly always), otherwise via `read_frame`.
+2. `ftruncate` the db file to the durable `page_count`, `fdatasync` it, `wal::reset` (rotates the
+   salt), and clear `wal_index`.
+3. A reader that misses during the checkpoint still reads the same bytes. Until step 2 completes
+   it reads the WAL, afterwards the db file, and both hold `S(durable_seq)` for every page not in
+   the cache.
 
-### 2.4 Reads during a pipeline
+The trigger is `checkpoint_wal_bytes` or `checkpoint_interval`, whichever comes first. In WAL mode,
+the per-page `ftruncate` in `new_page` / `delete_page` moves here, because the db file is never read
+past the checkpointed `page_count`. `@todo` an incremental checkpoint that writes back
+`checkpoint_pages_per_step` pages per flush, to spread the ack stall out.
 
-Before early lock release, reads were trivially consistent: the writer held the lock until its data
-was durable, and the cache was cleared. Now the shared cache can hold three versions of a page:
-durable, staged but not yet fsynced, and dirty (the active writer's). A read must avoid two hazards:
-
-1. **Reading non-durable data.** A SELECT that returns a staged-but-not-fsynced value, followed by
-   a crash, has shown a client data that no longer exists.
-2. **A torn view.** A reader that suspends on a cache miss mid-traversal can resume after a writer
-   has modified pages it has yet to visit, and so combine two states of the tree.
-
-**Step 1 (with group commit): readers keep the exclusive tx lock, and wait for durability by page.**
-- The lock removes hazard 2, and costs little now that fsync is outside it: a warm-cache read holds
-  the lock for µs.
-- Each tx records `observed_seq = max(entry.staged_seq)` over the pages it reads, which is one compare
-  per `rpage`. Before replying, a reader waits for `durable_seq >= observed_seq`, which is a no-op when
-  that already holds.
-- A read therefore waits only when it **actually touched** a page from an unflushed batch, not
-  whenever a flush is in flight. In the read-only stress phase it never waits, and in a mixed
-  workload only reads of just-written keys pay, at most one fsync (≈1.75 ms here).
-- `read_durability = none` skips the wait (Cassandra's default read semantics).
-
-**Step 2 (if profiling shows readers queued behind writers): optimistic lock-free reads.**
-The scheduler is cooperative, so a reader can only be interleaved at its own `co_await`s:
-- A reader takes no lock. On each `rpage` it uses `spare` when the entry is dirty from an active
-  writer. The ping-pong spare is exactly the page as of the last staged commit, so a suspended
-  writer's half-done tx is never seen.
-- A global `commit_seq` is captured at begin. If it changed when the reader resumes from a
-  suspension, a writer committed mid-read (hazard 2), so the reader restarts. With a non-suspending
-  cache hit path (`MaybeAwaitable`, see `concurrency-isolation-plan.md`), a warm read never
-  suspends and never restarts.
-- The cost: eviction and spare freeing must respect active readers, not only the active writer. Track
-  `active_readers` and defer eviction and spare reclamation until no reader that started before
-  the commit remains (epoch-based reclamation).
-
-Full MVCC (per-page version chains with snapshot sequence numbers) is not needed for point
-reads. It becomes necessary only for long scans that must see one snapshot across many suspensions
-without restarting.
-
-### 2.5 Single-fsync commit (implemented)
+### 2.6 Mechanics: single-fsync WAL (implemented)
 
 Commit is one `fdatasync` per transaction (per batch once group commit lands). This is not
 configurable. WAL format version `0.2`:
@@ -384,11 +272,13 @@ Per-frame (position-salted) checksums replace SQLite's chained ones, because rec
 sequentially and stops at the first bad frame. That gives the same guarantee, while letting
 `read_frame` verify a single frame without its predecessor.
 
-### 2.6 Periodic mode
+### 2.7 Periodic mode
 
-`commit_mode = periodic` acks right after staging and flushes every `periodic_sync_ms`. That is
-Cassandra's default semantics, and the only apples-to-apples comparison against Cassandra on a real
-disk. A crash loses up to `periodic_sync_ms` of acked writes. Not the default.
+`commit_mode = periodic` acknowledges writers right after publish (step 2) and flushes every
+`periodic_sync_ms`. Then `acked_seq = visible_seq`, so readers see unflushed data, matching what
+was acknowledged. That is Cassandra's default semantics, and the only apples-to-apples comparison
+against Cassandra on a real disk. A crash loses up to `periodic_sync_ms` of acknowledged writes.
+Not the default.
 
 ---
 
@@ -400,17 +290,16 @@ is also the fix for defect 1.
 
 ```cpp
 enum class CommitMode : U8 { Sync, Group, Periodic };
-enum class ReadDurability : U8 { Wait, None };
 
 struct Config {
     CommitMode     commit_mode                  = CommitMode::Group;
-    ReadDurability read_durability              = ReadDurability::Wait;
     U64            group_commit_max_batch_tx    = 256;
     U64            group_commit_max_batch_bytes = 8_mb;
     U64            group_commit_max_wait_us     = 0;
     U64            group_commit_min_batch_tx    = 1;
     U64            periodic_sync_ms             = 10;
-    U64            page_cache_pages             = 65536;    // 256 MiB at 4 KiB pages
+    U64            page_cache_pages             = 65536;    // 256 MiB at 4 KiB pages, all versions
+    U64            max_retained_version_bytes   = 64_mb;    // old versions kept for active readers
     U64            checkpoint_interval          = 1000;     // committed transactions
     U64            checkpoint_wal_bytes         = 64_mb;
 };
@@ -419,7 +308,6 @@ struct Config {
 | Server flag | Default | Effect / when to change |
 |---|---|---|
 | `--commit-mode sync\|group\|periodic` | `group` | `sync` = today's behaviour minus the bugs (A/B baseline); `periodic` = Cassandra semantics |
-| `--read-durability wait\|none` | `wait` | `none` trades crash-visibility for read latency during flushes |
 | `--group-commit-max-batch-tx` | 256 | caps per-batch memory and the follower wake-up burst |
 | `--group-commit-max-batch-bytes` | 8 MiB | caps the single pwrite size; ≥ ~256 KiB is flat on NVMe |
 | `--group-commit-max-wait-us` | **0** | a deliberate delay to grow batches. Only useful for IOPS-limited devices (cloud volumes, HDD) at low concurrency. **Every µs is added to the p50 of every write** |
@@ -428,6 +316,7 @@ struct Config {
 | `--page-cache-pages` | 65536 | the working-set knob; the 100k-row stress table is ~100k row pages + interior pages, so 256 MiB covers ~60% of it |
 | `--checkpoint-interval` / `-c` | 1000 | existing flag, now actually applied |
 | `--checkpoint-wal-bytes` | 64 MiB | bounds WAL size, recovery time and checkpoint stall |
+| `--max-retained-version-bytes` | 64 MiB | memory for old versions pinned by active readers; past it the oldest reader restarts on a fresh snapshot |
 
 Expose `commit.batch_tx` (gauge, per flush), `commit.batch_frames`, `commit.coalesced_frames`,
 `commit.flush_us`, `commit.wait_us`, and `checkpoint.us` as `plugin::Stat`s so tuning is done from
@@ -462,7 +351,7 @@ write from roughly 12–15 to roughly 3–4 (amortized further when batches form
 | Stage | fsyncs / write tx | write ops/s | write p50 | write p99 |
 |---|---|---|---|---|
 | today (checkpoint every commit) | 4 | **~140** | ~110 ms (16-deep queue × 7 ms) | ~130 ms |
-| single-fsync WAL (§2.5, implemented; checkpoint bug still present) | 3 | ~190 | ~85 ms | ~100 ms |
+| single-fsync WAL (§2.6, implemented; checkpoint bug still present) | 3 | ~190 | ~85 ms | ~100 ms |
 | + defects fixed + cache, `commit_mode=sync` | 1 | ~570 | ~28 ms | ~35 ms |
 | + group commit | 1 / batch of ~16 | **~8 000 – 9 000** | **~1.8–2.2 ms** | ~4 ms (≈2 flush cycles) |
 | `commit_mode=periodic` | 0 on the ack path | ≈ tmpfs numbers | ≈ tmpfs | ≈ tmpfs |
@@ -481,9 +370,9 @@ after a flush starts means waiting for it and then for your own). That gives:
 - **Better under concurrency:** today a write waits for *every queued tx's* fsyncs (queueing
   latency = N × T). With group commit it waits for at most ~2 flush cycles, regardless of N.
   This is the largest latency win, about 25× at `-t 16` on disk.
-- **Reads no longer queue behind fsyncs.** The tx lock is released before the flush, so in a
-  mixed workload a SELECT waits at most for an in-memory staging step, plus one flush only when
-  `read_durability = wait` and it observed un-flushed data.
+- **Reads never wait.** A SELECT takes no lock and reads the acknowledged snapshot, so in a mixed
+  workload read latency is that of a cache hit (or one disk read), independent of the write rate,
+  fsync latency and checkpoints. Today a SELECT queues behind every pending write's fsyncs.
 - **Slightly worse at the tail:** a tx that arrives just after a flush started waits ~2T instead
   of T. Followers are woken in a burst of up to `max_batch_tx`, and the last connection to be
   resumed pays the serialization of the others' responses (~µs each, which is negligible at 256).
@@ -511,29 +400,39 @@ the current tmpfs harness to confirm the 12–15 → 3–4 estimate.
 - Tests: interval honoured on the create and reopen paths; a read-only tx issues no sync (count
   `ctx.sync` calls with a wrapping `FileIOContext`).
 
-**Phase 2: persistent page cache (2–3 days).** Must ship together with Phase 1 in the same PR or
-release (§1, defect 3).
-- Bounded CLOCK cache, pin rules, ping-pong spare buffers + `touched` list for rollback, eviction at tx boundaries.
+**Phase 2: versioned page cache and lock-free readers (3–4 days).** Must ship together with
+Phase 1 in the same PR or release (§1, defect 3). Commit is still inline here (`sync` mode), so
+`acked_seq = durable_seq = visible_seq` after each commit, and the snapshot rules are exercised
+before the pipeline exists.
+- `PageVersion` chains, writer private copies with a free-list, reader registry and
+  `min_active_snap`, CLOCK with version trimming, `max_retained_version_bytes` restarts.
+- Split engine execution into a reader path (SELECT: snapshot, no lock; replaces `deferred_tx`
+  holding the tx lock) and a writer path (everything else).
 - Defer the db-file `ftruncate` to the checkpoint in WAL mode.
-- Tests: rollback after modifying a page cached from a previous tx restores the old bytes;
-  rollback of a page that is staged but not durable restores the staged version, not the on-disk
-  one; rollback drops pages the tx created; a `rpage` pointer taken before an `rwpage` of the same page sees the written bytes (aliasing); a btree split followed by rollback restores every touched page; steady-state commits allocate no spare buffers (free-list reuse); eviction never frees a page returned in the active tx
-  (`page_cache_pages = 1` stress); eviction never frees a dirty or staged-not-durable page; CLOCK
-  keeps a page hit on every tx over pages touched once; an all-pinned cache exceeds its limit and
-  shrinks back after the tx; the cache survives commit (hit counters); recovery after a crash
-  mid-tx is unchanged.
+- Tests:
+  - A reader started before a commit sees the old bytes after the commit, across a forced
+    suspension (manual io ctx), while a reader started after it sees the new bytes.
+  - A writer's `rpage` pointer taken before an `rwpage` of the same page sees the written bytes
+    (aliasing), and readers never see a writer's private copy, before or after a rollback.
+  - Rollback leaves every cached version untouched.
+  - Version trimming happens only once `min_active_snap` passes the newer version.
+  - A miss with an older active reader never loads a newer version (eviction invariant, with
+    `page_cache_pages = 1`).
+  - The cache survives commit (hit counters), steady-state commits allocate nothing (free-list),
+    and recovery after a crash mid-tx is unchanged.
 
 **Phase 3: group commit (3–4 days).**
-- `CommitPipeline`: stage/coalesce, early lock release, leader/follower, backpressure,
-  `read_durability`, flush-failure poisoning, checkpoint drain.
+- Pipeline: publish/coalesce, early writer-lock release, leader/follower, backpressure,
+  flush-failure poisoning (`acked_seq` never passes a failed batch), checkpoint inside the leader.
 - `commit_mode = sync` stays as the A/B switch (stage, then flush inline, with the lock held).
 - Tests: N concurrent tx form one batch (assert one sync, N acks); coalescing (two tx
   writing the same page produce one frame); no ack before durable (fault-inject a failing sync →
   all batch members get errors, and nothing is acked); a torn batch loses the whole batch and nothing
-  else; checkpoint during an in-flight flush waits for drain;
-  `max_wait_us` and `min_batch_tx` honoured; reads with `wait` block on a pending batch.
+  else; a reader started during a flush sees `S(durable_seq)`, not the batch being flushed, and
+  never blocks; a reader started after the flush sees the batch; `max_wait_us` and `min_batch_tx`
+  honoured; coalescing frees the superseded open-batch version immediately.
 
-**Phase 4: single-fsync WAL: done** (§2.5, branch `wal-single-sync`). Tests cover one sync per
+**Phase 4: single-fsync WAL: done** (§2.6, branch `wal-single-sync`). Tests cover one sync per
 write commit and none per read-only commit, a torn frame dropping its transaction and all later ones,
 appended frames becoming durable with the next commit, reset discarding frames, and stale frames
 from a crashed generation never being replayed.
