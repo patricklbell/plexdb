@@ -109,7 +109,10 @@ namespace plexdb::aio {
 
         EventConsumer consumer{
             .max_events = max_events,
-            .on_unblock = OnUnblockFunctor{[state, tokens]([[maybe_unused]] const TArrayView<os::PollEvent>&) -> bool {
+            .on_unblock = OnUnblockFunctor{[state, tokens](const TArrayView<os::PollEvent>& events) -> bool {
+                if (!has_event_for(events, state->aio_ctx->notifier)) {
+                    return true;
+                }
                 os::aio_notifier_drain(state->aio_ctx->notifier);
 
                 U32 n = os::aio_collect_completions(*state->aio_ctx, tokens, state->aio_ctx->max_ops);
@@ -299,7 +302,10 @@ namespace plexdb::aio {
 
         EventConsumer consumer{
             .max_events = U64(buf_count) + MAX_SYNC_SLOTS,
-            .on_unblock = OnUnblockFunctor{[state]([[maybe_unused]] const TArrayView<os::PollEvent>&) -> bool {
+            .on_unblock = OnUnblockFunctor{[state](const TArrayView<os::PollEvent>& events) -> bool {
+                if (!has_event_for(events, state->ring->event_fd)) {
+                    return true;
+                }
                 bool has_new_events = uring::ring_drain_event_fd(*state->ring);
                 if (!has_new_events) {
                     return true;
@@ -373,18 +379,25 @@ namespace plexdb::aio {
         };
     }
 
+    bool has_event_for(const TArrayView<os::PollEvent>& events, os::Handle handle) {
+        for (const auto& ev : events) {
+            if (ev.handle == handle) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     EventConsumer create_notifier_consumer(os::Notifier& notifier, os::Poll& poll) {
         os::poll_unblock_on(poll, notifier);
         return EventConsumer{
             .max_events = 1,
             .on_unblock = OnUnblockFunctor{[&notifier](const TArrayView<os::PollEvent>& events) -> bool {
-                for (const auto& ev : events) {
-                    if (ev.handle == notifier.read) {
-                        os::drain_notifier(notifier);
-                        return false;
-                    }
+                if (!has_event_for(events, notifier.read)) {
+                    return true;
                 }
-                return true;
+                os::drain_notifier(notifier);
+                return false;
             }}
         };
     }

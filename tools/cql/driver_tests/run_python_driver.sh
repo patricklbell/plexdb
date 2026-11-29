@@ -29,12 +29,13 @@
 # Usage:
 #   ./tools/cql/driver_tests/run_python_driver.sh [options]
 #     -b <path>    plexdb_cql_server binary                       (default: ./build/cql/plexdb_cql_server)
-#     -P <port>    native protocol port                           (default: 9042)
-#     -r <ref>     python-driver git ref/tag                      (default: trunk)
+#     -P <port>    native protocol port; must be 9042, which the
+#                  driver's integration tests hardcode            (default: 9042)
+#     -r <ref>     python-driver commit                           (default: pinned, see DRIVER_REF below)
 #     -p <path>    test path within the driver repo, relative to
 #                  tests/integration/                             (default: standard)
 #     -t <expr>    pytest -k filter expression                    (default: run all)
-#     -c <version> CASSANDRA_VERSION to report to the driver      (default: 3.11.19)
+#     -c <version> CASSANDRA_VERSION to report to the driver      (default: 5.0.8, the server's release_version)
 #     -m <file>    fail if a listed test regresses                (default: none)
 #     -o <file>    write passing test IDs to <file> (gen mustpass) (default: none)
 #     -s <file>    skiplist (deselect substrings)                 (default: tools/cql/driver_tests/skiplist.txt)
@@ -47,10 +48,14 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 BINARY="${BINARY:-$ROOT_DIR/build/cql/plexdb_cql_server}"
 PORT="9042"
-DRIVER_REF="trunk"
+# @note pinned rather than trunk: mustpass.txt is only meaningful against the
+# test content it was generated from. Bump deliberately and regenerate
+# mustpass.txt in the same change.
+DRIVER_REF="ec21afc66790b0ca2b202e35e85b468e871d507c"
 TEST_PATH="standard"
 PYTEST_K=""
-CASS_VERSION="3.11.19"
+# @note must match system.local release_version, which gates version-specific tests
+CASS_VERSION="5.0.8"
 MUSTPASS_FILE=""
 OUTPUT_MUSTPASS=""
 SKIPLIST_FILE="$SCRIPT_DIR/skiplist.txt"
@@ -67,12 +72,17 @@ while getopts "b:P:r:p:t:c:m:o:s:h" opt; do
         o) OUTPUT_MUSTPASS="$OPTARG" ;;
         s) SKIPLIST_FILE="$OPTARG" ;;
         h)
-            sed -n '2,37p' "$0" | sed 's/^# \?//'
+            sed -n '2,42p' "$0" | sed 's/^# \?//'
             exit 0
             ;;
         *) exit 1 ;;
     esac
 done
+
+if [ "$PORT" != "9042" ]; then
+    echo "error: -P $PORT: python-driver's integration tests connect to 9042 (hardcoded), so the server must listen there" >&2
+    exit 1
+fi
 
 # Resolve before the later `cd "$DRIVER_DIR"` so relative paths are relative
 # to the caller's invocation directory, not the driver checkout.
@@ -89,11 +99,16 @@ STAMP="$DRIVER_DIR/.ref"
 # ── Fetch python-driver (verbatim) ────────────────────────────────────────
 if [ ! -d "$DRIVER_DIR" ] || [ "$(cat "$STAMP" 2>/dev/null || true)" != "$DRIVER_REF" ]; then
     rm -rf "$DRIVER_DIR"
-    git clone --depth 1 --branch "$DRIVER_REF" https://github.com/datastax/python-driver.git "$DRIVER_DIR"
-    # Environment-level shim (see file header): we can't always build the
-    # optional libev C extension, and don't need it once EVENT_LOOP_MANAGER
-    # selects a different reactor.
-    sed -i 's/build-libev-extension = true/build-libev-extension = false/' "$DRIVER_DIR/pyproject.toml"
+    # fetch by commit (clone --branch only takes branch/tag names)
+    git init -q "$DRIVER_DIR"
+    git -C "$DRIVER_DIR" fetch -q --depth 1 https://github.com/datastax/python-driver.git "$DRIVER_REF"
+    git -C "$DRIVER_DIR" checkout -q FETCH_HEAD
+    # Environment-level shim (see file header): the driver's C extensions are
+    # optional speedups with pure-Python fallbacks, and building them depends
+    # on the host C compiler accepting the interpreter's recorded build flags
+    # (uv's clang-built Python passes clang-only flags to a gcc `cc`). libev
+    # is also unneeded once EVENT_LOOP_MANAGER selects a different reactor.
+    sed -i -E 's/build-(libev|murmur3)-extension = true/build-\1-extension = false/; s/build-cython-extensions = true/build-cython-extensions = false/' "$DRIVER_DIR/pyproject.toml"
     echo "$DRIVER_REF" > "$STAMP"
 else
     echo "Using cached python-driver (ref: $DRIVER_REF)"
@@ -167,7 +182,7 @@ if [ -n "$MUSTPASS_FILE" ] || [ -n "$OUTPUT_MUSTPASS" ]; then
     set +e
     run_pytest 2>&1 | tee "$MUSTPASS_TMP"
     set -e
-    python3 - "$MUSTPASS_TMP" "${OUTPUT_MUSTPASS}" "${MUSTPASS_FILE}" <<'PYEOF'
+    python3 - "$MUSTPASS_TMP" "${OUTPUT_MUSTPASS}" "${MUSTPASS_FILE}" "${PYTEST_K:+filtered}" <<'PYEOF'
 import sys, re
 from datetime import datetime
 
@@ -177,6 +192,8 @@ def strip_ansi(s):
 output_file = sys.argv[1]
 output_mustpass = sys.argv[2] if sys.argv[2] else None
 mustpass_file  = sys.argv[3] if sys.argv[3] else None
+# with a -t filter, mustpass tests outside the filter legitimately don't run
+filtered = bool(sys.argv[4]) if len(sys.argv) > 4 else False
 
 results = {}
 with open(output_file) as f:
@@ -209,6 +226,9 @@ if mustpass_file:
         mustpass = []
 
     regressions = [(nid, results[nid]) for nid in mustpass if results.get(nid) in ('FAILED', 'ERROR')]
+    # a mustpass test that was never collected (e.g. the suite failed to install) is a regression too
+    if not filtered:
+        regressions += [(nid, 'NOT RUN') for nid in mustpass if nid not in results]
 
     if regressions:
         print(f'\nMUSTPASS REGRESSIONS -- {len(regressions)} test(s) that must pass have failed:')

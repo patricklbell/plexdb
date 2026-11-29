@@ -25,4 +25,8 @@ export namespace cql::engine {
     VirtualRows create_system_local(U16 port, schema::Schema& schema);
     VirtualRows create_system_peers();
     VirtualRows create_system_peers_v2();
+
+    VirtualRows create_virtual_schema_keyspaces();
+    VirtualRows create_virtual_schema_tables();
+    VirtualRows create_virtual_schema_columns();
 }

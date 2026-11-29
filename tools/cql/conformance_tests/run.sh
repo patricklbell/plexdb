@@ -11,7 +11,7 @@
 #     -b <path>    plexdb_cql_server binary                          (default: ./build/cql/plexdb_cql_server)
 #     -p <path>    plugin .so                                        (default: empty)
 #     -P <port>    native protocol port                              (default: 9042)
-#     -r <ref>     scylladb git ref/tag                              (default: master)
+#     -r <ref>     scylladb git ref/tag/commit                       (default: pinned commit, see SCYLLA_REF below)
 #     -t <expr>    pytest -k expression                              (default: run all)
 #     -x           stop on first failure                             (pytest -x)
 #     -l           list tests only                                   (pytest --collect-only)
@@ -38,7 +38,11 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 BINARY="${BINARY:-$ROOT_DIR/build/cql/plexdb_cql_server}"
 PLUGINS=()
 PORT="${PORT:-9042}"
-SCYLLA_REF="${SCYLLA_REF:-master}"
+# @note pinned rather than master: mustpass.txt is only meaningful against the
+# test content it was generated from, and upstream restructures these files
+# (e.g. porting.py later imports modules outside cassandra_tests/). Bump
+# deliberately and regenerate mustpass.txt in the same change.
+SCYLLA_REF="${SCYLLA_REF:-2bd2a9312ff79de63d6690aa277f7698de0efa93}"
 PYTEST_K=""
 PYTEST_EXTRA=""
 LIST_ONLY=false
@@ -286,7 +290,7 @@ if [ -n "$MUSTPASS_FILE" ] || [ -n "$OUTPUT_MUSTPASS" ]; then
     set +e
     run_pytest 2>&1 | tee "$MUSTPASS_TMP"
     set -e
-    python3 - "$MUSTPASS_TMP" "${OUTPUT_MUSTPASS}" "${MUSTPASS_FILE}" <<'PYEOF'
+    python3 - "$MUSTPASS_TMP" "${OUTPUT_MUSTPASS}" "${MUSTPASS_FILE}" "${PYTEST_K:+filtered}" <<'PYEOF'
 import sys, re
 from datetime import datetime
 
@@ -296,6 +300,8 @@ def strip_ansi(s):
 output_file = sys.argv[1]
 output_mustpass = sys.argv[2] if sys.argv[2] else None
 mustpass_file  = sys.argv[3] if sys.argv[3] else None
+# with a -k filter, mustpass tests outside the filter legitimately don't run
+filtered = bool(sys.argv[4]) if len(sys.argv) > 4 else False
 
 results = {}
 with open(output_file) as f:
@@ -328,6 +334,9 @@ if mustpass_file:
         mustpass = []
 
     regressions = [(nid, results[nid]) for nid in mustpass if results.get(nid) in ('FAILED', 'ERROR')]
+    # a mustpass test that was never collected (e.g. its module failed to import) is a regression too
+    if not filtered:
+        regressions += [(nid, 'NOT RUN') for nid in mustpass if nid not in results]
 
     if regressions:
         print(f'\nMUSTPASS REGRESSIONS — {len(regressions)} test(s) that must pass have failed:')

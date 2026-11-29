@@ -101,6 +101,17 @@ namespace cql::engine {
                 return cached_virtual_rows(engine, 12, [&] { return create_schema_aggregates(engine.schema); });
             }
         }
+        if (keyspace == "system_virtual_schema") {
+            if (table == "keyspaces") {
+                return cached_virtual_rows(engine, 13, [&] { return create_virtual_schema_keyspaces(); });
+            }
+            if (table == "tables") {
+                return cached_virtual_rows(engine, 14, [&] { return create_virtual_schema_tables(); });
+            }
+            if (table == "columns") {
+                return cached_virtual_rows(engine, 15, [&] { return create_virtual_schema_columns(); });
+            }
+        }
         return {};
     }
 
@@ -3197,8 +3208,9 @@ namespace cql::engine {
                         .virtual_rows = move(system_vr),
                     };
                 }
+                // reading a system table that isn't implemented is a missing table, not a modification
                 if (is_system_keyspace(ks_name)) {
-                    co_return create_system_keyspace_invalid();
+                    co_return create_table_not_found(ks_name, stmt.from.table_name);
                 }
 
                 auto ks = schema::read_keyspace(engine.schema, ks_name).value;

@@ -744,53 +744,19 @@ namespace cql::native {
     }
 
     coroutine::Task<bool> try_append_tcp_read(const tcp::Request& req, DynamicArray<U8>& buf) {
-        auto rbuf = co_await tcp::acquire(req);
-        if (auto err = co_await tcp::read(req, &rbuf); err != tcp::Error::None) {
-            tcp::release(req, &rbuf);
-            co_return false;
-        }
-        U64 old = buf.length;
-        resize(buf, old + rbuf.view.length);
-        os::memory_copy(buf.ptr + old, rbuf.view.ptr, rbuf.view.length);
-        tcp::release(req, &rbuf);
-        co_return true;
+        co_return co_await tcp::receive(req, buf) == tcp::Error::None;
     }
 
     // ========================================================================
     // output
     // ========================================================================
     coroutine::Task<> send_block(const tcp::Request& req, const U8* data, U64 len) {
-        while (len > 0) {
-            auto buf   = co_await tcp::acquire(req);
-            U64  chunk = min(len, static_cast<U64>(buf.length));
-            os::memory_copy(buf.view.ptr, data, chunk);
-            buf.view.length = chunk;
-            tcp::Error err  = co_await tcp::write(req, &buf);
-            tcp::release(req, &buf);
-
-            if (err != tcp::Error::None) {
-                co_return;
-            }
-
-            data += chunk;
-            len -= chunk;
-        }
+        co_await tcp::send(req, data, len);
     }
 
     static coroutine::Task<> send_bytes(ConnectionState& c, const U8* data, U64 len) {
-        while (len > 0 && !c.write_failed) {
-            auto buf   = co_await tcp::acquire(*c.req);
-            U64  chunk = min(len, static_cast<U64>(buf.length));
-            os::memory_copy(buf.view.ptr, data, chunk);
-            buf.view.length = chunk;
-            tcp::Error err  = co_await tcp::write(*c.req, &buf);
-            tcp::release(*c.req, &buf);
-            if (err != tcp::Error::None) {
-                c.write_failed = true;
-                co_return;
-            }
-            data += chunk;
-            len -= chunk;
+        if (!c.write_failed && co_await tcp::send(*c.req, data, len) != tcp::Error::None) {
+            c.write_failed = true;
         }
     }
 

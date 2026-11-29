@@ -243,6 +243,33 @@ namespace cql::engine {
         BTBL("system_schema", "functions", ss_functions_cols),
         BTBL("system_schema", "aggregates", ss_aggregates_cols),
     };
+
+    // system_virtual_schema (Cassandra 4.0+) describes virtual keyspaces; drivers
+    // read it when the server reports release_version >= 4.0. The only virtual
+    // keyspace here is system_virtual_schema itself.
+    static const BuiltinCol vs_keyspaces_cols[] = {
+        {"keyspace_name", type::create_basic(type::Basic::text), "partition_key", 0},
+    };
+    static const BuiltinCol vs_tables_cols[] = {
+        {"keyspace_name", type::create_basic(type::Basic::text), "partition_key",  0},
+        {   "table_name", type::create_basic(type::Basic::text),    "clustering",  0},
+        {      "comment", type::create_basic(type::Basic::text),       "regular", -1},
+    };
+    static const BuiltinCol vs_columns_cols[] = {
+        {    "keyspace_name", type::create_basic(type::Basic::text), "partition_key",  0},
+        {       "table_name", type::create_basic(type::Basic::text),    "clustering",  0},
+        {      "column_name", type::create_basic(type::Basic::text),    "clustering",  1},
+        { "clustering_order", type::create_basic(type::Basic::text),       "regular", -1},
+        {"column_name_bytes", type::create_basic(type::Basic::blob),       "regular", -1},
+        {             "kind", type::create_basic(type::Basic::text),       "regular", -1},
+        {         "position", type::create_basic(type::Basic::int_),       "regular", -1},
+        {             "type", type::create_basic(type::Basic::text),       "regular", -1},
+    };
+    static const BuiltinTbl virtual_schema_tables[] = {
+        BTBL("system_virtual_schema", "keyspaces", vs_keyspaces_cols),
+        BTBL("system_virtual_schema", "tables", vs_tables_cols),
+        BTBL("system_virtual_schema", "columns", vs_columns_cols),
+    };
 #undef BTBL
 
     static DynamicArray<VirtualColumn> columns_from(const BuiltinCol* cols, U64 ncols) {
@@ -648,7 +675,9 @@ namespace cql::engine {
         emplace_back(row.values, "5"_as);
         emplace_back(row.values, "org.apache.cassandra.dht.Murmur3Partitioner"_as);
         emplace_back(row.values, "rack1"_as);
-        emplace_back(row.values, "3.11.19"_as);           // @note last version in 3.x, before system_virtual
+        // @note must be consistent with the advertised protocol (v5) and CQL (3.4.7) versions:
+        // drivers ignore a host offering v5 that reports a release before 4.0
+        emplace_back(row.values, "5.0.8"_as);
         emplace_back(row.values, create_loopback_ipv4()); // rpc_address
         emplace_back(row.values, S32(port));
         emplace_back(row.values, compute_schema_version(schema));
@@ -680,6 +709,65 @@ namespace cql::engine {
 
         vr.columns = BCOLS(sys_peers_v2_cols);
 
+        return vr;
+    }
+
+    VirtualRows create_virtual_schema_keyspaces() {
+        VirtualRows vr;
+        vr.keyspace = "system_virtual_schema";
+        vr.table    = "keyspaces";
+        vr.columns  = BCOLS(vs_keyspaces_cols);
+
+        VirtualRow row;
+        emplace_back(row.values, "system_virtual_schema"_as);
+        emplace_back(vr.rows, move(row));
+        return vr;
+    }
+
+    VirtualRows create_virtual_schema_tables() {
+        VirtualRows vr;
+        vr.keyspace = "system_virtual_schema";
+        vr.table    = "tables";
+        vr.columns  = BCOLS(vs_tables_cols);
+
+        for (auto& tbl : virtual_schema_tables) {
+            VirtualRow row;
+            emplace_back(row.values, AutoString8(tbl.ks));
+            emplace_back(row.values, AutoString8(tbl.tbl));
+            emplace_back(row.values, ""_as);
+            emplace_back(vr.rows, move(row));
+        }
+        return vr;
+    }
+
+    VirtualRows create_virtual_schema_columns() {
+        VirtualRows vr;
+        vr.keyspace = "system_virtual_schema";
+        vr.table    = "columns";
+        vr.columns  = BCOLS(vs_columns_cols);
+
+        for (auto& tbl : virtual_schema_tables) {
+            for (U64 ci = 0; ci < tbl.ncols; ci++) {
+                auto&  col = tbl.cols[ci];
+                String8 name{col.name};
+                Blob    name_bytes;
+                for (U64 bi = 0; bi < name.length; bi++) {
+                    push_back(name_bytes.value, U8(name.data[bi]));
+                }
+                bool is_clustering = String8(col.kind) == "clustering";
+
+                VirtualRow row;
+                emplace_back(row.values, AutoString8(tbl.ks));
+                emplace_back(row.values, AutoString8(tbl.tbl));
+                emplace_back(row.values, AutoString8(col.name));
+                emplace_back(row.values, is_clustering ? "asc"_as : "none"_as);
+                emplace_back(row.values, move(name_bytes));
+                emplace_back(row.values, AutoString8(col.kind));
+                emplace_back(row.values, col.pos);
+                emplace_back(row.values, to_str(col.type));
+                emplace_back(vr.rows, move(row));
+            }
+        }
         return vr;
     }
 #undef BCOLS
