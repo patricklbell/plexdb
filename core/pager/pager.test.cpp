@@ -395,8 +395,7 @@ PAGER_TEST_CASE("committed WAL replays after abrupt process exit", "[plexdb.page
         wal::PageWrite frame_write[1] = {
             {.page_idx = pidx, .data = buf.ptr}
         };
-        drive_test_pager(wal::append_frames(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1}));
-        drive_test_pager(wal::commit(wal, g_test_sync_file_io_ctx));
+        drive_test_pager(wal::commit(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1}));
 
         os::process_exit(0);
     }
@@ -470,7 +469,7 @@ PAGER_TEST_CASE("uncommitted frames do not modify the database", "[plexdb.pager.
             {.page_idx = pidx, .data = buf.ptr}
         };
         drive_test_pager(wal::append_frames(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1}));
-        // @note no wal::commit — frames are uncommitted
+        // @note appended without a commit frame, so recovery must ignore it
 
         os::process_exit(0);
     }
@@ -545,8 +544,7 @@ PAGER_TEST_CASE("SIGKILL after commit triggers WAL recovery", "[plexdb.pager.wal
         wal::PageWrite frame_write[1] = {
             {.page_idx = pidx, .data = buf.ptr}
         };
-        drive_test_pager(wal::append_frames(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1}));
-        drive_test_pager(wal::commit(wal, g_test_sync_file_io_ctx));
+        drive_test_pager(wal::commit(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1}));
 
         os::signal_notify_safe(notifier);
         os::process_pause();
@@ -577,6 +575,236 @@ PAGER_TEST_CASE("SIGKILL after commit triggers WAL recovery", "[plexdb.pager.wal
 
     os::file_delete(db_path);
     os::file_delete(wal_path);
+}
+
+// ============================================================================
+// WAL single-sync commit and recovery
+// ============================================================================
+namespace {
+    constexpr U64 WAL_TEST_PAGE_SIZE = 128;
+
+    struct WalTestPages {
+        U64 a;
+        U64 b;
+    };
+
+    // two pages filled with 0x0A / 0x0B, checkpointed into the db file, WAL left empty
+    coroutine::Task<WalTestPages> wal_test_setup(os::Handle db, os::Handle wal_f) {
+        WalTestPages pages{};
+        auto         p = create_test_pager(db, wal_f, WAL_TEST_PAGE_SIZE);
+        {
+            pager::Transaction tx{&p};
+            co_await tx.begin();
+            pages.a = co_await new_page(p);
+            pages.b = co_await new_page(p);
+            os::memory_set(co_await rwpage(p, pages.a), 0x0A, WAL_TEST_PAGE_SIZE);
+            os::memory_set(co_await rwpage(p, pages.b), 0x0B, WAL_TEST_PAGE_SIZE);
+            co_await tx.commit();
+        }
+        REQUIRE(p.wal.frame_count == 0);
+        destroy_test_pager(p);
+        co_return pages;
+    }
+
+    // reopens (running recovery) and checks every byte of both pages
+    coroutine::Task<> wal_test_require(os::Handle db, os::Handle wal_f, WalTestPages pages, U8 expected_a, U8 expected_b) {
+        auto               p = test_pager(db, wal_f);
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        const U8* ra = co_await rpage(p, pages.a);
+        const U8* rb = co_await rpage(p, pages.b);
+        for (U64 i = 0; i < WAL_TEST_PAGE_SIZE; i++) {
+            REQUIRE(ra[i] == expected_a);
+            REQUIRE(rb[i] == expected_b);
+        }
+        co_await tx.commit();
+        destroy_test_pager(p);
+    }
+
+    U64 wal_test_frame_data_offset(U64 frame_idx) {
+        return sizeof(wal::Header) + frame_idx * (sizeof(wal::Frame) + WAL_TEST_PAGE_SIZE) + sizeof(wal::Frame);
+    }
+
+    void wal_test_corrupt_frame(os::Handle wal_f, U64 frame_idx) {
+        U8  byte   = 0;
+        U64 offset = wal_test_frame_data_offset(frame_idx);
+        os::file_read(wal_f, Rng1U64{.start = offset, .end = offset + 1}, &byte);
+        byte ^= 0xFF;
+        os::file_write(wal_f, Rng1U64{.start = offset, .end = offset + 1}, &byte);
+    }
+}
+
+PAGER_TEST_CASE("WAL commit issues one sync per write transaction and none for read-only", "[plexdb.pager.wal]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    REQUIRE(!os::is_zero_handle(db));
+    REQUIRE(!os::is_zero_handle(wal_f));
+
+    auto p                = create_test_pager(db, wal_f, WAL_TEST_PAGE_SIZE);
+    p.checkpoint_interval = MAX_U64;
+
+    U64                sync_count = 0;
+    aio::FileIOContext counting_ctx{
+        aio::FileReadFunctor{[](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
+            co_await aio::file_read(g_test_sync_file_io_ctx, f, rng, out);
+        }},
+        aio::FileWriteFunctor{[](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
+            co_await aio::file_write(g_test_sync_file_io_ctx, f, rng, in);
+        }},
+        aio::FileSyncFunctor{[&sync_count](os::Handle f) -> coroutine::Task<> {
+            sync_count++;
+            co_await aio::file_sync(g_test_sync_file_io_ctx, f);
+        }},
+    };
+    p.file_io_ctx = &counting_ctx;
+
+    U64 pidx;
+    {
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        pidx = co_await new_page(p);
+        os::memory_set(co_await rwpage(p, pidx), 0x5A, WAL_TEST_PAGE_SIZE);
+        co_await tx.commit();
+    }
+    REQUIRE(sync_count == 1);
+
+    {
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        const U8* r = co_await rpage(p, pidx);
+        REQUIRE(r[0] == 0x5A);
+        co_await tx.commit();
+    }
+    REQUIRE(sync_count == 1);
+    REQUIRE(p.wal_transaction_count == 1);
+
+    p.file_io_ctx = &g_test_sync_file_io_ctx;
+    destroy_test_pager(p);
+}
+
+PAGER_TEST_CASE("WAL recovery replays committed transactions up to a torn frame", "[plexdb.pager.wal]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     pages = co_await wal_test_setup(db, wal_f);
+
+    {
+        Wal w = create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        U8  page_a[WAL_TEST_PAGE_SIZE];
+        U8  page_b[WAL_TEST_PAGE_SIZE];
+        os::memory_set(page_a, 0xA1, WAL_TEST_PAGE_SIZE);
+        os::memory_set(page_b, 0xB1, WAL_TEST_PAGE_SIZE);
+        wal::PageWrite tx1[1] = {
+            {.page_idx = pages.a, .data = page_a}
+        };
+        wal::PageWrite tx2[1] = {
+            {.page_idx = pages.b, .data = page_b}
+        };
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1});
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx2, 1});
+    }
+
+    SECTION("intact WAL replays both transactions") {
+        co_await wal_test_require(db, wal_f, pages, 0xA1, 0xB1);
+    }
+    SECTION("torn second transaction is dropped, first is kept") {
+        wal_test_corrupt_frame(wal_f, 1);
+        co_await wal_test_require(db, wal_f, pages, 0xA1, 0x0B);
+    }
+    SECTION("torn first transaction drops everything after it") {
+        wal_test_corrupt_frame(wal_f, 0);
+        co_await wal_test_require(db, wal_f, pages, 0x0A, 0x0B);
+    }
+}
+
+PAGER_TEST_CASE("WAL frames appended before a commit become durable with it", "[plexdb.pager.wal]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     pages = co_await wal_test_setup(db, wal_f);
+
+    {
+        Wal w = create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        U8  page_a[WAL_TEST_PAGE_SIZE];
+        U8  page_b[WAL_TEST_PAGE_SIZE];
+        os::memory_set(page_a, 0xA2, WAL_TEST_PAGE_SIZE);
+        os::memory_set(page_b, 0xB2, WAL_TEST_PAGE_SIZE);
+        wal::PageWrite first[1] = {
+            {.page_idx = pages.a, .data = page_a}
+        };
+        wal::PageWrite last[1] = {
+            {.page_idx = pages.b, .data = page_b}
+        };
+        co_await wal::append_frames(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{first, 1});
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{last, 1});
+    }
+
+    co_await wal_test_require(db, wal_f, pages, 0xA2, 0xB2);
+}
+
+PAGER_TEST_CASE("WAL reset discards committed frames", "[plexdb.pager.wal]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     pages = co_await wal_test_setup(db, wal_f);
+
+    {
+        Wal w = create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        U8  page_a[WAL_TEST_PAGE_SIZE];
+        os::memory_set(page_a, 0xA3, WAL_TEST_PAGE_SIZE);
+        wal::PageWrite tx1[1] = {
+            {.page_idx = pages.a, .data = page_a}
+        };
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1});
+        co_await wal::reset(w, g_test_sync_file_io_ctx);
+    }
+
+    co_await wal_test_require(db, wal_f, pages, 0x0A, 0x0B);
+}
+
+PAGER_TEST_CASE("WAL stale frames from a crashed generation are never replayed after a new one", "[plexdb.pager.wal]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     pages = co_await wal_test_setup(db, wal_f);
+
+    // generation 1: two committed transactions, the first torn, so nothing is recoverable
+    // but frame 1 still carries a valid checksum and a commit flag for the old salt
+    {
+        Wal w = create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        U8  page_a[WAL_TEST_PAGE_SIZE];
+        U8  page_b[WAL_TEST_PAGE_SIZE];
+        os::memory_set(page_a, 0xA4, WAL_TEST_PAGE_SIZE);
+        os::memory_set(page_b, 0xB4, WAL_TEST_PAGE_SIZE);
+        wal::PageWrite tx1[1] = {
+            {.page_idx = pages.a, .data = page_a}
+        };
+        wal::PageWrite tx2[1] = {
+            {.page_idx = pages.b, .data = page_b}
+        };
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1});
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx2, 1});
+    }
+    wal_test_corrupt_frame(wal_f, 0);
+
+    // @note appends ftruncate the file to their own end, but that truncate is not ordered
+    // before the frame writes on disk; keep generation 1's frame 1 to put back afterwards
+    constexpr U64 STRIDE = sizeof(wal::Frame) + WAL_TEST_PAGE_SIZE;
+    U8            stale_frame[STRIDE];
+    U64           stale_offset = sizeof(wal::Header) + STRIDE;
+    os::file_read(wal_f, Rng1U64{.start = stale_offset, .end = stale_offset + STRIDE}, stale_frame);
+
+    // generation 2: one committed transaction overwrites frame 0 only
+    {
+        auto p                = test_pager(db, wal_f);
+        p.checkpoint_interval = MAX_U64;
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        os::memory_set(co_await rwpage(p, pages.a), 0xA5, WAL_TEST_PAGE_SIZE);
+        co_await tx.commit();
+        REQUIRE(p.wal.frame_count == 1);
+        destroy_test_pager(p);
+    }
+    os::file_resize_zero(wal_f, stale_offset + STRIDE);
+    os::file_write(wal_f, Rng1U64{.start = stale_offset, .end = stale_offset + STRIDE}, stale_frame);
+
+    co_await wal_test_require(db, wal_f, pages, 0xA5, 0x0B);
 }
 
 // ============================================================================
@@ -959,7 +1187,7 @@ PAGER_TEST_CASE("wal::append_frames coalesces a multi-page batch and round-trips
 
     co_await wal::append_frames(wal, ctx, TArrayView<const wal::PageWrite>{writes, 5});
 
-    REQUIRE(wal.header.frame_count == 5);
+    REQUIRE(wal.frame_count == 5);
 
     // @note frame indices are positional: this WAL was fresh, so frame_idx == write_idx.
     for (U64 write_idx = 0; write_idx < 5; write_idx++) {
@@ -1026,7 +1254,7 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
 
             auto reload_wal_index = [&]() {
                 clear(pager.wal.wal_index);
-                U64 base_frame_idx = pager.wal.header.frame_count;
+                U64 base_frame_idx = pager.wal.frame_count;
                 drive_test_pager(wal::append_frames(pager.wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes.data(), n}));
                 for (U64 write_idx = 0; write_idx < n; write_idx++) {
                     insert(pager.wal.wal_index, writes[write_idx].page_idx, base_frame_idx + write_idx);
