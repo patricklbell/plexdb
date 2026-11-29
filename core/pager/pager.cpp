@@ -30,6 +30,9 @@ namespace plexdb::pager {
     static plugin::Stat stat_cache_evicted{&pager_producer, "cache.evicted", plugin::StatType::Counter};
     static plugin::Stat stat_cache_pages{&pager_producer, "cache.pages"};
     static plugin::Stat stat_cache_versions{&pager_producer, "cache.versions"};
+    static plugin::Stat stat_commit_batch_tx{&pager_producer, "commit.batch_tx"};
+    static plugin::Stat stat_commit_batch_pages{&pager_producer, "commit.batch_pages"};
+    static plugin::Stat stat_commit_coalesced{&pager_producer, "commit.coalesced_pages", plugin::StatType::Counter};
 
     // ========================================================================
     // page buffers and versions
@@ -118,7 +121,8 @@ namespace plexdb::pager {
     // sweeps the cache down to 7/8 of its limit; a referenced entry gets a second chance
     static void evict_if_needed(Pager& pager) {
         U64 limit = pager.config.page_cache_pages;
-        if (length(pager.page_cache) <= limit) {
+        // @note a checkpoint holds pointers into cached versions across suspensions
+        if (length(pager.page_cache) <= limit || pager.checkpoint_in_progress) {
             return;
         }
         ZoneScopedN("pager::evict");
@@ -192,6 +196,58 @@ namespace plexdb::pager {
         co_return header;
     }
 
+    // ========================================================================
+    // waiting
+    // ========================================================================
+    static coroutine::Task<> wait_on(Deque<std::coroutine_handle<>>& waiters) {
+        Deque<std::coroutine_handle<>>::Node node{};
+        co_await coroutine::Awaitable{
+            [w = &waiters, n = &node](std::coroutine_handle<> h) { n->value = h; push_back(*w, n); },
+            []() {},
+            [w = &waiters, n = &node]() {
+                remove(*w, n);
+            }
+        };
+    }
+
+    static void wake_all(Deque<std::coroutine_handle<>>& waiters) {
+        while (waiters.length > 0) {
+            auto h = *front(waiters);
+            pop_front(waiters);
+            h.resume();
+        }
+    }
+
+    static coroutine::Task<> wait_durable(Pager& pager, U64 seq) {
+        if (pager.durable_seq >= seq) {
+            co_return;
+        }
+        Deque<DurableWaiter>::Node node{};
+        co_await coroutine::Awaitable{
+            [p = &pager, n = &node, seq](std::coroutine_handle<> h) { n->value = DurableWaiter{.handle = h, .seq = seq}; push_back(p->durable_waiters, n); },
+            []() {},
+            [p = &pager, n = &node]() {
+                remove(p->durable_waiters, n);
+            }
+        };
+    }
+
+    static void wake_durable(Pager& pager) {
+        DynamicArray<std::coroutine_handle<>> ready;
+        auto*                                 node = pager.durable_waiters.head;
+        while (node) {
+            auto* next = node->next;
+            if (node->value.seq <= pager.durable_seq) {
+                remove(pager.durable_waiters, node);
+                push_back(ready, node->value.handle);
+            }
+            node = next;
+        }
+        for (U64 i = 0; i < ready.length; i++) {
+            ready[i].resume();
+        }
+    }
+
     // ensures the cache holds a committed version of `idx`, loading the durable copy on a miss
     // @note the durable copy is correct for every active snapshot: an entry is only evicted once
     // nothing newer than the oldest snapshot exists, and wal_index only holds durable frames
@@ -206,8 +262,14 @@ namespace plexdb::pager {
         bool loaded = false;
         if (pager.wal) {
             if (U64* frame_idx = find(pager.wal.wal_index, idx)) {
+                // @note counted so a checkpoint does not reset the WAL under an in-flight read
+                pager.wal_reads_in_flight++;
                 wal::Frame frame{};
                 co_await wal::read_frame(pager.wal, *pager.file_io_ctx, *frame_idx, frame, data);
+                pager.wal_reads_in_flight--;
+                if (pager.wal_reads_in_flight == 0) {
+                    wake_all(pager.wal_read_waiters);
+                }
                 loaded = true;
             }
         }
@@ -254,8 +316,10 @@ namespace plexdb::pager {
         insert(pager.tx_pages, idx, PrivatePage{.data = alloc_page(pager, true), .dirty = true});
     }
 
-    // publishes the active writer's dirty pages as versions `seq`
-    static void publish(Pager& pager, U64 seq) {
+    // publishes the active writer's dirty pages as versions `seq`, adding them to `batch` if given
+    // @note a version from the still-open batch is replaced in place: no snapshot can see it
+    // (seq > durable_seq) and no writer holds it, so the batch writes one frame per page
+    static void publish(Pager& pager, U64 seq, CommitBatch* batch) {
         U64 min_snap = min_active_snap(pager);
         for (auto& pair : pager.tx_pages) {
             if (!pair.second.dirty || pair.first >= pager.header.page_count) {
@@ -266,9 +330,20 @@ namespace plexdb::pager {
             if (!entry) {
                 entry = &insert(pager.page_cache, pair.first, PageCacheEntry{});
             }
-            entry->newest     = new_version(pager, pair.second.data, seq, entry->newest);
+            PageVersion* older = entry->newest;
+            if (batch && older && older->seq >= pager.open_batch_first_seq) {
+                PageVersion* replaced = older;
+                older                 = replaced->older;
+                replaced->older       = nullptr;
+                free_versions(pager, replaced);
+                plugin::stat(stat_commit_coalesced, 1);
+            }
+            entry->newest     = new_version(pager, pair.second.data, seq, older);
             entry->referenced = true;
             trim_versions(pager, *entry, min_snap);
+            if (batch) {
+                insert(batch->pages, pair.first, entry->newest);
+            }
         }
         clear(pager.tx_pages);
     }
@@ -374,9 +449,11 @@ namespace plexdb::pager {
         if (p.transaction_active) {
             rollback_transaction(p);
         }
+        while (p.flush_in_progress) {
+            co_await wait_durable(p, p.visible_seq);
+        }
         free_cache(p);
         p.file_io_ctx = nullptr;
-        co_return;
     }
 
     Pager::Pager(Pager&& other)
@@ -394,12 +471,15 @@ namespace plexdb::pager {
         , tx_snap(other.tx_snap)
         , visible_seq(other.visible_seq)
         , durable_seq(other.durable_seq)
+        , open_batch(move(other.open_batch))
+        , open_batch_first_seq(other.open_batch_first_seq)
         , wal_transaction_count(other.wal_transaction_count)
         , page_cache(move(other.page_cache))
         , tx_pages(move(other.tx_pages))
         , free_pages(move(other.free_pages))
         , version_count(other.version_count)
         , wal(move(other.wal)) {
+        assert_true(!other.flush_in_progress && other.durable_waiters.length == 0, "pager moved during a flush");
         other.file               = os::zero_handle();
         other.file_io_ctx        = nullptr;
         other.transaction_active = false;
@@ -416,6 +496,7 @@ namespace plexdb::pager {
         }
 
         assert_true(file_io_ctx == nullptr, "pager overwritten without destroy()");
+        assert_true(!other.flush_in_progress && other.durable_waiters.length == 0, "pager moved during a flush");
 
         file                  = other.file;
         base_offset           = other.base_offset;
@@ -431,6 +512,8 @@ namespace plexdb::pager {
         tx_snap               = other.tx_snap;
         visible_seq           = other.visible_seq;
         durable_seq           = other.durable_seq;
+        open_batch            = move(other.open_batch);
+        open_batch_first_seq  = other.open_batch_first_seq;
         wal_transaction_count = other.wal_transaction_count;
         page_cache            = move(other.page_cache);
         tx_pages              = move(other.tx_pages);
@@ -452,8 +535,9 @@ namespace plexdb::pager {
 
     static void finish_transaction(Pager& pager) {
         evict_if_needed(pager);
-        pager.transaction_active = false;
-        pager.tx_mode            = TxMode::Write;
+        pager.transaction_active         = false;
+        pager.tx_mode                    = TxMode::Write;
+        pager.tx_hold_lock_until_durable = false;
         if (pager.tx_waiters.length > 0) {
             auto h = *front(pager.tx_waiters);
             pop_front(pager.tx_waiters);
@@ -461,7 +545,7 @@ namespace plexdb::pager {
         }
     }
 
-    static coroutine::Task<> begin_transaction(Pager& pager, TxMode mode) {
+    static coroutine::Task<> begin_transaction(Pager& pager, TxMode mode, bool hold_lock_until_durable) {
         if (pager.transaction_active) {
             // Block scope ensures node outlives ~Awaitable (reverse construction order).
             Deque<std::coroutine_handle<>>::Node node{};
@@ -473,10 +557,65 @@ namespace plexdb::pager {
                 }
             };
         }
-        pager.saved_header       = pager.header;
-        pager.transaction_active = true;
-        pager.tx_mode            = mode;
-        pager.tx_snap            = pager.durable_seq;
+        pager.saved_header               = pager.header;
+        pager.transaction_active         = true;
+        pager.tx_mode                    = mode;
+        pager.tx_hold_lock_until_durable = hold_lock_until_durable;
+        pager.tx_snap                    = pager.durable_seq;
+        pager.tx_base_seq                = pager.visible_seq;
+    }
+
+    // writes sealed batches until none is open: one WAL write and one fsync per batch
+    static coroutine::Task<> flush_loop(Pager& pager) {
+        ZoneScopedN("pager::flush");
+        pager.flush_in_progress = true;
+        while (pager.open_batch.tx_count > 0) {
+            CommitBatch batch          = move(pager.open_batch);
+            pager.open_batch           = CommitBatch{};
+            pager.open_batch_first_seq = pager.visible_seq + 1;
+            wake_all(pager.batch_space_waiters);
+
+            // @note heap, not scratch: other transactions run while this suspends
+            DynamicArray<wal::PageWrite> writes;
+            for (auto& pair : batch.pages) {
+                push_back(writes, wal::PageWrite{.page_idx = pair.first, .data = pair.second->data});
+            }
+            if (batch.has_header) {
+                push_back(writes, wal::PageWrite{.page_idx = MAX_U64, .data = reinterpret_cast<const U8*>(&batch.header)});
+            }
+
+            U64 base_frame_idx = pager.wal.frame_count;
+            co_await wal::commit(pager.wal, *pager.file_io_ctx, TArrayView<const wal::PageWrite>{writes.ptr, writes.length});
+            for (U64 write_idx = 0; write_idx < writes.length; write_idx++) {
+                insert(pager.wal.wal_index, writes[write_idx].page_idx, base_frame_idx + write_idx);
+            }
+
+            pager.durable_seq = batch.max_seq;
+            if (batch.has_header) {
+                pager.durable_header = batch.header;
+            }
+            // versions this batch superseded are garbage once no reader snapshot predates it
+            U64 min_snap = min_active_snap(pager);
+            for (auto& pair : batch.pages) {
+                if (PageCacheEntry* entry = find(pager.page_cache, pair.first)) {
+                    trim_versions(pager, *entry, min_snap);
+                }
+            }
+            plugin::stat(stat_commit_batch_tx, batch.tx_count);
+            plugin::stat(stat_commit_batch_pages, length(batch.pages));
+            wake_durable(pager);
+
+            pager.wal_transaction_count += batch.tx_count;
+            if (pager.wal_transaction_count >= pager.config.checkpoint_interval) {
+                co_await checkpoint(pager);
+            }
+        }
+        pager.flush_in_progress = false;
+    }
+
+    static bool open_batch_full(const Pager& pager) {
+        U64 bytes = length(pager.open_batch.pages) * pager.header.page_size;
+        return pager.open_batch.tx_count >= pager.config.group_commit_max_batch_tx || bytes >= pager.config.group_commit_max_batch_bytes;
     }
 
     static coroutine::Task<> commit_transaction(Pager& pager) {
@@ -495,53 +634,68 @@ namespace plexdb::pager {
         U64 write_count = dirty_count + U64(pager.header_in_write_set);
 
         if (write_count == 0) {
+            // a writer that wrote nothing may still have read commits that are not yet durable
+            U64 base_seq = pager.tx_base_seq;
             release_private_pages(pager);
             finish_transaction(pager);
+            co_await wait_durable(pager, base_seq);
             co_return;
         }
 
-        threads::Scope             sc            = threads::scratch();
-        wal::PageWrite*            write_storage = arena::push_array_no_zero<wal::PageWrite>(*sc.arena, write_count);
-        TArrayView<wal::PageWrite> writes{write_storage, write_count};
-
-        U64 n = 0;
-        for (auto& pair : pager.tx_pages) {
-            if (pair.second.dirty && pair.first < pager.header.page_count) {
-                writes[n++] = wal::PageWrite{.page_idx = pair.first, .data = pair.second.data};
+        if (!pager.wal) {
+            threads::Scope             sc            = threads::scratch();
+            wal::PageWrite*            write_storage = arena::push_array_no_zero<wal::PageWrite>(*sc.arena, write_count);
+            TArrayView<wal::PageWrite> writes{write_storage, write_count};
+            U64                        n = 0;
+            for (auto& pair : pager.tx_pages) {
+                if (pair.second.dirty && pair.first < pager.header.page_count) {
+                    writes[n++] = wal::PageWrite{.page_idx = pair.first, .data = pair.second.data};
+                }
             }
-        }
-        if (pager.header_in_write_set) {
-            writes[n++] = wal::PageWrite{.page_idx = MAX_U64, .data = reinterpret_cast<const U8*>(&pager.header)};
-        }
-        assert_true(n == write_count, "commit_transaction: dirty-page count changed between counting and gathering pass");
-
-        U64 seq = pager.visible_seq + 1;
-        if (pager.wal) {
-            U64 base_frame_idx = pager.wal.frame_count;
-            co_await wal::commit(pager.wal, *pager.file_io_ctx, writes);
-            for (U64 write_idx = 0; write_idx < write_count; write_idx++) {
-                insert(pager.wal.wal_index, writes[write_idx].page_idx, base_frame_idx + write_idx);
+            if (pager.header_in_write_set) {
+                writes[n++] = wal::PageWrite{.page_idx = MAX_U64, .data = reinterpret_cast<const U8*>(&pager.header)};
             }
-        } else {
+            assert_true(n == write_count, "commit_transaction: dirty-page count changed between counting and gathering pass");
             co_await commit_no_wal(pager, writes);
+
+            U64 seq                   = pager.visible_seq + 1;
+            pager.visible_seq         = seq;
+            pager.durable_seq         = seq;
+            pager.durable_header      = pager.header;
+            pager.header_in_write_set = false;
+            publish(pager, seq, nullptr);
+            finish_transaction(pager);
+            plugin::stat(stat_tx_committed, 1);
+            co_return;
         }
 
-        pager.visible_seq         = seq;
-        pager.durable_seq         = seq;
-        pager.durable_header      = pager.header;
+        while (open_batch_full(pager)) {
+            co_await wait_on(pager.batch_space_waiters);
+        }
+
+        U64 seq = ++pager.visible_seq;
+        publish(pager, seq, &pager.open_batch);
+        if (pager.header_in_write_set) {
+            pager.open_batch.header     = pager.header;
+            pager.open_batch.has_header = true;
+        }
         pager.header_in_write_set = false;
-        publish(pager, seq);
+        pager.open_batch.tx_count++;
+        pager.open_batch.max_seq = seq;
 
-        if (pager.wal) {
-            pager.wal_transaction_count++;
-            if (pager.wal_transaction_count >= pager.config.checkpoint_interval) {
-                co_await checkpoint(pager);
-            }
+        bool hold_lock = pager.tx_hold_lock_until_durable;
+        if (!hold_lock) {
+            finish_transaction(pager);
+        }
+        if (!pager.flush_in_progress) {
+            co_await flush_loop(pager);
+        }
+        co_await wait_durable(pager, seq);
+        if (hold_lock) {
+            finish_transaction(pager);
         }
 
-        finish_transaction(pager);
         plugin::stat(stat_tx_committed, 1);
-        plugin::message(pager_producer, plugin::Level::Debug, fmt("pager: transaction committed, page_count=%" PRIu64, pager.header.page_count));
     }
 
     static void rollback_transaction(Pager& pager) {
@@ -572,17 +726,19 @@ namespace plexdb::pager {
     Transaction::Transaction(Transaction&& other)
         : started_transaction(other.started_transaction)
         , p(other.p)
-        , mode(other.mode) {
+        , mode(other.mode)
+        , hold_lock_until_durable(other.hold_lock_until_durable) {
         other.started_transaction = false;
         other.p                   = nullptr;
     }
 
     Transaction& Transaction::operator=(Transaction&& other) {
-        this->started_transaction = other.started_transaction;
-        this->p                   = other.p;
-        this->mode                = other.mode;
-        other.started_transaction = false;
-        other.p                   = nullptr;
+        this->started_transaction     = other.started_transaction;
+        this->p                       = other.p;
+        this->mode                    = other.mode;
+        this->hold_lock_until_durable = other.hold_lock_until_durable;
+        other.started_transaction     = false;
+        other.p                       = nullptr;
         return *this;
     }
 
@@ -598,7 +754,7 @@ namespace plexdb::pager {
     coroutine::Task<> Transaction::begin() {
         assert_true(p != nullptr, "Transaction::begin called with null pager");
         assert_true(!started_transaction, "Transaction::begin called on already-started transaction (double-begin)");
-        co_await begin_transaction(*p, mode);
+        co_await begin_transaction(*p, mode, hold_lock_until_durable);
         started_transaction = true;
         plugin::message(pager_producer, plugin::Level::Debug, fmt("pager: transaction begun, page_count=%" PRIu64, p->header.page_count));
     }
@@ -627,6 +783,7 @@ namespace plexdb::pager {
 
         U64 entry_count = length(pager.wal.wal_index);
 
+        pager.checkpoint_in_progress = true;
         if (entry_count > 0) {
             struct CheckpointWrite {
                 U64       page_idx; // MAX_U64 = header entry
@@ -636,10 +793,10 @@ namespace plexdb::pager {
 
             U64 buf_size = max(page_size, static_cast<U64>(sizeof(Header)));
 
-            threads::Scope sc = threads::scratch();
-
-            CheckpointWrite*            write_storage = arena::push_array_no_zero<CheckpointWrite>(*sc.arena, entry_count);
-            TArrayView<CheckpointWrite> writes{write_storage, entry_count}; // @todo capped array
+            // @note heap, not scratch: other transactions run while this suspends
+            DynamicArray<CheckpointWrite> write_storage;
+            resize(write_storage, entry_count);
+            TArrayView<CheckpointWrite> writes{write_storage.ptr, entry_count};
 
             U64 n          = 0;
             U64 buf_needed = 0;
@@ -661,7 +818,9 @@ namespace plexdb::pager {
             }
             assert_true(n == entry_count, "wal index entry count changed between inside gathering pass");
 
-            U8* read_bufs = arena::push_array_no_zero<U8>(*sc.arena, buf_needed * buf_size);
+            DynamicArray<U8> read_storage;
+            resize(read_storage, buf_needed * buf_size);
+            U8* read_bufs = read_storage.ptr;
 
             auto write_one = [&ctx, &pager, page_size, read_bufs, buf_size](const CheckpointWrite& w) -> coroutine::Task<> {
                 if (w.page_idx == MAX_U64) {
@@ -686,9 +845,15 @@ namespace plexdb::pager {
 
         os::file_resize_zero(pager.file, pager.base_offset + pager.durable_header.page_count * page_size);
         co_await aio::file_sync(ctx, pager.file);
+        // later misses read the db file, which now holds every durable page; wait out reads
+        // already in flight against the WAL before its frames can be discarded
         clear(pager.wal.wal_index);
+        while (pager.wal_reads_in_flight > 0) {
+            co_await wait_on(pager.wal_read_waiters);
+        }
         co_await wal::reset(pager.wal, ctx);
-        pager.wal_transaction_count = 0;
+        pager.checkpoint_in_progress = false;
+        pager.wal_transaction_count  = 0;
         plugin::stat(stat_checkpoint, 1);
     }
 

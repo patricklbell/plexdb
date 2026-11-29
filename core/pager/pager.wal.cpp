@@ -154,8 +154,9 @@ namespace plexdb::wal {
         U64 wal_offset         = frame_offset(wal, base_frame_idx);
         U64 frame_buffer_bytes = page_writes.length * stride;
 
-        threads::Scope sc           = threads::scratch();
-        U8*            frame_buffer = arena::push_array_no_zero<U8>(*sc.arena, frame_buffer_bytes);
+        // @note heap, not scratch: the write suspends while other transactions run
+        UniquePtr<U8> frame_storage{os::allocate(frame_buffer_bytes)};
+        U8*           frame_buffer = frame_storage.ptr;
 
         for (U64 write_idx = 0; write_idx < page_writes.length; write_idx++) {
             const auto& page_write    = page_writes[write_idx];
@@ -196,6 +197,8 @@ namespace plexdb::wal {
         assert_true(frame_idx < wal.frame_count, "wal frame index out of range");
 
         U64 offset = frame_offset(wal, frame_idx);
+        // @note a reset can rotate the salt while this read is in flight
+        U64 salt = wal.header.salt;
 
         co_await aio::file_read(
             ctx,
@@ -213,7 +216,7 @@ namespace plexdb::wal {
             data_out
         );
 
-        U64 expected = frame_checksum(wal.header.salt, frame_idx, frame_out.page_idx, frame_out.flags, data_out, data_size);
+        U64 expected = frame_checksum(salt, frame_idx, frame_out.page_idx, frame_out.flags, data_out, data_size);
         assert_true(frame_out.checksum == expected, "WAL frame checksum mismatch");
     }
 

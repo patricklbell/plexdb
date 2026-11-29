@@ -12,8 +12,10 @@ import plexdb.coroutine;
 
 export namespace plexdb::pager {
     struct Config {
-        U64 checkpoint_interval = 1000;  // committed write transactions between checkpoints
-        U64 page_cache_pages    = 65536; // cached page versions, excluding pinned ones
+        U64 checkpoint_interval          = 1000;  // committed write transactions between checkpoints
+        U64 page_cache_pages             = 65536; // cached pages, excluding pinned ones
+        U64 group_commit_max_batch_tx    = 256;   // writers wait for the next batch beyond this
+        U64 group_commit_max_batch_bytes = 8_mb;
     };
 
     // Consistency model:
@@ -21,6 +23,8 @@ export namespace plexdb::pager {
     //   - writers run one at a time on S(visible_seq) plus private copies of the pages they touch
     //   - readers see exactly S(snap), snap = durable_seq at begin, for their whole life
     //   - committed page versions are immutable; a flush only advances durable_seq
+    //   - a writer releases the transaction lock once its versions are published to the open
+    //     batch, then its commit returns when the batch is durable (group commit)
     // @note one transaction is active at a time, so the active transaction's snapshot lives here
     struct PageVersion {
         U8*          data  = nullptr;
@@ -36,6 +40,20 @@ export namespace plexdb::pager {
     struct PrivatePage {
         U8*  data  = nullptr;
         bool dirty = false;
+    };
+
+    // pages committed since the last flush started, written together with one fsync
+    struct CommitBatch {
+        DynamicMap<U64, PageVersion*> pages; // newest version of each page in the batch
+        Header                        header     = {};
+        bool                          has_header = false;
+        U64                           tx_count   = 0;
+        U64                           max_seq    = 0;
+    };
+
+    struct DurableWaiter {
+        std::coroutine_handle<> handle;
+        U64                     seq;
     };
 
     enum class TxMode : U8 {
@@ -59,10 +77,21 @@ export namespace plexdb::pager {
         bool                           transaction_active  = false;
         Deque<std::coroutine_handle<>> tx_waiters;
 
-        TxMode tx_mode     = TxMode::Write;
-        U64    tx_snap     = 0;
-        U64    visible_seq = 0;
-        U64    durable_seq = 0;
+        TxMode tx_mode                    = TxMode::Write;
+        bool   tx_hold_lock_until_durable = false;
+        U64    tx_snap                    = 0; // reader: durable_seq at begin
+        U64    tx_base_seq                = 0; // writer: visible_seq at begin
+        U64    visible_seq                = 0;
+        U64    durable_seq                = 0;
+
+        CommitBatch                    open_batch;
+        U64                            open_batch_first_seq   = 1;
+        bool                           flush_in_progress      = false;
+        bool                           checkpoint_in_progress = false;
+        U64                            wal_reads_in_flight    = 0;
+        Deque<DurableWaiter>           durable_waiters;
+        Deque<std::coroutine_handle<>> batch_space_waiters;
+        Deque<std::coroutine_handle<>> wal_read_waiters;
 
         U64 wal_transaction_count = 0;
 
@@ -120,6 +149,9 @@ export namespace plexdb::pager {
         bool   started_transaction = false;
         Pager* p                   = nullptr;
         TxMode mode                = TxMode::Write;
+        // keep other transactions out until this commit is durable, for writers whose effects
+        // are also held outside the pager (e.g. an engine's in-memory schema)
+        bool hold_lock_until_durable = false;
 
         Transaction();
         explicit Transaction(Pager* in_pager, TxMode mode = TxMode::Write);

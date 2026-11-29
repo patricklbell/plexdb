@@ -977,6 +977,231 @@ PAGER_TEST_CASE("checkpoint interval is honoured with a WAL", "[plexdb.pager.cac
 }
 
 // ============================================================================
+// Group commit
+// ============================================================================
+namespace {
+    struct GatedSync {
+        bool                                  closed = true;
+        U64                                   syncs  = 0;
+        DynamicArray<std::coroutine_handle<>> pending;
+    };
+
+    aio::FileIOContext make_gated_sync_context(GatedSync* gate) {
+        return aio::FileIOContext{
+            aio::FileReadFunctor{[](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
+                os::file_read(f, rng, out);
+                co_return;
+            }},
+            aio::FileWriteFunctor{[](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
+                os::file_write(f, rng, in);
+                co_return;
+            }},
+            aio::FileSyncFunctor{[gate](os::Handle f) -> coroutine::Task<> {
+                gate->syncs++;
+                if (gate->closed) {
+                    co_await coroutine::Awaitable{
+                        [gate](std::coroutine_handle<> h) { push_back(gate->pending, h); },
+                        []() {
+                        }
+                    };
+                }
+                os::file_sync(f);
+            }},
+        };
+    }
+
+    void open_gate(GatedSync& gate) {
+        gate.closed = false;
+        while (gate.pending.length > 0) {
+            auto h = gate.pending[gate.pending.length - 1];
+            pop_back(gate.pending);
+            h.resume();
+        }
+    }
+
+    coroutine::Task<> gc_write(Pager* p, U64 pidx, U8 fill, bool hold_lock) {
+        pager::Transaction tx{p};
+        tx.hold_lock_until_durable = hold_lock;
+        co_await tx.begin();
+        os::memory_set(co_await rwpage(*p, pidx), fill, CACHE_TEST_PAGE_SIZE);
+        co_await tx.commit();
+    }
+
+    coroutine::Task<U8> gc_read(Pager* p, U64 pidx, pager::TxMode mode) {
+        pager::Transaction tx{p, mode};
+        co_await tx.begin();
+        U8 value = (co_await rpage(*p, pidx))[0];
+        co_await tx.commit();
+        co_return value;
+    }
+
+    coroutine::Task<DynamicArray<U64>> gc_setup(Pager& p, U64 count) {
+        DynamicArray<U64> pages;
+        for (U64 i = 0; i < count; i++) {
+            push_back(pages, co_await cache_test_write(p, 0, 0x00));
+        }
+        co_return pages;
+    }
+}
+
+PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are not blocked", "[plexdb.pager.group_commit]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     p     = co_await cache_test_pager(db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
+    auto     pages = co_await gc_setup(p, 7);
+
+    GatedSync          gate{};
+    aio::FileIOContext gated = make_gated_sync_context(&gate);
+    p.file_io_ctx            = &gated;
+    U64 frames_before        = p.wal.frame_count;
+    U64 durable_before       = p.durable_seq;
+
+    // first writer leads and blocks in its fsync; the rest publish into the next batch,
+    // the last two writing the same page
+    DynamicArray<coroutine::Task<>> writers;
+    for (U64 i = 0; i < 8; i++) {
+        U64 pidx = pages[min(i, U64(6))];
+        push_back(writers, gc_write(&p, pidx, U8(0x10 + i), false));
+        writers[i].resume();
+    }
+    REQUIRE(gate.syncs == 1);
+    REQUIRE(p.visible_seq == durable_before + 8);
+    REQUIRE(p.durable_seq == durable_before);
+    for (U64 i = 0; i < 8; i++) {
+        REQUIRE(!writers[i].done());
+    }
+    REQUIRE(!p.transaction_active);
+
+    // a reader during the flush sees the durable state and never waits
+    auto reader = gc_read(&p, pages[0], pager::TxMode::Read);
+    reader.resume();
+    REQUIRE(reader.done());
+    REQUIRE(reader.value() == 0x00);
+
+    open_gate(gate);
+    for (U64 i = 0; i < 8; i++) {
+        REQUIRE(writers[i].done());
+    }
+    REQUIRE(gate.syncs == 2);
+    REQUIRE(p.durable_seq == durable_before + 8);
+    // batch one: page 0; batch two: pages 1..6 once each, coalescing the two writes to page 6
+    REQUIRE(p.wal.frame_count == frames_before + 1 + 6);
+
+    p.file_io_ctx = &g_test_sync_file_io_ctx;
+    for (U64 i = 0; i < 6; i++) {
+        REQUIRE(co_await cache_test_read(p, pages[i], pager::TxMode::Read) == U8(0x10 + i));
+    }
+    REQUIRE(co_await cache_test_read(p, pages[6], pager::TxMode::Read) == 0x17);
+    destroy_test_pager(p);
+
+    auto reopened = test_pager(db, wal_f);
+    REQUIRE(co_await cache_test_read(reopened, pages[0], pager::TxMode::Read) == 0x10);
+    REQUIRE(co_await cache_test_read(reopened, pages[6], pager::TxMode::Read) == 0x17);
+    destroy_test_pager(reopened);
+}
+
+PAGER_TEST_CASE("group commit: a writer that writes nothing waits for the batch it read", "[plexdb.pager.group_commit]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     p     = co_await cache_test_pager(db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
+    auto     pages = co_await gc_setup(p, 1);
+
+    GatedSync          gate{};
+    aio::FileIOContext gated = make_gated_sync_context(&gate);
+    p.file_io_ctx            = &gated;
+
+    auto writer = gc_write(&p, pages[0], 0x42, false);
+    writer.resume();
+    REQUIRE(!writer.done());
+
+    auto noop_writer = gc_read(&p, pages[0], pager::TxMode::Write);
+    noop_writer.resume();
+    REQUIRE(!noop_writer.done());
+
+    auto reader = gc_read(&p, pages[0], pager::TxMode::Read);
+    reader.resume();
+    REQUIRE(reader.done());
+    REQUIRE(reader.value() == 0x00);
+
+    open_gate(gate);
+    REQUIRE(writer.done());
+    REQUIRE(noop_writer.done());
+    REQUIRE(noop_writer.value() == 0x42);
+    REQUIRE(gate.syncs == 1);
+
+    p.file_io_ctx = &g_test_sync_file_io_ctx;
+    destroy_test_pager(p);
+}
+
+PAGER_TEST_CASE("group commit: hold_lock_until_durable keeps readers out until durable", "[plexdb.pager.group_commit]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     p     = co_await cache_test_pager(db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
+    auto     pages = co_await gc_setup(p, 1);
+
+    GatedSync          gate{};
+    aio::FileIOContext gated = make_gated_sync_context(&gate);
+    p.file_io_ctx            = &gated;
+
+    auto writer = gc_write(&p, pages[0], 0x55, true);
+    writer.resume();
+    REQUIRE(!writer.done());
+    REQUIRE(p.transaction_active);
+
+    auto reader = gc_read(&p, pages[0], pager::TxMode::Read);
+    reader.resume();
+    REQUIRE(!reader.done());
+
+    open_gate(gate);
+    REQUIRE(writer.done());
+    REQUIRE(reader.done());
+    REQUIRE(reader.value() == 0x55);
+
+    p.file_io_ctx = &g_test_sync_file_io_ctx;
+    destroy_test_pager(p);
+}
+
+PAGER_TEST_CASE("group commit: checkpoint during concurrent transactions keeps data correct", "[plexdb.pager.group_commit]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     p     = co_await cache_test_pager(db, wal_f, pager::Config{.checkpoint_interval = 4, .page_cache_pages = 4});
+    auto     pages = co_await gc_setup(p, 12);
+
+    GatedSync          gate{};
+    aio::FileIOContext gated = make_gated_sync_context(&gate);
+    p.file_io_ctx            = &gated;
+
+    for (U64 round = 0; round < 6; round++) {
+        DynamicArray<coroutine::Task<>> writers;
+        for (U64 i = 0; i < pages.length; i++) {
+            push_back(writers, gc_write(&p, pages[i], U8(round * 16 + i), false));
+            writers[i].resume();
+        }
+        auto reader = gc_read(&p, pages[round], pager::TxMode::Read);
+        reader.resume();
+        REQUIRE(reader.done());
+        REQUIRE(reader.value() == U8(round == 0 ? 0 : (round - 1) * 16 + round));
+        open_gate(gate);
+        gate.closed = true;
+        for (U64 i = 0; i < writers.length; i++) {
+            REQUIRE(writers[i].done());
+        }
+    }
+
+    p.file_io_ctx = &g_test_sync_file_io_ctx;
+    for (U64 i = 0; i < pages.length; i++) {
+        REQUIRE(co_await cache_test_read(p, pages[i], pager::TxMode::Read) == U8(5 * 16 + i));
+    }
+    destroy_test_pager(p);
+
+    auto reopened = test_pager(db, wal_f);
+    for (U64 i = 0; i < pages.length; i++) {
+        REQUIRE(co_await cache_test_read(reopened, pages[i], pager::TxMode::Read) == U8(5 * 16 + i));
+    }
+    destroy_test_pager(reopened);
+}
+
+// ============================================================================
 // Transactions
 // ============================================================================
 

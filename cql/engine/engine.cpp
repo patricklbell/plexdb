@@ -4217,8 +4217,13 @@ namespace cql::engine {
     }
 
     coroutine::Task<ExecutionResult> execute(Engine& engine, const Statement& statement, AutoString8& current_keyspace) {
-        bool               is_select = visit(statement.value, []<typename T>(const T&) { return SameAs<T, Select>; });
+        bool is_select = visit(statement.value, []<typename T>(const T&) { return SameAs<T, Select>; });
+        // DDL also changes engine.schema in memory, which readers would otherwise see before it is durable
+        bool               is_ddl = visit(statement.value, []<typename T>(const T&) {
+            return !(SameAs<T, Select> || SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete> || SameAs<T, Batch> || SameAs<T, UseKeyspace>);
+        });
         pager::Transaction tx{engine.pager, is_select ? pager::TxMode::Read : pager::TxMode::Write};
+        tx.hold_lock_until_durable = is_ddl;
         co_await tx.begin();
         auto result = co_await execute_inside_transaction(engine, statement, EvalContext{}, current_keyspace);
         if (result.kind == ResultKind::Rows && result.status == ExecutionStatus::Success) {
