@@ -72,7 +72,7 @@ export namespace cql::engine {
         bool           single_node = true;
         U16            port        = 9042;
 
-        MapFixedSentinel<U64, PreparedEntry, MAX_PREPARED_STATEMENTS> query_hash_to_prepared_cache;
+        MapFixedChained<U64, PreparedEntry, MAX_PREPARED_STATEMENTS> query_hash_to_prepared_cache;
         U64                                                           prepared_count = 0;
         VirtualTableCacheEntry                                        virtual_table_cache[VIRTUAL_TABLE_CACHE_SIZE];
     };
