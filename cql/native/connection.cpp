@@ -71,7 +71,9 @@ namespace cql::native {
                 push_back(lp->waiters, h);
             },
             []() {},
-            [lp, wp]() { remove_waiter(lp, wp); }
+            [lp, wp]() {
+                remove_waiter(lp, wp);
+            }
         };
     }
 

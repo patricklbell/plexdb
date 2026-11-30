@@ -4946,7 +4946,7 @@ namespace cql::engine {
         entry.schema_version   = engine.schema.version;
 
         visit(pr.statement->value, [&, current_keyspace](const auto& stmt) {
-            using T = RemoveCVRef<decltype(stmt)>;
+            using T               = RemoveCVRef<decltype(stmt)>;
             const TableName* name = nullptr;
             if constexpr (SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete>) {
                 name = &stmt.table;

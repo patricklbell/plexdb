@@ -136,7 +136,7 @@ namespace cql::native {
     static coroutine::Task<engine::ExecutionResult> execute_in_keyspace(ConnectionState& c, Statement& stmt, DynamicArray<Term>&& values, String8 keyspace) {
         AutoString8 ks{keyspace};
         ZoneScopedN("engine::execute");
-        auto        result = co_await engine::execute(*c.server->engine, stmt, move(values), ks);
+        auto result = co_await engine::execute(*c.server->engine, stmt, move(values), ks);
         if (result.status == engine::ExecutionStatus::Success && result.kind == engine::ResultKind::UseKeyspace) {
             set_keyspace(c, move(ks));
         }
@@ -396,7 +396,7 @@ namespace cql::native {
         }
         AutoString8 keyspace{String8(c.keyspace)};
         ZoneScopedN("engine::execute(prepared)");
-        auto        result = co_await engine::execute(engine, prepared_id, move(values), keyspace);
+        auto result = co_await engine::execute(engine, prepared_id, move(values), keyspace);
         if (result.status == engine::ExecutionStatus::Success && result.kind == engine::ResultKind::UseKeyspace) {
             set_keyspace(c, move(keyspace));
         }

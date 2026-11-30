@@ -116,7 +116,6 @@ namespace cql {
             }
         }
 
-
         // Empty for clustering-less tables (decode_clustering is then a no-op) or when the
         // caller only wants the static/pk-preamble portion, not a specific clustering row.
         it.injected_ck_values     = key::decode_clustering(*table, ck_bytes);
@@ -413,7 +412,7 @@ namespace cql {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = btree::bind(table->btree, tx);
-        it.table        = table;
+        it.table           = table;
         it.partition_it    = btree::end<schema::PartitionEntry>(it.partition_btree);
         return it;
     }
@@ -422,7 +421,7 @@ namespace cql {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = btree::bind(table->btree, tx);
-        it.table = table;
+        it.table           = table;
         {
             it.partition_it = co_await btree::begin<schema::PartitionEntry>(it.partition_btree);
             co_await create_clustering(it, tx, table);
@@ -434,7 +433,7 @@ namespace cql {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = btree::bind(table->btree, tx);
-        it.table = table;
+        it.table           = table;
         {
             it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::RequireEquality>(it.partition_btree, pk_key);
             co_await create_clustering(it, tx, table);
@@ -446,7 +445,7 @@ namespace cql {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = btree::bind(table->btree, tx);
-        it.table = table;
+        it.table           = table;
         {
             it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreaterEqual>(it.partition_btree, pk_key);
         }
@@ -457,7 +456,7 @@ namespace cql {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = btree::bind(table->btree, tx);
-        it.table = table;
+        it.table           = table;
         {
             it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreater>(it.partition_btree, pk_key);
         }
@@ -468,7 +467,7 @@ namespace cql {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = btree::bind(table->btree, tx);
-        it.table = table;
+        it.table           = table;
         {
             it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreater>(it.partition_btree, pk_key);
             co_await create_clustering(it, tx, table);
@@ -480,7 +479,7 @@ namespace cql {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = btree::bind(table->btree, tx);
-        it.table = table;
+        it.table           = table;
         {
             it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreaterEqual>(it.partition_btree, pk_key);
             co_await create_clustering(it, tx, table);

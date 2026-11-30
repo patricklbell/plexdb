@@ -291,9 +291,9 @@ export namespace plexdb {
         return PLEXDB_UNLIKELY(static_cast<bool>(expr));
     }
 
-// ========================================================================
-// asserts
-// ========================================================================
+    // ========================================================================
+    // asserts
+    // ========================================================================
     inline constexpr bool k_debug = PLEXDB_DEBUG;
 
     using AssertHandler                   = void (*)(const char* msg, const char* file_name, const char* function_name, unsigned line_number);

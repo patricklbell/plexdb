@@ -72,9 +72,9 @@ export namespace cql::engine {
         bool           single_node = true;
         U16            port        = 9042;
 
-        MapFixedChained<U64, PreparedEntry, MAX_PREPARED_STATEMENTS>  query_hash_to_prepared_cache;
-        U64                                                           prepared_count = 0;
-        VirtualTableCacheEntry                                        virtual_table_cache[VIRTUAL_TABLE_CACHE_SIZE];
+        MapFixedChained<U64, PreparedEntry, MAX_PREPARED_STATEMENTS> query_hash_to_prepared_cache;
+        U64                                                          prepared_count = 0;
+        VirtualTableCacheEntry                                       virtual_table_cache[VIRTUAL_TABLE_CACHE_SIZE];
     };
 
     coroutine::Task<>     init(Engine& engine, Pager* in_pager);

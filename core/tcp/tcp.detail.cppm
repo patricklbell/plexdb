@@ -44,12 +44,12 @@ export namespace plexdb::tcp {
     // ring's provided buffers only once data has arrived, and sends go out
     // from the caller's memory
     struct UringListenerState {
-        uring::Ring                                                                                     ring;
-        Stats                                                                                           stats;
-        MapFixedChained<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS>                     client_to_connection;
-        U32                                                                                             next_generation = 0;
-        ReceiveFunctor                                                                                  receive_fn;
-        SendFunctor                                                                                     send_fn;
+        uring::Ring                                                                 ring;
+        Stats                                                                       stats;
+        MapFixedChained<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS> client_to_connection;
+        U32                                                                         next_generation = 0;
+        ReceiveFunctor                                                              receive_fn;
+        SendFunctor                                                                 send_fn;
 
         UringListenerState(uring::Ring r)
             : ring(move(r)) {
@@ -82,12 +82,12 @@ export namespace plexdb::tcp {
         static constexpr os::PollEventMask CLIENT_EVENTS =
             os::PollEventMask::Read | os::PollEventMask::Write | os::PollEventMask::Error | os::PollEventMask::HangUp | os::PollEventMask::EdgeTriggered;
 
-        os::Handle                                                                   socket;
-        Stats                                                                        stats;
-        os::Poll*                                                                    poll;
-        MapFixedChained<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS>  client_to_connection;
-        ReceiveFunctor                                                               receive_fn;
-        SendFunctor                                                                  send_fn;
+        os::Handle                                                                  socket;
+        Stats                                                                       stats;
+        os::Poll*                                                                   poll;
+        MapFixedChained<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS> client_to_connection;
+        ReceiveFunctor                                                              receive_fn;
+        SendFunctor                                                                 send_fn;
 
         SocketListenerState(os::Handle s, os::Poll* p)
             : socket(s)
