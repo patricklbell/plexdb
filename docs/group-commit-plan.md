@@ -486,7 +486,17 @@ from a crashed generation never being replayed.
 
 ---
 
-## 7. Implementation status (2026-11-30)
+## 7. Implementation status (2026-11-30, updated 2026-12-01)
+
+> **Update 2026-12-01 (merged to `master`):** re-architecture issues 1 and 2 below are resolved.
+> Read transactions run concurrently and lock-free through `Tx` handles (`2e42780`, `0e02be6`;
+> see `concurrent-readers-plan.md` phases 1–4); only a DDL write (`begin_write(exclusive)`)
+> drains readers, which is the schema gate. `cql/native` runs up to
+> `max_in_flight_per_connection` (128) requests per connection (`1e85fd3`; see
+> `native-request-concurrency-plan.md`). The "one transaction at a time" deviation below is
+> therefore historical. Still open: the "Not yet done" list below, and concurrent-readers
+> phase 5 (retained-version cap and reader restart). The durable-write numbers in the table
+> predate request concurrency and should be re-measured.
 
 Branch `group-commit`: Phases 1–4 are implemented: `55c6a9b` (config, versioned cache, read
 transactions), `c776994` (group commit), `710fb70` (pager-owned flush loop). The single-fsync
