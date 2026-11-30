@@ -1,8 +1,14 @@
 if(NOT DEFINED PLEXDB_ENABLE_TESTS)
   option(PLEXDB_ENABLE_TESTS "Build unit tests" OFF)
 endif()
+# @note Tests enable exceptions so a failed assert can abort just the current test case
+# (the Catch2 assert handler throws); non-test code never relies on them.
 if(NOT DEFINED PLEXDB_DISABLE_EXCEPTIONS)
-  option(PLEXDB_DISABLE_EXCEPTIONS "Disable exceptions globally" ON)
+  if(PLEXDB_ENABLE_TESTS)
+    option(PLEXDB_DISABLE_EXCEPTIONS "Disable exceptions globally" OFF)
+  else()
+    option(PLEXDB_DISABLE_EXCEPTIONS "Disable exceptions globally" ON)
+  endif()
 endif()
 if(NOT DEFINED PLEXDB_DEBUG)
   option(PLEXDB_DEBUG "Build debug checks" OFF)
