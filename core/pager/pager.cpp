@@ -197,12 +197,17 @@ namespace plexdb::pager {
         p.wal               = Wal{wal_file, wal_hdr};
     }
 
+    static coroutine::Task<> wait_durable(Pager& pager, U64 frames);
+
     coroutine::Task<> destroy(Pager& p) {
         assert_true(p.file_io_ctx != nullptr, "destroy requires file_io_ctx");
         if (p.transaction_active) {
             rollback_transaction(p);
         } else if (!p.wal) {
             co_await commit_no_wal(p);
+        }
+        if (p.wal) {
+            co_await wait_durable(p, p.wal_frames_written);
         }
         p.file_io_ctx = nullptr;
     }
@@ -218,6 +223,10 @@ namespace plexdb::pager {
         , tx_waiters(move(other.tx_waiters))
         , checkpoint_interval(other.checkpoint_interval)
         , wal_transaction_count(other.wal_transaction_count)
+        , wal_frames_written(other.wal_frames_written)
+        , wal_frames_durable(other.wal_frames_durable)
+        , wal_sync_in_flight(other.wal_sync_in_flight)
+        , durable_waiters(move(other.durable_waiters))
         , page_cache(move(other.page_cache))
         , wal(move(other.wal)) {
         other.file               = os::zero_handle();
@@ -246,6 +255,10 @@ namespace plexdb::pager {
         tx_waiters            = move(other.tx_waiters);
         checkpoint_interval   = other.checkpoint_interval;
         wal_transaction_count = other.wal_transaction_count;
+        wal_frames_written    = other.wal_frames_written;
+        wal_frames_durable    = other.wal_frames_durable;
+        wal_sync_in_flight    = other.wal_sync_in_flight;
+        durable_waiters       = move(other.durable_waiters);
         page_cache            = move(other.page_cache);
         wal                   = move(other.wal);
 
@@ -266,6 +279,45 @@ namespace plexdb::pager {
             auto h = *front(pager.tx_waiters);
             pop_front(pager.tx_waiters);
             h.resume();
+        }
+    }
+
+    // One cycle makes every frame whose write completed before it started durable (frames,
+    // then the commit point, each behind a sync). Transactions that finish writing while a
+    // cycle is in flight are covered together by the next one.
+    static coroutine::Task<> sync_wal(Pager& pager) {
+        assert_true(!pager.wal_sync_in_flight, "wal sync already in flight");
+        pager.wal_sync_in_flight = true;
+        U64 written              = pager.wal_frames_written;
+        co_await wal::commit(pager.wal, *pager.file_io_ctx, pager.wal.header.frame_count);
+        pager.wal_frames_durable = written;
+        pager.wal_sync_in_flight = false;
+
+        // @note waiters re-check on resume, and a resumed waiter that still needs more
+        // starts the next cycle or re-parks behind the length snapshot taken here
+        U64 waiter_count = pager.durable_waiters.length;
+        for (U64 i = 0; i < waiter_count && pager.durable_waiters.length > 0; i++) {
+            auto h = *front(pager.durable_waiters);
+            pop_front(pager.durable_waiters);
+            h.resume();
+        }
+    }
+
+    static coroutine::Task<> wait_durable(Pager& pager, U64 frames) {
+        while (pager.wal_frames_durable < frames) {
+            if (!pager.wal_sync_in_flight) {
+                co_await sync_wal(pager);
+                continue;
+            }
+            // Block scope ensures node outlives ~Awaitable (reverse construction order).
+            Deque<std::coroutine_handle<>>::Node node{};
+            co_await coroutine::Awaitable{
+                [p = &pager, n = &node](std::coroutine_handle<> h) { n->value = h; push_back(p->durable_waiters, n); },
+                []() {},
+                [p = &pager, n = &node]() {
+                    remove(p->durable_waiters, n);
+                }
+            };
         }
     }
 
@@ -330,18 +382,26 @@ namespace plexdb::pager {
             for (U64 write_idx = 0; write_idx < write_count; write_idx++) {
                 insert(pager.wal.wal_index, writes[write_idx].page_idx, base_frame_idx + write_idx);
             }
-        }
-
-        if (pager.wal.header.frame_count > 0) {
-            co_await wal::commit(pager.wal, ctx);
+            pager.wal_frames_written += write_count;
             pager.wal_transaction_count++;
-            if (pager.wal_transaction_count >= pager.checkpoint_interval) {
-                co_await checkpoint(pager);
-            }
         }
 
-        clear(pager.page_cache);
-        finish_transaction(pager);
+        // @note read-only transactions wait too, so a read never returns data a crash could
+        // still lose; that is free unless a write is still being synced
+        U64 durable_target = pager.wal_frames_written;
+
+        if (write_count > 0 && pager.wal_transaction_count >= pager.checkpoint_interval) {
+            // checkpoint copies and then resets the WAL, so nothing may be pending and the
+            // lock stays held throughout
+            co_await wait_durable(pager, durable_target);
+            co_await checkpoint(pager);
+            clear(pager.page_cache);
+            finish_transaction(pager);
+        } else {
+            clear(pager.page_cache);
+            finish_transaction(pager);
+            co_await wait_durable(pager, durable_target);
+        }
         plugin::stat(stat_tx_committed, 1);
         plugin::message(pager_producer, plugin::Level::Debug, fmt("pager: transaction committed, page_count=%" PRIu64, pager.header.page_count));
     }
@@ -418,6 +478,7 @@ namespace plexdb::pager {
         ZoneScopedN("pager::checkpoint");
         assert_true(pager.wal, "checkpoint requires WAL");
         assert_true(pager.file_io_ctx != nullptr, "checkpoint requires file_io_ctx");
+        assert_true(!pager.wal_sync_in_flight && pager.wal_frames_durable == pager.wal_frames_written, "checkpoint with WAL frames not yet durable");
 
         aio::FileIOContext& ctx       = *pager.file_io_ctx;
         U64                 page_size = pager.wal.header.page_size;

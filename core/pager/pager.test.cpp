@@ -396,7 +396,7 @@ PAGER_TEST_CASE("committed WAL replays after abrupt process exit", "[plexdb.page
             {.page_idx = pidx, .data = buf.ptr}
         };
         drive_test_pager(wal::append_frames(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1}));
-        drive_test_pager(wal::commit(wal, g_test_sync_file_io_ctx));
+        drive_test_pager(wal::commit(wal, g_test_sync_file_io_ctx, wal.header.frame_count));
 
         os::process_exit(0);
     }
@@ -546,7 +546,7 @@ PAGER_TEST_CASE("SIGKILL after commit triggers WAL recovery", "[plexdb.pager.wal
             {.page_idx = pidx, .data = buf.ptr}
         };
         drive_test_pager(wal::append_frames(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1}));
-        drive_test_pager(wal::commit(wal, g_test_sync_file_io_ctx));
+        drive_test_pager(wal::commit(wal, g_test_sync_file_io_ctx, wal.header.frame_count));
 
         os::signal_notify_safe(notifier);
         os::process_pause();
@@ -1190,4 +1190,160 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
 
     destroy_test_pager(pager);
     co_return;
+}
+
+// ============================================================================
+// group commit
+// ============================================================================
+
+namespace {
+    // Reads/writes complete immediately; every sync parks until the test releases it,
+    // so a test can hold a sync cycle in flight while other transactions run.
+    struct ManualSyncState {
+        std::coroutine_handle<> pending{};
+        U64                     sync_count = 0;
+    };
+
+    aio::FileIOContext make_manual_sync_context(ManualSyncState* state) {
+        return aio::FileIOContext{
+            aio::FileReadFunctor{[](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
+                os::file_read(f, rng, out);
+                co_return;
+            }},
+            aio::FileWriteFunctor{[](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
+                os::file_write(f, rng, in);
+                co_return;
+            }},
+            aio::FileSyncFunctor{[state](os::Handle f) -> coroutine::Task<> {
+                state->sync_count++;
+                co_await coroutine::Awaitable{
+                    [state](std::coroutine_handle<> h) {
+                        assert_true(!state->pending, "manual sync: more than one sync in flight");
+                        state->pending = h;
+                    },
+                    [f]() {
+                        os::file_sync(f);
+                    }
+                };
+            }}
+        };
+    }
+
+    void complete_sync(ManualSyncState& state) {
+        REQUIRE(state.pending);
+        std::coroutine_handle<> h = state.pending;
+        state.pending             = {};
+        h.resume();
+    }
+}
+
+TEST_CASE("group commit: transactions committing during an in-flight sync share the next one", "[plexdb.pager.transaction]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    REQUIRE(!os::is_zero_handle(db));
+    REQUIRE(!os::is_zero_handle(wal_f));
+
+    auto pager                = create_test_pager(db, wal_f, 4096);
+    pager.checkpoint_interval = 1000;
+
+    U64  pages[2]{};
+    auto setup = [&]() -> coroutine::Task<> {
+        pager::Transaction tx{&pager};
+        co_await tx.begin();
+        for (auto& p : pages) {
+            p = co_await pager::new_page(pager);
+        }
+        co_await tx.commit();
+    };
+    drive_test_pager(setup());
+
+    ManualSyncState    syncs{};
+    aio::FileIOContext manual_ctx = make_manual_sync_context(&syncs);
+    pager.file_io_ctx             = &manual_ctx;
+
+    auto write_page = [&](U64 idx, U8 value) -> coroutine::Task<> {
+        pager::Transaction tx{&pager};
+        co_await tx.begin();
+        U8* data = co_await pager::rwpage(pager, idx);
+        data[0]  = value;
+        co_await tx.commit();
+    };
+    auto read_page = [&](U64 idx) -> coroutine::Task<> {
+        pager::Transaction tx{&pager};
+        co_await tx.begin();
+        (void)co_await pager::rpage(pager, idx);
+        co_await tx.commit();
+    };
+
+    auto t1 = write_page(pages[0], 1);
+    t1.resume();
+    // not acknowledged before its frames are durable, but no longer holding the lock
+    REQUIRE_FALSE(t1.done());
+    REQUIRE_FALSE(pager.transaction_active);
+    REQUIRE(syncs.sync_count == 1);
+
+    auto t2 = write_page(pages[1], 2);
+    t2.resume();
+    auto t3 = read_page(pages[0]);
+    t3.resume();
+    REQUIRE_FALSE(t2.done());
+    REQUIRE_FALSE(t3.done());
+    REQUIRE(syncs.sync_count == 1);
+
+    // first cycle (frames, then commit point) covers only what was written before it began
+    complete_sync(syncs);
+    complete_sync(syncs);
+    REQUIRE(t1.done());
+    REQUIRE_FALSE(t2.done());
+    REQUIRE_FALSE(t3.done());
+
+    // one more cycle covers both remaining transactions
+    complete_sync(syncs);
+    complete_sync(syncs);
+    REQUIRE(t2.done());
+    REQUIRE(t3.done());
+    REQUIRE(syncs.sync_count == 4);
+    REQUIRE_FALSE(syncs.pending);
+    REQUIRE(pager.wal_frames_durable == pager.wal_frames_written);
+
+    wal::Header on_disk{};
+    os::file_read(wal_f, Rng1U64{.start = 0, .end = sizeof(on_disk)}, &on_disk);
+    REQUIRE(on_disk.frame_count == pager.wal.header.frame_count);
+
+    pager.file_io_ctx = &g_test_sync_file_io_ctx;
+    destroy_test_pager(pager);
+}
+
+TEST_CASE("group commit: a read-only transaction with nothing pending does not sync", "[plexdb.pager.transaction]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     pager            = create_test_pager(db, wal_f, 4096);
+    pager.checkpoint_interval = 1000;
+
+    U64  page  = 0;
+    auto setup = [&]() -> coroutine::Task<> {
+        pager::Transaction tx{&pager};
+        co_await tx.begin();
+        page = co_await pager::new_page(pager);
+        co_await tx.commit();
+    };
+    drive_test_pager(setup());
+
+    ManualSyncState    syncs{};
+    aio::FileIOContext manual_ctx = make_manual_sync_context(&syncs);
+    pager.file_io_ctx             = &manual_ctx;
+
+    auto read_page = [&]() -> coroutine::Task<> {
+        pager::Transaction tx{&pager};
+        co_await tx.begin();
+        (void)co_await pager::rpage(pager, page);
+        co_await tx.commit();
+    };
+    auto t = read_page();
+    t.resume();
+    REQUIRE(t.done());
+    REQUIRE(syncs.sync_count == 0);
+
+    pager.file_io_ctx = &g_test_sync_file_io_ctx;
+    destroy_test_pager(pager);
 }

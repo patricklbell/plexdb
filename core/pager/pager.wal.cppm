@@ -60,7 +60,8 @@ export namespace plexdb::wal {
     };
     coroutine::Task<> append_frames(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> pages);
 
-    coroutine::Task<> commit(Wal& wal, aio::FileIOContext& ctx);
+    // durably publishes frames [0, frame_count) as committed; later frames may already be written
+    coroutine::Task<> commit(Wal& wal, aio::FileIOContext& ctx, U64 frame_count);
     coroutine::Task<> read_frame(Wal& wal, aio::FileIOContext& ctx, U64 frame_idx, Frame& frame_out, U8* data_out);
     coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx);
 }

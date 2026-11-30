@@ -32,6 +32,15 @@ export namespace plexdb::pager {
         U64 checkpoint_interval   = 0;
         U64 wal_transaction_count = 0;
 
+        // Group commit: a transaction releases the lock once its frames are written and then
+        // waits until they are durable, so one sync covers every transaction that wrote while
+        // the previous sync was in flight.
+        // @note monotonic: unlike wal.header.frame_count these survive checkpoints
+        U64                            wal_frames_written = 0;
+        U64                            wal_frames_durable = 0;
+        bool                           wal_sync_in_flight = false;
+        Deque<std::coroutine_handle<>> durable_waiters;
+
         DynamicMap<U64, PageCacheEntry> page_cache;
 
         // @note optional

@@ -8,11 +8,15 @@
 # provides for testing against a hand-managed cluster instead of one CCM
 # spins up itself). A handful of environment-level compatibility shims are
 # needed, none of which touch driver test content:
-#   - EVENT_LOOP_MANAGER=eventlet, since the driver's default connection-
+#   - EVENT_LOOP_MANAGER=gevent, since the driver's default connection-
 #     class probing (gevent/eventlet/libev/asyncore) finds nothing usable on
 #     a modern Python (asyncore was removed in 3.12) unless one is selected
 #     and monkey-patched up front -- this is the driver's own documented way
-#     of choosing a reactor, not a patch to it.
+#     of choosing a reactor, not a patch to it. Not eventlet: its partial
+#     patching intermittently deadlocked the driver's scheduler thread inside
+#     ThreadPoolExecutor.submit, hanging the run with an idle server. Not
+#     asyncio: cassandra.cluster needs a default (libev or a patched reactor)
+#     at import time, before the tests get to select asyncio.
 #   - build-libev-extension=false in the cloned driver's pyproject.toml,
 #     because building the libev C extension needs libev-dev headers that
 #     may not be installed; the driver works fine without it once a
@@ -88,8 +92,8 @@ fi
 # to the caller's invocation directory, not the driver checkout.
 [ -n "$MUSTPASS_FILE" ] && MUSTPASS_FILE="$(cd "$(dirname "$MUSTPASS_FILE")" && pwd)/$(basename "$MUSTPASS_FILE")"
 if [ -n "$OUTPUT_MUSTPASS" ]; then
-    mkdir -p "$(dirname "$ORIG_DIR/$OUTPUT_MUSTPASS")"
-    OUTPUT_MUSTPASS="$ORIG_DIR/$OUTPUT_MUSTPASS"
+    [[ "$OUTPUT_MUSTPASS" = /* ]] || OUTPUT_MUSTPASS="$ORIG_DIR/$OUTPUT_MUSTPASS"
+    mkdir -p "$(dirname "$OUTPUT_MUSTPASS")"
 fi
 [ -f "$SKIPLIST_FILE" ] || SKIPLIST_FILE="$ORIG_DIR/$SKIPLIST_FILE"
 
@@ -166,7 +170,7 @@ sleep 1
 # ── Run the driver's own integration suite, unmodified ───────────────────
 export USE_CASS_EXTERNAL=1
 export CASSANDRA_VERSION="$CASS_VERSION"
-export EVENT_LOOP_MANAGER=eventlet
+export EVENT_LOOP_MANAGER=gevent
 export CLUSTER_IP=127.0.0.1
 
 cd "$DRIVER_DIR"

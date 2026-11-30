@@ -131,16 +131,18 @@ namespace plexdb::wal {
         wal.header.frame_count += page_writes.length;
     }
 
-    coroutine::Task<> commit(Wal& wal, aio::FileIOContext& ctx) {
+    coroutine::Task<> commit(Wal& wal, aio::FileIOContext& ctx, U64 frame_count) {
         assert_true(!os::is_zero_handle(wal.file), "wal::commit requires valid file handle");
-        assert_true(wal.header.frame_count > 0, "nothing to commit");
+        assert_true(frame_count > 0 && frame_count <= wal.header.frame_count, "nothing to commit");
 
         co_await aio::file_sync(ctx, wal.file);
+        // @note a copy: frames may be appended (bumping wal.header.frame_count) while this write is in flight
+        U64 committed = frame_count;
         co_await aio::file_write(
             ctx,
             wal.file,
             Rng1U64{.start = offsetof(Header, frame_count), .end = offsetof(Header, frame_count) + sizeof(U64)},
-            &wal.header.frame_count
+            &committed
         );
         co_await aio::file_sync(ctx, wal.file);
     }
