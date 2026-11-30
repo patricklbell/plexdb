@@ -88,5 +88,4 @@ export namespace cql::native {
 
         return {};
     }
-
 }

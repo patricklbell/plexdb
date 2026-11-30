@@ -273,8 +273,8 @@ namespace cql::native {
     // to clock skew, so it is accepted and otherwise unused; a timestamp far from the server
     // clock was set deliberately and cannot be honoured.
     // @todo honour client timestamps once writes reconcile by timestamp
-    constexpr S64     CLIENT_TIMESTAMP_TOLERANCE_US = 5_s64 * 60 * 1000 * 1000;
-    static const String8 CLIENT_TIMESTAMP_ERROR     = "Client-supplied write timestamps more than 5 minutes from server time are not supported: writes are ordered by arrival";
+    constexpr S64        CLIENT_TIMESTAMP_TOLERANCE_US = 5_s64 * 60 * 1000 * 1000;
+    static const String8 CLIENT_TIMESTAMP_ERROR        = "Client-supplied write timestamps more than 5 minutes from server time are not supported: writes are ordered by arrival";
 
     static bool client_timestamp_acceptable(const Optional<S64>& timestamp_us) {
         if (!timestamp_us) {
@@ -502,8 +502,8 @@ namespace cql::native {
             }
 
             RawQueryParameters raw{};
-            raw.has_values = true;
-            raw.raw_values = move(child.values);
+            raw.has_values            = true;
+            raw.raw_values            = move(child.values);
             DynamicArray<Term> values = decode_bound_values(r, raw, specs, c.version);
             if (!reader_ok(r)) {
                 co_await send_reader_error(c, stream, r);
@@ -532,7 +532,7 @@ namespace cql::native {
         }
 
         Statement stmt;
-        stmt.value = move(batch);
+        stmt.value  = move(batch);
         auto result = co_await execute_in_keyspace(c, stmt, DynamicArray<Term>{}, keyspace);
         co_await send_execution_result(c, stream, result);
     }

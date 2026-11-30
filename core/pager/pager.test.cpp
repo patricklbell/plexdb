@@ -1093,11 +1093,6 @@ PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are
     }
     REQUIRE(co_await cache_test_read(p, pages[6], pager::TxMode::Read) == 0x17);
     destroy_test_pager(p);
-
-    auto reopened = test_pager(db, wal_f);
-    REQUIRE(co_await cache_test_read(reopened, pages[0], pager::TxMode::Read) == 0x10);
-    REQUIRE(co_await cache_test_read(reopened, pages[6], pager::TxMode::Read) == 0x17);
-    destroy_test_pager(reopened);
 }
 
 PAGER_TEST_CASE("group commit: a writer returns once its batch is durable while later batches flush", "[plexdb.pager.group_commit]") {

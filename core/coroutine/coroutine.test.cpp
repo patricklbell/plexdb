@@ -390,8 +390,7 @@ TEST_CASE("when_all: a throwing task still lets the joiner complete", "[coroutin
     REQUIRE(joiner.done());
 }
 
-// ZoneProbe sits next to a real tracy zone and checks what tracy would: the zone ends in the
-// fiber it began in, on top of that fiber's stack. Only checked when tracy is enabled.
+// ZoneProbe repeats tracy's zone end check (see plexdb.coroutine.fiber) next to a real zone.
 namespace {
     struct ZoneProbe {
         static std::map<const char*, std::vector<ZoneProbe*>>& stacks() {
@@ -401,7 +400,7 @@ namespace {
         const char* ctx;
 
         ZoneProbe()
-            : ctx(fiber::g_current) {
+            : ctx(fiber::current()) {
             if constexpr (fiber::enabled) {
                 stacks()[ctx].push_back(this);
             }
@@ -410,7 +409,7 @@ namespace {
         ~ZoneProbe() {
             if constexpr (fiber::enabled) {
                 auto& s = stacks()[ctx];
-                CHECK(fiber::g_current == ctx);
+                CHECK(fiber::current() == ctx);
                 REQUIRE(!s.empty());
                 CHECK(s.back() == this);
                 s.pop_back();
@@ -419,8 +418,7 @@ namespace {
     };
 
     void require_fiber_state_balanced() {
-        REQUIRE(fiber::g_current == nullptr);
-        REQUIRE(fiber::g_resumer_depth == 0);
+        REQUIRE(fiber::idle());
         for (auto& [ctx, s] : ZoneProbe::stacks()) {
             REQUIRE(s.empty());
         }

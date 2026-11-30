@@ -42,7 +42,7 @@ export namespace cql {
     S32 compare_typed_values(const ColumnValue& a, const ColumnValue& b, const type::Type& type);
 
     // Set elements / map entries in Cassandra's order (by element / key).
-    DynamicArray<const NestedColumnValue*>                                           sorted_set_elements(const DynamicSet<NestedColumnValue>& set, const type::Type& element_type);
+    DynamicArray<const NestedColumnValue*>                          sorted_set_elements(const DynamicSet<NestedColumnValue>& set, const type::Type& element_type);
     DynamicArray<const Pair<NestedColumnValue, NestedColumnValue>*> sorted_map_entries(const DynamicMap<NestedColumnValue, NestedColumnValue>& map, const type::Type& key_type);
 
     // Invoke a built-in function by name (case-insensitive) with pre-evaluated

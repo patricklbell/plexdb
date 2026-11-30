@@ -28,10 +28,18 @@ namespace {
             return -1;
         }
         const U8* p      = f.body.ptr + 4;
-        auto      rd_s32 = [&p]() { S32 v = S32((U32(p[0]) << 24) | (U32(p[1]) << 16) | (U32(p[2]) << 8) | U32(p[3])); p += 4; return v; };
-        auto      rd_u16 = [&p]() { U16 v = U16((U16(p[0]) << 8) | p[1]); p += 2; return v; };
-        S32       flags  = rd_s32();
-        S32       cols   = rd_s32();
+        auto      rd_s32 = [&p]() {
+            S32 v = S32((U32(p[0]) << 24) | (U32(p[1]) << 16) | (U32(p[2]) << 8) | U32(p[3]));
+            p += 4;
+            return v;
+        };
+        auto rd_u16 = [&p]() {
+            U16 v = U16((U16(p[0]) << 8) | p[1]);
+            p += 2;
+            return v;
+        };
+        S32 flags = rd_s32();
+        S32 cols  = rd_s32();
         if (flags & 0x0001) {
             p += rd_u16();
             p += rd_u16();

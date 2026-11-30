@@ -1594,8 +1594,8 @@ namespace cql::engine {
 
     static ExecutionResult create_table_created(const String8& keyspace_name, const String8& table_name) {
         return {
-            .status   = ExecutionStatus::Success,
-            .kind     = ResultKind::SchemaChange,
+            .status        = ExecutionStatus::Success,
+            .kind          = ResultKind::SchemaChange,
             .message       = "CREATED",
             .keyspace      = AutoString8(keyspace_name),
             .table         = AutoString8(table_name),
@@ -4563,9 +4563,11 @@ namespace cql::engine {
                         for (auto& c : rel.columns) {
                             push_back(col_types, column_type(String8(c.identifier)));
                         }
-                        AutoString8 names       = joined_names(rel.columns);
-                        auto        tuple_of    = [&]() { return type::create_tuple(DynamicArray<type::Type>(col_types), true); };
-                        const bool  single_bind = rel.values.length == 1 && type_matches_tag<BindMarker>(rel.values[0].value);
+                        AutoString8 names    = joined_names(rel.columns);
+                        auto        tuple_of = [&]() {
+                            return type::create_tuple(DynamicArray<type::Type>(col_types), true);
+                        };
+                        const bool single_bind = rel.values.length == 1 && type_matches_tag<BindMarker>(rel.values[0].value);
                         if (rel.operator_ == Operator::in) {
                             if (single_bind) {
                                 found(BindSlot{.term = &rel.values[0]}, get<BindMarker>(rel.values[0].value), type::create_list(tuple_of()), String8(AutoString8("in") + String8(names)));

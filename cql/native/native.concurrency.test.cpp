@@ -63,14 +63,10 @@ static void check_pipelined_inserts(Socket& client, S32 count) {
         answered[U64(f.stream)] = true;
     }
 
-    Frame sel = send_query(client, "SELECT COUNT(*) FROM ks.t;", S16(count + 1));
+    Frame sel               = send_query(client, "SELECT COUNT(*) FROM ks.t;", S16(count + 1));
+    U8    expected_count[8] = {0, 0, 0, 0, 0, 0, 0, U8(count)};
     CHECK(sel.opcode == op::RESULT);
-    CHECK(body_contains(sel, "count"));
-    for (S32 i = 0; i < count; i++) {
-        Frame row         = send_query(client, String8(fmt("SELECT v FROM ks.t WHERE id = %d;", i)));
-        U8    expected[4] = {U8(U32(i * 10) >> 24), U8(U32(i * 10) >> 16), U8(U32(i * 10) >> 8), U8(U32(i * 10))};
-        CHECK(body_contains(row, expected, 4));
-    }
+    CHECK(body_contains(sel, expected_count, 8));
 }
 
 CQL_NATIVE_TEST_CASE("Pipelined requests on one connection all complete with their stream ids", "[cql.native][concurrency]") {

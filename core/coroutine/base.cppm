@@ -53,7 +53,7 @@ export namespace plexdb::coroutine {
         // built-in api (e.g. co_await)
         // ====================================================================
         struct promise_type {
-            Optional<T> result;
+            Optional<T>             result;
             std::coroutine_handle<> continuation{};
 #ifdef PLEXDB_EXCEPTIONS
             std::exception_ptr exception;
@@ -71,10 +71,7 @@ export namespace plexdb::coroutine {
             Task get_return_object() noexcept {
                 debug::capture_frame_from_stacktrace(debug_frame);
                 auto h = std::coroutine_handle<promise_type>::from_promise(*this);
-                fiber::name_frame(fiber_state, h.address());
-                if constexpr (S == Start::Eager) {
-                    fiber::run_in_own(fiber_state);
-                }
+                fiber::created(fiber_state, h.address(), S == Start::Eager);
                 return Task{h};
             }
 
@@ -87,7 +84,7 @@ export namespace plexdb::coroutine {
                     void await_suspend(std::coroutine_handle<>) const noexcept {
                     }
                     void await_resume() const noexcept {
-                        fiber::enter(fiber::runs_in(p.fiber_state));
+                        fiber::started(p.fiber_state);
                     }
                 };
                 return Awaiter{*this};
@@ -101,12 +98,7 @@ export namespace plexdb::coroutine {
                     std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> h) noexcept {
                         debug::pop_frame(h.promise().debug_frame);
 
-                        if (h.promise().continuation) {
-                            fiber::suspend_by_transfer();
-                            return h.promise().continuation;
-                        }
-                        fiber::suspend_to_resumer();
-                        return std::noop_coroutine();
+                        return fiber::finished(h.promise().continuation);
                     }
                     void await_resume() noexcept {
                     }
@@ -139,15 +131,13 @@ export namespace plexdb::coroutine {
 
             debug::push_frame(handle.promise().debug_frame);
 
-            fiber::awaited_from_current(handle.promise().fiber_state, S == Start::Lazy);
-
             handle.promise().continuation = caller;
-            fiber::suspend_by_transfer();
+            fiber::awaited(handle.promise().fiber_state, S == Start::Lazy);
             return handle;
         }
 
         T await_resume() {
-            fiber::enter_if_transferred(fiber::return_to(handle.promise().fiber_state));
+            fiber::await_returned(handle.promise().fiber_state);
 #ifdef PLEXDB_EXCEPTIONS
             if (handle.promise().exception) {
                 std::rethrow_exception(handle.promise().exception);
@@ -163,7 +153,7 @@ export namespace plexdb::coroutine {
             if constexpr (k_debug) {
                 handle.promise()._manually_resumed = true;
             }
-            fiber::run_in_own(handle.promise().fiber_state);
+            fiber::started_as_root(handle.promise().fiber_state);
             // @todo manual resume() is an async-stack root: await_suspend/
             // final_suspend push/pop debug_frame in matched pairs for
             // co_await chains, but nothing pairs with a direct .resume() call
@@ -230,7 +220,7 @@ export namespace plexdb::coroutine {
         }
         void destroy() {
             if (handle) {
-                fiber::destroy_frame(handle);
+                fiber::destroy(handle);
                 handle = nullptr;
             }
         }
@@ -258,10 +248,7 @@ export namespace plexdb::coroutine {
             Task get_return_object() noexcept {
                 debug::capture_frame_from_stacktrace(debug_frame);
                 auto h = std::coroutine_handle<promise_type>::from_promise(*this);
-                fiber::name_frame(fiber_state, h.address());
-                if constexpr (S == Start::Eager) {
-                    fiber::run_in_own(fiber_state);
-                }
+                fiber::created(fiber_state, h.address(), S == Start::Eager);
                 return Task{h};
             }
 
@@ -274,7 +261,7 @@ export namespace plexdb::coroutine {
                     void await_suspend(std::coroutine_handle<>) const noexcept {
                     }
                     void await_resume() const noexcept {
-                        fiber::enter(fiber::runs_in(p.fiber_state));
+                        fiber::started(p.fiber_state);
                     }
                 };
                 return Awaiter{*this};
@@ -289,12 +276,7 @@ export namespace plexdb::coroutine {
                     std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> h) noexcept {
                         debug::pop_frame(h.promise().debug_frame);
 
-                        if (h.promise().continuation) {
-                            fiber::suspend_by_transfer();
-                            return h.promise().continuation;
-                        }
-                        fiber::suspend_to_resumer();
-                        return std::noop_coroutine();
+                        return fiber::finished(h.promise().continuation);
                     }
                     void await_resume() noexcept {
                     }
@@ -326,15 +308,13 @@ export namespace plexdb::coroutine {
 
             debug::push_frame(handle.promise().debug_frame);
 
-            fiber::awaited_from_current(handle.promise().fiber_state, S == Start::Lazy);
-
             handle.promise().continuation = caller;
-            fiber::suspend_by_transfer();
+            fiber::awaited(handle.promise().fiber_state, S == Start::Lazy);
             return handle;
         }
 
         void await_resume() {
-            fiber::enter_if_transferred(fiber::return_to(handle.promise().fiber_state));
+            fiber::await_returned(handle.promise().fiber_state);
 #ifdef PLEXDB_EXCEPTIONS
             if (handle.promise().exception) {
                 std::rethrow_exception(handle.promise().exception);
@@ -349,7 +329,7 @@ export namespace plexdb::coroutine {
             if constexpr (k_debug) {
                 handle.promise()._manually_resumed = true;
             }
-            fiber::run_in_own(handle.promise().fiber_state);
+            fiber::started_as_root(handle.promise().fiber_state);
 
             Conditional<k_debug, debug::FrameLink, debug::EmptyFrame> _saved_frame{};
             debug::save_frame(_saved_frame);
@@ -393,7 +373,7 @@ export namespace plexdb::coroutine {
         }
         void destroy() {
             if (handle) {
-                fiber::destroy_frame(handle);
+                fiber::destroy(handle);
                 handle = nullptr;
             }
         }
@@ -446,8 +426,7 @@ export namespace plexdb::coroutine {
         void await_suspend(std::coroutine_handle<> h) noexcept {
             debug::save_frame(_saved_frame);
 
-            fiber::save_current(_saved_fiber);
-            fiber::suspend_to_resumer();
+            fiber::park(_parked);
 
             on_suspend(h);
         }
@@ -457,7 +436,7 @@ export namespace plexdb::coroutine {
 
             debug::restore_frame(_saved_frame);
 
-            fiber::enter(fiber::saved(_saved_fiber));
+            fiber::unpark(_parked);
 
             return on_resume();
         }
@@ -472,7 +451,7 @@ export namespace plexdb::coroutine {
         Conditional<k_debug, debug::FrameLink, debug::EmptyFrame> _saved_frame{};
 
         [[no_unique_address]]
-        fiber::SavedT _saved_fiber{};
+        fiber::ParkedT _parked{};
     };
 
     template<typename OnSuspend, typename OnResume>

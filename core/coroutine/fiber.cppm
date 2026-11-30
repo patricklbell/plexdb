@@ -11,22 +11,61 @@ import plexdb.base;
 // ============================================================================
 // Tracy fibers for coroutines
 //
-// Tracy ends a zone by popping the zone stack of whichever fiber is current on the thread,
-// so a zone that spans a suspension must end with the fiber it began in current, and zones
-// within a fiber must nest. Otherwise the capture stops with "Zone is ended twice." or
-// "Invalid order of zone begin and end events.".
+// Tracy keeps a stack of open zones per fiber and ends a zone by popping the stack of
+// whichever fiber is current. A coroutine can stop halfway through a zone and continue
+// later, after other coroutines have run on the same thread, so the fiber current when its
+// code runs must be the one its zones were opened in. Otherwise the capture stops with
+// "Zone is ended twice." or "Invalid order of zone begin and end events.".
 //
-// Each strand gets its own fiber. A strand is a root coroutine (Task::resume(),
-// Start::Eager, a when_all runner) plus the lazy tasks it co_awaits: those run only while
-// their parent is parked, so their zones nest in the parent's fiber.
+// A coroutine started on its own (resume(), Start::Eager, a when_all runner) gets its own
+// fiber. A coroutine that is co_awaited runs in its caller's fiber: the caller waits for it
+// to finish, so their zones nest.
 //
-// Rules for an awaiter (Task, Awaitable and the when_all runner follow them; build new
-// awaiters from coroutine::Awaitable rather than by hand):
-//   - await_suspend calls suspend_to_resumer() before anything that may resume another
-//     coroutine, or suspend_by_transfer() when it returns a handle to resume
-//   - await_resume calls enter(), or enter_if_transferred() if await_ready may have been true
-//   - a suspended frame is destroyed through destroy_frame()
+// Coroutine types report each step of a coroutine's life through the hooks exported below,
+// one call per step. Build new suspension points from coroutine::Awaitable, which already
+// does this.
 // ============================================================================
+namespace plexdb::coroutine::fiber {
+    // nullptr is the thread itself
+    inline thread_local const char* g_current = nullptr;
+
+    // fibers to return to, one per nested resume() of a coroutine on this thread
+    inline constexpr U32            k_max_resume_depth = 256;
+    inline thread_local const char* g_resumer_stack[k_max_resume_depth]{};
+    inline thread_local U32         g_resumer_depth = 0;
+
+    // set when a coroutine hands control straight to another instead of returning to
+    // its resumer: the other takes over the resumer and must not push it again
+    inline thread_local bool g_transfer_pending = false;
+
+    inline void switch_to(const char* f) noexcept {
+        if (f == g_current) {
+            return;
+        }
+        g_current = f;
+        if (f) {
+            TracyFiberEnter(f);
+        } else {
+            TracyFiberLeave;
+        }
+    }
+
+    inline void enter(const char* f) noexcept {
+        if (g_transfer_pending) {
+            g_transfer_pending = false;
+        } else {
+            assert_true(g_resumer_depth < k_max_resume_depth, "tracy fiber: nested coroutine resumption too deep");
+            g_resumer_stack[g_resumer_depth++] = g_current;
+        }
+        switch_to(f);
+    }
+
+    inline void leave_to_resumer() noexcept {
+        assert_true(g_resumer_depth > 0, "tracy fiber: coroutine suspended without being entered");
+        switch_to(g_resumer_stack[--g_resumer_depth]);
+    }
+}
+
 export namespace plexdb::coroutine::fiber {
     inline constexpr bool enabled =
 #ifdef PLEXDB_ENABLE_TRACY_PROFILER
@@ -35,95 +74,25 @@ export namespace plexdb::coroutine::fiber {
         false;
 #endif
 
-    // Tracy keys fibers by name *pointer*, so a name must stay valid while its
-    // fiber is in use: names live in the owning coroutine frame.
+    // Tracy keys fibers by name pointer, so the name lives in the frame it names.
     struct FrameState {
         // "0x" + hex digits for pointer + NUL
         static constexpr int k_len      = 2 + static_cast<int>(sizeof(void*)) * 2 + 1;
         char                 own[k_len] = {};
-        // fiber this frame's body executes in: `own` for roots/runners/eager
-        // tasks, the awaiting parent's fiber for co_awaited lazy tasks
-        const char* runs_in = nullptr;
-        // fiber of the coroutine co_awaiting this one (Task only)
-        const char* return_to = nullptr;
+        const char*          runs_in    = nullptr;
+        const char*          return_to  = nullptr;
     };
     struct EmptyFrameState {};
     using FrameStateT = Conditional<enabled, FrameState, EmptyFrameState>;
 
-    struct Saved {
+    struct Parked {
         const char* fiber = nullptr;
     };
-    struct EmptySaved {};
-    using SavedT = Conditional<enabled, Saved, EmptySaved>;
+    struct EmptyParked {};
+    using ParkedT = Conditional<enabled, Parked, EmptyParked>;
 
-    // Context Tracy currently considers active on this thread (nullptr = the
-    // thread itself). Must only be changed through switch_to().
-    inline thread_local const char* g_current = nullptr;
-
-    // Context to restore whenever the innermost h.resume() returns to its caller.
-    inline constexpr U32            k_max_resume_depth = 256;
-    inline thread_local const char* g_resumer_stack[k_max_resume_depth]{};
-    inline thread_local U32         g_resumer_depth = 0;
-
-    // Set by a symmetric-transfer await_suspend and consumed by the target's
-    // await_resume, which runs immediately afterwards on the same thread.
-    inline thread_local bool g_transfer_pending = false;
-
-    inline void switch_to(const char* f) noexcept {
-        if constexpr (enabled) {
-            if (f == g_current) {
-                return;
-            }
-            g_current = f;
-            if (f) {
-                TracyFiberEnter(f);
-            } else {
-                TracyFiberLeave;
-            }
-        }
-    }
-
-    // A coroutine body is about to run (again) in fiber `f`.
-    inline void enter(const char* f) noexcept {
-        if constexpr (enabled) {
-            if (g_transfer_pending) {
-                g_transfer_pending = false;
-            } else {
-                assert_true(g_resumer_depth < k_max_resume_depth, "tracy fiber: nested coroutine resumption too deep");
-                g_resumer_stack[g_resumer_depth++] = g_current;
-            }
-            switch_to(f);
-        }
-    }
-
-    // A coroutine body suspends and control returns to whoever resumed it.
-    inline void suspend_to_resumer() noexcept {
-        if constexpr (enabled) {
-            assert_true(g_resumer_depth > 0, "tracy fiber: coroutine suspended without a matching enter()");
-            switch_to(g_resumer_stack[--g_resumer_depth]);
-        }
-    }
-
-    // A coroutine body suspends by returning another coroutine's handle from
-    // await_suspend. The target must be resumed in one of this module's
-    // awaiters, whose await_resume calls enter().
-    inline void suspend_by_transfer() noexcept {
-        if constexpr (enabled) {
-            g_transfer_pending = true;
-        }
-    }
-
-    // Re-entry for an awaiter that may not have suspended at all (await_ready
-    // returned true): only a pending transfer means the body actually left.
-    inline void enter_if_transferred(const char* f) noexcept {
-        if constexpr (enabled) {
-            if (g_transfer_pending) {
-                enter(f);
-            }
-        }
-    }
-
-    inline void name_frame(FrameState& s, const void* frame) noexcept {
+    // The frame was just created. `own_fiber` for a coroutine that starts on its own.
+    inline void created(FrameState& s, const void* frame, bool own_fiber) noexcept {
         constexpr char k_hex[] = "0123456789abcdef";
         auto           v       = reinterpret_cast<uintptr_t>(frame);
         constexpr int  n       = static_cast<int>(sizeof(void*)) * 2;
@@ -134,61 +103,86 @@ export namespace plexdb::coroutine::fiber {
             v >>= 4;
         }
         s.own[2 + n] = '\0';
-    }
-    inline void name_frame(EmptyFrameState&, const void*) noexcept {
-    }
-
-    // Root of a new strand: run in the frame's own fiber.
-    inline void run_in_own(FrameState& s) noexcept {
-        s.runs_in = s.own;
-    }
-    inline void run_in_own(EmptyFrameState&) noexcept {
-    }
-
-    // About to be co_awaited from the current context. `share` = run in the
-    // awaiter's fiber (lazy child) rather than keep an own fiber (eager task).
-    inline void awaited_from_current(FrameState& s, bool share) noexcept {
-        s.return_to = g_current;
-        if (share) {
-            s.runs_in = g_current;
+        if (own_fiber) {
+            s.runs_in = s.own;
         }
     }
-    inline void awaited_from_current(EmptyFrameState&, bool) noexcept {
+    inline void created(EmptyFrameState&, const void*, bool) noexcept {
     }
 
-    inline const char* runs_in(const FrameState& s) noexcept {
-        return s.runs_in;
+    // The coroutine is started directly with resume() instead of being co_awaited.
+    inline void started_as_root(FrameState& s) noexcept {
+        s.runs_in = s.own;
     }
-    inline const char* runs_in(const EmptyFrameState&) noexcept {
-        return nullptr;
-    }
-    inline const char* return_to(const FrameState& s) noexcept {
-        return s.return_to;
-    }
-    inline const char* return_to(const EmptyFrameState&) noexcept {
-        return nullptr;
+    inline void started_as_root(EmptyFrameState&) noexcept {
     }
 
-    inline void save_current(Saved& s) noexcept {
-        s.fiber = g_current;
+    // The body begins running.
+    inline void started(const FrameState& s) noexcept {
+        enter(s.runs_in);
     }
-    inline void save_current(EmptySaved&) noexcept {
-    }
-    inline const char* saved(const Saved& s) noexcept {
-        return s.fiber;
-    }
-    inline const char* saved(const EmptySaved&) noexcept {
-        return nullptr;
+    inline void started(const EmptyFrameState&) noexcept {
     }
 
-    // Destroying a frame that is still suspended runs the destructors of its
-    // live locals, including open ScopedZones (and, recursively, those of any
-    // child frames it owns). Those must end in the fiber they began in.
-    template<typename Promise>
-    void destroy_frame(std::coroutine_handle<Promise> h) noexcept {
+    // The caller co_awaits the coroutine `s` and hands control to it. `shares_fiber` for
+    // a coroutine that has not started yet, which then runs in the caller's fiber.
+    inline void awaited(FrameState& s, bool shares_fiber) noexcept {
+        s.return_to = g_current;
+        if (shares_fiber) {
+            s.runs_in = g_current;
+        }
+        g_transfer_pending = true;
+    }
+    inline void awaited(EmptyFrameState&, bool) noexcept {
+    }
+
+    // The caller continues after co_await of `s`, which may have finished without the
+    // caller ever pausing.
+    inline void await_returned(const FrameState& s) noexcept {
+        if (g_transfer_pending) {
+            enter(s.return_to);
+        }
+    }
+    inline void await_returned(const EmptyFrameState&) noexcept {
+    }
+
+    // The body finished. Returns the coroutine to run next: `next`, or when null, control
+    // goes back to whoever resumed the body.
+    inline std::coroutine_handle<> finished(std::coroutine_handle<> next) noexcept {
+        if (next) {
+            if constexpr (enabled) {
+                g_transfer_pending = true;
+            }
+            return next;
+        }
         if constexpr (enabled) {
-            // runs_in is null only for a lazy task that never started (no zones)
-            const char* f = runs_in(h.promise().fiber_state);
+            leave_to_resumer();
+        }
+        return std::noop_coroutine();
+    }
+
+    // The body pauses until something outside calls resume() on it.
+    inline void park(Parked& parked) noexcept {
+        parked.fiber = g_current;
+        leave_to_resumer();
+    }
+    inline void park(EmptyParked&) noexcept {
+    }
+
+    // The body continues after park().
+    inline void unpark(const Parked& parked) noexcept {
+        enter(parked.fiber);
+    }
+    inline void unpark(const EmptyParked&) noexcept {
+    }
+
+    // Destroying a paused frame ends its open zones, and those of the frames it owns, so
+    // it is done in the fiber they began in.
+    template<typename Promise>
+    void destroy(std::coroutine_handle<Promise> h) noexcept {
+        if constexpr (enabled) {
+            // a coroutine that never started has no fiber and no zones
+            const char* f = h.promise().fiber_state.runs_in;
             if (!h.done() && f) {
                 const char* prev = g_current;
                 switch_to(f);
@@ -198,5 +192,14 @@ export namespace plexdb::coroutine::fiber {
             }
         }
         h.destroy();
+    }
+
+    inline const char* current() noexcept {
+        return g_current;
+    }
+
+    // No coroutine is running on this thread.
+    inline bool idle() noexcept {
+        return g_current == nullptr && g_resumer_depth == 0 && !g_transfer_pending;
     }
 }
