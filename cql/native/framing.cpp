@@ -55,10 +55,19 @@ namespace cql::native {
         }
     }
 
+    static void append_raw(DynamicArray<U8>& out, const U8* data, U64 len) {
+        U64 old = out.length;
+        resize(out, old + len);
+        os::memory_copy(out.ptr + old, data, len);
+    }
+
     // v5 outer framing. A payload that fits one frame is sent self-contained; a larger
     // envelope is split into frames that are all marked not self-contained, as the spec
     // requires, so the receiver reassembles by the envelope's own length.
-    static coroutine::Task<> send_v5_outer_frames(ConnectionState& c, const U8* data, U64 data_len) {
+    // @note an envelope's frames go out in one send: a header sent on its own makes a read
+    // boundary inside it likely, and some clients (python-driver 3.30.1) drop a partially
+    // received header.
+    static void encode_v5_outer_frames(const ConnectionState& c, const U8* data, U64 data_len, DynamicArray<U8>& out) {
         const bool self_contained = data_len <= V5_MAX_PAYLOAD_BYTE_COUNT;
         U64        offset         = 0;
         do {
@@ -88,9 +97,9 @@ namespace cql::native {
                 };
                 U32 pcrc       = crc::crc32(payload, payload_len, crc::CRC32_CQL_V5_INIT);
                 U8  trailer[4] = {U8(pcrc), U8(pcrc >> 8), U8(pcrc >> 16), U8(pcrc >> 24)};
-                co_await send_bytes(c, hdr, sizeof(hdr));
-                co_await send_bytes(c, payload, payload_len);
-                co_await send_bytes(c, trailer, 4);
+                append_raw(out, hdr, sizeof(hdr));
+                append_raw(out, payload, payload_len);
+                append_raw(out, trailer, 4);
             } else {
                 U32 pl      = U32(chunk);
                 U8  bits[3] = {
@@ -104,9 +113,9 @@ namespace cql::native {
                 };
                 U32 pcrc       = crc::crc32(data + offset, chunk, crc::CRC32_CQL_V5_INIT);
                 U8  trailer[4] = {U8(pcrc), U8(pcrc >> 8), U8(pcrc >> 16), U8(pcrc >> 24)};
-                co_await send_bytes(c, hdr, sizeof(hdr));
-                co_await send_bytes(c, data + offset, chunk);
-                co_await send_bytes(c, trailer, 4);
+                append_raw(out, hdr, sizeof(hdr));
+                append_raw(out, data + offset, chunk);
+                append_raw(out, trailer, 4);
             }
 
             offset += chunk;
@@ -137,12 +146,14 @@ namespace cql::native {
             os::memory_copy(env.ptr + V4_FRAME_HEADER_BYTE_COUNT, f.body.ptr, body_len);
         }
 
-        co_await lock(c.write_lock);
+        DynamicArray<U8> framed{};
         if (c.framed) {
-            co_await send_v5_outer_frames(c, env.ptr, env.length);
-        } else {
-            co_await send_bytes(c, env.ptr, env.length);
+            encode_v5_outer_frames(c, env.ptr, env.length, framed);
         }
+        const DynamicArray<U8>& out = c.framed ? framed : env;
+
+        co_await lock(c.write_lock);
+        co_await send_bytes(c, out.ptr, out.length);
         unlock(c.write_lock);
 
         f.body.length = 0;

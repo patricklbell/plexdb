@@ -21,6 +21,12 @@
 #     because building the libev C extension needs libev-dev headers that
 #     may not be installed; the driver works fine without it once a
 #     different reactor is selected via EVENT_LOOP_MANAGER above.
+#   - a one-line fix in the cloned driver's connection.py: with protocol v5
+#     checksumming, _process_segment_buffer leaves the buffer position at the
+#     end when fewer bytes than one segment header have arrived, and
+#     reset_io_buffer then discards them. Any read that ends inside a 6-byte
+#     segment header misaligns the stream into a spurious "CRC mismatch on
+#     header" and a defunct connection. Rewinding keeps the partial header.
 #   - a two-line ccmlib/hcd_cluster.py stub, because the pip-published `ccm`
 #     package predates HCD (Hyper-Converged Database) support that the
 #     driver's test/integration/__init__.py imports unconditionally at
@@ -113,6 +119,24 @@ if [ ! -d "$DRIVER_DIR" ] || [ "$(cat "$STAMP" 2>/dev/null || true)" != "$DRIVER
     # (uv's clang-built Python passes clang-only flags to a gcc `cc`). libev
     # is also unneeded once EVENT_LOOP_MANAGER selects a different reactor.
     sed -i -E 's/build-(libev|murmur3)-extension = true/build-\1-extension = false/; s/build-cython-extensions = true/build-cython-extensions = false/' "$DRIVER_DIR/pyproject.toml"
+    # Driver bug shim (see file header): keep a partially received v5 segment header.
+    python3 - "$DRIVER_DIR/cassandra/connection.py" <<'PYEOF'
+import sys
+path = sys.argv[1]
+src = open(path).read()
+old = """        else:
+            self._io_buffer._segment_consumed = False
+
+    def process_io_buffer(self):"""
+new = """        else:
+            self._io_buffer._segment_consumed = False
+            self._io_buffer.io_buffer.seek(0)
+
+    def process_io_buffer(self):"""
+if old not in src:
+    sys.exit("python-driver connection.py changed; re-check the partial segment header shim")
+open(path, "w").write(src.replace(old, new))
+PYEOF
     echo "$DRIVER_REF" > "$STAMP"
 else
     echo "Using cached python-driver (ref: $DRIVER_REF)"
