@@ -319,6 +319,8 @@ namespace plexdb::pager {
             co_return;
         }
         plugin::stat(stat_cache_miss, 1);
+        ZoneScopedNC("pager::page_miss", 0xC0A040);
+        ZoneValue(idx);
 
         VersionNode* node   = alloc_version(pager, 0, false);
         U8*          data   = node->value.data;
@@ -620,6 +622,8 @@ namespace plexdb::pager {
 
     static coroutine::Task<> begin_write(Pager& pager, bool exclusive) {
         if (pager.writer_active) {
+            ZoneScopedNC("pager::tx_lock_wait", 0xC04040);
+            TracyPlot("pager.tx_waiters", S64(pager.tx_waiters.length + 1));
             // Block scope ensures node outlives ~Awaitable (reverse construction order).
             Deque<std::coroutine_handle<>>::Node node{};
             co_await coroutine::Awaitable{
@@ -715,6 +719,8 @@ namespace plexdb::pager {
             }
 
             U64 base_frame_idx = pager.wal.frame_count;
+            ZoneScopedNC("wal::commit (write,fsync)", 0x4040C0);
+            ZoneValue(writes.length);
             co_await wal::commit(pager.wal, *pager.file_io_ctx, TArrayView<const wal::PageWrite>{writes.ptr, writes.length});
             for (U64 write_idx = 0; write_idx < writes.length; write_idx++) {
                 insert(pager.wal.wal_index, writes[write_idx].page_idx, base_frame_idx + write_idx);

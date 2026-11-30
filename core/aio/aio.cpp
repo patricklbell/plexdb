@@ -1,6 +1,7 @@
 module;
 #include <plexdb/macros/macros.h>
 #include <coroutine>
+#include <plexdb/support/tracy/tracy.hpp>
 
 module plexdb.aio;
 
@@ -176,6 +177,7 @@ namespace plexdb::aio {
                     if (idx != MAX_U32) {
                         co_return idx;
                     }
+                    ZoneScopedNC("uring::file_buf_wait", 0xC04040);
                     // Block scope ensures node outlives ~Awaitable (reverse construction order).
                     Deque<std::coroutine_handle<>>::Node node{};
                     co_await coroutine::Awaitable{
@@ -215,6 +217,7 @@ namespace plexdb::aio {
             op.dst   = dst;
             op.bytes = 0;
 
+            ZoneScopedN("uring::file_read");
             bool pushed = uring::sqe_push_file_read(*state->ring, file, buf_idx, rng.start, U32(rng.end - rng.start), U64(buf_idx));
             assert_true_always(pushed, "failed to submit io_uring file read SQE");
             co_await coroutine::Awaitable{
@@ -241,6 +244,7 @@ namespace plexdb::aio {
             op.dst   = nullptr;
             op.bytes = 0;
 
+            ZoneScopedN("uring::file_write");
             bool pushed = uring::sqe_push_file_write(*state->ring, file, buf_idx, rng.start, count, U64(buf_idx));
             assert_true_always(pushed, "failed to submit io_uring file write SQE");
             co_await coroutine::Awaitable{
@@ -288,6 +292,7 @@ namespace plexdb::aio {
         }};
 
         auto sync_fn = FileSyncFunctor{[state](os::Handle file) -> coroutine::Task<> {
+            ZoneScopedNC("uring::fsync", 0x4040C0);
             U32  sync_idx = state->next_sync_slot++ % MAX_SYNC_SLOTS;
             bool pushed   = uring::sqe_push_file_sync(*state->ring, file, U64(sync_idx));
             assert_true_always(pushed, "failed to submit io_uring file sync SQE");
@@ -306,6 +311,7 @@ namespace plexdb::aio {
                 if (!has_event_for(events, state->ring->event_fd)) {
                     return true;
                 }
+                ZoneScopedN("loop::file_cqes");
                 bool has_new_events = uring::ring_drain_event_fd(*state->ring);
                 if (!has_new_events) {
                     return true;
@@ -352,6 +358,7 @@ namespace plexdb::aio {
                 return true;
             }},
             .on_block   = OnBlockFunctor{[state]() {
+                ZoneScopedN("loop::file_submit");
                 uring::sqe_submit_non_blocking(*state->ring);
             }}
         };

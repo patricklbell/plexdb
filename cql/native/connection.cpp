@@ -60,6 +60,7 @@ namespace cql::native {
             l.held = true;
             co_return;
         }
+        ZoneScopedNC("conn::write_lock_wait", 0xC04040);
         LockWaiter  w{};
         WriteLock*  lp = &l;
         LockWaiter* wp = &w;

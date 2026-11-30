@@ -1,6 +1,7 @@
 module;
 #include <plexdb/macros/macros.h>
 #include <coroutine>
+#include <plexdb/support/tracy/tracy.hpp>
 
 export module plexdb.aio;
 
@@ -50,7 +51,11 @@ export namespace plexdb::aio {
             (on_block(consumers), ...);
 
             events_view.cap = 0;
-            os::block_until_poll_unblocks_wth_events(unblock, &events_view);
+            {
+                ZoneScopedNC("loop::epoll_wait", 0x808080);
+                os::block_until_poll_unblocks_wth_events(unblock, &events_view);
+            }
+            FrameMarkNamed("loop");
             TArrayView<os::PollEvent> events{events_view.ptr, events_view.cap};
 
             bool stop       = false;

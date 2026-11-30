@@ -38,6 +38,7 @@ using namespace cql::column_types;
 
 namespace cql::native {
     coroutine::Task<bool> try_append_tcp_read(const tcp::Request& req, DynamicArray<U8>& buf) {
+        ZoneScopedNC("conn::recv_wait", 0x808080);
         co_return co_await tcp::receive(req, buf) == tcp::Error::None;
     }
 
