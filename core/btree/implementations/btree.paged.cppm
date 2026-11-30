@@ -16,23 +16,42 @@ export namespace plexdb::btree {
     struct BTreePaged {
         using kp_type                        = KP;
         using vp_type                        = VP;
-        Pager*                   pager       = nullptr;
+        pager::Tx                tx          = {};
         U64                      header_page = 0;
         [[no_unique_address]] KP kp{};
         [[no_unique_address]] VP vp{};
 
         BTreePaged() = default;
 
-        BTreePaged(Pager* p, U64 hp, KP kp, VP vp)
-            : pager(p)
+        BTreePaged(pager::Tx in_tx, U64 hp, KP kp, VP vp)
+            : tx(in_tx)
             , header_page(hp)
             , kp(kp)
             , vp(vp) {
         }
+
+        // accessed through whichever write transaction is active
+        BTreePaged(Pager* p, U64 hp, KP kp, VP vp)
+            : BTreePaged(pager::writer(*p), hp, kp, vp) {
+        }
     };
 
+    // the same tree accessed through `tx`, for trees that outlive transactions
     template<KeyPolicy KP, ValuePolicy VP>
-    coroutine::Task<U64> create_paged(Pager& pager, KP, VP) {
+    BTreePaged<KP, VP> bind(const BTreePaged<KP, VP>& tree, pager::Tx tx) {
+        return BTreePaged<KP, VP>{tx, tree.header_page, tree.kp, tree.vp};
+    }
+
+    template<KeyPolicy KP, ValuePolicy VP>
+    coroutine::Task<U64> create_paged(pager::Tx tx, KP, VP);
+
+    template<KeyPolicy KP, ValuePolicy VP>
+    coroutine::Task<U64> create_paged(Pager& pager, KP kp, VP vp) {
+        co_return co_await create_paged(pager::writer(pager), kp, vp);
+    }
+
+    template<KeyPolicy KP, ValuePolicy VP>
+    coroutine::Task<U64> create_paged(pager::Tx tx, KP, VP) {
         Header header{
             .depth  = 0,
             .size   = 0,
@@ -41,10 +60,10 @@ export namespace plexdb::btree {
         };
 
         // @todo avoid extra page for header
-        U64 header_page = co_await pager::new_page(pager);
-        header.root     = co_await pager::new_page(pager);
+        U64 header_page = co_await pager::new_page(tx);
+        header.root     = co_await pager::new_page(tx);
         header.leaves   = header.root;
-        U8* page_data   = co_await pager::rwpage(pager, header_page);
+        U8* page_data   = co_await pager::rwpage(tx, header_page);
         os::memory_copy(page_data, &header, sizeof(Header));
 
         co_return header_page;

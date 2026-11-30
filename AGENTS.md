@@ -12,6 +12,8 @@
 - Never reference specific tasks, fixes, callers, or changes in comments. No "added for X", "changed to Y", "round-trip:", "old/new path:", or any annotation that will rot as the code evolves.
 
 ## Coroutines
+- Suspend through `coroutine::Awaitable` (or `Task`/`when_all`) rather than a hand-written awaiter. A hand-written awaiter must report each suspend and resume through the hooks in `core/coroutine/fiber.cppm`, otherwise Tracy captures break for every coroutine above it.
+- A `Task` that is already running (a resumed root or a `Start::Eager` task) must never be `co_await`ed; keep it alive until `done()` and reap it from outside its own frame.
 - Coroutine parameters: the C++20 coroutine frame copies reference parameters as references (not their referents). A `const T&` parameter whose referent is a temporary will dangle after the first suspension point. Pass by value for any parameter whose address is captured or reinterpreted inside the coroutine body (e.g. as a byte span), or whenever the coroutine may outlive the call site.
 
 ## Dev environment

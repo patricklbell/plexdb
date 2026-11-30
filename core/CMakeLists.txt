@@ -80,6 +80,7 @@ target_sources(plexdb_core
             coroutine/coroutine.cppm
             coroutine/debug.cppm
             coroutine/extra.cppm
+            coroutine/fiber.cppm
             debug/debug.cppm
             dynamic/containers.cppm
             dynamic/function.cppm

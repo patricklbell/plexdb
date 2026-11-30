@@ -55,13 +55,11 @@ export namespace plexdb::os {
     };
 
     enum class PollEventMask : U32 {
-        None   = 0,
-        Read   = 1 << 0,
-        Write  = 1 << 1,
-        Error  = 1 << 2,
-        HangUp = 1 << 3,
-        // registration only: report a readiness change once instead of while it
-        // persists, so the handle must be read/written until it would block
+        None          = 0,
+        Read          = 1 << 0,
+        Write         = 1 << 1,
+        Error         = 1 << 2,
+        HangUp        = 1 << 3,
         EdgeTriggered = 1 << 4,
     };
 

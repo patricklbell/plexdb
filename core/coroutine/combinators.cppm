@@ -9,6 +9,7 @@ import plexdb.base;
 import plexdb.arena;
 import plexdb.threads;
 import plexdb.coroutine.base;
+import plexdb.coroutine.fiber;
 
 export namespace plexdb::coroutine {
     // ========================================================================
@@ -20,11 +21,9 @@ export namespace plexdb::coroutine {
         U64                     remaining;
         std::coroutine_handle<> waiter{};
 
-        // @note callers must transfer via the returned handle (from an
-        // await_suspend), not call .resume() on it: the last arrival is
-        // typically still on the call stack, and a direct resume there lets
-        // the woken waiter destroy that same still-executing frame.
-        // Returns null when there is nobody to wake yet.
+        // Returns the waiter once the last event arrives, otherwise null.
+        // @note hand control to the waiter (return it from await_suspend) rather than
+        // resume() it: the arriving coroutine is still running and the waiter may destroy it.
         std::coroutine_handle<> arrive() noexcept {
             assert_true(remaining > 0, "no remaining count in coroutine latch");
             if (--remaining == 0 && waiter) {
@@ -36,12 +35,8 @@ export namespace plexdb::coroutine {
         }
     };
 
-    // What actually gets resumed for each fanned-out slot. Not the generic
-    // Task<T, Start::Eager>: its final_suspend must arrive() the latch and
-    // transfer into the waiter itself, which nobody co_awaits a Runner to set up.
-    //
-    // @note each runner is its own tracy fiber: sibling runners (and the
-    // joiner) interleave in time, so their zones cannot share one zone stack.
+    // Runs one when_all task on its own and, when it finishes, arrives at the latch and
+    // continues the joiner if it was the last.
     struct Runner {
         struct promise_type {
             Latch* latch = nullptr;
@@ -55,12 +50,11 @@ export namespace plexdb::coroutine {
 
             Runner get_return_object() noexcept {
                 auto h = std::coroutine_handle<promise_type>::from_promise(*this);
-                fiber::name_frame(fiber_state, h.address());
-                fiber::run_in_own(fiber_state);
+                fiber::created(fiber_state, h.address(), true);
                 return Runner{h};
             }
 
-            // eager: the body is entered directly from the joiner's body
+            // starts as soon as it is created
             auto initial_suspend() noexcept {
                 struct Awaiter {
                     promise_type& p;
@@ -70,7 +64,7 @@ export namespace plexdb::coroutine {
                     void await_suspend(std::coroutine_handle<>) const noexcept {
                     }
                     void await_resume() const noexcept {
-                        fiber::enter(fiber::runs_in(p.fiber_state));
+                        fiber::started(p.fiber_state);
                     }
                 };
                 return Awaiter{*this};
@@ -81,12 +75,7 @@ export namespace plexdb::coroutine {
                     return false;
                 }
                 std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> h) noexcept {
-                    if (std::coroutine_handle<> waiter = h.promise().latch->arrive()) {
-                        fiber::suspend_by_transfer();
-                        return waiter;
-                    }
-                    fiber::suspend_to_resumer();
-                    return std::noop_coroutine();
+                    return fiber::finished(h.promise().latch->arrive());
                 }
                 void await_resume() noexcept {
                 }
@@ -116,15 +105,12 @@ export namespace plexdb::coroutine {
         Runner(const Runner&) = delete;
         ~Runner() {
             if (handle) {
-                fiber::destroy_frame(handle);
+                fiber::destroy(handle);
                 handle = nullptr;
             }
         }
     };
 
-    // Eager: starts running as part of construction, so `co_await t` below is
-    // the FIRST touch of `t` — the only point a fresh Lazy Task may legally be
-    // resumed (re-resuming/re-awaiting an already-started Task is undefined).
     template<typename T>
     Runner run_and_arrive(Task<T> t, [[maybe_unused]] Latch& latch) {
         co_await t;

@@ -125,13 +125,13 @@ namespace {
         constexpr U64 MAX_PAYLOAD = 131071;
         U64           offset      = 0;
         while (offset < envelope.length) {
-            U64 chunk   = min(envelope.length - offset, MAX_PAYLOAD);
-            U32 pl      = U32(chunk);
-            U8  bits[3] = {U8(pl), U8(pl >> 8), U8(pl >> 16 & 0x01u)};
-            U32 hcrc    = crc::crc24(bits, 3);
-            U8  hdr[6]  = {bits[0], bits[1], bits[2], U8(hcrc), U8(hcrc >> 8), U8(hcrc >> 16)};
-            U32 pcrc    = crc::crc32(envelope.ptr + offset, chunk, crc::CRC32_CQL_V5_INIT);
-            U8  tr[4]   = {U8(pcrc), U8(pcrc >> 8), U8(pcrc >> 16), U8(pcrc >> 24)};
+            U64              chunk   = min(envelope.length - offset, MAX_PAYLOAD);
+            U32              pl      = U32(chunk);
+            U8               bits[3] = {U8(pl), U8(pl >> 8), U8(pl >> 16 & 0x01u)};
+            U32              hcrc    = crc::crc24(bits, 3);
+            U8               hdr[6]  = {bits[0], bits[1], bits[2], U8(hcrc), U8(hcrc >> 8), U8(hcrc >> 16)};
+            U32              pcrc    = crc::crc32(envelope.ptr + offset, chunk, crc::CRC32_CQL_V5_INIT);
+            U8               tr[4]   = {U8(pcrc), U8(pcrc >> 8), U8(pcrc >> 16), U8(pcrc >> 24)};
             DynamicArray<U8> out;
             append_bytes(out, hdr, 6);
             append_bytes(out, envelope.ptr + offset, chunk);
@@ -148,8 +148,8 @@ CQL_NATIVE_TEST_CASE("Authentication: PasswordAuthenticator SASL PLAIN handshake
 
     for (U8 version : {U8(4), U8(5)}) {
         run_native_server_with_config(fixture, config, [version](U16 port, Notifier& interrupt) {
-            g_version  = version;
-            Socket s   = client_connect(port);
+            g_version    = version;
+            Socket s     = client_connect(port);
             Frame  hello = send_startup(s, 0, version);
             CHECK(hello.opcode == OP_AUTHENTICATE);
             CHECK(body_contains(hello, "org.apache.cassandra.auth.PasswordAuthenticator"));
@@ -346,7 +346,7 @@ CQL_NATIVE_TEST_CASE("Protocol version negotiation", "[cql.native][protocol]") {
             CHECK(body_contains(f, "Invalid or unsupported protocol version"));
         }
         {
-            Socket s = client_connect(port);
+            Socket           s = client_connect(port);
             DynamicArray<U8> b;
             prepend_frame_header(b, op::OPTIONS, 0, 5);
             send_raw(s, b);

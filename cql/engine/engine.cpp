@@ -35,7 +35,7 @@ namespace cql::engine {
 
     coroutine::Task<void> create_database(Pager& pager) {
         U64 schema_page = co_await schema::create_schema(pager);
-        co_await pager::set_root(pager, schema_page);
+        co_await pager::set_root(pager::writer(pager), schema_page);
     }
 
     // ========================================================================
@@ -156,7 +156,7 @@ namespace cql::engine {
     // clustering-less tables — load()/decode_clustering treat an empty view as a no-op, so
     // there's one read path regardless of whether a clustering key is involved.
     static coroutine::Task<void> read_row_into(
-        Engine& engine, const schema::Table* tbl, U64 page_idx, U64 static_page_idx,
+        pager::Tx tx, const schema::Table* tbl, U64 page_idx, U64 static_page_idx,
         DynamicArray<ColumnValue>& col_values, DynamicArray<bool>& col_present,
         io::RowMetadata* out_metadata = nullptr, DynamicArray<Optional<io::CellMetadata>>* out_cell_meta = nullptr,
         TArrayView<const U8, U16> ck_bytes = NO_CK_BYTES
@@ -173,7 +173,7 @@ namespace cql::engine {
             co_return;
         }
         ColumnIterator col_it;
-        co_await load(col_it, engine.pager, tbl, page_idx, static_page_idx, ck_bytes);
+        co_await load(col_it, tx, tbl, page_idx, static_page_idx, ck_bytes);
         if (out_metadata != nullptr) {
             *out_metadata = col_it.metadata;
         }
@@ -1120,7 +1120,7 @@ namespace cql::engine {
     ) {
         RmwRowState st;
         st.row_existed = existing_row_page != 0;
-        co_await read_row_into(engine, tbl, existing_row_page, static_page, st.col_values, st.col_present, &st.old_meta, &st.cell_meta, ck_bytes);
+        co_await read_row_into(pager::writer(*engine.pager), tbl, existing_row_page, static_page, st.col_values, st.col_present, &st.old_meta, &st.cell_meta, ck_bytes);
         if (pk_inject_locator != nullptr) {
             co_await inject_pk_values(tbl, *pk_inject_locator, ctx, st.col_values, st.col_present);
         }
@@ -1348,7 +1348,7 @@ namespace cql::engine {
 
                     DynamicArray<ColumnValue> cv;
                     DynamicArray<bool>        present;
-                    co_await read_row_into(engine, tbl, *ck_it, entry.static_page, cv, present, nullptr, nullptr, ck_bytes);
+                    co_await read_row_into(pager::writer(*engine.pager), tbl, *ck_it, entry.static_page, cv, present, nullptr, nullptr, ck_bytes);
 
                     if (ci < cv.length && present[ci] && !type_matches_tag<Null>(cv[ci])) {
                         DynamicArray<U8>   pk_bytes    = key::encode_index_pk_component(*tbl, pk_token, {cv.ptr, cv.length});
@@ -1376,7 +1376,7 @@ namespace cql::engine {
                 TArrayView<const U8, U16> ck_bytes{nullptr, 0};
                 DynamicArray<ColumnValue> cv;
                 DynamicArray<bool>        present;
-                co_await read_row_into(engine, tbl, entry.data_page, entry.static_page, cv, present);
+                co_await read_row_into(pager::writer(*engine.pager), tbl, entry.data_page, entry.static_page, cv, present);
 
                 if (ci < cv.length && present[ci] && !type_matches_tag<Null>(cv[ci])) {
                     DynamicArray<U8>   pk_bytes    = key::encode_index_pk_component(*tbl, pk_token, {cv.ptr, cv.length});
@@ -1403,7 +1403,7 @@ namespace cql::engine {
         }
     }
 
-    static coroutine::Task<RowRange> create_table_range_it(Engine& engine, schema::Table* tbl, const planner::RowLocator& locator) {
+    static coroutine::Task<RowRange> create_table_range_it(pager::Tx tx, schema::Table* tbl, const planner::RowLocator& locator) {
         auto copy_ck_bounds = [&](RowIterator& it) {
             it.ck                 = locator.ck;
             it.reverse_clustering = locator.reverse_clustering;
@@ -1413,29 +1413,29 @@ namespace cql::engine {
         bool        has_ck_bounds = locator.ck.has_begin || locator.ck.has_end;
 
         if (locator.pk.is_equality) {
-            start_it = co_await create_table_eq_it(engine.pager, tbl, locator.pk.begin);
-            stop_it  = create_table_end_it(engine.pager, tbl);
+            start_it = co_await create_table_eq_it(tx, tbl, locator.pk.begin);
+            stop_it  = create_table_end_it(tx, tbl);
             if (start_it != stop_it) {
-                stop_it = co_await create_table_le_it(engine.pager, tbl, locator.pk.begin);
+                stop_it = co_await create_table_le_it(tx, tbl, locator.pk.begin);
             }
         } else {
             if (locator.pk.has_begin) {
                 if (locator.pk.begin_inclusive) {
-                    start_it = co_await create_table_ge_it(engine.pager, tbl, locator.pk.begin);
+                    start_it = co_await create_table_ge_it(tx, tbl, locator.pk.begin);
                 } else {
-                    start_it = co_await create_table_gt_it(engine.pager, tbl, locator.pk.begin);
+                    start_it = co_await create_table_gt_it(tx, tbl, locator.pk.begin);
                 }
             } else {
-                start_it = co_await create_table_begin_it(engine.pager, tbl);
+                start_it = co_await create_table_begin_it(tx, tbl);
             }
             if (locator.pk.has_end) {
                 if (locator.pk.end_inclusive) {
-                    stop_it = co_await create_table_le_it(engine.pager, tbl, locator.pk.end);
+                    stop_it = co_await create_table_le_it(tx, tbl, locator.pk.end);
                 } else {
-                    stop_it = co_await create_table_lt_it(engine.pager, tbl, locator.pk.end);
+                    stop_it = co_await create_table_lt_it(tx, tbl, locator.pk.end);
                 }
             } else {
-                stop_it = create_table_end_it(engine.pager, tbl);
+                stop_it = create_table_end_it(tx, tbl);
             }
         }
 
@@ -1594,8 +1594,8 @@ namespace cql::engine {
 
     static ExecutionResult create_table_created(const String8& keyspace_name, const String8& table_name) {
         return {
-            .status   = ExecutionStatus::Success,
-            .kind     = ResultKind::SchemaChange,
+            .status        = ExecutionStatus::Success,
+            .kind          = ResultKind::SchemaChange,
             .message       = "CREATED",
             .keyspace      = AutoString8(keyspace_name),
             .table         = AutoString8(table_name),
@@ -1807,7 +1807,7 @@ namespace cql::engine {
     // row_page directly, so this needs no partition/clustering BTree lookup) and applies
     // the row's TTL expiry check. Returns nullopt if the entry has no data or is expired.
     static coroutine::Task<Optional<IndexRowHit>> read_index_hit_row(
-        Engine& engine, const schema::Table* tbl, const schema::Index& idx,
+        pager::Tx tx, const schema::Table* tbl, const schema::Index& idx,
         TArrayView<const U8, U16> key_view, schema::IndexEntry entry, S64 now_unix_ms
     ) {
         if (entry.row_page == 0 && entry.static_page == 0) {
@@ -1823,7 +1823,7 @@ namespace cql::engine {
         IndexRowHit     hit;
         io::RowMetadata row_meta;
         auto            ck_v = TArrayView<const U8, U16>{ck_buf.ptr, ck_len};
-        co_await read_row_into(engine, tbl, entry.row_page, entry.static_page, hit.cv, hit.present, &row_meta, nullptr, ck_v);
+        co_await read_row_into(tx, tbl, entry.row_page, entry.static_page, hit.cv, hit.present, &row_meta, nullptr, ck_v);
         if (io::row_is_expired(row_meta, now_unix_ms)) {
             co_return {};
         }
@@ -1832,7 +1832,7 @@ namespace cql::engine {
 
     // @note caller must have set sp.locator.index_col_idx.
     static coroutine::Task<ExecutionResult> execute_select_index(
-        Engine& engine, schema::Table* tbl, String8 ks_name, String8 table_name,
+        pager::Tx tx, schema::Table* tbl, String8 ks_name, String8 table_name,
         const planner::SelectPlan& sp, DynamicArray<U64> select_col_indices,
         DynamicArray<Optional<AutoString8>> select_col_aliases,
         U64 limit_count, EvalContext ctx
@@ -1853,10 +1853,11 @@ namespace cql::engine {
 
         const DynamicArray<U8>& prefix      = sp.locator.index_key_prefix;
         auto                    prefix_view = TArrayView<const U8, U16>(prefix.ptr, static_cast<U16>(prefix.length));
+        auto                    idx_tree    = btree::bind(active_idx->btree, tx);
         auto                    idx_it      = co_await btree::find_it<schema::IndexEntry, btree::SearchStrategy::FirstGreaterEqual>(
-            active_idx->btree, prefix_view
+            idx_tree, prefix_view
         );
-        auto idx_end = btree::end<schema::IndexEntry>(active_idx->btree);
+        auto idx_end = btree::end<schema::IndexEntry>(idx_tree);
 
         U64 row_count   = 0;
         S64 now_unix_ms = S64(os::unix_ms_now());
@@ -1867,7 +1868,7 @@ namespace cql::engine {
             }
 
             schema::IndexEntry entry = *idx_it;
-            auto               hit   = co_await read_index_hit_row(engine, tbl, *active_idx, key_view, entry, now_unix_ms);
+            auto               hit   = co_await read_index_hit_row(tx, tbl, *active_idx, key_view, entry, now_unix_ms);
             if (hit) {
                 EvalContext row_ctx = ctx;
                 row_ctx.table       = tbl;
@@ -1891,7 +1892,7 @@ namespace cql::engine {
 
     // @profile materializes all matching rows then sorts; LIMIT applied last.
     static coroutine::Task<ExecutionResult> execute_select_pk_in_ordered(
-        Engine& engine, schema::Table* tbl, String8 ks_name, String8 table_name,
+        pager::Tx tx, schema::Table* tbl, String8 ks_name, String8 table_name,
         const planner::SelectPlan& sp, DynamicArray<U64> select_col_indices,
         DynamicArray<Optional<AutoString8>> select_col_aliases,
         U64 limit_count, EvalContext ctx
@@ -1906,15 +1907,16 @@ namespace cql::engine {
         DynamicArray<CollectedRow> collected;
         S64                        now_unix_ms = S64(os::unix_ms_now());
 
+        auto part_tree = btree::bind(tbl->btree, tx);
         for (S64 pk_token : sp.locator.pk.in_values) {
-            auto entry_opt = co_await btree::tfind<schema::PartitionEntry>(tbl->btree, pk_token);
+            auto entry_opt = co_await btree::tfind<schema::PartitionEntry>(part_tree, pk_token);
             if (!entry_opt) {
                 continue;
             }
 
             if (schema::has_clustering_keys(*tbl)) {
                 schema::ClusteringBTree ck_btree{
-                    engine.pager, entry_opt->data_page,
+                    tx, entry_opt->data_page,
                     schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
                 };
                 auto ck_it  = co_await btree::begin<U64>(ck_btree);
@@ -1929,7 +1931,7 @@ namespace cql::engine {
                     DynamicArray<bool>        present;
                     io::RowMetadata           row_meta;
                     auto                      ck_v = TArrayView<const U8, U16>{ck_buf.ptr, static_cast<U16>(ck_buf.length)};
-                    co_await read_row_into(engine, tbl, *ck_it, entry_opt->static_page, cv, present, &row_meta, nullptr, ck_v);
+                    co_await read_row_into(tx, tbl, *ck_it, entry_opt->static_page, cv, present, &row_meta, nullptr, ck_v);
                     if (io::row_is_expired(row_meta, now_unix_ms)) {
                         co_await ck_it.advance();
                         continue;
@@ -1948,7 +1950,7 @@ namespace cql::engine {
                 DynamicArray<ColumnValue> cv;
                 DynamicArray<bool>        present;
                 io::RowMetadata           row_meta;
-                co_await read_row_into(engine, tbl, entry_opt->data_page, entry_opt->static_page, cv, present, &row_meta);
+                co_await read_row_into(tx, tbl, entry_opt->data_page, entry_opt->static_page, cv, present, &row_meta);
                 if (io::row_is_expired(row_meta, now_unix_ms)) {
                     continue;
                 }
@@ -1991,7 +1993,7 @@ namespace cql::engine {
     // Cassandra returns for SELECT...WHERE pk IN (...). The BTree's natural
     // order is Murmur3 token order, which differs from input order.
     static coroutine::Task<ExecutionResult> execute_select_pk_in(
-        Engine& engine, schema::Table* tbl, String8 ks_name, String8 table_name,
+        pager::Tx tx, schema::Table* tbl, String8 ks_name, String8 table_name,
         const Select& stmt, const planner::SelectPlan& sp,
         DynamicArray<U64>                   select_col_indices,
         DynamicArray<Optional<AutoString8>> select_col_aliases,
@@ -2012,7 +2014,7 @@ namespace cql::engine {
             one_locator.pk.begin            = pk_bytes;
             one_locator.pk.has_begin        = true;
             one_locator.pk.begin_inclusive  = true;
-            auto range                      = co_await create_table_range_it(engine, tbl, one_locator);
+            auto range                      = co_await create_table_range_it(tx, tbl, one_locator);
 
             auto advance = [&]() -> coroutine::Task<void> {
                 if (is_distinct) {
@@ -2347,7 +2349,7 @@ namespace cql::engine {
     // Produces a fully materialized VirtualRows result; uses the standard locator so it
     // composes with WHERE filters, ORDER BY reverse_clustering, and LIMIT.
     static coroutine::Task<ExecutionResult> execute_select_with_meta(
-        Engine& engine, schema::Table* tbl, String8 ks_name, String8 table_name,
+        pager::Tx tx, schema::Table* tbl, String8 ks_name, String8 table_name,
         const Select& stmt, const planner::SelectPlan& sp, EvalContext ctx, U64 limit_count
     ) {
         VirtualRows vr  = make_virtual_rows_shell_from_ops(*tbl, ks_name, table_name, stmt, sp.projection);
@@ -2387,11 +2389,11 @@ namespace cql::engine {
                     break;
                 }
                 pk_eq_locator.pk.begin = pk_bytes;
-                auto row_range         = co_await create_table_range_it(engine, tbl, pk_eq_locator);
+                auto row_range         = co_await create_table_range_it(tx, tbl, pk_eq_locator);
                 co_await iterate_range(row_range.start, row_range.stop);
             }
         } else if (!sp.locator.pk.has_in) {
-            auto row_range = co_await create_table_range_it(engine, tbl, sp.locator);
+            auto row_range = co_await create_table_range_it(tx, tbl, sp.locator);
             co_await iterate_range(row_range.start, row_range.stop);
         }
         // else: empty PK IN → no rows
@@ -2409,7 +2411,7 @@ namespace cql::engine {
     // semantics): the result is always a single row, and ordering does not
     // change the count.
     static coroutine::Task<ExecutionResult> execute_select_aggregate(
-        Engine& engine, schema::Table* tbl, String8 ks_name, String8 table_name,
+        pager::Tx tx, schema::Table* tbl, String8 ks_name, String8 table_name,
         const Select& stmt, const planner::SelectPlan& sp, EvalContext ctx
     ) {
         VirtualRows vr;
@@ -2443,10 +2445,11 @@ namespace cql::engine {
             }
             const DynamicArray<U8>& prefix      = sp.locator.index_key_prefix;
             auto                    prefix_view = TArrayView<const U8, U16>(prefix.ptr, static_cast<U16>(prefix.length));
+            auto                    idx_tree    = btree::bind(active_idx->btree, tx);
             auto                    idx_it      = co_await btree::find_it<schema::IndexEntry, btree::SearchStrategy::FirstGreaterEqual>(
-                active_idx->btree, prefix_view
+                idx_tree, prefix_view
             );
-            auto idx_end     = btree::end<schema::IndexEntry>(active_idx->btree);
+            auto idx_end     = btree::end<schema::IndexEntry>(idx_tree);
             S64  now_unix_ms = S64(os::unix_ms_now());
 
             while (idx_it != idx_end) {
@@ -2456,14 +2459,14 @@ namespace cql::engine {
                 }
 
                 schema::IndexEntry entry = *idx_it;
-                auto               hit   = co_await read_index_hit_row(engine, tbl, *active_idx, key_view, entry, now_unix_ms);
+                auto               hit   = co_await read_index_hit_row(tx, tbl, *active_idx, key_view, entry, now_unix_ms);
                 if (hit && (!has_filter || eval_filter(hit->cv))) {
                     count++;
                 }
                 co_await idx_it.advance();
             }
         } else {
-            auto row_range   = co_await create_table_range_it(engine, tbl, sp.locator);
+            auto row_range   = co_await create_table_range_it(tx, tbl, sp.locator);
             S64  now_unix_ms = S64(os::unix_ms_now());
             while (row_range.start != row_range.stop) {
                 ColumnRange col_range = co_await row_range.start.deref();
@@ -2513,7 +2516,7 @@ namespace cql::engine {
         DynamicArray<ColumnValue>& old_cv, DynamicArray<bool>& old_present
     ) {
         if (have_indexes) {
-            co_await read_row_into(engine, tbl, row_page, static_page, old_cv, old_present, nullptr, nullptr, ck_bytes);
+            co_await read_row_into(pager::writer(*engine.pager), tbl, row_page, static_page, old_cv, old_present, nullptr, nullptr, ck_bytes);
         }
     }
 
@@ -2542,7 +2545,7 @@ namespace cql::engine {
         if (entry.static_page != 0) {
             DynamicArray<ColumnValue> sc_vals;
             DynamicArray<bool>        sc_present;
-            co_await read_row_into(engine, tbl, 0, entry.static_page, sc_vals, sc_present);
+            co_await read_row_into(pager::writer(*engine.pager), tbl, 0, entry.static_page, sc_vals, sc_present);
             if (any_static_cell(tbl, sc_present)) {
                 co_return;
             }
@@ -2578,7 +2581,7 @@ namespace cql::engine {
                 DynamicArray<bool>                       present;
                 DynamicArray<Optional<io::CellMetadata>> cell_meta;
                 io::RowMetadata                          meta{};
-                co_await read_row_into(engine, tbl, part.entry.data_page, part.entry.static_page, cv, present, &meta, &cell_meta);
+                co_await read_row_into(pager::writer(*engine.pager), tbl, part.entry.data_page, part.entry.static_page, cv, present, &meta, &cell_meta);
                 Optional<io::RowMetadata> new_meta = recompute_row_metadata(tbl, present, cell_meta, existing_marker(meta, true));
                 if (new_meta) {
                     co_await write_row_blob(engine, tbl, cv, present, cell_meta, *new_meta, part.entry.data_page);
@@ -2620,7 +2623,7 @@ namespace cql::engine {
                 DynamicArray<bool>                       present;
                 DynamicArray<Optional<io::CellMetadata>> cell_meta;
                 io::RowMetadata                          meta{};
-                co_await read_row_into(engine, tbl, row.page, part.entry.static_page, cv, present, &meta, &cell_meta, ck_v);
+                co_await read_row_into(pager::writer(*engine.pager), tbl, row.page, part.entry.static_page, cv, present, &meta, &cell_meta, ck_v);
                 Optional<io::RowMetadata> new_meta = recompute_row_metadata(tbl, present, cell_meta, existing_marker(meta, true));
                 if (new_meta) {
                     co_await write_row_blob(engine, tbl, cv, present, cell_meta, *new_meta, row.page);
@@ -2936,8 +2939,8 @@ namespace cql::engine {
         }
     }
 
-    static coroutine::Task<ExecutionResult> execute_inside_transaction(Engine& engine, const Statement& statement, EvalContext ctx, AutoString8& current_keyspace) {
-        co_return co_await visit(statement.value, [&engine, ctx, &current_keyspace](const auto& stmt) -> coroutine::Task<ExecutionResult> {
+    static coroutine::Task<ExecutionResult> execute_inside_transaction(Engine& engine, pager::Tx tx, const Statement& statement, EvalContext ctx, AutoString8& current_keyspace) {
+        co_return co_await visit(statement.value, [&engine, tx, ctx, &current_keyspace](const auto& stmt) -> coroutine::Task<ExecutionResult> {
             using T = RemoveCVRef<decltype(stmt)>;
 
             if constexpr (SameAs<T, CreateKeyspace>) {
@@ -3248,13 +3251,13 @@ namespace cql::engine {
 
                 if (sp.projection.is_aggregate) {
                     co_return co_await execute_select_aggregate(
-                        engine, tbl, ks_name, stmt.from.table_name, stmt, sp, ctx
+                        tx, tbl, ks_name, stmt.from.table_name, stmt, sp, ctx
                     );
                 }
 
                 if (projection_needs_cell_meta(sp.projection)) {
                     co_return co_await execute_select_with_meta(
-                        engine, tbl, ks_name, stmt.from.table_name, stmt, sp, ctx, limit_count
+                        tx, tbl, ks_name, stmt.from.table_name, stmt, sp, ctx, limit_count
                     );
                 }
 
@@ -3281,13 +3284,13 @@ namespace cql::engine {
 
                 if (sp.locator.index_col_idx) {
                     co_return co_await execute_select_index(
-                        engine, tbl, ks_name, stmt.from.table_name, sp, move(select_col_indices), move(select_col_aliases), limit_count, ctx
+                        tx, tbl, ks_name, stmt.from.table_name, sp, move(select_col_indices), move(select_col_aliases), limit_count, ctx
                     );
                 }
 
                 if (stmt.order_by && sp.locator.pk.in_values.length > 0) {
                     co_return co_await execute_select_pk_in_ordered(
-                        engine, tbl, ks_name, stmt.from.table_name, sp, move(select_col_indices), move(select_col_aliases), limit_count, ctx
+                        tx, tbl, ks_name, stmt.from.table_name, sp, move(select_col_indices), move(select_col_aliases), limit_count, ctx
                     );
                 }
 
@@ -3296,11 +3299,11 @@ namespace cql::engine {
                 // has_in with empty in_values means an empty IN list (zero rows).
                 if (sp.locator.pk.in_values.length > 0 || sp.locator.pk.has_in) {
                     co_return co_await execute_select_pk_in(
-                        engine, tbl, ks_name, stmt.from.table_name, stmt, sp, move(select_col_indices), move(select_col_aliases), limit_count, ctx
+                        tx, tbl, ks_name, stmt.from.table_name, stmt, sp, move(select_col_indices), move(select_col_aliases), limit_count, ctx
                     );
                 }
 
-                auto row_range = co_await create_table_range_it(engine, tbl, sp.locator);
+                auto row_range = co_await create_table_range_it(tx, tbl, sp.locator);
                 co_return ExecutionResult{
                     .status             = ExecutionStatus::Success,
                     .kind               = ResultKind::Rows,
@@ -3344,7 +3347,7 @@ namespace cql::engine {
                     };
                 }
 
-                co_return co_await visit(stmt.insert_clause, [&engine, ks, tbl, &stmt, ctx](const auto& v) -> coroutine::Task<ExecutionResult> {
+                co_return co_await visit(stmt.insert_clause, [&engine, tx, ks, tbl, &stmt, ctx](const auto& v) -> coroutine::Task<ExecutionResult> {
                     using T = Decay<decltype(v)>;
 
                     if constexpr (SameAs<T, Insert::NamesValues>) {
@@ -3575,7 +3578,7 @@ namespace cql::engine {
                                 DynamicArray<ColumnValue>                sc_vals;
                                 DynamicArray<bool>                       sc_present;
                                 DynamicArray<Optional<io::CellMetadata>> sc_meta;
-                                co_await read_row_into(engine, tbl, 0, entry.static_page, sc_vals, sc_present, nullptr, &sc_meta);
+                                co_await read_row_into(tx, tbl, 0, entry.static_page, sc_vals, sc_present, nullptr, &sc_meta);
                                 if (new_partition) {
                                     for (U64 i = 0; i < tbl->partition_key_col_indices.length; i++) {
                                         U64 pk_ci         = tbl->partition_key_col_indices[i];
@@ -4174,7 +4177,7 @@ namespace cql::engine {
                     co_return move(*bad_ts);
                 }
 
-                auto dispatch_child = [&engine, &ctx, &current_keyspace, &stmt](const auto& m) -> coroutine::Task<ExecutionResult> {
+                auto dispatch_child = [&engine, tx, &ctx, &current_keyspace, &stmt](const auto& m) -> coroutine::Task<ExecutionResult> {
                     using M     = Decay<decltype(m)>;
                     M child_mod = m;
                     if (child_mod.using_parameters.length == 0) {
@@ -4196,7 +4199,7 @@ namespace cql::engine {
                     }
                     Statement child;
                     child.value = move(child_mod);
-                    co_return co_await execute_inside_transaction(engine, child, ctx, current_keyspace);
+                    co_return co_await execute_inside_transaction(engine, tx, child, ctx, current_keyspace);
                 };
 
                 for (const auto& mod : stmt.statements) {
@@ -4217,9 +4220,15 @@ namespace cql::engine {
     }
 
     coroutine::Task<ExecutionResult> execute(Engine& engine, const Statement& statement, AutoString8& current_keyspace) {
-        pager::Transaction tx{engine.pager};
+        bool is_select = visit(statement.value, []<typename T>(const T&) { return SameAs<T, Select>; });
+        // DDL also changes engine.schema in memory, which readers would otherwise see before it is durable
+        bool               is_ddl = visit(statement.value, []<typename T>(const T&) {
+            return !(SameAs<T, Select> || SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete> || SameAs<T, Batch> || SameAs<T, UseKeyspace>);
+        });
+        pager::Transaction tx{engine.pager, is_select ? pager::TxMode::Read : pager::TxMode::Write};
+        tx.hold_lock_until_durable = is_ddl;
         co_await tx.begin();
-        auto result = co_await execute_inside_transaction(engine, statement, EvalContext{}, current_keyspace);
+        auto result = co_await execute_inside_transaction(engine, tx.tx(), statement, EvalContext{}, current_keyspace);
         if (result.kind == ResultKind::Rows && result.status == ExecutionStatus::Success) {
             result.deferred_tx = move(tx);
         } else {
@@ -4554,9 +4563,11 @@ namespace cql::engine {
                         for (auto& c : rel.columns) {
                             push_back(col_types, column_type(String8(c.identifier)));
                         }
-                        AutoString8 names       = joined_names(rel.columns);
-                        auto        tuple_of    = [&]() { return type::create_tuple(DynamicArray<type::Type>(col_types), true); };
-                        const bool  single_bind = rel.values.length == 1 && type_matches_tag<BindMarker>(rel.values[0].value);
+                        AutoString8 names    = joined_names(rel.columns);
+                        auto        tuple_of = [&]() {
+                            return type::create_tuple(DynamicArray<type::Type>(col_types), true);
+                        };
+                        const bool single_bind = rel.values.length == 1 && type_matches_tag<BindMarker>(rel.values[0].value);
                         if (rel.operator_ == Operator::in) {
                             if (single_bind) {
                                 found(BindSlot{.term = &rel.values[0]}, get<BindMarker>(rel.values[0].value), type::create_list(tuple_of()), String8(AutoString8("in") + String8(names)));

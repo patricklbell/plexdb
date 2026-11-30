@@ -20,25 +20,28 @@ export {
                                                    }}};
     inline os::Poll           g_test_poll{};
 
+    // @note checkpoints after every commit, so tests observe the db file directly
+    inline constexpr pager::Config TEST_PAGER_CONFIG{.checkpoint_interval = 1};
+
     inline Pager test_pager(os::Handle f) {
         Pager p;
-        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f), g_test_sync_consumer, g_test_poll);
+        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, TEST_PAGER_CONFIG), g_test_sync_consumer, g_test_poll);
         return p;
     }
     inline Pager test_pager(os::Handle f, os::Handle wal) {
         Pager p;
-        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, wal), g_test_sync_consumer, g_test_poll);
+        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, wal, TEST_PAGER_CONFIG), g_test_sync_consumer, g_test_poll);
         return p;
     }
 
     inline Pager create_test_pager(os::Handle f, U64 page_size) {
         pager::Header header = aio::drive(pager::create(g_test_sync_file_io_ctx, f, page_size), g_test_sync_consumer, g_test_poll);
-        return Pager{&g_test_sync_file_io_ctx, f, header};
+        return Pager{&g_test_sync_file_io_ctx, f, header, TEST_PAGER_CONFIG};
     }
     inline Pager create_test_pager(os::Handle f, os::Handle wal, U64 page_size) {
         Pager         p;
         pager::Header header = aio::drive(pager::create(g_test_sync_file_io_ctx, f, page_size), g_test_sync_consumer, g_test_poll);
-        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, wal, header), g_test_sync_consumer, g_test_poll);
+        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, wal, header, TEST_PAGER_CONFIG), g_test_sync_consumer, g_test_poll);
         return p;
     }
 

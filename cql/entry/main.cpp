@@ -28,7 +28,6 @@ static volatile sig_atomic_t g_signal_count = 0;
 static void                                         assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number);
 static void                                         crash_handler(int signal_number);
 static void                                         signal_handler(int);
-static Optional<String8>                            load_credentials(String8 path, native::ServerConfig& config);
 static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override = {});
 
 int main(int argc, char* argv[]) {
@@ -47,6 +46,8 @@ int main(int argc, char* argv[]) {
     U64 db_path_arg             = argparse::add_positional(arg_parser, "db_path", "Path to the database file");
     U64 port_arg                = argparse::add_option(arg_parser, "--port", "-p", "TCP port to listen on", "9042");
     U64 checkpoint_interval_arg = argparse::add_option(arg_parser, "--checkpoint-interval", "-c", "Maximum number of transactions held in-memory before writing to database", "1000");
+    U64 page_cache_pages_arg    = argparse::add_option(arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536");
+    U64 max_in_flight_arg       = argparse::add_option(arg_parser, "--max-in-flight-per-connection", "", "Maximum requests of one connection executing concurrently", "128");
     U64 no_uring_arg            = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
     U64 no_wal_arg              = argparse::add_flag(arg_parser, "--no-wal", "-W", "Disable write-ahead-log (WAL)");
     U64 auth_file_arg           = argparse::add_option(arg_parser, "--auth-file", "-a", "Enable PasswordAuthenticator with credentials read from a file of 'username:password' lines", "");
@@ -72,6 +73,7 @@ int main(int argc, char* argv[]) {
     String8 db_path             = argparse::get_positional(args, db_path_arg);
     U16     port                = u16_from_str(argparse::get_option(args, port_arg));
     U64     checkpoint_interval = u64_from_str(argparse::get_option(args, checkpoint_interval_arg));
+    U64     page_cache_pages    = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
     bool    no_uring            = argparse::has_flag(args, no_uring_arg);
     bool    no_wal              = argparse::has_flag(args, no_wal_arg);
     if (port == 0) {
@@ -100,8 +102,9 @@ int main(int argc, char* argv[]) {
     };
 
     native::ServerConfig server_config{};
+    server_config.max_in_flight_per_connection = u64_from_str(argparse::get_option(args, max_in_flight_arg));
     if (String8 auth_file_path = argparse::get_option(args, auth_file_arg); auth_file_path.length > 0) {
-        Optional<String8> err = load_credentials(auth_file_path, server_config);
+        Optional<String8> err = native::load_credentials(auth_file_path, server_config.credentials);
         if (err) {
             println(*err);
             return 1;
@@ -130,17 +133,18 @@ int main(int argc, char* argv[]) {
 
         Engine engine;
         engine.port = port;
-        Pager pager;
+        Pager         pager;
+        pager::Config pager_config{.checkpoint_interval = checkpoint_interval, .page_cache_pages = page_cache_pages};
 
         auto initialize_database = [&]() -> coroutine::Task<> {
             if (db_create) {
                 // @todo make pager creation safe?
                 auto header = co_await pager::create(file_io_ctx, db_file, page_size);
                 if (no_wal) {
-                    pager = Pager{&file_io_ctx, static_cast<os::Handle>(db_file), header, checkpoint_interval};
+                    pager = Pager{&file_io_ctx, static_cast<os::Handle>(db_file), header, pager_config};
                 } else {
                     opt_wal_file = os::File{os::file_open(db_path + ".wal"_as)};
-                    co_await pager::init(pager, &file_io_ctx, db_file, static_cast<os::Handle>(*opt_wal_file), header);
+                    co_await pager::init(pager, &file_io_ctx, db_file, static_cast<os::Handle>(*opt_wal_file), header, pager_config);
                 }
 
                 {
@@ -153,10 +157,10 @@ int main(int argc, char* argv[]) {
                 println("created new database \"", db_path, "\"");
             } else {
                 if (no_wal) {
-                    co_await pager::init(pager, &file_io_ctx, db_file);
+                    co_await pager::init(pager, &file_io_ctx, db_file, pager_config);
                 } else {
                     opt_wal_file = os::File{os::file_open(db_path + ".wal"_as)};
-                    co_await pager::init(pager, &file_io_ctx, db_file, static_cast<os::Handle>(*opt_wal_file));
+                    co_await pager::init(pager, &file_io_ctx, db_file, static_cast<os::Handle>(*opt_wal_file), pager_config);
                 }
             }
 
@@ -247,46 +251,4 @@ static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(Tagge
                                return true;
                            }}}
     };
-}
-
-// One credential per line as `username:password`; blank lines and lines starting with '#' are skipped.
-static Optional<String8> load_credentials(String8 path, native::ServerConfig& config) {
-    if (!os::file_exists(path)) {
-        return {"auth file does not exist"};
-    }
-    os::File         file{os::file_open(path, os::AccessFlags(os::READ))};
-    U64              size = os::file_get_stats(file).byte_count;
-    DynamicArray<U8> bytes{};
-    resize(bytes, size);
-    if (size > 0) {
-        os::file_read(file, {.start = 0, .end = size}, bytes.ptr);
-    }
-
-    U64 line_start = 0;
-    for (U64 i = 0; i <= size; i++) {
-        if (i < size && bytes[i] != '\n') {
-            continue;
-        }
-        U64 line_end = i;
-        if (line_end > line_start && bytes[line_end - 1] == '\r') {
-            line_end--;
-        }
-        String8 line(reinterpret_cast<const char*>(bytes.ptr + line_start), line_end - line_start);
-        line_start = i + 1;
-        if (line.length == 0 || line.data[0] == '#') {
-            continue;
-        }
-        Optional<U64> colon = find(line, ':');
-        if (!colon || *colon == 0) {
-            return {"auth file lines must be 'username:password'"};
-        }
-        push_back(config.credentials, native::AuthCredential{
-            .username = AutoString8(String8(line.data, *colon)),
-            .password = AutoString8(String8(line.data + *colon + 1, line.length - *colon - 1)),
-        });
-    }
-    if (config.credentials.length == 0) {
-        return {"auth file contains no credentials"};
-    }
-    return {};
 }

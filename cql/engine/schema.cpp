@@ -903,7 +903,7 @@ namespace cql::schema {
         }
 
         U64 btree_page = co_await btree::create_paged(
-            *schema.tables_blob.pager,
+            schema.tables_blob.tx,
             btree::FixedKeyPolicy<S64>{}, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}
         );
 
@@ -930,7 +930,7 @@ namespace cql::schema {
         tbl.name      = String8{ts_ref.name.c_str, ts_ref.name.length};
         tbl.options   = popts.value.options;
         tbl.btree     = PartitionBTree{
-            schema.tables_blob.pager, btree_page,
+            schema.tables_blob.tx, btree_page,
             btree::FixedKeyPolicy<S64>{}, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}
         };
         Table& tbl_ref = push_back(ks.tbls, move(tbl));
@@ -1115,7 +1115,7 @@ namespace cql::schema {
         DynamicArray<clustering_compare::ClusteringColumnSpec> key_specs      = make_index_key_specs(tbl, col_idx, kind);
         auto                                                   key_specs_view = TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(key_specs.ptr, key_specs.length);
         U64                                                    btree_page     = co_await btree::create_paged(
-            *schema.indexes_blob.pager,
+            schema.indexes_blob.tx,
             ClusteringKeyPolicy{clustering_compare::ClusteringKeyComparator{key_specs_view}}, btree::FixedValuePolicy<sizeof(IndexEntry)>{}
         );
 
@@ -1143,7 +1143,7 @@ namespace cql::schema {
         idx.kind      = kind;
         idx.key_specs = move(key_specs);
         idx.btree     = IndexBTree{
-            schema.indexes_blob.pager, btree_page,
+            schema.indexes_blob.tx, btree_page,
             make_index_key_policy(idx), btree::FixedValuePolicy<sizeof(IndexEntry)>{}
         };
         Index& idx_ref = push_back(tbl.indexes, move(idx));

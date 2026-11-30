@@ -24,7 +24,7 @@ namespace plexdb::tcp {
         return (U64(conn.generation & 0x0FFF'FFFFu) << 32) | U64(conn.client.u32[0]);
     }
 
-    inline Connection* find_by_token(MapFixedSentinel<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS, os::zero_handle()>& map, U64 token) {
+    inline Connection* find_by_token(MapFixedChained<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS>& map, U64 token) {
         os::Handle  client = os::Handle{.u32 = {U32(token & 0xFFFF'FFFFu)}};
         Connection* conn   = find(map, client);
         return conn != nullptr && (conn->generation & 0x0FFF'FFFFu) == U32(token >> 32) ? conn : nullptr;
@@ -46,7 +46,7 @@ export namespace plexdb::tcp {
     struct UringListenerState {
         uring::Ring                                                                                     ring;
         Stats                                                                                           stats;
-        MapFixedSentinel<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS, os::zero_handle()> client_to_connection;
+        MapFixedChained<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS>                     client_to_connection;
         U32                                                                                             next_generation = 0;
         ReceiveFunctor                                                                                  receive_fn;
         SendFunctor                                                                                     send_fn;
@@ -85,7 +85,7 @@ export namespace plexdb::tcp {
         os::Handle                                                                   socket;
         Stats                                                                        stats;
         os::Poll*                                                                    poll;
-        MapFixedSentinel<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS> client_to_connection;
+        MapFixedChained<os::Handle, Connection, 2_u64 * MAX_CONCURRENT_CONNECTIONS>  client_to_connection;
         ReceiveFunctor                                                               receive_fn;
         SendFunctor                                                                  send_fn;
 

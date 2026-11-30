@@ -26,7 +26,7 @@ export namespace plexdb::blob {
         U64              offset = 0;
 
         explicit operator bool() const {
-            return blob.pager != nullptr;
+            return blob.tx.pager != nullptr;
         }
 
         // Advance offset without any I/O.
@@ -127,43 +127,24 @@ export namespace plexdb::blob {
     // BlobCursor operations (defined after get so the template is visible)
     // ========================================================================
 
-    // Load BlobCursor from a page. Must be called inside an active transaction.
-    coroutine::Task<BlobCursor> create_cursor(pager::Pager* pager, U64 page_idx) {
+    // Load BlobCursor from a page through transaction `tx`; the cursor reads through it.
+    coroutine::Task<BlobCursor> create_cursor(pager::Tx tx, U64 page_idx) {
         BlobCursor c;
-        co_await load(c.blob, pager, page_idx);
+        co_await load(c.blob, tx, page_idx);
         co_return c;
     }
 
-    // Copy 'size' bytes at cursor.offset into 'dst'.
-    // Opens its own short transaction if none is active; otherwise uses the caller's.
-    // Advances cursor.offset by 'size'.
+    // Copy 'size' bytes at cursor.offset into 'dst'. Advances cursor.offset by 'size'.
     coroutine::Task<void> read(BlobCursor& cursor, U8* dst, U64 size) {
-        bool               own_tx = !cursor.blob.pager->transaction_active;
-        pager::Transaction tx{cursor.blob.pager};
-        if (own_tx) {
-            co_await tx.begin();
-        }
         co_await get(cursor.blob, dst, size, cursor.offset);
-        if (own_tx) {
-            co_await tx.commit();
-        }
         cursor.offset += size;
     }
 
     // Read the U64 length prefix of a variable-length column and skip past it
     // (length prefix + payload).
-    // Opens its own short transaction if none is active; otherwise uses the caller's.
     coroutine::Task<void> skip_varlen(BlobCursor& cursor) {
-        U64                length;
-        bool               own_tx = !cursor.blob.pager->transaction_active;
-        pager::Transaction tx{cursor.blob.pager};
-        if (own_tx) {
-            co_await tx.begin();
-        }
+        U64 length;
         co_await get(cursor.blob, reinterpret_cast<U8*>(&length), sizeof(U64), cursor.offset);
-        if (own_tx) {
-            co_await tx.commit();
-        }
         cursor.offset += sizeof(U64) + length;
     }
 }
