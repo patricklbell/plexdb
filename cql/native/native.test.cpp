@@ -688,10 +688,11 @@ PAGER_TEST_CASE("Native protocol data persists across restarts", "[cql.native]")
             co_await engine::create_database(pager);
             co_await tx.commit();
         }
-        Engine engine;
-        co_await engine::init(engine, &pager);
+        engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
+        engine::Catalog      catalog;
+        co_await engine::load_catalog(catalog, pager);
 
-        run_native_server_with_handshake(engine, port1, [&](Socket& client, Notifier& interrupt) {
+        run_native_server_with_handshake(shard, catalog, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE pks;").opcode == op::RESULT);
             CHECK(send_query(client, "CREATE TABLE pks.data (id int PRIMARY KEY, val text);").opcode == op::RESULT);
             CHECK(send_query(client, "INSERT INTO pks.data (id, val) VALUES (99, 'persisted');").opcode == op::RESULT);
@@ -701,11 +702,12 @@ PAGER_TEST_CASE("Native protocol data persists across restarts", "[cql.native]")
     }
 
     {
-        Pager  pager = test_pager(db_file);
-        Engine engine;
-        co_await engine::init(engine, &pager);
+        Pager                pager = test_pager(db_file);
+        engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
+        engine::Catalog      catalog;
+        co_await engine::load_catalog(catalog, pager);
 
-        run_native_server_with_handshake(engine, port2, [&](Socket& client, Notifier& interrupt) {
+        run_native_server_with_handshake(shard, catalog, port2, [&](Socket& client, Notifier& interrupt) {
             Frame sel = send_query(client, "SELECT * FROM pks.data;");
             CHECK(result_kind(sel) == result::ROWS);
             CHECK(body_contains(sel, "persisted"));
@@ -740,10 +742,11 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
             co_await engine::create_database(pager);
             co_await tx.commit();
         }
-        Engine engine;
-        co_await engine::init(engine, &pager);
+        engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
+        engine::Catalog      catalog;
+        co_await engine::load_catalog(catalog, pager);
 
-        run_native_server_with_handshake(engine, port1, [&](Socket& client, Notifier& interrupt) {
+        run_native_server_with_handshake(shard, catalog, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE wks;").opcode == op::RESULT);
             CHECK(send_query(client, "CREATE TABLE wks.entries (id int PRIMARY KEY, msg text);").opcode == op::RESULT);
             CHECK(send_query(client, "INSERT INTO wks.entries (id, msg) VALUES (1, 'durable');").opcode == op::RESULT);
@@ -755,13 +758,14 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
     }
 
     {
-        Handle db    = file_open(db_path);
-        Handle wal   = file_open(wal_path);
-        Pager  pager = test_pager(db, wal);
-        Engine engine;
-        co_await engine::init(engine, &pager);
+        Handle               db    = file_open(db_path);
+        Handle               wal   = file_open(wal_path);
+        Pager                pager = test_pager(db, wal);
+        engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
+        engine::Catalog      catalog;
+        co_await engine::load_catalog(catalog, pager);
 
-        run_native_server_with_handshake(engine, port2, [&](Socket& client, Notifier& interrupt) {
+        run_native_server_with_handshake(shard, catalog, port2, [&](Socket& client, Notifier& interrupt) {
             Frame sel = send_query(client, "SELECT * FROM wks.entries;");
             CHECK(result_kind(sel) == result::ROWS);
             CHECK(body_contains(sel, "durable"));
@@ -803,10 +807,11 @@ PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
             co_await engine::create_database(pager);
             co_await tx.commit();
         }
-        Engine engine;
-        co_await engine::init(engine, &pager);
+        engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
+        engine::Catalog      catalog;
+        co_await engine::load_catalog(catalog, pager);
 
-        run_native_server_with_handshake(engine, port1, [&](Socket& client, Notifier& interrupt) {
+        run_native_server_with_handshake(shard, catalog, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE ks;").opcode == op::RESULT);
             CHECK(send_query(client, "CREATE TABLE ks.t (pk int, ck int, info text STATIC, PRIMARY KEY (pk, ck));").opcode == op::RESULT);
             CHECK(send_query(client, "INSERT INTO ks.t (pk, ck, info) VALUES (7, 1, 'persistent');").opcode == op::RESULT);
@@ -815,13 +820,14 @@ PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
         destroy_test_pager(pager);
     }
 
-    Handle db2    = file_open(db_path);
-    Handle wal2   = file_open(wal_path);
-    Pager  pager2 = test_pager(db2, wal2);
-    Engine engine2;
-    co_await engine::init(engine2, &pager2);
+    Handle               db2    = file_open(db_path);
+    Handle               wal2   = file_open(wal_path);
+    Pager                pager2 = test_pager(db2, wal2);
+    engine::ShardStorage shard2{.pager = &pager2, .virtual_tables = {}};
+    engine::Catalog      catalog2;
+    co_await engine::load_catalog(catalog2, pager2);
 
-    run_native_server_with_handshake(engine2, port2, [&](Socket& client, Notifier& interrupt) {
+    run_native_server_with_handshake(shard2, catalog2, port2, [&](Socket& client, Notifier& interrupt) {
         Frame sel = send_query(client, "SELECT * FROM ks.t WHERE pk = 7;");
         CHECK(result_kind(sel) == result::ROWS);
         CHECK(body_contains(sel, "persistent"));
@@ -876,13 +882,14 @@ PAGER_TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]")
             co_await engine::create_database(pager);
             co_await tx.commit();
         }
-        Engine eng;
-        co_await engine::init(eng, &pager);
+        engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
+        engine::Catalog      catalog;
+        co_await engine::load_catalog(catalog, pager);
 
         Poll     poll{};
         Notifier interrupt{};
         auto     signal_consumer = aio::create_notifier_consumer(interrupt, poll);
-        native::run(port1, eng, [&ready] { signal_notify_safe(ready); }, false, g_test_sync_consumer, signal_consumer, poll);
+        native::run(port1, shard, catalog, [&ready] { signal_notify_safe(ready); }, false, g_test_sync_consumer, signal_consumer, poll);
         process_exit(0);
     }
 
@@ -911,13 +918,14 @@ PAGER_TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]")
     signal_send_kill(child);
     process_wait(child);
 
-    Handle db    = file_open(db_path);
-    Handle wal   = file_open(wal_path);
-    Pager  pager = test_pager(db, wal);
-    Engine eng2;
-    co_await engine::init(eng2, &pager);
+    Handle               db    = file_open(db_path);
+    Handle               wal   = file_open(wal_path);
+    Pager                pager = test_pager(db, wal);
+    engine::ShardStorage shard2{.pager = &pager, .virtual_tables = {}};
+    engine::Catalog      catalog2;
+    co_await engine::load_catalog(catalog2, pager);
 
-    run_native_server_with_handshake(eng2, port2, [&](Socket& client, Notifier& interrupt) {
+    run_native_server_with_handshake(shard2, catalog2, port2, [&](Socket& client, Notifier& interrupt) {
         Frame sel = send_query(client, "SELECT * FROM ks.t;");
         CHECK(result_kind(sel) == result::ROWS);
         for (int i = 0; i < confirmed_count; i++) {

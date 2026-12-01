@@ -43,7 +43,7 @@ using namespace cql;
 using namespace cql::column_types;
 
 export namespace cql::native {
-    coroutine::Task<void> handle_connection(Server& server, const tcp::Request& req);
+    coroutine::Task<void> handle_connection(engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req);
 }
 
 export namespace cql::native {
@@ -51,16 +51,18 @@ export namespace cql::native {
     concept OnReady = requires(F f) { f(); };
 
     Optional<String8> run(
-        U16 port, Engine& engine,
+        U16 port, engine::ShardStorage& shard, engine::Catalog& catalog,
         const OnReady auto& on_ready_callback, bool use_uring,
         aio::EventConsumer& file_io_consumer, aio::EventConsumer& signal_consumer, os::Poll& io_poll,
         uring::IOBudgetOverride network_override = {},
         const ServerConfig&     config           = {}
     ) {
-        Server     server{.engine = &engine, .config = &config, .connections = {}, .next_connection_id = 1, .requests = {}};
-        const auto connection_handler = [&server](const tcp::Request& req) -> coroutine::Task<void, coroutine::Start::Eager> {
+        // @note declared before the listener: connections and their requests are torn down first
+        SchemaChangeSubscribers subscribers;
+        RequestTasks            requests;
+        const auto              connection_handler = [&shard, &catalog, &config, &subscribers, &requests](const tcp::Request& req) -> coroutine::Task<void, coroutine::Start::Eager> {
             ZoneScopedN("request");
-            co_await handle_connection(server, req);
+            co_await handle_connection(shard, catalog, config, subscribers, requests, req);
             co_return;
         };
 

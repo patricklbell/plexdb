@@ -1,4 +1,5 @@
 module;
+#include <atomic>
 #include <coroutine>
 #include <cstring>
 #include <plexdb/support/tracy/tracy.hpp>
@@ -22,15 +23,66 @@ import cql.engine.planner;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    coroutine::Task<> init(Engine& engine, Pager* in_pager) {
-        engine.pager = in_pager;
+    // ========================================================================
+    // schema versions
+    // ========================================================================
+    static void destroy_version(SchemaVersion* v) {
+        v->~SchemaVersion();
+        os::deallocate(v);
+    }
 
-        U64 schema_page = in_pager->header.root_page;
+    SchemaPin::SchemaPin(SchemaVersion* v)
+        : version(v) {
+        if (version != nullptr) {
+            version->pins.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    SchemaPin::~SchemaPin() {
+        if (version != nullptr && version->pins.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            destroy_version(version);
+        }
+    }
+
+    SchemaPin::SchemaPin(SchemaPin&& o) noexcept
+        : version(o.version) {
+        o.version = nullptr;
+    }
+
+    SchemaPin& SchemaPin::operator=(SchemaPin&& o) noexcept {
+        if (this != &o) {
+            SchemaPin old{move(*this)};
+            version   = o.version;
+            o.version = nullptr;
+        }
+        return *this;
+    }
+
+    SchemaPin pin(const SchemaVersions& versions) {
+        return SchemaPin{versions.current.version};
+    }
+
+    // @note requires an active transaction on `pager`
+    static coroutine::Task<SchemaPin> load_schema_version(Pager& pager) {
+        U64 schema_page = pager.header.root_page;
         assert_true(schema_page != MAX_U64, "root page is empty, database is corrupted");
-        pager::Transaction tx{in_pager};
+        SchemaPin next{new (os::allocate_zero(sizeof(SchemaVersion))) SchemaVersion{}};
+        co_await schema::load(next.version->schema, &pager, schema_page);
+        co_return next;
+    }
+
+    static void publish(SchemaVersions& versions, SchemaPin next) {
+        U64 previous                 = versions.current.version != nullptr ? versions.current.version->schema.version : 0;
+        next.version->schema.version = previous + 1;
+        versions.current             = move(next);
+    }
+
+    coroutine::Task<> load_catalog(Catalog& catalog, Pager& pager) {
+        pager::Transaction tx{&pager};
         co_await tx.begin();
-        co_await schema::load(engine.schema, in_pager, schema_page);
+        SchemaPin loaded = co_await load_schema_version(pager);
         co_await tx.commit();
+        publish(catalog.schemas, move(loaded));
     }
 
     coroutine::Task<void> create_database(Pager& pager) {
@@ -47,69 +99,69 @@ namespace cql::engine {
 
     // Rebuilds slot `idx` from build_fn only when the schema has changed since it was last
     // cached; returns a copy so callers (which filter/project in place) can't corrupt the cache.
-    static VirtualRows cached_virtual_rows(Engine& engine, U64 idx, auto&& build_fn) {
-        VirtualTableCacheEntry& entry = engine.virtual_table_cache[idx];
-        if (entry.schema_version != engine.schema.version) {
+    static VirtualRows cached_virtual_rows(VirtualTables& vt, const schema::Schema& schema, U64 idx, auto&& build_fn) {
+        VirtualTableCacheEntry& entry = vt.cache[idx];
+        if (entry.schema_version != schema.version) {
             entry.rows           = build_fn();
-            entry.schema_version = engine.schema.version;
+            entry.schema_version = schema.version;
         }
         return entry.rows;
     }
 
     // @todo in cassandra the schema is stored in the database directly, this is probably a good idea in future
-    Optional<VirtualRows> try_system_select(Engine& engine, String8 keyspace, String8 table) {
+    static Optional<VirtualRows> try_system_select(VirtualTables& vt, schema::Schema& schema, String8 keyspace, String8 table) {
         if (keyspace == "system") {
             if (table == "local") {
-                return cached_virtual_rows(engine, 0, [&] { return create_system_local(engine.port, engine.schema); });
+                return cached_virtual_rows(vt, schema, 0, [&] { return create_system_local(vt.native_port, schema); });
             }
             if (table == "peers") {
-                return cached_virtual_rows(engine, 1, [&] { return create_system_peers(); });
+                return cached_virtual_rows(vt, schema, 1, [&] { return create_system_peers(); });
             }
             if (table == "peers_v2") {
-                return cached_virtual_rows(engine, 2, [&] { return create_system_peers_v2(); });
+                return cached_virtual_rows(vt, schema, 2, [&] { return create_system_peers_v2(); });
             }
         }
         if (keyspace == "system_schema") {
             if (table == "keyspaces") {
-                return cached_virtual_rows(engine, 3, [&] { return create_schema_keyspaces(engine.schema); });
+                return cached_virtual_rows(vt, schema, 3, [&] { return create_schema_keyspaces(schema); });
             }
             if (table == "tables") {
-                return cached_virtual_rows(engine, 4, [&] { return create_schema_tables(engine.schema); });
+                return cached_virtual_rows(vt, schema, 4, [&] { return create_schema_tables(schema); });
             }
             if (table == "columns") {
-                return cached_virtual_rows(engine, 5, [&] { return create_schema_columns(engine.schema); });
+                return cached_virtual_rows(vt, schema, 5, [&] { return create_schema_columns(schema); });
             }
             if (table == "views") {
-                return cached_virtual_rows(engine, 6, [&] { return create_schema_views(engine.schema); });
+                return cached_virtual_rows(vt, schema, 6, [&] { return create_schema_views(schema); });
             }
             if (table == "indexes") {
-                return cached_virtual_rows(engine, 7, [&] { return create_schema_indexes(engine.schema); });
+                return cached_virtual_rows(vt, schema, 7, [&] { return create_schema_indexes(schema); });
             }
             if (table == "triggers") {
-                return cached_virtual_rows(engine, 8, [&] { return create_schema_triggers(engine.schema); });
+                return cached_virtual_rows(vt, schema, 8, [&] { return create_schema_triggers(schema); });
             }
             if (table == "dropped_columns") {
-                return cached_virtual_rows(engine, 9, [&] { return create_schema_dropped_columns(engine.schema); });
+                return cached_virtual_rows(vt, schema, 9, [&] { return create_schema_dropped_columns(schema); });
             }
             if (table == "types") {
-                return cached_virtual_rows(engine, 10, [&] { return create_schema_types(engine.schema); });
+                return cached_virtual_rows(vt, schema, 10, [&] { return create_schema_types(schema); });
             }
             if (table == "functions") {
-                return cached_virtual_rows(engine, 11, [&] { return create_schema_functions(engine.schema); });
+                return cached_virtual_rows(vt, schema, 11, [&] { return create_schema_functions(schema); });
             }
             if (table == "aggregates") {
-                return cached_virtual_rows(engine, 12, [&] { return create_schema_aggregates(engine.schema); });
+                return cached_virtual_rows(vt, schema, 12, [&] { return create_schema_aggregates(schema); });
             }
         }
         if (keyspace == "system_virtual_schema") {
             if (table == "keyspaces") {
-                return cached_virtual_rows(engine, 13, [&] { return create_virtual_schema_keyspaces(); });
+                return cached_virtual_rows(vt, schema, 13, [&] { return create_virtual_schema_keyspaces(); });
             }
             if (table == "tables") {
-                return cached_virtual_rows(engine, 14, [&] { return create_virtual_schema_tables(); });
+                return cached_virtual_rows(vt, schema, 14, [&] { return create_virtual_schema_tables(); });
             }
             if (table == "columns") {
-                return cached_virtual_rows(engine, 15, [&] { return create_virtual_schema_columns(); });
+                return cached_virtual_rows(vt, schema, 15, [&] { return create_virtual_schema_columns(); });
             }
         }
         return {};
@@ -368,16 +420,16 @@ namespace cql::engine {
     // (plexdb::blob never reallocates it on resize), so reusing existing_page keeps the
     // page number — and therefore every pointer to it (PartitionEntry, IndexEntry) — valid
     // across content changes; only actual row/partition deletion needs blob::remove.
-    static coroutine::Task<U64> write_blob_in_place(Engine& engine, U64 existing_page, const U8* data, U64 length) {
+    static coroutine::Task<U64> write_blob_in_place(Pager* pager, U64 existing_page, const U8* data, U64 length) {
         if (existing_page == 0) {
-            U64                    page = co_await blob::create_paged_dynamic(*engine.pager);
+            U64                    page = co_await blob::create_paged_dynamic(*pager);
             blob::BlobDynamicPaged b;
-            co_await blob::load(b, engine.pager, page);
+            co_await blob::load(b, pager, page);
             co_await blob::insert(b, data, length);
             co_return page;
         }
         blob::BlobDynamicPaged b;
-        co_await blob::load(b, engine.pager, existing_page);
+        co_await blob::load(b, pager, existing_page);
         co_await blob::resize(b, length);
         co_await blob::update(b, data, length, 0);
         co_return existing_page;
@@ -396,7 +448,7 @@ namespace cql::engine {
     // Serialise non-key, non-static columns from col_values/col_present into the row blob;
     // returns the page index (existing_page if reused in place, else a freshly allocated
     // one). CK columns are stored in the encoded key bytes, so they are never written here.
-    static coroutine::Task<U64> write_row_blob(Engine& engine, const schema::Table* tbl, const DynamicArray<ColumnValue>& col_values, const DynamicArray<bool>& col_present, const DynamicArray<Optional<io::CellMetadata>>& cell_meta, const io::RowMetadata& metadata = {}, U64 existing_page = 0) {
+    static coroutine::Task<U64> write_row_blob(Pager* pager, const schema::Table* tbl, const DynamicArray<ColumnValue>& col_values, const DynamicArray<bool>& col_present, const DynamicArray<Optional<io::CellMetadata>>& cell_meta, const io::RowMetadata& metadata = {}, U64 existing_page = 0) {
         DynamicArray<U8> buf;
         auto             write_fn = io::sync_buffer_writer(buf);
         auto             write    = io::to_writer(write_fn);
@@ -424,7 +476,7 @@ namespace cql::engine {
                 io::write_column_value(write, col_values[ci], tbl->cols[ci].type);
             }
         }
-        co_return co_await write_blob_in_place(engine, existing_page, buf.ptr, buf.length);
+        co_return co_await write_blob_in_place(pager, existing_page, buf.ptr, buf.length);
     }
 
     static coroutine::Task<ColumnValue> materialize_as_column_value(
@@ -1034,7 +1086,7 @@ namespace cql::engine {
     // Returns whether the table has any present static column value (callers use this,
     // not entry.static_page, to decide whether an otherwise-empty partition should be
     // dropped — the static page itself is now always present).
-    static coroutine::Task<bool> rewrite_static(Engine& engine, schema::PartitionEntry& entry, const schema::Table* tbl, const DynamicArray<ColumnValue>& col_values, const DynamicArray<bool>& col_present, const DynamicArray<Optional<io::CellMetadata>>& cell_meta = {}) {
+    static coroutine::Task<bool> rewrite_static(Pager* pager, schema::PartitionEntry& entry, const schema::Table* tbl, const DynamicArray<ColumnValue>& col_values, const DynamicArray<bool>& col_present, const DynamicArray<Optional<io::CellMetadata>>& cell_meta = {}) {
         bool any_static = false;
         for (U64 si : tbl->static_col_indices) {
             if (si < col_present.length && col_present[si]) {
@@ -1069,7 +1121,7 @@ namespace cql::engine {
             }
         }
 
-        entry.static_page = co_await write_blob_in_place(engine, entry.static_page, buf.ptr, buf.length);
+        entry.static_page = co_await write_blob_in_place(pager, entry.static_page, buf.ptr, buf.length);
         co_return any_static;
     }
 
@@ -1112,7 +1164,7 @@ namespace cql::engine {
     };
 
     static coroutine::Task<RmwRowState> rmw_row(
-        Engine& engine, const schema::Table* tbl,
+        Pager* pager, const schema::Table* tbl,
         U64 existing_row_page, U64 static_page, TArrayView<const U8, U16> ck_bytes,
         const planner::RowLocator*   pk_inject_locator,
         const planner::MutationSpec& spec, const io::CellMetadata& new_cell_meta,
@@ -1120,7 +1172,7 @@ namespace cql::engine {
     ) {
         RmwRowState st;
         st.row_existed = existing_row_page != 0;
-        co_await read_row_into(pager::writer(*engine.pager), tbl, existing_row_page, static_page, st.col_values, st.col_present, &st.old_meta, &st.cell_meta, ck_bytes);
+        co_await read_row_into(pager::writer(*pager), tbl, existing_row_page, static_page, st.col_values, st.col_present, &st.old_meta, &st.cell_meta, ck_bytes);
         if (pk_inject_locator != nullptr) {
             co_await inject_pk_values(tbl, *pk_inject_locator, ctx, st.col_values, st.col_present);
         }
@@ -1318,7 +1370,7 @@ namespace cql::engine {
         }
     }
 
-    static coroutine::Task<void> backfill_index(Engine& engine, schema::Table* tbl, schema::Index& idx) {
+    static coroutine::Task<void> backfill_index(Pager* pager, schema::Table* tbl, schema::Index& idx) {
         const type::Type& col_type    = tbl->cols[idx.col_idx].type;
         bool              is_basic    = type_matches_tag<type::Basic>(col_type.value);
         type::Basic       basic_dtype = is_basic ? get<type::Basic>(col_type.value) : type::Basic::int_;
@@ -1334,7 +1386,7 @@ namespace cql::engine {
 
             if (schema::has_clustering_keys(*tbl)) {
                 schema::ClusteringBTree ck_btree{
-                    engine.pager, entry.data_page,
+                    pager, entry.data_page,
                     schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
                 };
                 auto ck_it  = co_await btree::begin<U64>(ck_btree);
@@ -1348,7 +1400,7 @@ namespace cql::engine {
 
                     DynamicArray<ColumnValue> cv;
                     DynamicArray<bool>        present;
-                    co_await read_row_into(pager::writer(*engine.pager), tbl, *ck_it, entry.static_page, cv, present, nullptr, nullptr, ck_bytes);
+                    co_await read_row_into(pager::writer(*pager), tbl, *ck_it, entry.static_page, cv, present, nullptr, nullptr, ck_bytes);
 
                     if (ci < cv.length && present[ci] && !type_matches_tag<Null>(cv[ci])) {
                         DynamicArray<U8>   pk_bytes    = key::encode_index_pk_component(*tbl, pk_token, {cv.ptr, cv.length});
@@ -1376,7 +1428,7 @@ namespace cql::engine {
                 TArrayView<const U8, U16> ck_bytes{nullptr, 0};
                 DynamicArray<ColumnValue> cv;
                 DynamicArray<bool>        present;
-                co_await read_row_into(pager::writer(*engine.pager), tbl, entry.data_page, entry.static_page, cv, present);
+                co_await read_row_into(pager::writer(*pager), tbl, entry.data_page, entry.static_page, cv, present);
 
                 if (ci < cv.length && present[ci] && !type_matches_tag<Null>(cv[ci])) {
                     DynamicArray<U8>   pk_bytes    = key::encode_index_pk_component(*tbl, pk_token, {cv.ptr, cv.length});
@@ -1578,14 +1630,14 @@ namespace cql::engine {
     // Validates ks_name (non-empty, non-system) and looks it up; on failure `error` is set
     // and `ks` is null. `not_found` distinguishes the IF EXISTS-suppressible case from the
     // empty-name/system-keyspace validation errors, which are not suppressible.
-    static KsResolution resolve_ks(Engine& engine, String8 ks_name) {
+    static KsResolution resolve_ks(schema::Schema& schema, String8 ks_name) {
         if (ks_name.length == 0) {
             return {nullptr, create_no_keyspace_specified(), false};
         }
         if (is_system_keyspace(ks_name)) {
             return {nullptr, create_system_keyspace_invalid(), false};
         }
-        auto ks = schema::read_keyspace(engine.schema, ks_name).value;
+        auto ks = schema::read_keyspace(schema, ks_name).value;
         if (ks == nullptr) {
             return {nullptr, create_keyspace_not_found(ks_name), true};
         }
@@ -2512,11 +2564,11 @@ namespace cql::engine {
     // @note ck_bytes supplies the clustering column values, which live in the key rather than
     // the row blob; without them an index on a clustering column could not be cleared.
     static coroutine::Task<void> read_old_row_for_reindex(
-        Engine& engine, schema::Table* tbl, U64 row_page, U64 static_page, TArrayView<const U8, U16> ck_bytes, bool have_indexes,
+        Pager* pager, schema::Table* tbl, U64 row_page, U64 static_page, TArrayView<const U8, U16> ck_bytes, bool have_indexes,
         DynamicArray<ColumnValue>& old_cv, DynamicArray<bool>& old_present
     ) {
         if (have_indexes) {
-            co_await read_row_into(pager::writer(*engine.pager), tbl, row_page, static_page, old_cv, old_present, nullptr, nullptr, ck_bytes);
+            co_await read_row_into(pager::writer(*pager), tbl, row_page, static_page, old_cv, old_present, nullptr, nullptr, ck_bytes);
         }
     }
 
@@ -2533,9 +2585,9 @@ namespace cql::engine {
 
     // Removes a clustering table's partition once it has neither clustering rows nor live
     // static cells.
-    static coroutine::Task<void> remove_partition_if_empty(Engine& engine, schema::Table* tbl, S64 pk_bytes, const schema::PartitionEntry& entry) {
+    static coroutine::Task<void> remove_partition_if_empty(Pager* pager, schema::Table* tbl, S64 pk_bytes, const schema::PartitionEntry& entry) {
         schema::ClusteringBTree ck_btree{
-            engine.pager, entry.data_page,
+            pager, entry.data_page,
             schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
         };
         auto ck_begin_it = co_await btree::begin<U64>(ck_btree);
@@ -2545,12 +2597,12 @@ namespace cql::engine {
         if (entry.static_page != 0) {
             DynamicArray<ColumnValue> sc_vals;
             DynamicArray<bool>        sc_present;
-            co_await read_row_into(pager::writer(*engine.pager), tbl, 0, entry.static_page, sc_vals, sc_present);
+            co_await read_row_into(pager::writer(*pager), tbl, 0, entry.static_page, sc_vals, sc_present);
             if (any_static_cell(tbl, sc_present)) {
                 co_return;
             }
             blob::BlobDynamicPaged static_blob;
-            co_await blob::load(static_blob, engine.pager, entry.static_page);
+            co_await blob::load(static_blob, pager, entry.static_page);
             co_await blob::remove(static_blob);
         }
         co_await btree::remove(tbl->btree, pk_bytes);
@@ -2558,7 +2610,7 @@ namespace cql::engine {
 
     // After a regular column is dropped, rewrites every row without its cells. A row that was
     // only alive through dropped cells (no marker, no other regular cell) is deleted.
-    static coroutine::Task<void> compact_after_column_drop(Engine& engine, schema::Table* tbl) {
+    static coroutine::Task<void> compact_after_column_drop(Pager* pager, schema::Table* tbl) {
         const bool have_indexes = tbl->indexes.length > 0;
 
         struct PartitionRef {
@@ -2581,14 +2633,14 @@ namespace cql::engine {
                 DynamicArray<bool>                       present;
                 DynamicArray<Optional<io::CellMetadata>> cell_meta;
                 io::RowMetadata                          meta{};
-                co_await read_row_into(pager::writer(*engine.pager), tbl, part.entry.data_page, part.entry.static_page, cv, present, &meta, &cell_meta);
+                co_await read_row_into(pager::writer(*pager), tbl, part.entry.data_page, part.entry.static_page, cv, present, &meta, &cell_meta);
                 Optional<io::RowMetadata> new_meta = recompute_row_metadata(tbl, present, cell_meta, existing_marker(meta, true));
                 if (new_meta) {
-                    co_await write_row_blob(engine, tbl, cv, present, cell_meta, *new_meta, part.entry.data_page);
+                    co_await write_row_blob(pager, tbl, cv, present, cell_meta, *new_meta, part.entry.data_page);
                     continue;
                 }
                 blob::BlobDynamicPaged row_blob;
-                co_await blob::load(row_blob, engine.pager, part.entry.data_page);
+                co_await blob::load(row_blob, pager, part.entry.data_page);
                 co_await blob::remove(row_blob);
                 co_await btree::remove(tbl->btree, part.token);
                 co_await clear_indexes_for_deleted_row(tbl, part.token, NO_CK_BYTES, have_indexes, cv, present);
@@ -2596,7 +2648,7 @@ namespace cql::engine {
             }
 
             schema::ClusteringBTree ck_btree{
-                engine.pager, part.entry.data_page,
+                pager, part.entry.data_page,
                 schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
             };
             struct RowRef {
@@ -2623,27 +2675,27 @@ namespace cql::engine {
                 DynamicArray<bool>                       present;
                 DynamicArray<Optional<io::CellMetadata>> cell_meta;
                 io::RowMetadata                          meta{};
-                co_await read_row_into(pager::writer(*engine.pager), tbl, row.page, part.entry.static_page, cv, present, &meta, &cell_meta, ck_v);
+                co_await read_row_into(pager::writer(*pager), tbl, row.page, part.entry.static_page, cv, present, &meta, &cell_meta, ck_v);
                 Optional<io::RowMetadata> new_meta = recompute_row_metadata(tbl, present, cell_meta, existing_marker(meta, true));
                 if (new_meta) {
-                    co_await write_row_blob(engine, tbl, cv, present, cell_meta, *new_meta, row.page);
+                    co_await write_row_blob(pager, tbl, cv, present, cell_meta, *new_meta, row.page);
                     continue;
                 }
                 blob::BlobDynamicPaged row_blob;
-                co_await blob::load(row_blob, engine.pager, row.page);
+                co_await blob::load(row_blob, pager, row.page);
                 co_await blob::remove(row_blob);
                 co_await btree::remove(ck_btree, ck_v);
                 co_await clear_indexes_for_deleted_row(tbl, part.token, ck_v, have_indexes, cv, present);
                 removed_any = true;
             }
             if (removed_any) {
-                co_await remove_partition_if_empty(engine, tbl, part.token, part.entry);
+                co_await remove_partition_if_empty(pager, tbl, part.token, part.entry);
             }
         }
     }
 
     static coroutine::Task<void> apply_mutation(
-        Engine& engine, schema::Table* tbl,
+        Pager* pager, schema::Table* tbl,
         const planner::RowLocator&   locator,
         const planner::MutationSpec& spec,
         const io::CellMetadata&      new_cell_meta,
@@ -2662,7 +2714,7 @@ namespace cql::engine {
                 }
                 auto                    entry = *entry_opt;
                 schema::ClusteringBTree ck_btree{
-                    engine.pager, entry.data_page,
+                    pager, entry.data_page,
                     schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
                 };
 
@@ -2672,9 +2724,9 @@ namespace cql::engine {
                         auto                      ck_v = TArrayView<const U8, U16>(ck_bytes.ptr, static_cast<U16>(ck_bytes.length));
                         DynamicArray<ColumnValue> old_cv;
                         DynamicArray<bool>        old_present;
-                        co_await read_old_row_for_reindex(engine, tbl, *row_page_opt, entry.static_page, ck_v, have_indexes, old_cv, old_present);
+                        co_await read_old_row_for_reindex(pager, tbl, *row_page_opt, entry.static_page, ck_v, have_indexes, old_cv, old_present);
                         blob::BlobDynamicPaged row_blob;
-                        co_await blob::load(row_blob, engine.pager, *row_page_opt);
+                        co_await blob::load(row_blob, pager, *row_page_opt);
                         co_await blob::remove(row_blob);
                         co_await btree::remove(ck_btree, ck_bytes);
                         co_await clear_indexes_for_deleted_row(tbl, pk_bytes, ck_v, have_indexes, old_cv, old_present);
@@ -2737,9 +2789,9 @@ namespace cql::engine {
                         auto                      key_view = TArrayView<const U8, U16>(e.key.ptr, static_cast<U16>(e.key.length));
                         DynamicArray<ColumnValue> old_cv;
                         DynamicArray<bool>        old_present;
-                        co_await read_old_row_for_reindex(engine, tbl, e.page, entry.static_page, key_view, have_indexes, old_cv, old_present);
+                        co_await read_old_row_for_reindex(pager, tbl, e.page, entry.static_page, key_view, have_indexes, old_cv, old_present);
                         blob::BlobDynamicPaged row_blob;
-                        co_await blob::load(row_blob, engine.pager, e.page);
+                        co_await blob::load(row_blob, pager, e.page);
                         co_await blob::remove(row_blob);
                         co_await btree::remove(ck_btree, key_view);
                         co_await clear_indexes_for_deleted_row(tbl, pk_bytes, key_view, have_indexes, old_cv, old_present);
@@ -2754,13 +2806,13 @@ namespace cql::engine {
                     if (ck_begin_it == btree::end<U64>(ck_btree)) {
                         if (entry.static_page != 0) {
                             blob::BlobDynamicPaged static_blob;
-                            co_await blob::load(static_blob, engine.pager, entry.static_page);
+                            co_await blob::load(static_blob, pager, entry.static_page);
                             co_await blob::remove(static_blob);
                         }
                         co_await btree::remove(tbl->btree, pk_bytes);
                     }
                 } else {
-                    co_await remove_partition_if_empty(engine, tbl, pk_bytes, entry);
+                    co_await remove_partition_if_empty(pager, tbl, pk_bytes, entry);
                 }
             } else if (!locator.ck.is_equality) {
                 // Static-only UPDATE: all SET columns are static; no CK provided or required.
@@ -2770,14 +2822,14 @@ namespace cql::engine {
                     entry = *entry_opt;
                 } else {
                     entry.data_page = co_await btree::create_paged(
-                        *engine.pager,
+                        *pager,
                         schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
                     );
                     entry.static_page = 0;
                 }
 
-                RmwRowState st         = co_await rmw_row(engine, tbl, 0, entry.static_page, NO_CK_BYTES, new_partition ? &locator : nullptr, spec, new_cell_meta, have_indexes, ctx);
-                bool        any_static = co_await rewrite_static(engine, entry, tbl, st.col_values, st.col_present, st.cell_meta);
+                RmwRowState st         = co_await rmw_row(pager, tbl, 0, entry.static_page, NO_CK_BYTES, new_partition ? &locator : nullptr, spec, new_cell_meta, have_indexes, ctx);
+                bool        any_static = co_await rewrite_static(pager, entry, tbl, st.col_values, st.col_present, st.cell_meta);
                 if (have_indexes) {
                     co_await update_indexes(tbl, pk_bytes, NO_CK_BYTES, schema::IndexEntry{entry.static_page, 0}, st.old_cv, st.old_present, st.col_values, st.col_present);
                 }
@@ -2788,14 +2840,14 @@ namespace cql::engine {
                     // @note nothing to create — rewrite_static still allocated a static page
                     // for the (unused) pk preamble; free it rather than leaking it.
                     blob::BlobDynamicPaged orphan;
-                    co_await blob::load(orphan, engine.pager, entry.static_page);
+                    co_await blob::load(orphan, pager, entry.static_page);
                     co_await blob::remove(orphan);
                 } else if (!new_partition && !any_static) {
                     // entry.data_page/static_page are unchanged (rewrite_static reuses the
                     // static page in place) — only remove the partition if it's now fully
                     // empty of both static values and clustering rows.
                     schema::ClusteringBTree ck_check{
-                        engine.pager, entry.data_page,
+                        pager, entry.data_page,
                         schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
                     };
                     auto ck_begin_it = co_await btree::begin<U64>(ck_check);
@@ -2813,7 +2865,7 @@ namespace cql::engine {
                 U64           existing_page = 0;
                 if (!new_partition) {
                     schema::ClusteringBTree existing_ck{
-                        engine.pager, entry.data_page,
+                        pager, entry.data_page,
                         schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
                     };
                     row_page_opt  = co_await btree::tfind<U64>(existing_ck, ck_bytes);
@@ -2824,7 +2876,7 @@ namespace cql::engine {
                 // new_partition: the static page doesn't have the pk preamble yet (rewrite_static
                 // for it runs below, after this read), so backfill pk values into the row now —
                 // update_indexes needs them present to build the index key's pk component.
-                RmwRowState st = co_await rmw_row(engine, tbl, existing_page, entry.static_page, ck_v, new_partition ? &locator : nullptr, spec, new_cell_meta, have_indexes, ctx);
+                RmwRowState st = co_await rmw_row(pager, tbl, existing_page, entry.static_page, ck_v, new_partition ? &locator : nullptr, spec, new_cell_meta, have_indexes, ctx);
 
                 bool any_static_updated = false;
                 for (const auto& upd : spec.updates) {
@@ -2842,18 +2894,18 @@ namespace cql::engine {
                 }
                 if (new_partition) {
                     entry.data_page = co_await btree::create_paged(
-                        *engine.pager,
+                        *pager,
                         schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
                     );
                 }
                 schema::ClusteringBTree ck_btree{
-                    engine.pager, entry.data_page,
+                    pager, entry.data_page,
                     schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
                 };
 
                 U64 new_row_page = 0;
                 if (row_meta) {
-                    new_row_page = co_await write_row_blob(engine, tbl, st.col_values, st.col_present, st.cell_meta, *row_meta, existing_page);
+                    new_row_page = co_await write_row_blob(pager, tbl, st.col_values, st.col_present, st.cell_meta, *row_meta, existing_page);
                     if (!row_page_opt) {
                         co_await btree::tinsert(ck_btree, ck_bytes, new_row_page);
                     }
@@ -2862,7 +2914,7 @@ namespace cql::engine {
                 } else if (row_page_opt) {
                     // The row lost its last regular cell and has no marker: it no longer exists.
                     blob::BlobDynamicPaged row_blob;
-                    co_await blob::load(row_blob, engine.pager, *row_page_opt);
+                    co_await blob::load(row_blob, pager, *row_page_opt);
                     co_await blob::remove(row_blob);
                     co_await btree::remove(ck_btree, ck_bytes);
                 }
@@ -2871,12 +2923,12 @@ namespace cql::engine {
                 // the pk preamble), regardless of whether this particular mutation touches a
                 // static column.
                 if (new_partition || any_static_updated) {
-                    co_await rewrite_static(engine, entry, tbl, st.col_values, st.col_present, st.cell_meta);
+                    co_await rewrite_static(pager, entry, tbl, st.col_values, st.col_present, st.cell_meta);
                 }
                 if (new_partition) {
                     co_await btree::tinsert(tbl->btree, pk_bytes, entry);
                 } else if (!row_meta && !has_statics) {
-                    co_await remove_partition_if_empty(engine, tbl, pk_bytes, entry);
+                    co_await remove_partition_if_empty(pager, tbl, pk_bytes, entry);
                 }
                 // !new_partition: entry.data_page/static_page unchanged in place, nothing to persist.
 
@@ -2896,11 +2948,11 @@ namespace cql::engine {
                 if (entry_opt) {
                     DynamicArray<ColumnValue> old_cv;
                     DynamicArray<bool>        old_present;
-                    co_await read_old_row_for_reindex(engine, tbl, entry_opt->data_page, entry_opt->static_page, NO_CK_BYTES, have_indexes, old_cv, old_present);
+                    co_await read_old_row_for_reindex(pager, tbl, entry_opt->data_page, entry_opt->static_page, NO_CK_BYTES, have_indexes, old_cv, old_present);
                     // @note no clustering key means no separate static page — the pk preamble
                     // lives in data_page's own blob (see write_row_blob), removed below with it.
                     blob::BlobDynamicPaged row_blob;
-                    co_await blob::load(row_blob, engine.pager, entry_opt->data_page);
+                    co_await blob::load(row_blob, pager, entry_opt->data_page);
                     co_await blob::remove(row_blob);
                     co_await btree::remove(tbl->btree, pk_bytes);
                     co_await clear_indexes_for_deleted_row(tbl, pk_bytes, NO_CK_BYTES, have_indexes, old_cv, old_present);
@@ -2911,21 +2963,21 @@ namespace cql::engine {
 
                 // @note this table has no clustering key, so a new partition's pk preamble is
                 // written by write_row_blob directly into the row blob below, not a static page.
-                RmwRowState st = co_await rmw_row(engine, tbl, entry.data_page, entry.static_page, NO_CK_BYTES, new_partition ? &locator : nullptr, spec, new_cell_meta, have_indexes, ctx);
+                RmwRowState st = co_await rmw_row(pager, tbl, entry.data_page, entry.static_page, NO_CK_BYTES, new_partition ? &locator : nullptr, spec, new_cell_meta, have_indexes, ctx);
 
                 Optional<io::RowMetadata> row_meta = recompute_row_metadata(tbl, st.col_present, st.cell_meta, existing_marker(st.old_meta, st.row_existed));
                 if (!row_meta) {
                     // The row has no marker and no regular cell left: it no longer exists.
                     if (!new_partition) {
                         blob::BlobDynamicPaged row_blob;
-                        co_await blob::load(row_blob, engine.pager, entry.data_page);
+                        co_await blob::load(row_blob, pager, entry.data_page);
                         co_await blob::remove(row_blob);
                         co_await btree::remove(tbl->btree, pk_bytes);
                         co_await clear_indexes_for_deleted_row(tbl, pk_bytes, NO_CK_BYTES, have_indexes, st.old_cv, st.old_present);
                     }
                     co_return;
                 }
-                U64 new_row_page = co_await write_row_blob(engine, tbl, st.col_values, st.col_present, st.cell_meta, *row_meta, entry.data_page);
+                U64 new_row_page = co_await write_row_blob(pager, tbl, st.col_values, st.col_present, st.cell_meta, *row_meta, entry.data_page);
                 if (new_partition) {
                     co_await btree::tinsert(tbl->btree, pk_bytes, schema::PartitionEntry{new_row_page, entry.static_page});
                 }
@@ -2939,8 +2991,8 @@ namespace cql::engine {
         }
     }
 
-    static coroutine::Task<ExecutionResult> execute_inside_transaction(Engine& engine, pager::Tx tx, const Statement& statement, EvalContext ctx, AutoString8& current_keyspace) {
-        co_return co_await visit(statement.value, [&engine, tx, ctx, &current_keyspace](const auto& stmt) -> coroutine::Task<ExecutionResult> {
+    static coroutine::Task<ExecutionResult> execute_inside_transaction(ShardStorage& shard, schema::Schema& schema, pager::Tx tx, const Statement& statement, EvalContext ctx, AutoString8& current_keyspace) {
+        co_return co_await visit(statement.value, [&shard, &schema, tx, ctx, &current_keyspace](const auto& stmt) -> coroutine::Task<ExecutionResult> {
             using T = RemoveCVRef<decltype(stmt)>;
 
             if constexpr (SameAs<T, CreateKeyspace>) {
@@ -2956,11 +3008,11 @@ namespace cql::engine {
                     };
                 }
 
-                if (auto existing = schema::read_keyspace(engine.schema, stmt.name).value; existing != nullptr) {
+                if (auto existing = schema::read_keyspace(schema, stmt.name).value; existing != nullptr) {
                     co_return (stmt.if_not_exists) ? create_void_success() : create_keyspace_already_exists(stmt.name);
                 }
 
-                auto ks_res = co_await schema::create_keyspace(engine.schema, stmt);
+                auto ks_res = co_await schema::create_keyspace(schema, stmt);
                 if (ks_res.value == nullptr) {
                     if (ks_res.error == schema::Error::SyntaxOptions) {
                         ExecutionResult r;
@@ -2982,7 +3034,7 @@ namespace cql::engine {
                 co_return create_keyspace_created(stmt.name);
             } else if constexpr (SameAs<T, CreateTable>) {
                 String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return move(*ksr.error);
                 }
@@ -3004,7 +3056,7 @@ namespace cql::engine {
                     }
                 }
 
-                auto tbl_res = co_await schema::create_table(engine.schema, *ks, stmt);
+                auto tbl_res = co_await schema::create_table(schema, *ks, stmt);
                 if (tbl_res.value == nullptr) {
                     if (tbl_res.error == schema::Error::SyntaxOptions) {
                         ExecutionResult r;
@@ -3036,7 +3088,7 @@ namespace cql::engine {
                     co_return create_use_keyspace(current_keyspace);
                 }
 
-                auto ks = schema::read_keyspace(engine.schema, stmt.keyspace).value;
+                auto ks = schema::read_keyspace(schema, stmt.keyspace).value;
                 if (ks == nullptr) {
                     co_return create_keyspace_not_found(stmt.keyspace);
                 }
@@ -3048,7 +3100,7 @@ namespace cql::engine {
                     co_return create_system_keyspace_invalid();
                 }
 
-                auto ks = schema::read_keyspace(engine.schema, stmt.keyspace).value;
+                auto ks = schema::read_keyspace(schema, stmt.keyspace).value;
                 if (ks == nullptr) {
                     co_return (stmt.if_exists) ? create_void_success() : create_keyspace_not_found(stmt.keyspace);
                 }
@@ -3097,7 +3149,6 @@ namespace cql::engine {
                     String8 key = opt.first;
                     if (key == "replication" || key == "durable_writes") {
                         // multi-node: replication strategy/factor and commit-log durability
-                        assert_true(engine.single_node, "ALTER KEYSPACE WITH option not supported in non-single-node mode");
                         log::native_info("ignoring keyspace option (single-node no-op)");
                     } else {
                         log::native_info("warning: unknown keyspace option, ignoring");
@@ -3110,23 +3161,23 @@ namespace cql::engine {
                     co_return create_system_keyspace_invalid();
                 }
 
-                auto ks = schema::read_keyspace(engine.schema, stmt.keyspace).value;
+                auto ks = schema::read_keyspace(schema, stmt.keyspace).value;
                 if (ks == nullptr) {
                     co_return (stmt.if_exists) ? create_void_success() : create_keyspace_not_found(stmt.keyspace);
                 }
 
-                co_await schema::delete_keyspace(engine.schema, stmt.keyspace);
+                co_await schema::delete_keyspace(schema, stmt.keyspace);
 
                 co_return create_schema_change("DROPPED", SchemaChangeTarget::Keyspace, stmt.keyspace, "");
             } else if constexpr (SameAs<T, DropTable>) {
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return (stmt.if_exists && ksr.not_found) ? create_void_success() : move(*ksr.error);
                 }
                 auto ks = ksr.ks;
 
-                if ((co_await schema::delete_table(engine.schema, *ks, stmt.table.table_name)).error != schema::Error::None) {
+                if ((co_await schema::delete_table(schema, *ks, stmt.table.table_name)).error != schema::Error::None) {
                     if (stmt.if_exists) {
                         co_return create_void_success();
                     }
@@ -3136,7 +3187,7 @@ namespace cql::engine {
                 co_return create_schema_change("DROPPED", SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
             } else if constexpr (SameAs<T, TruncateTable>) {
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return move(*ksr.error);
                 }
@@ -3157,7 +3208,7 @@ namespace cql::engine {
                     co_return create_no_keyspace_specified();
                 }
 
-                auto system_vr = try_system_select(engine, ks_name, stmt.from.table_name);
+                auto system_vr = try_system_select(shard.virtual_tables, schema, ks_name, stmt.from.table_name);
                 if (system_vr) {
                     if (stmt.where) {
                         apply_virtual_where(*system_vr, *stmt.where, ctx);
@@ -3216,7 +3267,7 @@ namespace cql::engine {
                     co_return create_table_not_found(ks_name, stmt.from.table_name);
                 }
 
-                auto ks = schema::read_keyspace(engine.schema, ks_name).value;
+                auto ks = schema::read_keyspace(schema, ks_name).value;
                 if (ks == nullptr) {
                     co_return create_keyspace_not_found(ks_name);
                 }
@@ -3329,7 +3380,7 @@ namespace cql::engine {
                 assert_true(static_cast<bool>(stmt.insert_clause), "missing insert clause, this should never happen");
 
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return move(*ksr.error);
                 }
@@ -3347,7 +3398,7 @@ namespace cql::engine {
                     };
                 }
 
-                co_return co_await visit(stmt.insert_clause, [&engine, tx, ks, tbl, &stmt, ctx](const auto& v) -> coroutine::Task<ExecutionResult> {
+                co_return co_await visit(stmt.insert_clause, [&shard, tx, ks, tbl, &stmt, ctx](const auto& v) -> coroutine::Task<ExecutionResult> {
                     using T = Decay<decltype(v)>;
 
                     if constexpr (SameAs<T, Insert::NamesValues>) {
@@ -3564,7 +3615,7 @@ namespace cql::engine {
                                 new_partition = false;
                             } else {
                                 entry.data_page = co_await btree::create_paged(
-                                    *engine.pager,
+                                    *shard.pager,
                                     schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
                                 );
                                 entry.static_page = 0;
@@ -3596,7 +3647,7 @@ namespace cql::engine {
                                     }
                                 }
                                 co_await apply_updates_to_row(tbl, sc_vals, sc_present, sc_meta, insert_cell_meta, static_spec, ctx);
-                                co_await rewrite_static(engine, entry, tbl, sc_vals, sc_present, sc_meta);
+                                co_await rewrite_static(shard.pager, entry, tbl, sc_vals, sc_present, sc_meta);
                             }
 
                             // persist the partition entry (new partitions only — an existing
@@ -3607,7 +3658,7 @@ namespace cql::engine {
 
                             if (needs_clustering_row) {
                                 schema::ClusteringBTree clustering_btree{
-                                    engine.pager, entry.data_page,
+                                    shard.pager, entry.data_page,
                                     schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
                                 };
                                 auto ck_v = TArrayView<const U8, U16>(ck_bytes.ptr, static_cast<U16>(ck_bytes.length));
@@ -3633,11 +3684,11 @@ namespace cql::engine {
                                 // No pk_inject_locator: unlike UPDATE, a brand-new partition's
                                 // static page (and pk preamble) was already written above,
                                 // before needs_clustering_row runs.
-                                RmwRowState st = co_await rmw_row(engine, tbl, existing_page, entry.static_page, ck_v, nullptr, spec, insert_cell_meta, have_indexes, ctx);
+                                RmwRowState st = co_await rmw_row(shard.pager, tbl, existing_page, entry.static_page, ck_v, nullptr, spec, insert_cell_meta, have_indexes, ctx);
 
                                 // @note INSERT always writes a marker, so the row is never empty
                                 io::RowMetadata new_row_meta = *recompute_row_metadata(tbl, st.col_present, st.cell_meta, marker);
-                                U64             row_page     = co_await write_row_blob(engine, tbl, st.col_values, st.col_present, st.cell_meta, new_row_meta, existing_page);
+                                U64             row_page     = co_await write_row_blob(shard.pager, tbl, st.col_values, st.col_present, st.cell_meta, new_row_meta, existing_page);
                                 if (!row_page_opt) {
                                     co_await btree::tinsert(clustering_btree, ck_bytes, row_page);
                                 }
@@ -3654,7 +3705,7 @@ namespace cql::engine {
                             if (!entry_opt) {
                                 // @note row_page's blob already carries the pk preamble (written
                                 // above alongside the row header) — no separate static page.
-                                U64 row_page = co_await write_blob_in_place(engine, 0, row_buffer.ptr, row_buffer.length);
+                                U64 row_page = co_await write_blob_in_place(shard.pager, 0, row_buffer.ptr, row_buffer.length);
                                 co_await btree::tinsert(tbl->btree, pk_bytes, schema::PartitionEntry{row_page, 0});
 
                                 if (have_indexes) {
@@ -3675,10 +3726,10 @@ namespace cql::engine {
                                     }
                                     push_back(spec.updates, planner::ColumnUpdate{ci, TaggedUnion<Evaluated, TermWithIdentifiers, planner::CollectionPatch>{evaluate(v.values[*ni], ctx)}});
                                 }
-                                RmwRowState st = co_await rmw_row(engine, tbl, entry_opt->data_page, entry_opt->static_page, NO_CK_BYTES, nullptr, spec, insert_cell_meta, have_indexes, ctx);
+                                RmwRowState st = co_await rmw_row(shard.pager, tbl, entry_opt->data_page, entry_opt->static_page, NO_CK_BYTES, nullptr, spec, insert_cell_meta, have_indexes, ctx);
 
                                 io::RowMetadata new_row_meta = *recompute_row_metadata(tbl, st.col_present, st.cell_meta, marker);
-                                U64             new_row_page = co_await write_row_blob(engine, tbl, st.col_values, st.col_present, st.cell_meta, new_row_meta, entry_opt->data_page);
+                                U64             new_row_page = co_await write_row_blob(shard.pager, tbl, st.col_values, st.col_present, st.cell_meta, new_row_meta, entry_opt->data_page);
                                 if (have_indexes) {
                                     co_await update_indexes(tbl, pk_bytes, NO_CK_BYTES, schema::IndexEntry{entry_opt->static_page, new_row_page}, st.old_cv, st.old_present, st.col_values, st.col_present);
                                 }
@@ -3705,7 +3756,7 @@ namespace cql::engine {
                 }
 
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return move(*ksr.error);
                 }
@@ -3726,10 +3777,10 @@ namespace cql::engine {
                         mp_ref.locator.ck.is_equality = true;
                         for (const auto& ck_bytes : mp_ref.locator.ck.in_values) {
                             mp_ref.locator.ck.begin = ck_bytes;
-                            co_await apply_mutation(engine, tbl, mp_ref.locator, mp_ref.spec, upd_cell_meta, ctx);
+                            co_await apply_mutation(shard.pager, tbl, mp_ref.locator, mp_ref.spec, upd_cell_meta, ctx);
                         }
                     } else if (!mp_ref.locator.ck.has_in) {
-                        co_await apply_mutation(engine, tbl, mp_ref.locator, mp_ref.spec, upd_cell_meta, ctx);
+                        co_await apply_mutation(shard.pager, tbl, mp_ref.locator, mp_ref.spec, upd_cell_meta, ctx);
                     }
                     // else: empty CK IN → no-op
                 };
@@ -3759,7 +3810,7 @@ namespace cql::engine {
                 }
 
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return move(*ksr.error);
                 }
@@ -3780,10 +3831,10 @@ namespace cql::engine {
                         mp_ref.locator.ck.is_equality = true;
                         for (const auto& ck_bytes : mp_ref.locator.ck.in_values) {
                             mp_ref.locator.ck.begin = ck_bytes;
-                            co_await apply_mutation(engine, tbl, mp_ref.locator, mp_ref.spec, del_cell_meta, ctx);
+                            co_await apply_mutation(shard.pager, tbl, mp_ref.locator, mp_ref.spec, del_cell_meta, ctx);
                         }
                     } else if (!mp_ref.locator.ck.has_in) {
-                        co_await apply_mutation(engine, tbl, mp_ref.locator, mp_ref.spec, del_cell_meta, ctx);
+                        co_await apply_mutation(shard.pager, tbl, mp_ref.locator, mp_ref.spec, del_cell_meta, ctx);
                     }
                     // else: empty CK IN → no-op
                 };
@@ -3800,7 +3851,7 @@ namespace cql::engine {
                 co_return create_void_success();
             } else if constexpr (SameAs<T, AlterTable>) {
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return (stmt.if_exists && ksr.not_found) ? create_void_success() : move(*ksr.error);
                 }
@@ -3811,11 +3862,11 @@ namespace cql::engine {
                     co_return (stmt.if_exists) ? create_void_success() : create_table_not_found(ks_name, stmt.table.table_name);
                 }
 
-                co_return co_await visit(stmt.alter_table_instruction, [&engine, tbl, &ks_name, &stmt](const auto& instr) -> coroutine::Task<ExecutionResult> {
+                co_return co_await visit(stmt.alter_table_instruction, [&shard, &schema, tbl, &ks_name, &stmt](const auto& instr) -> coroutine::Task<ExecutionResult> {
                     using I = RemoveCVRef<decltype(instr)>;
                     if constexpr (SameAs<I, AlterTable::AddColumnInstruction>) {
                         for (const auto& col_def : instr.column_definitions) {
-                            auto resolved = schema::resolve_type_ast(engine.schema, ks_name, col_def.type);
+                            auto resolved = schema::resolve_type_ast(schema, ks_name, col_def.type);
                             if (resolved.error != schema::Error::None) {
                                 ExecutionResult er;
                                 er.status          = ExecutionStatus::Invalid;
@@ -3849,7 +3900,7 @@ namespace cql::engine {
                             if (found_tombstoned && instr.if_not_exists) {
                                 goto next_col;
                             }
-                            if (auto res = co_await schema::create_column(engine.schema, *tbl, String8{col_def.name.identifier.c_str, col_def.name.identifier.length}, move(resolved.value), col_def._static); res.error != schema::Error::None) {
+                            if (auto res = co_await schema::create_column(schema, *tbl, String8{col_def.name.identifier.c_str, col_def.name.identifier.length}, move(resolved.value), col_def._static); res.error != schema::Error::None) {
                                 co_return create_server_error("Failed to add column");
                             }
                         next_col:;
@@ -3886,10 +3937,10 @@ namespace cql::engine {
                                 continue;
                             }
                             dropped_regular = dropped_regular || !col_res.value->is_static;
-                            co_await schema::delete_column(engine.schema, *tbl, col_name.identifier);
+                            co_await schema::delete_column(schema, *tbl, col_name.identifier);
                         }
                         if (dropped_regular) {
-                            co_await compact_after_column_drop(engine, tbl);
+                            co_await compact_after_column_drop(shard.pager, tbl);
                         }
                         co_return create_schema_changed(ks_name, stmt.table.table_name);
                     } else if constexpr (SameAs<I, AlterTable::RenameColumnInstruction>) {
@@ -3926,7 +3977,7 @@ namespace cql::engine {
                                 merged.memtable_flush_period_in_ms = popts.value.options.memtable_flush_period_in_ms;
                             }
                         }
-                        co_await schema::set_table_options(engine.schema, *tbl, merged);
+                        co_await schema::set_table_options(schema, *tbl, merged);
                         co_return create_schema_changed(ks_name, stmt.table.table_name);
                     } else {
                         static_assert(!SameAs<I, I>);
@@ -3935,7 +3986,7 @@ namespace cql::engine {
                 });
             } else if constexpr (SameAs<T, CreateIndex>) {
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return move(*ksr.error);
                 }
@@ -4009,7 +4060,7 @@ namespace cql::engine {
                                                  : ExecutionResult{.status = ExecutionStatus::AlreadyExists, .message = "index already exists"};
                 }
 
-                auto res = co_await schema::create_index(engine.schema, *tbl, *col_idx, index_name, kind);
+                auto res = co_await schema::create_index(schema, *tbl, *col_idx, index_name, kind);
                 if (res.error == schema::Error::InvalidOptions) {
                     ExecutionResult r;
                     r.status          = ExecutionStatus::Invalid;
@@ -4020,12 +4071,12 @@ namespace cql::engine {
                 if (res.error != schema::Error::None) {
                     co_return create_server_error("failed to create index");
                 }
-                co_await backfill_index(engine, tbl, *res.value);
+                co_await backfill_index(shard.pager, tbl, *res.value);
 
                 co_return create_schema_changed(ks_name, stmt.table.table_name);
             } else if constexpr (SameAs<T, DropIndex>) {
                 String8 ks_name = resolve_ks_name(stmt.index_name.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return (stmt.if_exists && ksr.not_found) ? create_void_success() : move(*ksr.error);
                 }
@@ -4046,11 +4097,11 @@ namespace cql::engine {
                     co_return (stmt.if_exists) ? create_void_success()
                                                : ExecutionResult{.status = ExecutionStatus::Invalid, .message = "index not found"};
                 }
-                co_await schema::delete_index(engine.schema, *found_tbl, idx_name_str);
+                co_await schema::delete_index(schema, *found_tbl, idx_name_str);
                 co_return create_schema_changed(ks_name, found_tbl->name);
             } else if constexpr (SameAs<T, CreateType>) {
                 String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return move(*ksr.error);
                 }
@@ -4070,7 +4121,7 @@ namespace cql::engine {
                 DynamicArray<AutoString8> field_names;
                 DynamicArray<type::Type>  field_types;
                 for (const auto& fd : stmt.fields) {
-                    auto resolved = schema::resolve_type_ast(engine.schema, ks_name, fd.type);
+                    auto resolved = schema::resolve_type_ast(schema, ks_name, fd.type);
                     if (resolved.error != schema::Error::None) {
                         ExecutionResult er;
                         er.status          = ExecutionStatus::Invalid;
@@ -4082,7 +4133,7 @@ namespace cql::engine {
                     push_back(field_names, AutoString8(fd.name.identifier));
                     push_back(field_types, move(resolved.value));
                 }
-                auto res = co_await schema::create_udt(engine.schema, *ks, stmt.name.table_name, move(field_names), move(field_types));
+                auto res = co_await schema::create_udt(schema, *ks, stmt.name.table_name, move(field_names), move(field_types));
                 if (res.error != schema::Error::None) {
                     ExecutionResult er;
                     er.status          = ExecutionStatus::Invalid;
@@ -4094,7 +4145,7 @@ namespace cql::engine {
                 co_return create_schema_change("CREATED", SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
             } else if constexpr (SameAs<T, AlterType>) {
                 String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return move(*ksr.error);
                 }
@@ -4110,7 +4161,7 @@ namespace cql::engine {
                 if (type_matches_tag<AlterType::AddFieldInstruction>(stmt.instruction)) {
                     const auto& ins = get<AlterType::AddFieldInstruction>(stmt.instruction);
                     for (const auto& fd : ins.fields) {
-                        auto resolved = schema::resolve_type_ast(engine.schema, ks_name, fd.type);
+                        auto resolved = schema::resolve_type_ast(schema, ks_name, fd.type);
                         if (resolved.error != schema::Error::None) {
                             ExecutionResult er;
                             er.status          = ExecutionStatus::Invalid;
@@ -4119,7 +4170,7 @@ namespace cql::engine {
                             er.message         = String8(er.message_storage);
                             co_return er;
                         }
-                        auto res = co_await schema::alter_udt_add_field(engine.schema, *ks, stmt.name.table_name, AutoString8(fd.name.identifier), move(resolved.value));
+                        auto res = co_await schema::alter_udt_add_field(schema, *ks, stmt.name.table_name, AutoString8(fd.name.identifier), move(resolved.value));
                         if (res.error != schema::Error::None) {
                             ExecutionResult er;
                             er.status          = ExecutionStatus::Invalid;
@@ -4131,7 +4182,7 @@ namespace cql::engine {
                     }
                 } else {
                     const auto& ins = get<AlterType::RenameFieldInstruction>(stmt.instruction);
-                    auto        res = co_await schema::alter_udt_rename_fields(engine.schema, *ks, stmt.name.table_name, ins.old_to_new_fields);
+                    auto        res = co_await schema::alter_udt_rename_fields(schema, *ks, stmt.name.table_name, ins.old_to_new_fields);
                     if (res.error != schema::Error::None) {
                         ExecutionResult er;
                         er.status          = ExecutionStatus::Invalid;
@@ -4144,7 +4195,7 @@ namespace cql::engine {
                 co_return create_schema_change("UPDATED", SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
             } else if constexpr (SameAs<T, DropType>) {
                 String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
-                auto    ksr     = resolve_ks(engine, ks_name);
+                auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
                     co_return (stmt.if_exists && ksr.not_found) ? create_void_success() : move(*ksr.error);
                 }
@@ -4160,7 +4211,7 @@ namespace cql::engine {
                     r.message         = String8(r.message_storage);
                     co_return r;
                 }
-                auto res = co_await schema::delete_udt(engine.schema, *ks, stmt.name.table_name);
+                auto res = co_await schema::delete_udt(schema, *ks, stmt.name.table_name);
                 if (res.error != schema::Error::None) {
                     ExecutionResult er;
                     er.status          = ExecutionStatus::Invalid;
@@ -4177,7 +4228,7 @@ namespace cql::engine {
                     co_return move(*bad_ts);
                 }
 
-                auto dispatch_child = [&engine, tx, &ctx, &current_keyspace, &stmt](const auto& m) -> coroutine::Task<ExecutionResult> {
+                auto dispatch_child = [&shard, &schema, tx, &ctx, &current_keyspace, &stmt](const auto& m) -> coroutine::Task<ExecutionResult> {
                     using M     = Decay<decltype(m)>;
                     M child_mod = m;
                     if (child_mod.using_parameters.length == 0) {
@@ -4199,7 +4250,7 @@ namespace cql::engine {
                     }
                     Statement child;
                     child.value = move(child_mod);
-                    co_return co_await execute_inside_transaction(engine, tx, child, ctx, current_keyspace);
+                    co_return co_await execute_inside_transaction(shard, schema, tx, child, ctx, current_keyspace);
                 };
 
                 for (const auto& mod : stmt.statements) {
@@ -4215,22 +4266,33 @@ namespace cql::engine {
         });
     }
 
-    coroutine::Task<ExecutionResult> execute(Engine& engine, const Statement& statement) {
-        co_return co_await execute(engine, statement, engine.current_keyspace);
-    }
-
-    coroutine::Task<ExecutionResult> execute(Engine& engine, const Statement& statement, AutoString8& current_keyspace) {
-        bool is_select = visit(statement.value, []<typename T>(const T&) { return SameAs<T, Select>; });
-        // DDL also changes engine.schema in memory, which readers would otherwise see before it is durable
-        bool               is_ddl = visit(statement.value, []<typename T>(const T&) {
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, const Statement& statement, AutoString8& current_keyspace) {
+        bool               is_select = visit(statement.value, []<typename T>(const T&) { return SameAs<T, Select>; });
+        bool               is_ddl    = visit(statement.value, []<typename T>(const T&) {
             return !(SameAs<T, Select> || SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete> || SameAs<T, Batch> || SameAs<T, UseKeyspace>);
         });
-        pager::Transaction tx{engine.pager, is_select ? pager::TxMode::Read : pager::TxMode::Write};
+        pager::Transaction tx{shard.pager, is_select ? pager::TxMode::Read : pager::TxMode::Write};
+        // @note DDL holds the lock until durable so the next version is published only once its
+        // storage is, and no other DDL can load a version that misses this one
         tx.hold_lock_until_durable = is_ddl;
         co_await tx.begin();
-        auto result = co_await execute_inside_transaction(engine, tx.tx(), statement, EvalContext{}, current_keyspace);
+
+        if (is_ddl) {
+            SchemaPin next   = co_await load_schema_version(*shard.pager);
+            U64       loaded = next.version->schema.version;
+            auto      result = co_await execute_inside_transaction(shard, next.version->schema, tx.tx(), statement, EvalContext{}, current_keyspace);
+            co_await tx.commit();
+            if (next.version->schema.version != loaded) {
+                publish(catalog.schemas, move(next));
+            }
+            co_return result;
+        }
+
+        SchemaPin schema = pin(catalog.schemas);
+        auto      result = co_await execute_inside_transaction(shard, schema.version->schema, tx.tx(), statement, EvalContext{}, current_keyspace);
         if (result.kind == ResultKind::Rows && result.status == ExecutionStatus::Success) {
             result.deferred_tx = move(tx);
+            result.schema      = move(schema);
         } else {
             co_await tx.commit();
         }
@@ -4254,7 +4316,7 @@ namespace cql::engine {
 
     template<typename Emit>
     struct BindWalker {
-        Engine*              engine; // null: types are not resolved (substitution only)
+        schema::Schema*      schema; // null: types are not resolved (substitution only)
         String8              keyspace;
         const schema::Table* tbl = nullptr;
         Emit&                emit;
@@ -4262,7 +4324,7 @@ namespace cql::engine {
         AutoString8          missing_table{""}; // set when a referenced table does not exist
 
         bool resolving() const {
-            return engine != nullptr;
+            return schema != nullptr;
         }
 
         void fail(AutoString8&& message) {
@@ -4422,7 +4484,7 @@ namespace cql::engine {
             } else if constexpr (SameAs<T, TypeHint>) {
                 type::Type hinted = unknown();
                 if (resolving()) {
-                    auto r = schema::resolve_type_ast(engine->schema, keyspace, v.type);
+                    auto r = schema::resolve_type_ast(*schema, keyspace, v.type);
                     if (r.error != schema::Error::None) {
                         fail(AutoString8("Invalid type hint for ") + name);
                     } else {
@@ -4633,7 +4695,7 @@ namespace cql::engine {
                 return;
             }
             String8 ks_name = resolve_ks_name(name.keyspace_name, keyspace);
-            auto    ks      = schema::read_keyspace(engine->schema, ks_name).value;
+            auto    ks      = schema::read_keyspace(*schema, ks_name).value;
             tbl             = ks != nullptr ? schema::read_table(*ks, name.table_name).value : nullptr;
             if (tbl == nullptr && missing_table.length == 0) {
                 missing_table = AutoString8("unconfigured table ") + String8(name.table_name);
@@ -4737,7 +4799,7 @@ namespace cql::engine {
         }
     };
 
-    BindCollection collect_bind_variables(Engine& engine, const Statement& statement, String8 current_keyspace) {
+    BindCollection collect_bind_variables(schema::Schema& schema, const Statement& statement, String8 current_keyspace) {
         BindCollection out{};
         U64            marker_count = 0;
         auto           emit         = [&](BindSlot, const type::Type& t, String8 name) {
@@ -4745,7 +4807,7 @@ namespace cql::engine {
             emplace_back(out.specs, BindVariableSpec{.name = AutoString8(name), .type = t});
         };
         // @note the walker only reads the statement when collecting
-        BindWalker<decltype(emit)> walker{.engine = &engine, .keyspace = current_keyspace, .emit = emit};
+        BindWalker<decltype(emit)> walker{.schema = &schema, .keyspace = current_keyspace, .emit = emit};
         walker.walk(const_cast<Statement&>(statement));
         if (walker.error.length > 0) {
             out.error = move(walker.error);
@@ -4814,7 +4876,7 @@ namespace cql::engine {
                 }
             }
         };
-        BindWalker<decltype(emit)> walker{.engine = nullptr, .keyspace = {}, .emit = emit};
+        BindWalker<decltype(emit)> walker{.schema = nullptr, .keyspace = {}, .emit = emit};
         walker.walk(stmt);
         if (error.length == 0 && idx != bound_values.length) {
             error = fmt("Invalid amount of bind variables: expected %llu, got %llu", (unsigned long long)idx, (unsigned long long)bound_values.length);
@@ -4822,11 +4884,7 @@ namespace cql::engine {
         return error;
     }
 
-    coroutine::Task<ExecutionResult> execute(Engine& engine, Statement& statement, DynamicArray<Term>&& bound_values) {
-        co_return co_await execute(engine, statement, move(bound_values), engine.current_keyspace);
-    }
-
-    coroutine::Task<ExecutionResult> execute(Engine& engine, Statement& statement, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace) {
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, Statement& statement, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace) {
         AutoString8 bind_error = bind_values_to_statement(statement, bound_values);
         if (bind_error.length > 0) {
             ExecutionResult r{.status = ExecutionStatus::Invalid};
@@ -4834,7 +4892,7 @@ namespace cql::engine {
             r.message         = String8(r.message_storage);
             co_return r;
         }
-        co_return co_await execute(engine, statement, current_keyspace);
+        co_return co_await execute(shard, catalog, statement, current_keyspace);
     }
 
     // ========================================================================
@@ -4871,11 +4929,11 @@ namespace cql::engine {
         return max(h.hash(), U64(1));
     }
 
-    static void evict_one_prepared(Engine& engine) {
-        auto it = engine.query_hash_to_prepared_cache.begin();
-        if (it != engine.query_hash_to_prepared_cache.end()) {
-            remove_it(engine.query_hash_to_prepared_cache, it);
-            engine.prepared_count--;
+    static void evict_one_prepared(PreparedCache& cache) {
+        auto it = cache.entries.begin();
+        if (it != cache.entries.end()) {
+            remove_it(cache.entries, it);
+            cache.count--;
         }
     }
 
@@ -4900,15 +4958,18 @@ namespace cql::engine {
         return out;
     }
 
-    PrepareResult prepare(Engine& engine, String8 query, String8 current_keyspace) {
+    PrepareResult prepare(Catalog& catalog, String8 query, String8 current_keyspace) {
         ZoneScopedN("engine::prepare");
-        U64 id = prepared_id_for(query, current_keyspace);
+        U64             id     = prepared_id_for(query, current_keyspace);
+        SchemaPin       pinned = pin(catalog.schemas);
+        schema::Schema& schema = pinned.version->schema;
+        PreparedCache&  cache  = catalog.prepared;
 
-        auto* existing = find(engine.query_hash_to_prepared_cache, id);
+        auto* existing = find(cache.entries, id);
         if (existing != nullptr && (existing->query_string != query || existing->prepare_keyspace != current_keyspace)) {
             return {.status = ExecutionStatus::ServerError, .message = "Prepared statement id collision"};
         }
-        if (existing != nullptr && existing->schema_version == engine.schema.version) {
+        if (existing != nullptr && existing->schema_version == schema.version) {
             return {.status = ExecutionStatus::Success, .id = id, .entry = existing};
         }
 
@@ -4920,7 +4981,7 @@ namespace cql::engine {
             return r;
         }
 
-        BindCollection binds = collect_bind_variables(engine, *pr.statement, current_keyspace);
+        BindCollection binds = collect_bind_variables(schema, *pr.statement, current_keyspace);
         if (binds.error.length > 0) {
             PrepareResult r{.status = ExecutionStatus::Invalid};
             r.message_storage = move(binds.error);
@@ -4928,22 +4989,22 @@ namespace cql::engine {
             return r;
         }
 
-        if (existing == nullptr && engine.prepared_count >= MAX_LIVE_PREPARED_STATEMENTS) {
-            evict_one_prepared(engine);
+        if (existing == nullptr && cache.count >= MAX_LIVE_PREPARED_STATEMENTS) {
+            evict_one_prepared(cache);
         }
         if (existing == nullptr) {
-            engine.prepared_count++;
+            cache.count++;
         }
 
         // Fresh entry, or a stale one (schema changed since it was derived) refreshed in place.
-        auto& entry            = (existing != nullptr) ? *existing : insert(engine.query_hash_to_prepared_cache, id);
+        auto& entry            = (existing != nullptr) ? *existing : insert(cache.entries, id);
         entry.query_string     = AutoString8(query);
         entry.prepare_keyspace = AutoString8(current_keyspace);
         entry.keyspace         = AutoString8("");
         entry.table            = AutoString8("");
         entry.bind_variables   = move(binds.specs);
         entry.pk_indices       = {};
-        entry.schema_version   = engine.schema.version;
+        entry.schema_version   = schema.version;
 
         visit(pr.statement->value, [&, current_keyspace](const auto& stmt) {
             using T               = RemoveCVRef<decltype(stmt)>;
@@ -4960,7 +5021,7 @@ namespace cql::engine {
             entry.keyspace  = AutoString8(ks_name);
             entry.table     = AutoString8(name->table_name);
 
-            auto ks = schema::read_keyspace(engine.schema, ks_name).value;
+            auto ks = schema::read_keyspace(schema, ks_name).value;
             if (ks == nullptr) {
                 return;
             }
@@ -4974,25 +5035,21 @@ namespace cql::engine {
         return {.status = ExecutionStatus::Success, .id = id, .entry = &entry};
     }
 
-    PreparedEntry* try_get_prepared(Engine& engine, U64 prepared_id) {
+    PreparedEntry* try_get_prepared(Catalog& catalog, U64 prepared_id) {
         if (prepared_id == 0) {
             return nullptr;
         }
-        PreparedEntry* entry = find(engine.query_hash_to_prepared_cache, prepared_id);
-        if (entry == nullptr || entry->schema_version != engine.schema.version) {
+        PreparedEntry* entry = find(catalog.prepared.entries, prepared_id);
+        if (entry == nullptr || entry->schema_version != catalog.schemas.current.version->schema.version) {
             return nullptr;
         }
         return entry;
     }
 
-    coroutine::Task<ExecutionResult> execute(Engine& engine, U64 prepared_id, DynamicArray<Term>&& bound_values) {
-        co_return co_await execute(engine, prepared_id, move(bound_values), engine.current_keyspace);
-    }
-
     // @note a prepared statement resolves unqualified names against the keyspace it was
     // prepared in, not the connection's keyspace at execution time.
-    coroutine::Task<ExecutionResult> execute(Engine& engine, U64 prepared_id, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace) {
-        auto* entry = try_get_prepared(engine, prepared_id);
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, U64 prepared_id, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace) {
+        auto* entry = try_get_prepared(catalog, prepared_id);
         if (entry == nullptr) {
             co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "Prepared statement not found"};
         }
@@ -5004,7 +5061,7 @@ namespace cql::engine {
         qualify_statement(*pr.statement, String8(entry->prepare_keyspace));
 
         AutoString8 statement_keyspace = entry->prepare_keyspace;
-        auto        result             = co_await execute(engine, *pr.statement, move(bound_values), statement_keyspace);
+        auto        result             = co_await execute(shard, catalog, *pr.statement, move(bound_values), statement_keyspace);
         if (result.status == ExecutionStatus::Success && result.kind == ResultKind::UseKeyspace) {
             current_keyspace = statement_keyspace;
         }

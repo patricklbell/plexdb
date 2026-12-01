@@ -1,4 +1,5 @@
 module;
+#include <atomic>
 #include <coroutine>
 
 export module cql.engine;
@@ -53,8 +54,52 @@ export namespace cql::engine {
     // @note entries are evicted past this load factor; clients re-prepare on UNPREPARED.
     constexpr U64 MAX_LIVE_PREPARED_STATEMENTS = MAX_PREPARED_STATEMENTS * 3 / 4;
 
+    struct PreparedCache {
+        MapFixedChained<U64, PreparedEntry, MAX_PREPARED_STATEMENTS> entries;
+        U64                                                          count = 0;
+    };
+
     // ========================================================================
-    // virtual (system/system_schema) table cache — rebuilt only when schema.version changes
+    // schema versions
+    //   A published version is never changed. DDL loads the next version from storage inside its
+    //   write transaction, changes that, and publishes it once the transaction is durable.
+    //   Requests pin the version they started with, which stays alive until its last pin goes.
+    // ========================================================================
+    struct SchemaVersion {
+        schema::Schema   schema;
+        std::atomic<U64> pins{0};
+    };
+
+    struct SchemaPin {
+        SchemaVersion* version = nullptr;
+
+        SchemaPin() = default;
+        explicit SchemaPin(SchemaVersion* v);
+        ~SchemaPin();
+
+        SchemaPin(const SchemaPin&)            = delete;
+        SchemaPin& operator=(const SchemaPin&) = delete;
+        SchemaPin(SchemaPin&& o) noexcept;
+        SchemaPin& operator=(SchemaPin&& o) noexcept;
+    };
+
+    struct SchemaVersions {
+        SchemaPin current;
+    };
+
+    SchemaPin pin(const SchemaVersions& versions);
+
+    // ========================================================================
+    // catalog: node-wide, shared by every shard
+    //   @todo guard publishing and the prepared cache once shards run on their own threads
+    // ========================================================================
+    struct Catalog {
+        SchemaVersions schemas;
+        PreparedCache  prepared;
+    };
+
+    // ========================================================================
+    // shard storage: one per shard
     // ========================================================================
     struct VirtualTableCacheEntry {
         U64         schema_version = MAX_U64; // MAX_U64 means never populated
@@ -62,22 +107,19 @@ export namespace cql::engine {
     };
     constexpr U64 VIRTUAL_TABLE_CACHE_SIZE = 16;
 
-    // ========================================================================
-    // engine
-    // ========================================================================
-    struct Engine {
-        Pager*         pager = nullptr;
-        schema::Schema schema;
-        AutoString8    current_keyspace{""};
-        bool           single_node = true;
-        U16            port        = 9042;
-
-        MapFixedChained<U64, PreparedEntry, MAX_PREPARED_STATEMENTS> query_hash_to_prepared_cache;
-        U64                                                          prepared_count = 0;
-        VirtualTableCacheEntry                                       virtual_table_cache[VIRTUAL_TABLE_CACHE_SIZE];
+    // system/system_schema tables, rebuilt only when the schema version changes
+    struct VirtualTables {
+        U16                    native_port = 9042;
+        VirtualTableCacheEntry cache[VIRTUAL_TABLE_CACHE_SIZE];
     };
 
-    coroutine::Task<>     init(Engine& engine, Pager* in_pager);
+    struct ShardStorage {
+        Pager*        pager = nullptr;
+        VirtualTables virtual_tables;
+    };
+
+    // Publishes the schema stored in `pager` as the catalog's first version.
+    coroutine::Task<>     load_catalog(Catalog& catalog, Pager& pager);
     coroutine::Task<void> create_database(Pager& pager);
 
     enum class ExecutionStatus : U16 {
@@ -165,6 +207,9 @@ export namespace cql::engine {
         DynamicArray<cql::WhereClause::Relation> filter_predicates = {};
         cql::EvalContext                         filter_ctx        = {};
 
+        // For SELECT results: the schema version `resolved_table` belongs to.
+        SchemaPin schema = {};
+
         // For SELECT results: holds the open execute-transaction so that row iteration
         // (which uses the own_tx borrowing pattern) always sees a stable active transaction
         // that cannot be committed by another connection mid-iteration.
@@ -173,18 +218,14 @@ export namespace cql::engine {
         pager::Transaction deferred_tx = {};
     };
 
-    coroutine::Task<ExecutionResult> execute(Engine& engine, const Statement& statement);
-    coroutine::Task<ExecutionResult> execute(Engine& engine, Statement& statement, DynamicArray<Term>&& bound_values);
-    coroutine::Task<ExecutionResult> execute(Engine& engine, U64 prepared_id, DynamicArray<Term>&& bound_values);
+    // `current_keyspace` is the session keyspace: it resolves unqualified names, and USE replaces it.
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, const Statement& statement, AutoString8& current_keyspace);
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, Statement& statement, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace);
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, U64 prepared_id, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace);
 
     // Substitutes `bound_values` into the statement's bind markers in query-text order. Returns
     // an error message (empty on success) when the count or a value cannot be placed.
     AutoString8 bind_values_to_statement(Statement& statement, DynamicArray<Term>& bound_values);
-
-    // Per-connection-keyspace overloads: use when multiple connections share an engine
-    coroutine::Task<ExecutionResult> execute(Engine& engine, const Statement& statement, AutoString8& current_keyspace);
-    coroutine::Task<ExecutionResult> execute(Engine& engine, Statement& statement, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace);
-    coroutine::Task<ExecutionResult> execute(Engine& engine, U64 prepared_id, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace);
 
     // ========================================================================
     // bind variables
@@ -195,7 +236,7 @@ export namespace cql::engine {
     };
 
     // Specs for every bind marker in query-text order, typed from the schema.
-    BindCollection collect_bind_variables(Engine& engine, const Statement& statement, String8 current_keyspace);
+    BindCollection collect_bind_variables(schema::Schema& schema, const Statement& statement, String8 current_keyspace);
 
     // ========================================================================
     // prepared statements
@@ -208,15 +249,11 @@ export namespace cql::engine {
         PreparedEntry*  entry           = nullptr;
     };
 
-    PrepareResult prepare(Engine& engine, String8 query, String8 current_keyspace);
+    PrepareResult prepare(Catalog& catalog, String8 query, String8 current_keyspace);
     // Returns nullptr when the id is unknown or was prepared against an older schema, in which
     // case the client must re-prepare (UNPREPARED).
-    PreparedEntry* try_get_prepared(Engine& engine, U64 prepared_id);
+    PreparedEntry* try_get_prepared(Catalog& catalog, U64 prepared_id);
 
     // Fills in the keyspace of every unqualified table reference in a DML statement.
     void qualify_statement(Statement& statement, String8 keyspace);
-}
-
-export namespace cql {
-    using Engine = engine::Engine;
 }

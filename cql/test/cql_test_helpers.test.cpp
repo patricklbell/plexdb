@@ -89,7 +89,8 @@ namespace cql::test {
             co_await engine::create_database(f.pager);
             co_await tx.commit();
         }
-        co_await engine::init(f.engine, &f.pager);
+        f.shard = engine::ShardStorage{.pager = &f.pager, .virtual_tables = {}};
+        co_await engine::load_catalog(f.catalog, f.pager);
     }
 
     void close_server(ServerFixture& f) {

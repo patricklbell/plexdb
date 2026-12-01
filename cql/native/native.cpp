@@ -36,25 +36,47 @@ using namespace cql::column_types;
 
 namespace cql::native {
     // ========================================================================
+    // connection state lifetime
+    // ========================================================================
+    static ConnectionState* retain(ConnectionState* c) {
+        c->refs++;
+        return c;
+    }
+
+    static void release(ConnectionState* c) {
+        assert_true(c->refs > 0, "connection state released more times than retained");
+        if (--c->refs == 0) {
+            c->~ConnectionState();
+            os::deallocate(c);
+        }
+    }
+
+    // ========================================================================
     // events
     // ========================================================================
-    static coroutine::Task<> broadcast_schema_change(Server& server, const engine::ExecutionResult& result) {
-        DynamicArray<U64> ids;
-        for (ConnectionState* c : server.connections) {
-            if (c->events & event_types::SCHEMA_CHANGE) {
-                push_back(ids, c->id);
+    // Holds the connections an event goes to: one that closes while an earlier send is
+    // suspended stays valid and is skipped.
+    struct RetainedSubscribers {
+        DynamicArray<ConnectionState*> list;
+
+        explicit RetainedSubscribers(const SchemaChangeSubscribers& subscribers) {
+            for (ConnectionState* c : subscribers) {
+                push_back(list, retain(c));
             }
         }
-        for (U64 id : ids) {
-            // @note re-resolved by id: a connection may close while an earlier send is suspended
-            ConnectionState* target = nullptr;
-            for (ConnectionState* c : server.connections) {
-                if (c->id == id) {
-                    target = c;
-                    break;
-                }
+        RetainedSubscribers(const RetainedSubscribers&)            = delete;
+        RetainedSubscribers& operator=(const RetainedSubscribers&) = delete;
+        ~RetainedSubscribers() {
+            for (ConnectionState* c : list) {
+                release(c);
             }
-            if (target == nullptr || target->write_failed) {
+        }
+    };
+
+    static coroutine::Task<> broadcast_schema_change(const SchemaChangeSubscribers& subscribers, const engine::ExecutionResult& result) {
+        RetainedSubscribers targets{subscribers};
+        for (ConnectionState* target : targets.list) {
+            if (target->write_failed) {
                 continue;
             }
             Frame frame{.body = {}, .conn = target, .op = op_codes::EVENT, .stream = -1};
@@ -64,11 +86,20 @@ namespace cql::native {
         }
     }
 
+    static void unsubscribe(SchemaChangeSubscribers& subscribers, ConnectionState* c) {
+        for (U64 i = 0; i < subscribers.length; i++) {
+            if (subscribers[i] == c) {
+                subscribers[i] = subscribers[subscribers.length - 1];
+                pop_back(subscribers);
+                return;
+            }
+        }
+    }
+
     // ========================================================================
     // results
     // ========================================================================
-    static coroutine::Task<> send_execution_result(ConnectionState& c, S16 stream, engine::ExecutionResult& result) {
-        Engine& engine = *c.server->engine;
+    static coroutine::Task<> send_execution_result(ConnectionState& c, const SchemaChangeSubscribers& subscribers, S16 stream, engine::ExecutionResult& result) {
         if (result.status != engine::ExecutionStatus::Success) {
             Frame   frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
             String8 msg = result.message.length ? result.message : engine::to_str(result.status);
@@ -88,7 +119,7 @@ namespace cql::native {
                 append_be_s32(frame, result_codes::SCHEMA_CHANGE);
                 append_schema_change_body(frame, result);
                 co_await send_frame(frame);
-                co_await broadcast_schema_change(*c.server, result);
+                co_await broadcast_schema_change(subscribers, result);
             } break;
             case engine::ResultKind::UseKeyspace: {
                 Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
@@ -96,7 +127,7 @@ namespace cql::native {
                 co_await send_frame(frame);
             } break;
             case engine::ResultKind::Rows: {
-                auto ks = schema::read_keyspace(engine.schema, result.keyspace).value;
+                auto ks = schema::read_keyspace(result.schema.version->schema, result.keyspace).value;
                 assert_true(ks != nullptr, "keyspace not found for rows result");
                 auto tbl = schema::read_table(*ks, result.table).value;
                 assert_true(tbl != nullptr, "table not found for rows result");
@@ -133,10 +164,10 @@ namespace cql::native {
 
     // Executes with `keyspace` as the statement's current keyspace; a successful USE updates
     // the connection's keyspace.
-    static coroutine::Task<engine::ExecutionResult> execute_in_keyspace(ConnectionState& c, Statement& stmt, DynamicArray<Term>&& values, String8 keyspace) {
+    static coroutine::Task<engine::ExecutionResult> execute_in_keyspace(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, Statement& stmt, DynamicArray<Term>&& values, String8 keyspace) {
         AutoString8 ks{keyspace};
         ZoneScopedN("engine::execute");
-        auto result = co_await engine::execute(*c.server->engine, stmt, move(values), ks);
+        auto result = co_await engine::execute(shard, catalog, stmt, move(values), ks);
         if (result.status == engine::ExecutionStatus::Success && result.kind == engine::ResultKind::UseKeyspace) {
             set_keyspace(c, move(ks));
         }
@@ -170,7 +201,7 @@ namespace cql::native {
         append_string_list(f, protocol_versions, 3);
     }
 
-    static coroutine::Task<> handle_startup(ConnectionState& c, S16 stream, Reader& r) {
+    static coroutine::Task<> handle_startup(ConnectionState& c, const ServerConfig& config, S16 stream, Reader& r) {
         bool    want_lz4 = false;
         String8 bad_compression{};
         String8 bad_cql_version{};
@@ -206,7 +237,7 @@ namespace cql::native {
 
         c.started       = true;
         c.compressed    = want_lz4;
-        c.authenticated = c.server->config->credentials.length == 0;
+        c.authenticated = config.credentials.length == 0;
 
         if (c.authenticated) {
             Frame frame{.body = {}, .conn = &c, .op = op_codes::READY, .stream = stream};
@@ -220,7 +251,7 @@ namespace cql::native {
         c.framed = c.version >= 5;
     }
 
-    static coroutine::Task<> handle_auth_response(ConnectionState& c, S16 stream, Reader& r) {
+    static coroutine::Task<> handle_auth_response(ConnectionState& c, const ServerConfig& config, S16 stream, Reader& r) {
         const U8* token = nullptr;
         S32       len   = read_bytes(r, token);
         if (!reader_ok(r)) {
@@ -233,7 +264,7 @@ namespace cql::native {
             co_return;
         }
         String8 username      = plain->username;
-        bool    authenticated = authenticate(TArrayView<const AuthCredential>{c.server->config->credentials.ptr, c.server->config->credentials.length}, username, plain->password);
+        bool    authenticated = authenticate(TArrayView<const AuthCredential>{config.credentials.ptr, config.credentials.length}, username, plain->password);
         if (!authenticated) {
             co_await send_error(c, stream, error_codes::BAD_CREDENTIALS, String8(fmt("Provided username %s and/or password are incorrect", (const char*)AutoString8(username).c_str)));
             co_return;
@@ -244,7 +275,7 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    static coroutine::Task<> handle_register(ConnectionState& c, S16 stream, Reader& r) {
+    static coroutine::Task<> handle_register(ConnectionState& c, SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
         U16 n      = read_u16(r);
         U8  events = 0;
         for (U16 i = 0; i < n && reader_ok(r); i++) {
@@ -268,6 +299,9 @@ namespace cql::native {
             co_return;
         }
         // @note single node: TOPOLOGY_CHANGE and STATUS_CHANGE are accepted but never fire
+        if ((events & event_types::SCHEMA_CHANGE) && !(c.events & event_types::SCHEMA_CHANGE)) {
+            push_back(subscribers, &c);
+        }
         c.events |= events;
         Frame frame{.body = {}, .conn = &c, .op = op_codes::READY, .stream = stream};
         co_await send_frame(frame);
@@ -290,20 +324,19 @@ namespace cql::native {
     }
 
     // Executes a statement whose bind values are still raw; the bind specs depend on the keyspace.
-    static coroutine::Task<> run_statement(ConnectionState& c, S16 stream, Statement& stmt, Reader& r, const RawQueryParameters& raw, String8 keyspace, const DynamicArray<engine::BindVariableSpec>& specs) {
+    static coroutine::Task<> run_statement(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Statement& stmt, Reader& r, const RawQueryParameters& raw, String8 keyspace, const DynamicArray<engine::BindVariableSpec>& specs) {
         DynamicArray<Term> values = decode_bound_values(r, raw, specs, c.version);
         if (!reader_ok(r)) {
             co_await send_reader_error(c, stream, r);
             co_return;
         }
-        auto result = co_await execute_in_keyspace(c, stmt, move(values), keyspace);
-        co_await send_execution_result(c, stream, result);
+        auto result = co_await execute_in_keyspace(c, shard, catalog, stmt, move(values), keyspace);
+        co_await send_execution_result(c, subscribers, stream, result);
     }
 
-    static coroutine::Task<> handle_query(ConnectionState& c, S16 stream, Reader& r) {
-        Engine& engine = *c.server->engine;
-        String8 query  = read_long_string(r);
-        auto    raw    = read_raw_query_parameters(r, c.version);
+    static coroutine::Task<> handle_query(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
+        String8 query = read_long_string(r);
+        auto    raw   = read_raw_query_parameters(r, c.version);
         if (!reader_ok(r)) {
             co_await send_reader_error(c, stream, r);
             co_return;
@@ -324,17 +357,17 @@ namespace cql::native {
             co_return;
         }
 
-        String8 keyspace = raw.params.keyspace ? *raw.params.keyspace : String8(c.keyspace);
-        auto    binds    = engine::collect_bind_variables(engine, *pr.statement, keyspace);
+        String8           keyspace = raw.params.keyspace ? *raw.params.keyspace : String8(c.keyspace);
+        engine::SchemaPin schema   = engine::pin(catalog.schemas);
+        auto              binds    = engine::collect_bind_variables(schema.version->schema, *pr.statement, keyspace);
         if (binds.error.length > 0) {
             co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, String8(binds.error));
             co_return;
         }
-        co_await run_statement(c, stream, *pr.statement, r, raw, keyspace, binds.specs);
+        co_await run_statement(c, shard, catalog, subscribers, stream, *pr.statement, r, raw, keyspace, binds.specs);
     }
 
-    static coroutine::Task<> handle_prepare(ConnectionState& c, S16 stream, Reader& r) {
-        Engine& engine   = *c.server->engine;
+    static coroutine::Task<> handle_prepare(ConnectionState& c, engine::Catalog& catalog, S16 stream, Reader& r) {
         String8 query    = read_long_string(r);
         String8 keyspace = String8(c.keyspace);
         if (c.version >= 5) {
@@ -348,7 +381,7 @@ namespace cql::native {
             co_return;
         }
 
-        auto result = engine::prepare(engine, query, keyspace);
+        auto result = engine::prepare(catalog, query, keyspace);
         if (result.status != engine::ExecutionStatus::Success) {
             String8 msg = result.message.length ? result.message : engine::to_str(result.status);
             co_await send_status_error(c, stream, result.status, msg);
@@ -360,9 +393,8 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    static coroutine::Task<> handle_execute(ConnectionState& c, S16 stream, Reader& r) {
-        Engine&              engine = *c.server->engine;
-        TArrayView<const U8> id     = read_short_bytes(r);
+    static coroutine::Task<> handle_execute(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
+        TArrayView<const U8> id = read_short_bytes(r);
         if (c.version >= 5) {
             (void)read_short_bytes(r); // result_metadata_id
         }
@@ -381,7 +413,7 @@ namespace cql::native {
         }
 
         U64   prepared_id = prepared_id_from_bytes(id);
-        auto* entry       = engine::try_get_prepared(engine, prepared_id);
+        auto* entry       = engine::try_get_prepared(catalog, prepared_id);
         if (entry == nullptr) {
             Frame frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
             append_unprepared_error(frame, id.ptr, U16(id.length));
@@ -396,16 +428,14 @@ namespace cql::native {
         }
         AutoString8 keyspace{String8(c.keyspace)};
         ZoneScopedN("engine::execute(prepared)");
-        auto result = co_await engine::execute(engine, prepared_id, move(values), keyspace);
+        auto result = co_await engine::execute(shard, catalog, prepared_id, move(values), keyspace);
         if (result.status == engine::ExecutionStatus::Success && result.kind == engine::ResultKind::UseKeyspace) {
             set_keyspace(c, move(keyspace));
         }
-        co_await send_execution_result(c, stream, result);
+        co_await send_execution_result(c, subscribers, stream, result);
     }
 
-    static coroutine::Task<> handle_batch(ConnectionState& c, S16 stream, Reader& r) {
-        Engine& engine = *c.server->engine;
-
+    static coroutine::Task<> handle_batch(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
         struct RawChild {
             U8                     kind = 0;
             String8                query;
@@ -466,7 +496,8 @@ namespace cql::native {
             co_return;
         }
 
-        Batch batch{};
+        engine::SchemaPin schema = engine::pin(catalog.schemas);
+        Batch             batch{};
         batch.kind = batch_type == 0 ? Batch::Kind::LOGGED
                    : batch_type == 1 ? Batch::Kind::UNLOGGED
                                      : Batch::Kind::COUNTER;
@@ -481,7 +512,7 @@ namespace cql::native {
                     co_await send_status_error(c, stream, engine::ExecutionStatus::SyntaxError, msg);
                     co_return;
                 }
-                auto binds = engine::collect_bind_variables(engine, *parsed.statement, keyspace);
+                auto binds = engine::collect_bind_variables(schema.version->schema, *parsed.statement, keyspace);
                 if (binds.error.length > 0) {
                     co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, String8(binds.error));
                     co_return;
@@ -490,7 +521,7 @@ namespace cql::native {
                 engine::qualify_statement(*parsed.statement, keyspace);
                 stmt = move(*parsed.statement);
             } else {
-                auto* entry = engine::try_get_prepared(engine, prepared_id_from_bytes(child.id));
+                auto* entry = engine::try_get_prepared(catalog, prepared_id_from_bytes(child.id));
                 if (entry == nullptr) {
                     Frame frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
                     append_unprepared_error(frame, child.id.ptr, U16(child.id.length));
@@ -539,15 +570,15 @@ namespace cql::native {
 
         Statement stmt;
         stmt.value  = move(batch);
-        auto result = co_await execute_in_keyspace(c, stmt, DynamicArray<Term>{}, keyspace);
-        co_await send_execution_result(c, stream, result);
+        auto result = co_await execute_in_keyspace(c, shard, catalog, stmt, DynamicArray<Term>{}, keyspace);
+        co_await send_execution_result(c, subscribers, stream, result);
     }
 
     // ========================================================================
     // envelope dispatch
     // ========================================================================
     // Returns false when the connection must be closed.
-    static coroutine::Task<bool> handle_envelope(ConnectionState& c, const U8* header, const U8* body, U64 body_len) {
+    static coroutine::Task<bool> handle_envelope(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, const U8* header, const U8* body, U64 body_len) {
         ZoneScopedN("handle_envelope");
         const U8  version = header[0] & 0x7Fu;
         const U8  flags   = header[1];
@@ -629,32 +660,32 @@ namespace cql::native {
                     co_await send_error(c, stream, error_codes::PROTOCOL_ERROR, "STARTUP sent after the connection was already started");
                     break;
                 }
-                co_await handle_startup(c, stream, r);
+                co_await handle_startup(c, config, stream, r);
             } break;
             case op_codes::AUTH_RESPONSE: {
                 if (c.authenticated) {
                     co_await send_error(c, stream, error_codes::PROTOCOL_ERROR, "Unexpected AUTH_RESPONSE: the connection is already authenticated");
                     break;
                 }
-                co_await handle_auth_response(c, stream, r);
+                co_await handle_auth_response(c, config, stream, r);
             } break;
             case op_codes::REGISTER:
-                co_await handle_register(c, stream, r);
+                co_await handle_register(c, subscribers, stream, r);
                 break;
             case op_codes::QUERY:
-                co_await handle_query(c, stream, r);
+                co_await handle_query(c, shard, catalog, subscribers, stream, r);
                 cql::log::db_operation_duration(os::monotonic_us() - t0);
                 break;
             case op_codes::PREPARE:
-                co_await handle_prepare(c, stream, r);
+                co_await handle_prepare(c, catalog, stream, r);
                 cql::log::db_operation_duration(os::monotonic_us() - t0);
                 break;
             case op_codes::EXECUTE:
-                co_await handle_execute(c, stream, r);
+                co_await handle_execute(c, shard, catalog, subscribers, stream, r);
                 cql::log::db_operation_duration(os::monotonic_us() - t0);
                 break;
             case op_codes::BATCH:
-                co_await handle_batch(c, stream, r);
+                co_await handle_batch(c, shard, catalog, subscribers, stream, r);
                 cql::log::db_operation_duration(os::monotonic_us() - t0);
                 break;
             default:
@@ -690,19 +721,6 @@ namespace cql::native {
         }
     }
 
-    static ConnectionState* retain(ConnectionState* c) {
-        c->refs++;
-        return c;
-    }
-
-    static void release(ConnectionState* c) {
-        assert_true(c->refs > 0, "connection state released more times than retained");
-        if (--c->refs == 0) {
-            c->~ConnectionState();
-            os::deallocate(c);
-        }
-    }
-
     // One request's hold on its connection: keeps the state alive and counts it as in flight.
     struct RequestHold {
         ConnectionState* c;
@@ -731,20 +749,21 @@ namespace cql::native {
         }
     };
 
-    static coroutine::Task<void, coroutine::Start::Eager> run_request(ConnectionState* c, DynamicArray<U8> envelope) {
+    // @note the shared state is owned by native::run and outlives every request task
+    static coroutine::Task<void, coroutine::Start::Eager> run_request(ConnectionState* c, engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, DynamicArray<U8> envelope) {
         RequestHold hold{c};
-        bool        keep = co_await handle_envelope(*c, envelope.ptr, envelope.ptr + V4_FRAME_HEADER_BYTE_COUNT, envelope.length - V4_FRAME_HEADER_BYTE_COUNT);
+        bool        keep = co_await handle_envelope(*c, shard, catalog, config, subscribers, envelope.ptr, envelope.ptr + V4_FRAME_HEADER_BYTE_COUNT, envelope.length - V4_FRAME_HEADER_BYTE_COUNT);
         c->closing |= !keep;
         hold.finish();
     }
 
-    static void reap_requests(Server& server) {
-        for (U64 i = 0; i < server.requests.length;) {
-            if (server.requests[i].done()) {
-                if (i + 1 < server.requests.length) {
-                    server.requests[i] = move(server.requests[server.requests.length - 1]);
+    static void reap_requests(RequestTasks& requests) {
+        for (U64 i = 0; i < requests.length;) {
+            if (requests[i].done()) {
+                if (i + 1 < requests.length) {
+                    requests[i] = move(requests[requests.length - 1]);
                 }
-                pop_back(server.requests);
+                pop_back(requests);
             } else {
                 i++;
             }
@@ -758,7 +777,7 @@ namespace cql::native {
 
     // Runs one complete envelope: inline after draining for connection-state requests, otherwise
     // as a concurrent request. Returns false once the connection must close.
-    static coroutine::Task<bool> dispatch_envelope(ConnectionState& c, const U8* envelope, U64 size) {
+    static coroutine::Task<bool> dispatch_envelope(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const U8* envelope, U64 size) {
         if (runs_alone(c, envelope[4])) {
             while (c.in_flight > 0) {
                 co_await wait_on(c.request_waiters);
@@ -766,10 +785,10 @@ namespace cql::native {
             if (c.closing) {
                 co_return false;
             }
-            co_return co_await handle_envelope(c, envelope, envelope + V4_FRAME_HEADER_BYTE_COUNT, size - V4_FRAME_HEADER_BYTE_COUNT);
+            co_return co_await handle_envelope(c, shard, catalog, config, subscribers, envelope, envelope + V4_FRAME_HEADER_BYTE_COUNT, size - V4_FRAME_HEADER_BYTE_COUNT);
         }
 
-        U64 limit = max(c.server->config->max_in_flight_per_connection, U64(1));
+        U64 limit = max(config.max_in_flight_per_connection, U64(1));
         while (c.in_flight >= limit) {
             co_await wait_on(c.request_waiters);
         }
@@ -782,12 +801,12 @@ namespace cql::native {
         resize(copy, size);
         os::memory_copy(copy.ptr, envelope, size);
         c.in_flight++;
-        reap_requests(*c.server);
-        push_back(c.server->requests, run_request(&c, move(copy)));
+        reap_requests(requests);
+        push_back(requests, run_request(&c, shard, catalog, config, subscribers, move(copy)));
         co_return !c.closing;
     }
 
-    static coroutine::Task<> connection_loop(ConnectionState& c) {
+    static coroutine::Task<> connection_loop(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests) {
         DynamicArray<U8> buf{};
         DynamicArray<U8> payload{};
         DynamicArray<U8> large{}; // a v5 envelope spread over non-self-contained frames
@@ -818,7 +837,7 @@ namespace cql::native {
                 resize(env, size);
                 os::memory_copy(env.ptr, buf.ptr, size);
                 consume_front(buf, size);
-                if (!co_await dispatch_envelope(c, env.ptr, size)) {
+                if (!co_await dispatch_envelope(c, shard, catalog, config, subscribers, requests, env.ptr, size)) {
                     co_return;
                 }
                 continue;
@@ -847,7 +866,7 @@ namespace cql::native {
                         co_await send_error(c, read_be_s16(p + 2), error_codes::PROTOCOL_ERROR, "Envelope does not fit its self-contained frame");
                         co_return;
                     }
-                    if (!co_await dispatch_envelope(c, p, size)) {
+                    if (!co_await dispatch_envelope(c, shard, catalog, config, subscribers, requests, p, size)) {
                         co_return;
                     }
                     p += size;
@@ -867,7 +886,7 @@ namespace cql::native {
                 co_return;
             }
             if (large.length == size) {
-                bool keep    = co_await dispatch_envelope(c, large.ptr, size);
+                bool keep    = co_await dispatch_envelope(c, shard, catalog, config, subscribers, requests, large.ptr, size);
                 large.length = 0;
                 if (!keep) {
                     co_return;
@@ -876,49 +895,38 @@ namespace cql::native {
         }
     }
 
-    static void unlist_connection(Server& server, ConnectionState* c) {
-        for (U64 i = 0; i < server.connections.length; i++) {
-            if (server.connections[i] == c) {
-                server.connections[i] = server.connections[server.connections.length - 1];
-                pop_back(server.connections);
-                break;
-            }
-        }
-    }
-
     // The connection coroutine's hold on its state. Also runs when the tcp layer destroys the
     // coroutine early (socket error), so requests still in flight stop writing to the socket.
     struct ConnectionHold {
-        ConnectionState* c;
+        ConnectionState*         c;
+        SchemaChangeSubscribers* subscribers;
 
-        explicit ConnectionHold(ConnectionState* in)
-            : c(retain(in)) {
+        ConnectionHold(ConnectionState* in, SchemaChangeSubscribers* in_subscribers)
+            : c(retain(in))
+            , subscribers(in_subscribers) {
         }
         ConnectionHold(const ConnectionHold&)            = delete;
         ConnectionHold& operator=(const ConnectionHold&) = delete;
         ~ConnectionHold() {
-            unlist_connection(*c->server, c);
+            unsubscribe(*subscribers, c);
             c->write_failed = true;
             c->closing      = true;
             release(c);
         }
     };
 
-    coroutine::Task<void> handle_connection(Server& server, const tcp::Request& req) {
-        auto* c   = new (os::allocate_zero(sizeof(ConnectionState))) ConnectionState{};
-        c->id     = server.next_connection_id++;
-        c->req    = &req;
-        c->server = &server;
-        push_back(server.connections, c);
-        ConnectionHold hold{c};
+    coroutine::Task<void> handle_connection(engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req) {
+        auto* c = new (os::allocate_zero(sizeof(ConnectionState))) ConnectionState{};
+        c->req  = &req;
+        ConnectionHold hold{c, &subscribers};
 
-        co_await connection_loop(*c);
+        co_await connection_loop(*c, shard, catalog, config, subscribers, requests);
         c->closing = true;
         while (c->in_flight > 0) {
             co_await wait_on(c->request_waiters);
         }
 
-        unlist_connection(server, c);
+        unsubscribe(subscribers, c);
         // @note waits out any event send another connection has in flight on this socket
         co_await lock(c->write_lock);
         unlock(c->write_lock);

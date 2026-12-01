@@ -131,10 +131,13 @@ int main(int argc, char* argv[]) {
         U64  page_size = 4_kb;
         bool db_create = os::file_get_stats(db_file).byte_count == 0;
 
-        Engine engine;
-        engine.port = port;
         Pager         pager;
         pager::Config pager_config{.checkpoint_interval = checkpoint_interval, .page_cache_pages = page_cache_pages};
+
+        engine::ShardStorage shard{
+            .pager = &pager, .virtual_tables = {.native_port = port, .cache = {}}
+        };
+        engine::Catalog catalog;
 
         auto initialize_database = [&]() -> coroutine::Task<> {
             if (db_create) {
@@ -164,7 +167,7 @@ int main(int argc, char* argv[]) {
                 }
             }
 
-            co_await engine::init(engine, &pager);
+            co_await engine::load_catalog(catalog, pager);
         };
 
         aio::drive(initialize_database(), file_io_consumer, io_poll);
@@ -174,7 +177,7 @@ int main(int argc, char* argv[]) {
         };
         auto              signal_consumer = aio::create_notifier_consumer(g_signal_notifier, io_poll);
         Optional<String8> err             = native::run(
-            port, engine, on_ready, !no_uring,
+            port, shard, catalog, on_ready, !no_uring,
             file_io_consumer, signal_consumer, io_poll, network_budget_override, server_config
         );
         if (err) {

@@ -56,12 +56,8 @@ export namespace cql::native {
     coroutine::Task<> lock(WriteLock& l);
     void              unlock(WriteLock& l);
 
-    struct Server;
-
     struct ConnectionState {
-        U64                 id     = 0;
-        const tcp::Request* req    = nullptr;
-        Server*             server = nullptr;
+        const tcp::Request* req = nullptr;
 
         U8   version       = 4;
         bool started       = false; // STARTUP accepted
@@ -84,13 +80,11 @@ export namespace cql::native {
         DynamicArray<AutoString8> retired_keyspaces;
     };
 
-    struct Server {
-        Engine*                        engine = nullptr;
-        const ServerConfig*            config = nullptr;
-        DynamicArray<ConnectionState*> connections;
-        U64                            next_connection_id = 1;
-        // in-flight and finished request tasks of every connection; finished ones are reaped lazily
-        DynamicArray<coroutine::Task<void, coroutine::Start::Eager>> requests;
-    };
+    // connections that REGISTERed for SCHEMA_CHANGE events
+    using SchemaChangeSubscribers = DynamicArray<ConnectionState*>;
+
+    // request tasks running detached from their connection's coroutine; finished ones are
+    // reaped lazily
+    using RequestTasks = DynamicArray<coroutine::Task<void, coroutine::Start::Eager>>;
 
 }
