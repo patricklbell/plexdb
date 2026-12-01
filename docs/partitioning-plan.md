@@ -1,3 +1,5 @@
+> **See also `multithreading-prep-plan.md`**, the phased path to this design. It revises three choices here: tokens use Cassandra Murmur3 rather than xxhash64, token → shard uses ScyllaDB's `biased-token-round-robin`, and in-process schema changes use an immutable versioned snapshot plus a barrier (Raft only between nodes).
+
 ## Token Ring
 
 Every table has a **partition key** (already represented by `primary_col_idx` in `schema::Table`). The partition key is hashed to a 64-bit **token** using a deterministic hash (xxhash64 via `plexdb::shard::token_of`). The token space `[0, 2^64)` is split into contiguous ranges, one per shard.
