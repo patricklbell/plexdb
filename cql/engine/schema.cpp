@@ -201,11 +201,12 @@ namespace cql::schema {
 
                 push_back(record_to_storage_idx, schema.storage.udts.length);
 
-                bool live = header.tombstone == 0;
-                if (live) {
-                    String8 ks_name{udt_storage.keyspace.c_str, udt_storage.keyspace.length};
-                    auto    ks_res = read_keyspace(schema, ks_name);
-                    assert_true(ks_res.error == Error::None, "UDT references unknown keyspace on load");
+                String8 udt_ks_name{udt_storage.keyspace.c_str, udt_storage.keyspace.length};
+                auto    ks_res = read_keyspace(schema, udt_ks_name);
+                if (header.tombstone == 0 && ks_res.error != Error::None) {
+                    udt_storage.header.tombstone = 1;
+                }
+                if (udt_storage.header.tombstone == 0) {
                     type::UDT* deque_udt = &emplace_back(schema.udts, type::UDT{})->value;
                     deque_udt->keyspace  = String8{udt_storage.keyspace.c_str, udt_storage.keyspace.length};
                     deque_udt->name      = String8{udt_storage.name.c_str, udt_storage.name.length};
@@ -220,6 +221,13 @@ namespace cql::schema {
                 AutoString8 field_name{header.name_length};
                 co_await get_bytes(schema.udts_blob, field_name, &off);
 
+                bool live = (header.tombstone == 0) && (parent.header.tombstone == 0);
+                if (!live) {
+                    // @note the UDT, or the keyspace its field types resolve in, may be gone
+                    co_await skip_type(schema.udts_blob, &off);
+                    continue;
+                }
+
                 String8 ks_name{parent.keyspace.c_str, parent.keyspace.length};
                 auto    ks_res = read_keyspace(schema, ks_name);
                 assert_true(ks_res.error == Error::None, "UDT-field references unknown keyspace on load");
@@ -227,8 +235,7 @@ namespace cql::schema {
                 auto type_res = co_await read_type(schema.udts_blob, ks_res.value, &off);
                 assert_true(type_res.error == Error::None, "UDT-field type failed to resolve on load (blob corruption?)");
 
-                bool live = (header.tombstone == 0) && (parent.header.tombstone == 0);
-                if (live) {
+                {
                     push_back(parent.field_record_offsets, header_off);
                     push_back(parent.field_names, move(field_name));
                     push_back(parent.field_types, move(type_res.value));
@@ -264,7 +271,16 @@ namespace cql::schema {
             assert_true(ks_idx < schema.keyspaces.length, "column references invalid keyspace_idx via table");
             Keyspace* ks = &schema.keyspaces[ks_idx];
 
+            bool live     = col_storage.header.tombstone == 0 && tbl_storage.header.tombstone == 0 && !ks->tombstone;
+            U64  type_off = off;
             auto type_res = co_await read_type(schema.columns_blob, ks, &off);
+            if (type_res.error != Error::None && !live) {
+                // @note a dead column's UDT may be dropped too; the column is never read, so any
+                // type stands in for it
+                off = type_off;
+                co_await skip_type(schema.columns_blob, &off);
+                type_res = Result<type::Type>{type::create_basic(type::Basic::blob)};
+            }
             assert_true(type_res.error == Error::None, "column type failed to resolve on load (blob corruption?)");
             col_storage.type = move(type_res.value);
 
@@ -676,6 +692,8 @@ namespace cql::schema {
         co_return Result<void>{};
     }
 
+    static coroutine::Task<void> tombstone_record(Schema& schema, U64 record_offset);
+
     coroutine::Task<Result<void>> delete_keyspace(Schema& schema, String8 name) {
         bump_version(schema);
         auto ks_res = read_keyspace(schema, name);
@@ -689,6 +707,20 @@ namespace cql::schema {
         storage.header.tombstone = 1;
         U64 off                  = storage.offset_in_blob_bytes + offsetof(KeyspaceHeader, tombstone);
         co_await blob::update(schema.keyspaces_blob, &storage.header.tombstone, sizeof(storage.header.tombstone), off);
+
+        // @note UDT records name their keyspace, so live ones would attach to a later keyspace
+        // of the same name on load
+        for (UdtStorage& udt : schema.storage.udts) {
+            if (udt.header.tombstone != 0 || String8{udt.keyspace.c_str, udt.keyspace.length} != name) {
+                continue;
+            }
+            co_await tombstone_record(schema, udt.offset_in_blob_bytes);
+            for (U64 fo : udt.field_record_offsets) {
+                co_await tombstone_record(schema, fo);
+            }
+            udt.header.tombstone = 1;
+        }
+        clear(ks->udts_by_name);
         co_return Result<void>{};
     }
 }

@@ -28,6 +28,8 @@ export namespace cql::schema {
     // Advances *offset past the consumed bytes. Returns Error::MissingKeyspace /
     // Error::MissingType if a UDT name does not resolve.
     coroutine::Task<Result<type::Type>> read_type(blob::BlobDynamicPaged& blob, Keyspace* resolve_ks, U64* offset);
+    // Moves `offset` past one encoded type without resolving it.
+    coroutine::Task<> skip_type(blob::BlobDynamicPaged& blob, U64* offset);
 
     // Walks the parser's `ast::Type` and returns an equivalent `type::Type` whose UDT*s
     // point into Schema.udts. `default_ks` resolves UdtRef nodes whose keyspace is empty.

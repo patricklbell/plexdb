@@ -117,6 +117,45 @@ namespace cql::schema {
         co_await put_bytes(blob, reinterpret_cast<const U8*>(u->name.data), u->name.length, offset);
     }
 
+    coroutine::Task<> skip_type(blob::BlobDynamicPaged& blob, U64* offset) {
+        U8 raw_kind = co_await get_u8(blob, offset);
+        if (raw_kind < static_cast<U8>(type::Basic::COUNT)) {
+            co_return;
+        }
+        switch (static_cast<TypeKind>(raw_kind)) {
+            case TypeKind::List:
+            case TypeKind::Set:
+                (void)co_await get_u8(blob, offset);
+                co_await skip_type(blob, offset);
+                co_return;
+            case TypeKind::Map:
+                (void)co_await get_u8(blob, offset);
+                co_await skip_type(blob, offset);
+                co_await skip_type(blob, offset);
+                co_return;
+            case TypeKind::Vector:
+                (void)co_await get_u8(blob, offset);
+                (void)co_await get_u64(blob, offset);
+                co_await skip_type(blob, offset);
+                co_return;
+            case TypeKind::Tuple: {
+                (void)co_await get_u8(blob, offset);
+                U64 count = co_await get_u64(blob, offset);
+                for (U64 i = 0; i < count; i++) {
+                    co_await skip_type(blob, offset);
+                }
+                co_return;
+            }
+            case TypeKind::Udt: {
+                (void)co_await get_u8(blob, offset);
+                U64 name_length = co_await get_u64(blob, offset);
+                *offset += name_length;
+                co_return;
+            }
+        }
+        assert_true(false, "invalid TypeKind in skip_type (blob corruption)");
+    }
+
     coroutine::Task<Result<type::Type>> read_type(blob::BlobDynamicPaged& blob, Keyspace* resolve_ks, U64* offset) {
         U8 raw_kind = co_await get_u8(blob, offset);
         if (raw_kind < static_cast<U8>(type::Basic::COUNT)) {

@@ -89,3 +89,27 @@ CQL_NATIVE_TEST_CASE("Sets and maps are returned in element order", "[cql.native
     });
     co_return;
 }
+
+CQL_NATIVE_TEST_CASE("Dropping a keyspace drops its user types and the schema still loads", "[cql.native][semantics]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        // every DDL loads the next schema version from storage, so each step below reloads it
+        CHECK(send_query(s, "CREATE KEYSPACE ut;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TYPE ut.addr (street text);").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TYPE ut.gone (x int, y frozen<addr>);").opcode == op::RESULT);
+        CHECK(send_query(s, "DROP TYPE ut.gone;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE ut.t (k int PRIMARY KEY, a frozen<addr>);").opcode == op::RESULT);
+        CHECK(send_query(s, "DROP KEYSPACE ut;").opcode == op::RESULT);
+
+        CHECK(send_query(s, "CREATE KEYSPACE other;").opcode == op::RESULT);
+
+        // a keyspace of the same name starts without the dropped keyspace's types
+        CHECK(send_query(s, "CREATE KEYSPACE ut;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE ut.t2 (k int PRIMARY KEY, a frozen<addr>);").opcode == op::ERROR);
+        CHECK(send_query(s, "CREATE TYPE ut.addr (zip int);").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE ut.t2 (k int PRIMARY KEY, a frozen<addr>);").opcode == op::RESULT);
+        CHECK(send_query(s, "INSERT INTO ut.t2 (k, a) VALUES (1, {zip: 2000});").opcode == op::RESULT);
+        CHECK(result_kind(send_query(s, "SELECT * FROM ut.t2;")) == result::ROWS);
+        signal_notify_safe(interrupt);
+    });
+    co_return;
+}
