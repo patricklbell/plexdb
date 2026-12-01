@@ -31,7 +31,6 @@ namespace plexdb::os {
         SystemInfo     g_system_info;
         ProcessInfo    g_process_info;
         KernelFeatures g_kernel_features;
-        bool           g_initialized = false;
 
         U64 parse_u64(const char* str) {
             U64 result = 0;
@@ -364,11 +363,7 @@ namespace plexdb::os {
             return 0;
         }
 
-        void ensure_initialized() {
-            if (g_initialized) {
-                return;
-            }
-
+        void initialize() {
             // kernel features first (needed for version checks)
             parse_kernel_version(&g_kernel_features);
             probe_io_uring(&g_kernel_features.io_uring);
@@ -390,8 +385,13 @@ namespace plexdb::os {
             // process info
             g_process_info.pid                 = static_cast<U32>(getpid());
             g_process_info.large_pages_allowed = probe_large_pages_allowed();
+        }
 
-            g_initialized = true;
+        // @note a function-local static: initialized exactly once, even when first called from
+        // several threads at once
+        void ensure_initialized() {
+            static const bool initialized = (initialize(), true);
+            (void)initialized;
         }
     }
 
@@ -467,13 +467,8 @@ namespace plexdb::os {
         }
     }
 
-    Array<U8, 6> get_node_id() {
-        static Array<U8, 6> node{};
-        static bool         initialized = false;
-        if (initialized) {
-            return node;
-        }
-        initialized = true;
+    static Array<U8, 6> read_node_id() {
+        Array<U8, 6> node{};
 
         // Prefer a real network interface MAC (skip loopback and virtual all-zero addresses).
         if (DIR* dir = opendir("/sys/class/net")) {
@@ -520,6 +515,11 @@ namespace plexdb::os {
             node.values[i] = static_cast<U8>(h >> (i * 8));
         }
         node.values[0] |= 0x01;
+        return node;
+    }
+
+    Array<U8, 6> get_node_id() {
+        static const Array<U8, 6> node = read_node_id();
         return node;
     }
 

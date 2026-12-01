@@ -98,6 +98,31 @@ namespace plexdb::os {
     }
 
     // ========================================================================
+    // mutex - linux
+    // ========================================================================
+    Handle mutex_open() {
+        auto* m = static_cast<pthread_mutex_t*>(malloc(sizeof(pthread_mutex_t)));
+        pthread_mutex_init(m, nullptr);
+        Handle h;
+        h.u64[0] = reinterpret_cast<U64>(m);
+        return h;
+    }
+
+    void mutex_close(Handle handle) {
+        auto* m = reinterpret_cast<pthread_mutex_t*>(handle.u64[0]);
+        pthread_mutex_destroy(m);
+        free(m);
+    }
+
+    void mutex_lock(Handle handle) {
+        pthread_mutex_lock(reinterpret_cast<pthread_mutex_t*>(handle.u64[0]));
+    }
+
+    void mutex_unlock(Handle handle) {
+        pthread_mutex_unlock(reinterpret_cast<pthread_mutex_t*>(handle.u64[0]));
+    }
+
+    // ========================================================================
     // sleep - linux
     // ========================================================================
     void sleep_ms(U32 ms) {

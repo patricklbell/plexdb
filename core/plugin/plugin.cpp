@@ -1,8 +1,13 @@
 module;
+#include <atomic>
 #include <plexdb/macros/macros.h>
 #include <plexb/plugin_abi/plugin_abi.h>
 
 module plexdb.plugin;
+
+import plexdb.base;
+import plexdb.os.core;
+import plexdb.os.thread;
 
 namespace plexdb::plugin {
 #ifdef PLEXDB_ENABLE_PLUGINS
@@ -27,27 +32,56 @@ namespace plexdb::plugin {
         const char* name;
     };
 
+    // @note everything below is guarded by registry_mutex(). Consumers are called with it held,
+    // so they never run concurrently and need not be thread-safe, but must not call back into
+    // registration.
+    // @profile one uncontended lock per event
     static ConsumerEntry consumers[MAX_CONSUMERS];
     static unsigned      consumer_count = 0;
 
     static ProducerInfo known_producers[MAX_PRODUCERS];
-    static unsigned     producer_count = 0;
+    static unsigned     producer_count   = 0;
+    static uint32_t     next_producer_id = 1;
 
     static StatInfo known_stats[MAX_STATS];
-    static unsigned stat_count = 0;
+    static unsigned stat_count   = 0;
+    static uint32_t next_stat_id = 1;
+
+    static os::Handle registry_mutex() {
+        static const os::Handle mutex = os::mutex_open();
+        return mutex;
+    }
+
+    struct RegistryLock {
+        RegistryLock() {
+            os::mutex_lock(registry_mutex());
+        }
+        ~RegistryLock() {
+            os::mutex_unlock(registry_mutex());
+        }
+        RegistryLock(const RegistryLock&)            = delete;
+        RegistryLock& operator=(const RegistryLock&) = delete;
+    };
 
     // ========================================================================
 
-    void dispatch(const PlexdbLogEvent& event) {
+    static void dispatch_locked(const PlexdbLogEvent& event) {
         for (unsigned i = 0; i < consumer_count; ++i) {
             consumers[i].fn(&event, consumers[i].ctx);
         }
     }
 
-    uint32_t internal_register_producer(const char* name) {
-        static uint32_t next_id = 1;
-        uint32_t        id      = next_id++;
+    void dispatch(const PlexdbLogEvent& event) {
+        RegistryLock lock;
+        dispatch_locked(event);
+    }
 
+    void internal_register_producer(std::atomic<uint32_t>& id_slot, const char* name) {
+        RegistryLock lock;
+        if (id_slot.load(std::memory_order_relaxed) != 0) {
+            return;
+        }
+        uint32_t id = next_producer_id++;
         if (producer_count < MAX_PRODUCERS) {
             known_producers[producer_count++] = {id, name};
         }
@@ -55,11 +89,12 @@ namespace plexdb::plugin {
         PlexdbLogEvent e{};
         e.type                = PLEXDB_LOG_PRODUCER_REGISTERED;
         e.producer_registered = {id, name};
-        dispatch(e);
-        return id;
+        dispatch_locked(e);
+        id_slot.store(id, std::memory_order_release);
     }
 
     void internal_unregister_producer(uint32_t id) {
+        RegistryLock lock;
         for (unsigned i = 0; i < producer_count; ++i) {
             if (known_producers[i].id == id) {
                 known_producers[i] = known_producers[--producer_count];
@@ -68,10 +103,12 @@ namespace plexdb::plugin {
         }
     }
 
-    uint32_t internal_register_stat(uint32_t producer_id, uint32_t stat_type, const char* name) {
-        static uint32_t next_stat_id = 1;
-        uint32_t        sid          = next_stat_id++;
-
+    void internal_register_stat(std::atomic<uint32_t>& id_slot, uint32_t producer_id, uint32_t stat_type, const char* name) {
+        RegistryLock lock;
+        if (id_slot.load(std::memory_order_relaxed) != 0) {
+            return;
+        }
+        uint32_t sid = next_stat_id++;
         if (stat_count < MAX_STATS) {
             known_stats[stat_count++] = {producer_id, sid, stat_type, name};
         }
@@ -79,11 +116,12 @@ namespace plexdb::plugin {
         PlexdbLogEvent e{};
         e.type      = PLEXDB_LOG_STAT_META;
         e.stat_meta = {producer_id, sid, stat_type, name};
-        dispatch(e);
-        return sid;
+        dispatch_locked(e);
+        id_slot.store(sid, std::memory_order_release);
     }
 
     void internal_unregister_stat(uint32_t producer_id, uint32_t stat_id) {
+        RegistryLock lock;
         for (unsigned i = 0; i < stat_count; ++i) {
             if (known_stats[i].producer_id == producer_id && known_stats[i].stat_id == stat_id) {
                 known_stats[i] = known_stats[--stat_count];
@@ -96,6 +134,7 @@ namespace plexdb::plugin {
     // producer and PLEXDB_LOG_STAT_META for every stat registered so far
     // (catch-up).
     static void register_consumer(PlexdbLogConsumerFn fn, void* ctx) {
+        RegistryLock lock;
         if (consumer_count >= MAX_CONSUMERS) {
             return;
         }
@@ -117,6 +156,7 @@ namespace plexdb::plugin {
     }
 
     static void unregister_consumer(PlexdbLogConsumerFn fn, void* ctx) {
+        RegistryLock lock;
         for (unsigned i = 0; i < consumer_count; ++i) {
             if (consumers[i].fn == fn && consumers[i].ctx == ctx) {
                 consumers[i] = consumers[--consumer_count];
@@ -127,13 +167,11 @@ namespace plexdb::plugin {
 #else // !PLEXDB_ENABLE_PLUGINS
     void dispatch(const PlexdbLogEvent&) {
     }
-    uint32_t internal_register_producer(const char*) {
-        return 0;
+    void internal_register_producer(std::atomic<uint32_t>&, const char*) {
     }
     void internal_unregister_producer(uint32_t) {
     }
-    uint32_t internal_register_stat(uint32_t, uint32_t, const char*) {
-        return 0;
+    void internal_register_stat(std::atomic<uint32_t>&, uint32_t, uint32_t, const char*) {
     }
     void internal_unregister_stat(uint32_t, uint32_t) {
     }

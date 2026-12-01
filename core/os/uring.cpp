@@ -57,6 +57,12 @@ namespace plexdb::uring {
 
     Optional<RingSettings> g_ring_settings_opt;
 
+    // guards the ring budget in g_ring_settings_opt, which every ring created or destroyed adjusts
+    static os::Handle ring_settings_mutex() {
+        static const os::Handle mutex = os::mutex_open();
+        return mutex;
+    }
+
     // Hard safety ceiling/floor for a single ring's registered-buffer footprint,
     // applied unconditionally regardless of measured RLIMIT_MEMLOCK/total_memory — a
     // generous or "unlimited" memlock limit must never translate into an unbounded
@@ -127,8 +133,8 @@ namespace plexdb::uring {
                    .ok;
     }
 
-    static RingSettings* get_ring_settings_internal() {
-        if (!g_ring_settings_opt) {
+    static RingSettings read_ring_settings() {
+        {
             // @note reserve 64KB for io_uring ring structures (SQ/CQ rings, kernel overhead)
             constexpr U64 IO_URING_OVERHEAD_BYTES = 64_kb;
             U64           mlock_limit             = os::get_system_info()->mlock_limit;
@@ -150,15 +156,23 @@ namespace plexdb::uring {
             };
 
             ring_settings.available = ring_settings_available(&ring_settings);
-
-            g_ring_settings_opt.emplace(move(ring_settings));
+            return ring_settings;
         }
+    }
 
+    // @note callers that read or change the budget hold ring_settings_mutex()
+    static RingSettings* get_ring_settings_internal() {
+        static const bool initialized = (g_ring_settings_opt.emplace(read_ring_settings()), true);
+        (void)initialized;
         return &(*g_ring_settings_opt);
     }
 
-    const RingSettings* get_ring_settings() {
-        return get_ring_settings_internal();
+    RingSettings get_ring_settings() {
+        os::Handle mutex = ring_settings_mutex();
+        os::mutex_lock(mutex);
+        RingSettings copy = *get_ring_settings_internal();
+        os::mutex_unlock(mutex);
+        return copy;
     }
 
     U8* get_buffer_ptr(Ring& ring, U32 buffer_idx) {
@@ -168,7 +182,8 @@ namespace plexdb::uring {
     // @note network rings use provided (unpinned) buffers: bounded by the hard
     // MIN/MAX ring limits only, not by the mlock budget
     NetworkIOBudget compute_network_io_budget(IOBudgetOverride ring_override) {
-        RingSettings* settings = get_ring_settings_internal();
+        RingSettings  snapshot = get_ring_settings();
+        RingSettings* settings = &snapshot;
         auto*         kf       = os::get_kernel_features();
         if (!kf->io_uring.supported || settings->available_ring_count == 0) {
             return NetworkIOBudget{.queue_depth = 0, .buffer_size = 0, .buffer_count = 0};
@@ -191,7 +206,8 @@ namespace plexdb::uring {
     }
 
     FileIOBudget compute_file_io_budget(U64 page_size, IOBudgetOverride ring_override) {
-        RingSettings* settings = get_ring_settings_internal();
+        RingSettings  snapshot = get_ring_settings();
+        RingSettings* settings = &snapshot;
         if (!settings->available) {
             return FileIOBudget{.queue_depth = 0, .buffer_size = 0, .buffer_count = 0};
         }
@@ -304,13 +320,15 @@ namespace plexdb::uring {
             }
         }
 
-        // @todo @thread safe
+        os::Handle mutex = ring_settings_mutex();
+        os::mutex_lock(mutex);
         RingSettings* settings = get_ring_settings_internal();
         if (kind == RingBuffers::Registered) {
             settings->available_buffer_bytes -= buffer_size * buffer_count;
         }
         settings->available_ring_count -= 1;
         settings->available = ring_settings_available(settings);
+        os::mutex_unlock(mutex);
     }
 
     Ring::~Ring() {
@@ -342,13 +360,15 @@ namespace plexdb::uring {
         this->buf_ring_vptr = nullptr;
         this->buffers       = nullptr;
 
-        // @todo @thread safe
+        os::Handle mutex = ring_settings_mutex();
+        os::mutex_lock(mutex);
         RingSettings* settings = get_ring_settings_internal();
         if (this->buffer_kind == RingBuffers::Registered) {
             settings->available_buffer_bytes += this->buffer_size * this->buffer_count;
         }
         settings->available_ring_count += 1;
         settings->available = ring_settings_available(settings);
+        os::mutex_unlock(mutex);
     }
 
     Ring::Ring(Ring&& other) noexcept

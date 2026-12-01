@@ -219,13 +219,12 @@ namespace plexdb::os {
     }
 
     Handle socket_create_tcp() {
-        static bool initialized = false;
-        if (!initialized) {
+        static const bool started = [] {
             WSADATA wsa_data;
-            if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
-                return zero_handle();
-            }
-            initialized = true;
+            return WSAStartup(MAKEWORD(2, 2), &wsa_data) == 0;
+        }();
+        if (!started) {
+            return zero_handle();
         }
         SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) {

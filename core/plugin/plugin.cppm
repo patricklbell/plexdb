@@ -1,4 +1,5 @@
 module;
+#include <atomic>
 #include <plexb/plugin_abi/plugin_abi.h>
 
 export module plexdb.plugin;
@@ -6,11 +7,13 @@ export module plexdb.plugin;
 import plexdb.base.string;
 
 namespace plexdb::plugin {
-    uint32_t internal_register_producer(const char* name);
-    void     internal_unregister_producer(uint32_t id);
-    uint32_t internal_register_stat(uint32_t producer_id, uint32_t stat_type, const char* name);
-    void     internal_unregister_stat(uint32_t producer_id, uint32_t stat_id);
-    void     dispatch(const PlexdbLogEvent& event);
+    // Assign `id_slot` unless another thread already did. Safe from any thread.
+    void internal_register_producer(std::atomic<uint32_t>& id_slot, const char* name);
+    void internal_unregister_producer(uint32_t id);
+    void internal_register_stat(std::atomic<uint32_t>& id_slot, uint32_t producer_id, uint32_t stat_type, const char* name);
+    void internal_unregister_stat(uint32_t producer_id, uint32_t stat_id);
+    // Safe from any thread: consumers are called one event at a time.
+    void dispatch(const PlexdbLogEvent& event);
 }
 
 export namespace plexdb::plugin {
@@ -57,8 +60,8 @@ export namespace plexdb::plugin {
     // ========================================================================
     class Producer {
     public:
-        mutable uint32_t id;
-        const char*      name;
+        mutable std::atomic<uint32_t> id;
+        const char*                   name;
 
         Producer(const char* name)
             : id(0)
@@ -66,8 +69,8 @@ export namespace plexdb::plugin {
         }
         ~Producer() {
             if constexpr (enabled) {
-                if (id) {
-                    internal_unregister_producer(id);
+                if (uint32_t v = id.load(std::memory_order_acquire)) {
+                    internal_unregister_producer(v);
                 }
             }
         }
@@ -78,8 +81,8 @@ export namespace plexdb::plugin {
 
     inline void ensure_registered(const Producer& p) {
         if constexpr (enabled) {
-            if (p.id == 0) {
-                p.id = internal_register_producer(p.name);
+            if (p.id.load(std::memory_order_acquire) == 0) {
+                internal_register_producer(p.id, p.name);
             }
         }
     }
@@ -100,10 +103,10 @@ export namespace plexdb::plugin {
     // ========================================================================
     class Stat {
     public:
-        const Producer*  producer;
-        mutable uint32_t id;
-        const char*      name;
-        StatType         type;
+        const Producer*               producer;
+        mutable std::atomic<uint32_t> id;
+        const char*                   name;
+        StatType                      type;
 
         Stat(const Producer* producer, const char* name, StatType type = StatType::Gauge)
             : producer(producer)
@@ -113,8 +116,8 @@ export namespace plexdb::plugin {
         }
         ~Stat() {
             if constexpr (enabled) {
-                if (id) {
-                    internal_unregister_stat(producer->id, id);
+                if (uint32_t v = id.load(std::memory_order_acquire)) {
+                    internal_unregister_stat(producer->id.load(std::memory_order_acquire), v);
                 }
             }
         }
@@ -126,8 +129,8 @@ export namespace plexdb::plugin {
     inline void ensure_registered(const Stat& s) {
         if constexpr (enabled) {
             ensure_registered(*s.producer);
-            if (s.id == 0) {
-                s.id = internal_register_stat(s.producer->id, static_cast<uint32_t>(s.type), s.name);
+            if (s.id.load(std::memory_order_acquire) == 0) {
+                internal_register_stat(s.id, s.producer->id.load(std::memory_order_acquire), static_cast<uint32_t>(s.type), s.name);
             }
         }
     }
@@ -141,7 +144,7 @@ export namespace plexdb::plugin {
             ensure_registered(producer);
             PlexdbLogEvent e{};
             e.type    = PLEXDB_LOG_MESSAGE;
-            e.message = {producer.id, static_cast<uint32_t>(level), text.data, text.length, nullptr, 0};
+            e.message = {producer.id.load(std::memory_order_acquire), static_cast<uint32_t>(level), text.data, text.length, nullptr, 0};
             dispatch(e);
         }
     }
@@ -151,7 +154,7 @@ export namespace plexdb::plugin {
             ensure_registered(producer);
             PlexdbLogEvent e{};
             e.type    = PLEXDB_LOG_MESSAGE;
-            e.message = {producer.id, static_cast<uint32_t>(level), text.data, text.length, message_id.data, message_id.length};
+            e.message = {producer.id.load(std::memory_order_acquire), static_cast<uint32_t>(level), text.data, text.length, message_id.data, message_id.length};
             dispatch(e);
         }
     }
@@ -169,7 +172,7 @@ export namespace plexdb::plugin {
             ensure_registered(s);
             PlexdbLogEvent e{};
             e.type = PLEXDB_LOG_STAT;
-            e.stat = {s.producer->id, s.id, value};
+            e.stat = {s.producer->id.load(std::memory_order_acquire), s.id.load(std::memory_order_acquire), value};
             dispatch(e);
         }
     }

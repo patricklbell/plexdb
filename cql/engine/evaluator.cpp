@@ -172,13 +172,8 @@ namespace cql {
     // ========================================================================
     // function registry
     // ========================================================================
-    static DynamicArray<FunctionEntry>& builtin_function_registry() {
-        static DynamicArray<FunctionEntry> registry{};
-        static bool                        initialized = false;
-        if (initialized) {
-            return registry;
-        }
-        initialized = true;
+    static DynamicArray<FunctionEntry> build_function_registry() {
+        DynamicArray<FunctionEntry> registry{};
 
         auto add = [&](AutoString8 name, Evaluated (*fn)(TArrayView<const Evaluated>, const EvalContext&)) {
             push_back(registry, FunctionEntry{move(name), fn});
@@ -368,6 +363,12 @@ namespace cql {
             return Evaluated{Literal{key::compute_partition_token_from_evals(*ctx.table, args)}};
         });
 
+        return registry;
+    }
+
+    // @note built once, even when first used from several threads at once; read-only afterwards
+    static DynamicArray<FunctionEntry>& builtin_function_registry() {
+        static DynamicArray<FunctionEntry> registry = build_function_registry();
         return registry;
     }
 

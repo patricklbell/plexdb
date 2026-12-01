@@ -226,8 +226,7 @@ static void signal_handler(int) {
 }
 
 static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override) {
-    auto* rs = uring::get_ring_settings();
-    if (rs->available) {
+    if (uring::get_ring_settings().available) {
         U64                 page_size = os::get_system_info()->page_size;
         uring::FileIOBudget budget    = uring::compute_file_io_budget(page_size, file_budget_override);
         if (budget.buffer_count > 0 && budget.buffer_size > 0) {

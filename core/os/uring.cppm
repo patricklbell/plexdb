@@ -19,7 +19,8 @@ export namespace plexdb::uring {
     };
 
     // @todo thread safe
-    const RingSettings* get_ring_settings();
+    // a snapshot of the ring budget
+    RingSettings get_ring_settings();
 
     // @note Ring requires io_uring with the following features:
     // - IORING_FEAT_FAST_POLL: efficient polling for network operations

@@ -18,5 +18,10 @@ export namespace plexdb::os {
     void   semaphore_signal(Handle handle);
     void   semaphore_wait(Handle handle);
 
+    Handle mutex_open();
+    void   mutex_close(Handle handle);
+    void   mutex_lock(Handle handle);
+    void   mutex_unlock(Handle handle);
+
     void sleep_ms(U32 ms);
 }
