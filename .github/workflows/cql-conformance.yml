@@ -54,6 +54,8 @@ jobs:
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - name: Run CQL conformance tests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
           ARGS="-b build/cql/plexdb_cql_server -P 9042"

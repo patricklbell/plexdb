@@ -154,7 +154,9 @@ import json, os, sys, urllib.request
 api_url, base_url, dest = sys.argv[1], sys.argv[2], sys.argv[3]
 prefix = "test/cqlpy/cassandra_tests/"
 
-with urllib.request.urlopen(api_url) as r:
+# unauthenticated API calls share a small per-IP limit, which CI runners exhaust
+headers = {"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}"} if os.environ.get("GITHUB_TOKEN") else {}
+with urllib.request.urlopen(urllib.request.Request(api_url, headers=headers)) as r:
     tree = json.load(r)["tree"]
 
 paths = sorted(
