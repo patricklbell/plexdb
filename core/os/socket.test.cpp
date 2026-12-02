@@ -200,39 +200,29 @@ TEST_CASE("Socket send_all sends complete data", "[plexdb.os.socket]") {
 TEST_CASE("Socket handles empty connection (connect and close)", "[plexdb.os.socket]") {
     int port = get_unique_port();
 
-    threads::Semaphore server_ready{0};
-    std::atomic<bool>  client_closed{false};
-
     Socket listen_sock{socket_open()};
     socket_set_option(listen_sock, SocketOption::Reuse, true);
     socket_bind(listen_sock, (U16)port);
     socket_listen(listen_sock, 1);
     socket_set_timeout(listen_sock, 2000);
 
+    // @note the listen backlog completes the handshake, so the connection is queued, closed, before accept
     threads::Thread client_thread = threads::launch("test-client", [&]() {
-        server_ready.wait();
-        {
-            Socket client{socket_open()};
-            socket_set_timeout(client, 500);
-            CHECK(socket_connect(client, "127.0.0.1", (U16)port));
-        }
+        Socket client{socket_open()};
+        socket_set_timeout(client, 500);
+        CHECK(socket_connect(client, "127.0.0.1", (U16)port));
     });
 
-    server_ready.signal();
+    client_thread = {};
 
     Socket accepted{socket_accept(listen_sock)};
-    if (accepted) {
-        socket_set_timeout(accepted, 1000);
+    REQUIRE(accepted);
+    socket_set_timeout(accepted, 1000);
 
-        char buffer[256];
-        auto res = socket_receive(accepted, buffer, sizeof(buffer));
-        if (res.error == SocketError::ConnectionClosed || res.byte_count == 0) {
-            client_closed = true;
-        }
-    }
-
-    client_thread = {};
-    REQUIRE(client_closed);
+    char buffer[256];
+    auto res = socket_receive(accepted, buffer, sizeof(buffer));
+    CHECK(res.byte_count == 0);
+    CHECK(res.error == SocketError::ConnectionClosed);
 }
 
 TEST_CASE("Socket handles partial data", "[plexdb.os.socket]") {

@@ -112,7 +112,10 @@ namespace plexdb::os {
     }
 
     Handle socket_accept(Handle socket) {
-        int client_fd = ::accept(handle_to_fd(socket), nullptr, nullptr);
+        int client_fd;
+        do {
+            client_fd = ::accept(handle_to_fd(socket), nullptr, nullptr);
+        } while (client_fd < 0 && errno == EINTR);
         if (client_fd < 0) {
             return zero_handle();
         }
