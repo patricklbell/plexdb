@@ -621,16 +621,35 @@ namespace {
         destroy_test_pager(p);
     }
 
-    U64 wal_test_frame_data_offset(U64 frame_idx) {
-        return sizeof(wal::Header) + frame_idx * (sizeof(wal::Frame) + WAL_TEST_PAGE_SIZE) + sizeof(wal::Frame);
+    // first block of the record_idx-th record, for records of one frame each
+    U64 wal_test_record_block(U64 record_idx) {
+        return wal::FIRST_RECORD_BLOCK + record_idx * wal::record_blocks(WAL_TEST_PAGE_SIZE, 1);
     }
 
-    void wal_test_corrupt_frame(os::Handle wal_f, U64 frame_idx) {
-        U8  byte   = 0;
-        U64 offset = wal_test_frame_data_offset(frame_idx);
+    void wal_test_flip_byte(os::Handle wal_f, U64 offset) {
+        U8 byte = 0;
         os::file_read(wal_f, Rng1U64{.start = offset, .end = offset + 1}, &byte);
         byte ^= 0xFF;
         os::file_write(wal_f, Rng1U64{.start = offset, .end = offset + 1}, &byte);
+    }
+
+    // damages the data block of the record_idx-th one-frame record
+    void wal_test_corrupt_frame(os::Handle wal_f, U64 record_idx) {
+        wal_test_flip_byte(wal_f, (wal_test_record_block(record_idx) + 1) * WAL_TEST_PAGE_SIZE);
+    }
+
+    coroutine::Task<> wal_test_commit(Wal& w, U64 page_idx, U8 fill) {
+        U8 page[WAL_TEST_PAGE_SIZE];
+        os::memory_set(page, fill, WAL_TEST_PAGE_SIZE);
+        wal::PageWrite tx[1] = {
+            {.page_idx = page_idx, .data = page}
+        };
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx, 1});
+    }
+
+    coroutine::Task<wal::LoadResult> wal_test_load(os::Handle wal_f, Wal& w) {
+        w = Wal{wal_f, TEST_WAL_SIZING};
+        co_return co_await wal::load(w, g_test_sync_file_io_ctx, WAL_TEST_PAGE_SIZE);
     }
 }
 
@@ -710,9 +729,10 @@ PAGER_TEST_CASE("WAL recovery replays committed transactions up to a torn frame"
         wal_test_corrupt_frame(wal_f, 1);
         co_await wal_test_require(db, wal_f, pages, 0xA1, 0x0B);
     }
-    SECTION("torn first transaction drops everything after it") {
+    SECTION("a damaged first transaction followed by a later durable one is corruption, not a tail") {
         wal_test_corrupt_frame(wal_f, 0);
-        co_await wal_test_require(db, wal_f, pages, 0x0A, 0x0B);
+        Wal w;
+        REQUIRE(co_await wal_test_load(wal_f, w) == wal::LoadResult::Corrupt);
     }
 }
 
@@ -759,38 +779,18 @@ PAGER_TEST_CASE("WAL reset discards committed frames", "[plexdb.pager.wal]") {
     co_await wal_test_require(db, wal_f, pages, 0x0A, 0x0B);
 }
 
-PAGER_TEST_CASE("WAL stale frames from a crashed generation are never replayed after a new one", "[plexdb.pager.wal]") {
+PAGER_TEST_CASE("WAL records of an older generation after the end are not replayed", "[plexdb.pager.wal]") {
     os::File db{os::file_tmp()};
     os::File wal_f{os::file_tmp()};
     auto     pages = co_await wal_test_setup(db, wal_f);
 
-    // generation 1: two committed transactions, the first torn, so nothing is recoverable
-    // but frame 1 still carries a valid checksum and a commit flag for the old salt
+    // generation 1: two committed records, replayed and checkpointed on the next open
     {
         Wal w = create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
-        U8  page_a[WAL_TEST_PAGE_SIZE];
-        U8  page_b[WAL_TEST_PAGE_SIZE];
-        os::memory_set(page_a, 0xA4, WAL_TEST_PAGE_SIZE);
-        os::memory_set(page_b, 0xB4, WAL_TEST_PAGE_SIZE);
-        wal::PageWrite tx1[1] = {
-            {.page_idx = pages.a, .data = page_a}
-        };
-        wal::PageWrite tx2[1] = {
-            {.page_idx = pages.b, .data = page_b}
-        };
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1});
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx2, 1});
+        co_await wal_test_commit(w, pages.a, 0xA4);
+        co_await wal_test_commit(w, pages.b, 0xB4);
     }
-    wal_test_corrupt_frame(wal_f, 0);
-
-    // @note appends ftruncate the file to their own end, but that truncate is not ordered
-    // before the frame writes on disk; keep generation 1's frame 1 to put back afterwards
-    constexpr U64 STRIDE = sizeof(wal::Frame) + WAL_TEST_PAGE_SIZE;
-    U8            stale_frame[STRIDE];
-    U64           stale_offset = sizeof(wal::Header) + STRIDE;
-    os::file_read(wal_f, Rng1U64{.start = stale_offset, .end = stale_offset + STRIDE}, stale_frame);
-
-    // generation 2: one committed transaction overwrites frame 0 only
+    // generation 2 overwrites record 0 only; generation 1's record 1 stays right after it
     {
         auto p                       = test_pager(db, wal_f);
         p.config.checkpoint_interval = MAX_U64;
@@ -798,13 +798,157 @@ PAGER_TEST_CASE("WAL stale frames from a crashed generation are never replayed a
         co_await tx.begin();
         os::memory_set(co_await rwpage(tx.tx(), pages.a), 0xA5, WAL_TEST_PAGE_SIZE);
         co_await tx.commit();
-        REQUIRE(p.wal.frame_count == 1);
         destroy_test_pager(p);
     }
-    os::file_resize_zero(wal_f, stale_offset + STRIDE);
-    os::file_write(wal_f, Rng1U64{.start = stale_offset, .end = stale_offset + STRIDE}, stale_frame);
+    co_await wal_test_require(db, wal_f, pages, 0xA5, 0xB4);
+}
 
-    co_await wal_test_require(db, wal_f, pages, 0xA5, 0x0B);
+PAGER_TEST_CASE("WAL damage before a later sync group is reported as corruption", "[plexdb.pager.wal]") {
+    os::File wal_f{os::file_tmp()};
+    {
+        Wal w = create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        co_await wal_test_commit(w, 1, 0xA1);
+        co_await wal_test_commit(w, 2, 0xB1);
+    }
+    Wal w;
+    REQUIRE(co_await wal_test_load(wal_f, w) == wal::LoadResult::Loaded);
+    REQUIRE(length(w.wal_index) == 2);
+
+    SECTION("damaged data block") {
+        wal_test_corrupt_frame(wal_f, 0);
+    }
+    SECTION("damaged record header") {
+        wal_test_flip_byte(wal_f, wal_test_record_block(0) * WAL_TEST_PAGE_SIZE + sizeof(U64) * 2);
+    }
+    REQUIRE(co_await wal_test_load(wal_f, w) == wal::LoadResult::Corrupt);
+}
+
+PAGER_TEST_CASE("WAL torn record within the last sync group is a tail, not corruption", "[plexdb.pager.wal]") {
+    os::File wal_f{os::file_tmp()};
+    {
+        Wal w = create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        co_await wal_test_commit(w, 1, 0xA1);
+        U8 page[WAL_TEST_PAGE_SIZE];
+        os::memory_set(page, 0xB1, WAL_TEST_PAGE_SIZE);
+        wal::PageWrite first[1] = {
+            {.page_idx = 2, .data = page}
+        };
+        // records 1 and 2 share one sync, so a crash can leave 1 torn and 2 whole
+        co_await wal::append_frames(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{first, 1});
+        co_await wal_test_commit(w, 3, 0xC1);
+    }
+    wal_test_corrupt_frame(wal_f, 1);
+
+    Wal w;
+    REQUIRE(co_await wal_test_load(wal_f, w) == wal::LoadResult::Loaded);
+    REQUIRE(length(w.wal_index) == 1);
+    REQUIRE(find(w.wal_index, U64(1)) != nullptr);
+}
+
+PAGER_TEST_CASE("WAL header copies survive a torn reset and report a damaged current copy", "[plexdb.pager.wal]") {
+    os::File wal_f{os::file_tmp()};
+    {
+        Wal w = create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        co_await wal_test_commit(w, 1, 0xA1);
+        co_await wal::reset(w, g_test_sync_file_io_ctx);
+        REQUIRE(w.header_slot == 1);
+    }
+
+    SECTION("a torn header write falls back to the previous generation") {
+        wal_test_flip_byte(wal_f, 1 * WAL_TEST_PAGE_SIZE + sizeof(U64));
+        Wal w;
+        REQUIRE(co_await wal_test_load(wal_f, w) == wal::LoadResult::Loaded);
+        REQUIRE(w.header.generation == 1);
+        REQUIRE(find(w.wal_index, U64(1)) != nullptr);
+    }
+    SECTION("a damaged header whose generation has records is corruption") {
+        {
+            Wal w;
+            REQUIRE(co_await wal_test_load(wal_f, w) == wal::LoadResult::Loaded);
+            REQUIRE(w.header.generation == 2);
+            co_await wal_test_commit(w, 2, 0xB2);
+        }
+        wal_test_flip_byte(wal_f, 1 * WAL_TEST_PAGE_SIZE + sizeof(U64));
+        Wal w;
+        REQUIRE(co_await wal_test_load(wal_f, w) == wal::LoadResult::Corrupt);
+    }
+}
+
+PAGER_TEST_CASE("WAL of an earlier format is refused, not discarded", "[plexdb.pager.wal]") {
+    os::File wal_f{os::file_tmp()};
+    U8       old[WAL_TEST_PAGE_SIZE * 4]{};
+    os::memory_copy(old, &wal::MAGIC, sizeof(wal::MAGIC));
+    old[sizeof(wal::MAGIC) + 1] = 2;
+    os::file_write(wal_f, Rng1U64{.start = 0, .end = sizeof(old)}, old);
+
+    Wal w;
+    REQUIRE(co_await wal_test_load(wal_f, w) == wal::LoadResult::Unsupported);
+}
+
+PAGER_TEST_CASE("WAL grows geometrically and commits never change its size otherwise", "[plexdb.pager.wal]") {
+    os::File wal_f{os::file_tmp()};
+    Wal      w           = create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+    U64      initial     = os::file_get_stats(wal_f).byte_count;
+    U64      size        = initial;
+    U64      size_change = 0;
+    REQUIRE(initial == TEST_WAL_SIZING.initial_bytes);
+    for (U64 i = 0; i < 200; i++) {
+        co_await wal_test_commit(w, i, U8(i));
+        U64 now = os::file_get_stats(wal_f).byte_count;
+        if (now != size) {
+            REQUIRE(now == size * 2);
+            size_change++;
+            size = now;
+        }
+    }
+    // 200 records of 2 blocks need 402 blocks: 128 → 256 → 512
+    REQUIRE(size_change == 2);
+
+    Wal loaded;
+    REQUIRE(co_await wal_test_load(wal_f, loaded) == wal::LoadResult::Loaded);
+    REQUIRE(length(loaded.wal_index) == 200);
+}
+
+PAGER_TEST_CASE("pager checkpoints when a commit would grow the WAL past its maximum", "[plexdb.pager.wal]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+
+    constexpr U64 MAX_BYTES = 32 * WAL_TEST_PAGE_SIZE;
+    pager::Config config{.checkpoint_interval = MAX_U64, .wal_initial_bytes = 8 * WAL_TEST_PAGE_SIZE, .wal_max_bytes = MAX_BYTES};
+    Pager         p;
+    pager::Header header = co_await pager::create(g_test_sync_file_io_ctx, db, WAL_TEST_PAGE_SIZE);
+    co_await pager::init(p, &g_test_sync_file_io_ctx, db, wal_f, header, config);
+
+    WalTestPages pages{};
+    {
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        pages.a = co_await new_page(tx.tx());
+        pages.b = co_await new_page(tx.tx());
+        co_await tx.commit();
+    }
+    for (U64 i = 0; i < 40; i++) {
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        os::memory_set(co_await rwpage(tx.tx(), i % 2 ? pages.b : pages.a), U8(i), WAL_TEST_PAGE_SIZE);
+        co_await tx.commit();
+        REQUIRE(os::file_get_stats(wal_f).byte_count <= MAX_BYTES);
+    }
+    REQUIRE(os::file_get_stats(wal_f).byte_count == MAX_BYTES);
+    REQUIRE(p.wal_transaction_count < 40);
+
+    SECTION("a single batch larger than the maximum grows the WAL to fit") {
+        constexpr U64      BIG = 40;
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        for (U64 i = 0; i < BIG; i++) {
+            os::memory_set(co_await rwpage(tx.tx(), co_await new_page(tx.tx())), 0x77, WAL_TEST_PAGE_SIZE);
+        }
+        co_await tx.commit();
+        REQUIRE(os::file_get_stats(wal_f).byte_count >= wal::record_blocks(WAL_TEST_PAGE_SIZE, BIG) * WAL_TEST_PAGE_SIZE);
+    }
+    destroy_test_pager(p);
+    co_await wal_test_require(db, wal_f, pages, 38, 39);
 }
 
 // ============================================================================
@@ -1682,12 +1826,11 @@ PAGER_TEST_CASE("wal::append_frames coalesces a multi-page batch and round-trips
 
     REQUIRE(wal.frame_count == 5);
 
-    // @note frame indices are positional: this WAL was fresh, so frame_idx == write_idx.
     for (U64 write_idx = 0; write_idx < 5; write_idx++) {
-        wal::Frame frame{};
-        U8         buf[64] = {};
-        co_await wal::read_frame(wal, ctx, write_idx, frame, buf);
-        REQUIRE(frame.page_idx == writes[write_idx].page_idx);
+        wal::FrameRef* ref = find(wal.pending, writes[write_idx].page_idx);
+        REQUIRE(ref != nullptr);
+        U8 buf[64] = {};
+        co_await wal::read_frame(wal, ctx, writes[write_idx].page_idx, *ref, buf);
         U64 data_size = writes[write_idx].page_idx == MAX_U64 ? sizeof(pager::Header) : page_size;
         REQUIRE(os::memory_compare(buf, writes[write_idx].data, data_size) == 0);
     }
@@ -1747,11 +1890,7 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
 
             auto reload_wal_index = [&]() {
                 clear(pager.wal.wal_index);
-                U64 base_frame_idx = pager.wal.frame_count;
-                drive_test_pager(wal::append_frames(pager.wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes.data(), n}));
-                for (U64 write_idx = 0; write_idx < n; write_idx++) {
-                    insert(pager.wal.wal_index, writes[write_idx].page_idx, base_frame_idx + write_idx);
-                }
+                drive_test_pager(wal::commit(pager.wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes.data(), n}));
             };
 
             // Sequential one-write-at-a-time checkpoint, for comparison against
@@ -1868,11 +2007,7 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
         {.page_idx = 2, .data = page2},
         {.page_idx = 3, .data = page3},
     };
-    // @note fresh WAL, so frame_idx == write_idx.
-    co_await wal::append_frames(pager.wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes, 3});
-    for (U64 write_idx = 0; write_idx < 3; write_idx++) {
-        insert(pager.wal.wal_index, writes[write_idx].page_idx, write_idx);
-    }
+    co_await wal::commit(pager.wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes, 3});
     // @note pager.page_cache stays empty, so all three entries are uncached and
     // checkpoint must read them back from the WAL under concurrency.
 

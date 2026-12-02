@@ -21,7 +21,13 @@ export {
     inline os::Poll           g_test_poll{};
 
     // @note checkpoints after every commit, so tests observe the db file directly
-    inline constexpr pager::Config TEST_PAGER_CONFIG{.checkpoint_interval = 1};
+    // @note small WALs keep the zero-fill on create cheap
+    inline constexpr wal::Sizing   TEST_WAL_SIZING{.initial_bytes = 16_kb, .max_bytes = 1_mb};
+    inline constexpr pager::Config TEST_PAGER_CONFIG{
+        .checkpoint_interval = 1,
+        .wal_initial_bytes   = TEST_WAL_SIZING.initial_bytes,
+        .wal_max_bytes       = TEST_WAL_SIZING.max_bytes,
+    };
 
     inline Pager test_pager(os::Handle f) {
         Pager p;
@@ -45,12 +51,14 @@ export {
         return p;
     }
 
-    inline void destroy_test_pager(Pager & p) {
+    inline void destroy_test_pager(Pager& p) {
         aio::drive(pager::destroy(p), g_test_sync_consumer, g_test_poll);
     }
 
     inline Wal create_test_wal(os::Handle f, U64 page_size) {
-        return Wal{f, aio::drive(wal::create(g_test_sync_file_io_ctx, f, page_size), g_test_sync_consumer, g_test_poll)};
+        Wal w{f, TEST_WAL_SIZING};
+        aio::drive(wal::create(w, g_test_sync_file_io_ctx, page_size), g_test_sync_consumer, g_test_poll);
+        return w;
     }
 
     template<typename T>

@@ -50,6 +50,8 @@ int main(int argc, char* argv[]) {
     U64 max_in_flight_arg       = argparse::add_option(arg_parser, "--max-in-flight-per-connection", "", "Maximum requests of one connection executing concurrently", "128");
     U64 no_uring_arg            = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
     U64 no_wal_arg              = argparse::add_flag(arg_parser, "--no-wal", "-W", "Disable write-ahead-log (WAL)");
+    U64 wal_initial_bytes_arg   = argparse::add_option(arg_parser, "--wal-initial-bytes", "", "WAL size preallocated on create; it doubles when a commit does not fit", "4194304");
+    U64 wal_max_bytes_arg       = argparse::add_option(arg_parser, "--wal-max-bytes", "", "WAL size past which a commit checkpoints first instead of growing it (equal to --wal-initial-bytes for a fixed size)", "67108864");
     U64 auth_file_arg           = argparse::add_option(arg_parser, "--auth-file", "-a", "Enable PasswordAuthenticator with credentials read from a file of 'username:password' lines", "");
 
     U64 net_buffer_size_arg   = argparse::add_option(arg_parser, "--net-buffer-size", "", "Override io_uring network ring buffer size in bytes");
@@ -76,6 +78,8 @@ int main(int argc, char* argv[]) {
     U64     page_cache_pages    = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
     bool    no_uring            = argparse::has_flag(args, no_uring_arg);
     bool    no_wal              = argparse::has_flag(args, no_wal_arg);
+    U64     wal_initial_bytes   = u64_from_str(argparse::get_option(args, wal_initial_bytes_arg));
+    U64     wal_max_bytes       = u64_from_str(argparse::get_option(args, wal_max_bytes_arg));
     if (port == 0) {
         println("Invalid port");
         return 1;
@@ -134,7 +138,12 @@ int main(int argc, char* argv[]) {
         Engine engine;
         engine.port = port;
         Pager         pager;
-        pager::Config pager_config{.checkpoint_interval = checkpoint_interval, .page_cache_pages = page_cache_pages};
+        pager::Config pager_config{
+            .checkpoint_interval = checkpoint_interval,
+            .page_cache_pages    = page_cache_pages,
+            .wal_initial_bytes   = wal_initial_bytes,
+            .wal_max_bytes       = wal_max_bytes,
+        };
 
         auto initialize_database = [&]() -> coroutine::Task<> {
             if (db_create) {

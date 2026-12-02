@@ -13,6 +13,8 @@ module;
 #include <linux/aio_abi.h>
 #include <errno.h>
 #include <sys/random.h>
+#include <sys/ioctl.h>
+#include <linux/fs.h>
 #endif
 
 module plexdb.os.core;
@@ -187,6 +189,15 @@ namespace plexdb::os {
         int fd  = handle_to_fd(file);
         int err = ftruncate(fd, off_t{(S64)new_byte_count});
         assert_true(err == 0, "file truncate error");
+    }
+    bool file_try_disable_cow(Handle file) {
+        int fd    = handle_to_fd(file);
+        int flags = 0;
+        if (ioctl(fd, FS_IOC_GETFLAGS, &flags) != 0) {
+            return false;
+        }
+        flags |= FS_NOCOW_FL;
+        return ioctl(fd, FS_IOC_SETFLAGS, &flags) == 0;
     }
     U64 file_get_offset(Handle file) {
         int fd = handle_to_fd(file);

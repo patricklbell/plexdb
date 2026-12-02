@@ -139,16 +139,18 @@ export namespace plexdb::os {
         U64 byte_count;
     };
 
-    Handle    file_open(String8 path, AccessFlags flags = AccessFlags(READ | WRITE));
-    Handle    file_tmp(bool delete_on_close = true);
-    void      file_close(Handle file);
-    void      file_delete(String8 path);
-    void      file_read(Handle file, Rng1U64 rng, void* out);
-    void      file_write(Handle file, Rng1U64 rng, const void* in);
-    void      file_sync(Handle file);
-    bool      file_exists(String8 path);
-    void      file_seek(Handle file, U64 offset);
-    void      file_resize_zero(Handle file, U64 new_byte_count);
+    Handle file_open(String8 path, AccessFlags flags = AccessFlags(READ | WRITE));
+    Handle file_tmp(bool delete_on_close = true);
+    void   file_close(Handle file);
+    void   file_delete(String8 path);
+    void   file_read(Handle file, Rng1U64 rng, void* out);
+    void   file_write(Handle file, Rng1U64 rng, const void* in);
+    void   file_sync(Handle file);
+    bool   file_exists(String8 path);
+    void   file_seek(Handle file, U64 offset);
+    void   file_resize_zero(Handle file, U64 new_byte_count);
+    // asks the filesystem not to copy-on-write the file's data (btrfs); only works on an empty file
+    bool      file_try_disable_cow(Handle file);
     U64       file_get_offset(Handle file);
     FileStats file_get_stats(Handle file);
 

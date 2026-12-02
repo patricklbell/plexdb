@@ -326,11 +326,10 @@ namespace plexdb::pager {
         U8*          data   = node->value.data;
         bool         loaded = false;
         if (pager.wal) {
-            if (U64* frame_idx = find(pager.wal.wal_index, idx)) {
+            if (wal::FrameRef* ref = find(pager.wal.wal_index, idx)) {
                 // @note counted so a checkpoint does not reset the WAL under an in-flight read
                 pager.wal_reads_in_flight++;
-                wal::Frame frame{};
-                co_await wal::read_frame(pager.wal, *pager.file_io_ctx, *frame_idx, frame, data);
+                co_await wal::read_frame(pager.wal, *pager.file_io_ctx, idx, *ref, data);
                 pager.wal_reads_in_flight--;
                 if (pager.wal_reads_in_flight == 0) {
                     wake_all(pager.wal_read_waiters);
@@ -432,40 +431,44 @@ namespace plexdb::pager {
         co_await aio::file_sync(ctx, pager.file);
     }
 
+    static wal::Sizing wal_sizing(const Config& config) {
+        return wal::Sizing{.initial_bytes = config.wal_initial_bytes, .max_bytes = config.wal_max_bytes};
+    }
+
     static coroutine::Task<> maybe_recover_wal(Pager& pager) {
         if (!pager.wal) {
             co_return;
         }
-        if (!co_await wal::try_load(pager.wal, *pager.file_io_ctx, pager.header.page_size)) {
-            pager.wal.header = co_await wal::create(*pager.file_io_ctx, pager.wal.file, pager.header.page_size);
+        aio::FileIOContext& ctx = *pager.file_io_ctx;
+        wal::LoadResult     res = co_await wal::load(pager.wal, ctx, pager.header.page_size);
+        assert_true_always(res != wal::LoadResult::Unsupported, "WAL was written by another format version: checkpoint it with the build that wrote it, or delete it if the database was shut down cleanly");
+        assert_true_always(res != wal::LoadResult::Corrupt, "WAL is corrupt: committed records or its current header were damaged after they were written");
+        if (res == wal::LoadResult::Empty) {
+            co_await wal::create(pager.wal, ctx, pager.header.page_size);
             co_return;
         }
-        // @note always reset, even with nothing committed, so a new generation never follows stale frames
-        if (pager.wal.frame_count == 0) {
-            co_await wal::reset(pager.wal, *pager.file_io_ctx);
+        // @note always reset, even with nothing committed, so a new generation never follows stale records
+        if (length(pager.wal.wal_index) == 0) {
+            co_await wal::reset(pager.wal, ctx);
             co_return;
         }
 
-        U64 page_size = pager.wal.header.page_size;
+        U64 page_size = pager.header.page_size;
         {
-            U64            buf_size = max(page_size, static_cast<U64>(sizeof(Header)));
-            threads::Scope sc       = threads::scratch();
-            U8*            buf      = arena::push_array_no_zero<U8>(*sc.arena, buf_size);
-            for (U64 i = 0; i < pager.wal.frame_count; i++) {
-                wal::Frame frame{};
-                co_await wal::read_frame(pager.wal, *pager.file_io_ctx, i, frame, buf);
-
-                if (frame.page_idx == MAX_U64) {
-                    co_await aio::file_write(*pager.file_io_ctx, pager.file, Rng1U64{.start = pager.base_offset, .end = pager.base_offset + sizeof(Header)}, buf);
+            UniquePtr<U8> buf{os::allocate(page_size)};
+            for (auto& pair : pager.wal.wal_index) {
+                co_await wal::read_frame(pager.wal, ctx, pair.first, pair.second, buf.ptr);
+                if (pair.first == MAX_U64) {
+                    co_await aio::file_write(ctx, pager.file, Rng1U64{.start = pager.base_offset, .end = pager.base_offset + sizeof(Header)}, buf.ptr);
                 } else {
-                    U64 db_start = pager.base_offset + page_size * frame.page_idx;
-                    co_await aio::file_write(*pager.file_io_ctx, pager.file, Rng1U64{.start = db_start, .end = db_start + page_size}, buf);
+                    U64 db_start = pager.base_offset + page_size * pair.first;
+                    co_await aio::file_write(ctx, pager.file, Rng1U64{.start = db_start, .end = db_start + page_size}, buf.ptr);
                 }
             }
         }
 
-        co_await aio::file_sync(*pager.file_io_ctx, pager.file);
-        co_await wal::reset(pager.wal, *pager.file_io_ctx);
+        co_await aio::file_sync(ctx, pager.file);
+        co_await wal::reset(pager.wal, ctx);
 
         co_await read_header(pager);
         // truncate file to the page count recorded in the recovered header
@@ -494,20 +497,20 @@ namespace plexdb::pager {
         p.file        = file;
         p.base_offset = base_offset;
         p.config      = config;
-        p.wal         = Wal{wal_file};
+        p.wal         = Wal{wal_file, wal_sizing(config)};
         co_await read_header(p);
         co_await maybe_recover_wal(p);
     }
 
     coroutine::Task<> init(Pager& p, aio::FileIOContext* file_io_ctx, os::Handle file, os::Handle wal_file, const Header& header, Config config, U64 base_offset) {
-        wal::Header wal_hdr = co_await wal::create(*file_io_ctx, wal_file, header.page_size);
-        p.file_io_ctx       = file_io_ctx;
-        p.file              = file;
-        p.base_offset       = base_offset;
-        p.config            = config;
-        p.header            = header;
-        p.durable_header    = header;
-        p.wal               = Wal{wal_file, wal_hdr};
+        p.file_io_ctx    = file_io_ctx;
+        p.file           = file;
+        p.base_offset    = base_offset;
+        p.config         = config;
+        p.header         = header;
+        p.durable_header = header;
+        p.wal            = Wal{wal_file, wal_sizing(config)};
+        co_await wal::create(p.wal, *file_io_ctx, header.page_size);
     }
 
     coroutine::Task<> destroy(Pager& p) {
@@ -718,13 +721,16 @@ namespace plexdb::pager {
                 push_back(writes, wal::PageWrite{.page_idx = MAX_U64, .data = reinterpret_cast<const U8*>(&batch.header)});
             }
 
-            U64 base_frame_idx = pager.wal.frame_count;
+            // overrun: past wal_max_bytes, a checkpoint empties the WAL first; a single batch larger
+            // than the maximum then grows it to fit
+            if (!co_await wal::reserve(pager.wal, *pager.file_io_ctx, writes.length, false)) {
+                ZoneScopedN("pager::checkpoint_wal_full");
+                co_await checkpoint(pager);
+                co_await wal::reserve(pager.wal, *pager.file_io_ctx, writes.length, true);
+            }
             ZoneScopedNC("wal::commit (write,fsync)", 0x4040C0);
             ZoneValue(writes.length);
             co_await wal::commit(pager.wal, *pager.file_io_ctx, TArrayView<const wal::PageWrite>{writes.ptr, writes.length});
-            for (U64 write_idx = 0; write_idx < writes.length; write_idx++) {
-                insert(pager.wal.wal_index, writes[write_idx].page_idx, base_frame_idx + write_idx);
-            }
 
             pager.durable_seq = batch.max_seq;
             if (batch.has_header) {
@@ -982,11 +988,10 @@ namespace plexdb::pager {
                     co_await aio::file_write(ctx, pager.file, Rng1U64{.start = db_start, .end = db_start + page_size}, w.data);
                     co_return;
                 }
-                U64* frame_idx = find(pager.wal.wal_index, w.page_idx);
-                assert_true(frame_idx != nullptr, "checkpoint: page missing from wal_index during write");
-                U8*        buf = read_bufs + w.buf_idx * buf_size;
-                wal::Frame frame{};
-                co_await wal::read_frame(pager.wal, ctx, *frame_idx, frame, buf);
+                wal::FrameRef* ref = find(pager.wal.wal_index, w.page_idx);
+                assert_true(ref != nullptr, "checkpoint: page missing from wal_index during write");
+                U8* buf = read_bufs + w.buf_idx * buf_size;
+                co_await wal::read_frame(pager.wal, ctx, w.page_idx, *ref, buf);
                 co_await aio::file_write(ctx, pager.file, Rng1U64{.start = db_start, .end = db_start + page_size}, buf);
             };
 
