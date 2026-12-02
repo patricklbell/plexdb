@@ -29,10 +29,8 @@ export namespace plexdb::coroutine::debug {
         g_async_frame->line     = static_cast<U64>(loc.line());
     }
 
-    // Sets frame to the first caller outside plexdb::coroutine.
     inline void capture_frame_from_stacktrace(Frame& frame) {
-        frame.function_owned = plexdb::debug::get_caller_name(String8{"plexdb::coroutine"});
-        frame.function       = frame.function_owned.c_str;
+        plexdb::debug::capture_callers(frame);
     }
     inline void capture_frame_from_stacktrace(EmptyFrame&) {
     }

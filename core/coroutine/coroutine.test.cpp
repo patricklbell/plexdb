@@ -9,6 +9,8 @@
 
 import plexdb.base;
 import plexdb.coroutine;
+import plexdb.debug;
+import plexdb.threads;
 
 using namespace plexdb;
 using namespace plexdb::coroutine;
@@ -573,4 +575,49 @@ TEST_CASE("tracy fibers: eager task started inside another coroutine", "[corouti
     REQUIRE(eager->done());
     eager.reset();
     require_fiber_state_balanced();
+}
+
+// ============================================================================
+// Debug frames
+// ============================================================================
+
+static Task<AutoString8> resolve_own_frame_name() {
+    co_return plexdb::debug::frame_function(*plexdb::debug::g_async_frame);
+}
+
+static Task<bool> await_own_frame_name() {
+    const AutoString8 name = co_await resolve_own_frame_name();
+    co_return contains(String8{name}, String8{"resolve_own_frame_name"});
+}
+
+static bool frame_names_its_coroutine() {
+    auto task = await_own_frame_name();
+    task.resume();
+    return task.done() && task.value();
+}
+
+TEST_CASE("Debug frame resolves to the coroutine that created it", "[coroutine][debug]") {
+    if constexpr (!k_debug) {
+        SKIP("async frames exist only in debug builds");
+    }
+    CHECK(frame_names_its_coroutine());
+}
+
+TEST_CASE("Debug frames resolve concurrently from several threads", "[coroutine][debug][threads]") {
+    if constexpr (!k_debug) {
+        SKIP("async frames exist only in debug builds");
+    }
+    constexpr U64 k_rounds = 50;
+    U64           resolved[2]{};
+    {
+        auto resolve = [](U64& out) {
+            for (U64 i = 0; i < k_rounds; i++) {
+                out += frame_names_its_coroutine();
+            }
+        };
+        threads::Thread a = threads::launch("frames-a", [&]() { resolve(resolved[0]); });
+        threads::Thread b = threads::launch("frames-b", [&]() { resolve(resolved[1]); });
+    }
+    CHECK(resolved[0] == k_rounds);
+    CHECK(resolved[1] == k_rounds);
 }
