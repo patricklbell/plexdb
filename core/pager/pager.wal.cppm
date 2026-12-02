@@ -9,43 +9,80 @@ import plexdb.pager.types;
 
 export namespace plexdb::wal {
     constexpr Array<U8, 8> MAGIC{'p', 'X', 'W', 'A', 'L', 1, 0, 0};
-    constexpr Array<U8, 2> CURRENT_VERSION{0, 2};
+    constexpr Array<U8, 2> CURRENT_VERSION{0, 3};
 
-    constexpr U64 FRAME_FLAG_COMMIT = 1;
+    constexpr U64 RECORD_FLAG_COMMIT = 1;
+
+    // blocks are page_size bytes; blocks 0 and 1 hold the two header copies
+    constexpr U64 HEADER_SLOTS       = 2;
+    constexpr U64 FIRST_RECORD_BLOCK = HEADER_SLOTS;
 
     struct Header {
         Array<U8, sizeof(MAGIC)>           magic;
         Array<U8, sizeof(CURRENT_VERSION)> version;
+        Array<U8, 6>                       reserved;
         U64                                page_size;
-        U64                                salt; // rotated on every reset; frames from an older salt are invalid
+        U64                                salt;       // rotated on every reset; records with another salt are not part of the log
+        U64                                generation; // incremented on every reset; the valid copy with the larger one is current
+        U64                                checksum;   // xxh64 over the fields above
     };
 
-    struct Frame {
-        U64 page_idx; // MAX_U64 = pager header frame
-        U64 flags;    // FRAME_FLAG_COMMIT on the last frame of a transaction
-        U64 checksum; // xxh64(seed = salt) over frame_idx, page_idx, flags, data
+    struct RecordHeader {
+        U64 salt; // generation the record belongs to, and the checksum seed
+        U64 generation;
+        U64 seq;         // record number within the generation, from 0
+        U64 group_seq;   // seq of the first record written since the previous sync
+        U64 frame_count; // data blocks following the header blocks
+        U64 flags;       // RECORD_FLAG_COMMIT makes this record and the uncommitted ones before it durable
+        U64 checksum;    // xxh64(seed = salt) over its block, the fields above and the descriptors
     };
 
-    // WAL file layout:
-    //   [Header]
-    //   [Frame][data] * n   (each frame is sizeof(Frame) + page_size bytes)
+    struct Descriptor {
+        U64 page_idx; // MAX_U64 = pager header
+        U64 checksum; // xxh64(seed = salt) over its data block's index, page_idx and the whole block
+    };
+
+    struct FrameRef {
+        U64 block;
+        U64 checksum;
+    };
+
+    // Growth policy. The file is preallocated and zero-filled, and only ever overwritten in place,
+    // so syncing a commit writes data blocks only, never file metadata.
+    struct Sizing {
+        U64 initial_bytes = 4_mb;
+        U64 max_bytes     = 64_mb; // doubles up to this; a writer that would pass it checkpoints first
+    };
+
+    // WAL file layout (one block = page_size bytes):
+    //   [Header copy 0][Header copy 1]
+    //   [record header blocks: RecordHeader, Descriptor * n, zero padded][n data blocks] ...
     //
-    // A transaction is durable once its frames, the last carrying FRAME_FLAG_COMMIT, are written
-    // and fsynced. Recovery scans frames from 0, stops at the first frame whose checksum does not
-    // match, and keeps everything up to the last commit frame before it.
+    // A commit writes one record and syncs once. Recovery scans records from FIRST_RECORD_BLOCK
+    // and keeps everything up to the last commit record before the first invalid one. An invalid
+    // record is a torn tail when nothing after it was written in a later sync group; if a later
+    // group's record is valid, a record that was already durable has been damaged, and loading
+    // reports corruption rather than silently dropping committed transactions.
     //
-    // @note each salt generation is written once, sequentially from frame 0, by a single process;
-    // opening an existing WAL therefore always resets it (see pager recovery) so that stale but
-    // checksum-valid frames from a crashed generation can never follow newer frames.
+    // A reset rotates the salt and writes the header copy not in use, so a torn header write
+    // leaves the previous copy intact. A generation is written once, sequentially, by one process.
     struct Wal {
-        os::Handle           file        = os::zero_handle();
-        Header               header      = {};
-        U64                  frame_count = 0; // frames written in this generation (committed or not)
-        DynamicMap<U64, U64> wal_index;       // page_idx → latest frame_idx; MAX_U64 = header frame
+        os::Handle file        = os::zero_handle();
+        Sizing     sizing      = {};
+        Header     header      = {};
+        U64        header_slot = 0;
+
+        U64 capacity_blocks = 0; // preallocated and zero-filled
+        U64 end_block       = FIRST_RECORD_BLOCK;
+        U64 next_seq        = 0;
+        U64 group_seq       = 0;
+        U64 frame_count     = 0; // frames written in this generation (committed or not)
+
+        DynamicMap<U64, FrameRef> wal_index; // page_idx → latest committed frame; MAX_U64 = pager header
+        DynamicMap<U64, FrameRef> pending;   // written, not yet committed
 
         Wal() = default;
-        explicit Wal(os::Handle file);
-        explicit Wal(os::Handle file, const Header& header);
+        explicit Wal(os::Handle file, Sizing sizing = {});
         Wal(Wal&&) noexcept;
         Wal& operator=(Wal&&) noexcept;
         ~Wal();
@@ -58,10 +95,24 @@ export namespace plexdb::wal {
         }
     };
 
-    coroutine::Task<Header> create(aio::FileIOContext& ctx, os::Handle file, U64 page_size);
+    enum class LoadResult : U8 {
+        Loaded,
+        Empty,       // no WAL yet (empty or all-zero file)
+        Unsupported, // a WAL written by another format version
+        Corrupt,     // durable records or the current header are damaged
+    };
 
-    // validates the header and sets frame_count to the committed prefix found by scanning
-    coroutine::Task<bool> try_load(Wal& wal, aio::FileIOContext& ctx, U64 expected_page_size);
+    // replaces the file's contents with an empty WAL of `sizing.initial_bytes`
+    coroutine::Task<> create(Wal& wal, aio::FileIOContext& ctx, U64 page_size);
+
+    // reads the header and the committed records into wal_index
+    coroutine::Task<LoadResult> load(Wal& wal, aio::FileIOContext& ctx, U64 expected_page_size);
+
+    U64 record_blocks(U64 page_size, U64 frame_count);
+
+    // makes room for a record of `frame_count` frames, doubling the file up to sizing.max_bytes
+    // (and past it with allow_past_max); false if that would pass the maximum
+    coroutine::Task<bool> reserve(Wal& wal, aio::FileIOContext& ctx, U64 frame_count, bool allow_past_max);
 
     // @note setting page_idx to MAX_U64 writes to the header frame
     struct PageWrite {
@@ -72,12 +123,13 @@ export namespace plexdb::wal {
     // writes frames that are not yet committed; a later commit makes them durable with it
     coroutine::Task<> append_frames(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> pages);
 
-    // writes frames with the last marked as a commit and makes them durable
+    // writes frames, the last record marked as a commit, syncs, and adds them to wal_index
     coroutine::Task<> commit(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> pages);
 
-    coroutine::Task<> read_frame(Wal& wal, aio::FileIOContext& ctx, U64 frame_idx, Frame& frame_out, U8* data_out);
+    // @note data_out must hold page_size bytes
+    coroutine::Task<> read_frame(Wal& wal, aio::FileIOContext& ctx, U64 page_idx, FrameRef ref, U8* data_out);
 
-    // discards all frames by rotating the salt
+    // discards all records by rotating the salt
     coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx);
 }
 

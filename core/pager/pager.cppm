@@ -17,6 +17,8 @@ export namespace plexdb::pager {
         U64 page_cache_pages             = 65536; // cached pages, excluding pinned ones
         U64 group_commit_max_batch_tx    = 256;   // writers wait for the next batch beyond this
         U64 group_commit_max_batch_bytes = 8_mb;
+        U64 wal_initial_bytes            = 4_mb;  // preallocated on create; doubles when a batch does not fit
+        U64 wal_max_bytes                = 64_mb; // a batch that would grow the WAL past this checkpoints first
     };
 
     // Transactions:
