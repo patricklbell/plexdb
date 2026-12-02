@@ -85,6 +85,10 @@ namespace plexdb::wal {
         wal.header_slot = slot;
     }
 
+    static U64 initial_blocks(const Wal& wal) {
+        return max(wal.sizing.initial_bytes / wal.header.page_size, FIRST_RECORD_BLOCK + 1);
+    }
+
     // writes real zeros, so later overwrites change no extent state and a sync needs no metadata
     static coroutine::Task<> grow_to(Wal& wal, aio::FileIOContext& ctx, U64 blocks) {
         if (blocks <= wal.capacity_blocks) {
@@ -207,7 +211,7 @@ namespace plexdb::wal {
     Wal::~Wal() {
     }
 
-    coroutine::Task<> create(Wal& wal, aio::FileIOContext& ctx, U64 page_size) {
+    coroutine::Task<> create(Wal& wal, aio::FileIOContext& ctx, U64 page_size, U64 generation) {
         assert_true(!os::is_zero_handle(wal.file), "wal::create requires valid file handle");
         assert_true(page_size >= sizeof(Header) && page_size >= sizeof(RecordHeader), "wal: page size too small for a header block");
 
@@ -220,14 +224,14 @@ namespace plexdb::wal {
             .reserved   = {},
             .page_size  = page_size,
             .salt       = next_salt(wal.file.u64[0]),
-            .generation = 1,
+            .generation = generation,
             .checksum   = 0,
         };
         wal.header.checksum = header_checksum(wal.header);
         wal.capacity_blocks = 0;
         begin_generation(wal);
 
-        co_await grow_to(wal, ctx, max(wal.sizing.initial_bytes / page_size, FIRST_RECORD_BLOCK + 1));
+        co_await grow_to(wal, ctx, initial_blocks(wal));
         co_await write_header_slot(wal, ctx, 0);
     }
 
@@ -319,24 +323,14 @@ namespace plexdb::wal {
         co_return LoadResult::Loaded;
     }
 
-    coroutine::Task<bool> reserve(Wal& wal, aio::FileIOContext& ctx, U64 frame_count, bool allow_past_max) {
-        U64 page_size = wal.header.page_size;
-        U64 need      = wal.end_block + record_blocks(page_size, frame_count);
-        if (need <= wal.capacity_blocks) {
-            co_return true;
-        }
+    // doubles the file until a record of `frame_count` frames fits after the end
+    static coroutine::Task<> reserve(Wal& wal, aio::FileIOContext& ctx, U64 frame_count) {
+        U64 need   = wal.end_block + record_blocks(wal.header.page_size, frame_count);
         U64 target = max(wal.capacity_blocks, FIRST_RECORD_BLOCK + 1);
         while (target < need) {
             target *= 2;
         }
-        if (!allow_past_max) {
-            target = min(target, max(wal.sizing.max_bytes / page_size, wal.capacity_blocks));
-            if (target < need) {
-                co_return false;
-            }
-        }
         co_await grow_to(wal, ctx, target);
-        co_return true;
     }
 
     static coroutine::Task<> write_record(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> page_writes, bool commit) {
@@ -344,7 +338,7 @@ namespace plexdb::wal {
         U64 page_size = wal.header.page_size;
         U64 n         = page_writes.length;
         U64 hb        = header_blocks(page_size, n);
-        co_await reserve(wal, ctx, n, true);
+        co_await reserve(wal, ctx, n);
 
         U64 block = wal.end_block;
         U64 bytes = (hb + n) * page_size;
@@ -409,12 +403,27 @@ namespace plexdb::wal {
         assert_true_always(frame_checksum(salt, ref.block, page_idx, data_out, page_size) == ref.checksum, "WAL frame checksum mismatch: a committed frame was damaged after it was written");
     }
 
-    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx) {
+    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx, U64 generation) {
         assert_true(!os::is_zero_handle(wal.file), "wal::reset requires valid file handle");
-        wal.header.salt = next_salt(wal.header.salt);
-        wal.header.generation++;
-        wal.header.checksum = header_checksum(wal.header);
+        assert_true(generation > wal.header.generation, "wal::reset: generations only increase");
+        U64 used_blocks       = wal.end_block;
+        wal.header.salt       = next_salt(wal.header.salt);
+        wal.header.generation = generation;
+        wal.header.checksum   = header_checksum(wal.header);
         co_await write_header_slot(wal, ctx, wal.header_slot ^ 1);
         begin_generation(wal);
+
+        // @note a burst leaves the file large; shrink once the generation that needed it used under
+        // a quarter, to the smallest doubling of the initial size with room for twice that use
+        U64 target = initial_blocks(wal);
+        while (target < 2 * used_blocks) {
+            target *= 2;
+        }
+        if (4 * used_blocks < wal.capacity_blocks && target < wal.capacity_blocks) {
+            ZoneScopedN("wal::shrink");
+            os::file_resize_zero(wal.file, target * wal.header.page_size);
+            co_await aio::file_sync(ctx, wal.file);
+            wal.capacity_blocks = target;
+        }
     }
 }

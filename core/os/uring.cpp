@@ -197,7 +197,7 @@ namespace plexdb::uring {
         }
 
         U64 wanted_buffer_size  = ring_override.buffer_size ? *ring_override.buffer_size : page_size * FILE_RING_BUFFER_PAGE_MULTIPLIER;
-        U32 wanted_buffer_count = ring_override.buffer_count ? *ring_override.buffer_count : 64;
+        U32 wanted_buffer_count = ring_override.buffer_count ? *ring_override.buffer_count : MAX_RING_BUFFER_COUNT;
         U32 wanted_queue_depth  = ring_override.queue_depth ? *ring_override.queue_depth : os::get_system_info()->disk_queue_depth;
 
         ClampedRingSize clamped = clamp_ring_size(
