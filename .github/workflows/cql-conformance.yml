@@ -8,9 +8,9 @@ on:
         required: false
         default: ""
       scylla_ref:
-        description: "ScyllaDB git ref for test content (default: master)"
+        description: "ScyllaDB git ref for test content (default: commit pinned in run.sh)"
         required: false
-        default: "master"
+        default: ""
   workflow_call:
     inputs:
       test_filter:
@@ -20,9 +20,9 @@ on:
         default: ""
       scylla_ref:
         type: string
-        description: "ScyllaDB git ref for test content (default: master)"
+        description: "ScyllaDB git ref for test content (default: commit pinned in run.sh)"
         required: false
-        default: "master"
+        default: ""
 
 jobs:
   cql-conformance:
@@ -57,7 +57,9 @@ jobs:
         run: |
           set -o pipefail
           ARGS="-b build/cql/plexdb_cql_server -P 9042"
-          ARGS="$ARGS -r ${{ inputs.scylla_ref || 'master' }}"
+          if [ -n "${{ inputs.scylla_ref }}" ]; then
+            ARGS="$ARGS -r ${{ inputs.scylla_ref }}"
+          fi
           ARGS="$ARGS -m tools/cql/conformance_tests/mustpass.txt"
           ARGS="$ARGS -s tools/cql/conformance_tests/skiplist.txt"
           if [ -n "${{ inputs.test_filter }}" ]; then

@@ -8,9 +8,9 @@ on:
         required: false
         default: ""
       driver_ref:
-        description: "python-driver git ref (default: trunk)"
+        description: "python-driver git ref (default: commit pinned in run_python_driver.sh)"
         required: false
-        default: "trunk"
+        default: ""
   workflow_call:
     inputs:
       test_filter:
@@ -20,9 +20,9 @@ on:
         default: ""
       driver_ref:
         type: string
-        description: "python-driver git ref (default: trunk)"
+        description: "python-driver git ref (default: commit pinned in run_python_driver.sh)"
         required: false
-        default: "trunk"
+        default: ""
 
 jobs:
   cql-driver-tests:
@@ -57,7 +57,9 @@ jobs:
         run: |
           set -o pipefail
           ARGS="-b build/cql/plexdb_cql_server -P 9042"
-          ARGS="$ARGS -r ${{ inputs.driver_ref || 'trunk' }}"
+          if [ -n "${{ inputs.driver_ref }}" ]; then
+            ARGS="$ARGS -r ${{ inputs.driver_ref }}"
+          fi
           ARGS="$ARGS -m tools/cql/driver_tests/mustpass.txt"
           ARGS="$ARGS -s tools/cql/driver_tests/skiplist.txt"
           if [ -n "${{ inputs.test_filter }}" ]; then
