@@ -116,6 +116,48 @@ jobs:
       - name: Run keyvalue tests
         run: ./build-asan/keyvalue/keyvalue_tests
 
+  tsan:
+    needs: format-check
+    runs-on: ubuntu-24.04
+    # A racy test can hang TSan rather than fail it. E.g. thread A reports a race from inside a
+    # dl_iterate_phdr callback (holding glibc's loader lock) and waits for TSan's report lock, while
+    # thread B holds the report lock and symbolizes, which needs the loader lock.
+    timeout-minutes: 60
+    env:
+      # Exit 66 on the first race. Not abort_on_error: SIGABRT runs Catch2's crash handler, whose
+      # allocation TSan reports as signal-unsafe while it is already exiting, and that hangs.
+      TSAN_OPTIONS: halt_on_error=1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build liburing-dev clang-19 clang-tools-19
+
+      - name: Configure
+        run: |
+          cmake -B build-tsan -G Ninja \
+            -DPLEXDB_ENABLE_TESTS=ON \
+            -DPLEXDB_ENABLE_PLUGINS=ON \
+            -DPLEXDB_DEBUG=ON \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DCMAKE_C_COMPILER=clang-19 \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+
+      - name: Build
+        run: ninja -C build-tsan core_tests cql_tests
+
+      - name: Run core tests
+        run: ./build-tsan/core/core_tests --skip-benchmarks
+
+      - name: Run cql tests
+        run: ./build-tsan/cql/cql_tests --skip-benchmarks
+
   cql-conformance:
     needs: test
     if: github.event_name == 'push'
