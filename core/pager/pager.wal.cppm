@@ -9,7 +9,7 @@ import plexdb.pager.types;
 
 export namespace plexdb::wal {
     constexpr Array<U8, 8> MAGIC{'p', 'X', 'W', 'A', 'L', 1, 0, 0};
-    constexpr Array<U8, 2> CURRENT_VERSION{0, 3};
+    constexpr Array<U8, 2> CURRENT_VERSION{0, 4};
 
     constexpr U64 RECORD_FLAG_COMMIT = 1;
 
@@ -23,7 +23,7 @@ export namespace plexdb::wal {
         Array<U8, 6>                       reserved;
         U64                                page_size;
         U64                                salt;       // rotated on every reset; records with another salt are not part of the log
-        U64                                generation; // incremented on every reset; the valid copy with the larger one is current
+        U64                                generation; // increases on every reset; the valid copy with the larger one is current, and with two WAL files the lower one replays first
         U64                                checksum;   // xxh64 over the fields above
     };
 
@@ -48,10 +48,10 @@ export namespace plexdb::wal {
     };
 
     // Growth policy. The file is preallocated and zero-filled, and only ever overwritten in place,
-    // so syncing a commit writes data blocks only, never file metadata.
+    // so syncing a commit writes data blocks only, never file metadata. A record that does not fit
+    // doubles the file; a reset shrinks it again after a generation that used little of it.
     struct Sizing {
         U64 initial_bytes = 4_mb;
-        U64 max_bytes     = 64_mb; // doubles up to this; a writer that would pass it checkpoints first
     };
 
     // WAL file layout (one block = page_size bytes):
@@ -103,16 +103,12 @@ export namespace plexdb::wal {
     };
 
     // replaces the file's contents with an empty WAL of `sizing.initial_bytes`
-    coroutine::Task<> create(Wal& wal, aio::FileIOContext& ctx, U64 page_size);
+    coroutine::Task<> create(Wal& wal, aio::FileIOContext& ctx, U64 page_size, U64 generation = 1);
 
     // reads the header and the committed records into wal_index
     coroutine::Task<LoadResult> load(Wal& wal, aio::FileIOContext& ctx, U64 expected_page_size);
 
     U64 record_blocks(U64 page_size, U64 frame_count);
-
-    // makes room for a record of `frame_count` frames, doubling the file up to sizing.max_bytes
-    // (and past it with allow_past_max); false if that would pass the maximum
-    coroutine::Task<bool> reserve(Wal& wal, aio::FileIOContext& ctx, U64 frame_count, bool allow_past_max);
 
     // @note setting page_idx to MAX_U64 writes to the header frame
     struct PageWrite {
@@ -129,8 +125,8 @@ export namespace plexdb::wal {
     // @note data_out must hold page_size bytes
     coroutine::Task<> read_frame(Wal& wal, aio::FileIOContext& ctx, U64 page_idx, FrameRef ref, U8* data_out);
 
-    // discards all records by rotating the salt
-    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx);
+    // discards all records by rotating the salt and moving to `generation`, which must be larger
+    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx, U64 generation);
 }
 
 export namespace plexdb {

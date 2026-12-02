@@ -256,27 +256,58 @@ error once).
 
 ### 2.5 Mechanics: checkpoint
 
-The checkpoint runs inside the flush leader between two flushes, so it never races a WAL append or
-reset. Readers continue, and writers keep executing and staging; only their acks wait until
-flushing resumes.
+The WAL is two segment files (`<db>.wal`, `<db>.wal2`), like SQLite's wal2 mode. Commits append
+to the active segment. When a checkpoint is due, the flush loop seals the active segment, switches
+commits to the other (always empty) one, and starts the checkpoint as a pager-owned background task.
+Flushing and acks continue; a checkpoint still running when the next one is due defers it, and the
+active segment keeps doubling until it ends (§2.6). There is no maximum WAL size, so writers never
+wait for a checkpoint; `checkpoint.lag_seq` and `wal.bytes` show a checkpoint falling behind. With a single WAL file the checkpoint runs inline in the
+flush loop as before, and acks wait for it.
 
-1. For each page in `wal_index`, write the version with `seq ≤ durable_seq`: from the cache
-   (nearly always), otherwise via `read_frame`.
-2. `ftruncate` the db file to the durable `page_count`, `fdatasync` it, `wal::reset` (rotates the
-   salt), and clear `wal_index`.
-3. A reader that misses during the checkpoint still reads the same bytes. Until step 2 completes
-   it reads the WAL, afterwards the db file, and both hold `S(durable_seq)` for every page not in
-   the cache.
+1. The checkpoint pins `snap = durable_seq` at the switch. For a page in the sealed segment's
+   `wal_index`, trimming keeps the version visible at `snap` and eviction skips the entry; every
+   other page is trimmed and evicted as usual, so the cache stays bounded. For each page in the sealed segment's
+   `wal_index` it writes the version visible at `snap`: from the cache (nearly always), otherwise
+   via `read_frame` from the sealed segment.
+2. Pages are written in page order, adjacent pages merged into one write of up to
+   `checkpoint_max_write_bytes`, by at most `checkpoint_max_writes_in_flight` workers. This keeps
+   most of the file ring's registered buffers free for WAL writes, instead of queueing the
+   checkpoint's thousand-odd page writes ahead of the next commit.
+3. `ftruncate` the db file to the snapshot's `page_count`, `fdatasync` it, clear the sealed
+   segment's `wal_index`, wait out reads in flight against it, then `wal::reset` it (rotates the
+   salt) with a generation one past the active segment's.
+4. A reader that misses checks the active segment, then the sealed one, then the db file. Each
+   holds the newest durable copy not in the one before it.
 
-The trigger is `checkpoint_wal_bytes` or `checkpoint_interval`, whichever comes first. In WAL mode,
-the per-page `ftruncate` in `new_page` / `delete_page` moves here, because the db file is never read
-past the checkpointed `page_count`. `@todo` an incremental checkpoint that writes back
-`checkpoint_pages_per_step` pages per flush, to spread the ack stall out.
+Each segment header carries a 64-bit generation, raised on every reset; the empty segment's is
+always ahead of the active one's. Recovery replays the lower generation first, then the higher, and
+resets them in that order to generations past both, so a crash between the two resets never
+replays an older segment over a newer one. Two files with the same generation, or either file
+corrupt or of another format version, stop recovery. A missing second file is created ahead of the
+first, so a database can move from one WAL file to two.
+
+`checkpoint()` asks a running flush loop to start a checkpoint after its current commit instead of
+waiting for it to go idle, and waits for any checkpoint already running. `destroy` waits for the
+flush and checkpoint tasks, then frees them from outside their frames.
+
+The trigger is `checkpoint_interval`. In WAL mode, the per-page `ftruncate` in `new_page` /
+`delete_page` moves here, because the db file is never read past the checkpointed `page_count`.
 
 ### 2.6 Mechanics: single-fsync WAL (implemented)
 
 Commit is one `fdatasync` per transaction (per batch once group commit lands). This is not
-configurable. WAL format version `0.2`:
+configurable.
+
+WAL format version `0.4` (`core/pager/pager.wal.cppm` has the layout): the file is preallocated with
+real zeros at `wal_initial_bytes` and only ever overwritten in place, so syncing a commit writes no
+file metadata. A record that does not fit doubles the file; a reset after a generation that used
+under a quarter of it shrinks it back to the smallest doubling of the initial size with room for
+twice that use. Records are block aligned (header blocks with per-frame descriptors and checksums,
+then page-aligned data), and the header is kept in two copies. An invalid record followed by a
+valid one from a later sync group is corruption, not a torn tail. A WAL of another format version
+is refused rather than discarded.
+
+Format `0.2`, which `0.4` replaces:
 
 - `Frame = {page_idx, flags, checksum}`. `flags` carries `FRAME_FLAG_COMMIT` on the last frame of a
   transaction. `checksum = xxh64(seed = salt)` over `frame_idx ‖ page_idx ‖ flags ‖ full data`,
@@ -404,9 +435,9 @@ after a flush starts means waiting for it and then for your own). That gives:
   resumed pays the serialization of the others' responses (~µs each, which is negligible at 256).
 - **Never set `group_commit_max_wait_us` > 0 on NVMe.** At 16 clients, batches already fill during
   the fsync, so a timer only adds its own duration to every write's p50.
-- **Checkpoint stall** (p99.9): with `-c 1000` on disk, ~2 fsyncs plus ~1–3k distinct page writes
-  every ~0.25 s, so expect ~5–10 ms spikes until the incremental checkpoint `@todo` lands.
-  `checkpoint_wal_bytes` caps it.
+- **Checkpoint stall** (p99.9): with two WAL segments the checkpoint no longer runs in the flush
+  loop, so acks do not wait for it. What remains is contention: its writes and fsync share the
+  device and the file ring with WAL writes, bounded by `checkpoint_max_writes_in_flight`.
 
 ---
 

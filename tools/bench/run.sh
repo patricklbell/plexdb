@@ -131,7 +131,7 @@ stop_plexdb_container() {
 }
 
 start_plexdb_native() {
-    rm -f "$PLEXDB_DB.db" "$PLEXDB_DB.db.wal"
+    rm -f "$PLEXDB_DB.db" "$PLEXDB_DB.db.wal" "$PLEXDB_DB.db.wal2"
     setarch "$(uname -m)" -R taskset -c "$CPULIST" \
         "$NATIVE_BUILD_DIR/cql/plexdb_cql_server" "$PLEXDB_DB.db" --port "$PLEXDB_PORT" \
         > "$WORK/plexdb_native.log" 2>&1 &
