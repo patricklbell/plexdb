@@ -9,16 +9,24 @@ import plexdb.pager.types;
 
 export namespace plexdb::wal {
     constexpr Array<U8, 8> MAGIC{'p', 'X', 'W', 'A', 'L', 1, 0, 0};
-    constexpr Array<U8, 2> CURRENT_VERSION{0, 2};
+    constexpr Array<U8, 2> CURRENT_VERSION{0, 3};
+    constexpr Array<U8, 2> LEGACY_VERSION{0, 2}; // same layout, generation unset
 
     constexpr U64 FRAME_FLAG_COMMIT = 1;
 
     struct Header {
         Array<U8, sizeof(MAGIC)>           magic;
         Array<U8, sizeof(CURRENT_VERSION)> version;
+        U16                                reserved;
+        U32                                generation; // replay order between segments; wraps, see generation_precedes
         U64                                page_size;
         U64                                salt; // rotated on every reset; frames from an older salt are invalid
     };
+    static_assert(sizeof(Header) == 32, "WAL header layout");
+
+    inline bool generation_precedes(U32 a, U32 b) {
+        return S32(a - b) < 0;
+    }
 
     struct Frame {
         U64 page_idx; // MAX_U64 = pager header frame
@@ -58,7 +66,7 @@ export namespace plexdb::wal {
         }
     };
 
-    coroutine::Task<Header> create(aio::FileIOContext& ctx, os::Handle file, U64 page_size);
+    coroutine::Task<Header> create(aio::FileIOContext& ctx, os::Handle file, U64 page_size, U32 generation = 0);
 
     // validates the header and sets frame_count to the committed prefix found by scanning
     coroutine::Task<bool> try_load(Wal& wal, aio::FileIOContext& ctx, U64 expected_page_size);
@@ -78,7 +86,7 @@ export namespace plexdb::wal {
     coroutine::Task<> read_frame(Wal& wal, aio::FileIOContext& ctx, U64 frame_idx, Frame& frame_out, U8* data_out);
 
     // discards all frames by rotating the salt
-    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx);
+    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx, U32 generation);
 }
 
 export namespace plexdb {

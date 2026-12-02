@@ -601,7 +601,7 @@ namespace {
             os::memory_set(co_await rwpage(tx.tx(), pages.b), 0x0B, WAL_TEST_PAGE_SIZE);
             co_await tx.commit();
         }
-        REQUIRE(p.wal.frame_count == 0);
+        REQUIRE(p.wal[p.active_wal].frame_count == 0);
         destroy_test_pager(p);
         co_return pages;
     }
@@ -753,7 +753,7 @@ PAGER_TEST_CASE("WAL reset discards committed frames", "[plexdb.pager.wal]") {
             {.page_idx = pages.a, .data = page_a}
         };
         co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1});
-        co_await wal::reset(w, g_test_sync_file_io_ctx);
+        co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1);
     }
 
     co_await wal_test_require(db, wal_f, pages, 0x0A, 0x0B);
@@ -798,7 +798,7 @@ PAGER_TEST_CASE("WAL stale frames from a crashed generation are never replayed a
         co_await tx.begin();
         os::memory_set(co_await rwpage(tx.tx(), pages.a), 0xA5, WAL_TEST_PAGE_SIZE);
         co_await tx.commit();
-        REQUIRE(p.wal.frame_count == 1);
+        REQUIRE(p.wal[p.active_wal].frame_count == 1);
         destroy_test_pager(p);
     }
     os::file_resize_zero(wal_f, stale_offset + STRIDE);
@@ -957,7 +957,7 @@ PAGER_TEST_CASE("checkpoint interval is honoured with a WAL", "[plexdb.pager.cac
 
     U64 pidx = co_await cache_test_write(p, 0, 0x01);
     co_await cache_test_write(p, pidx, 0x02);
-    REQUIRE(p.wal.frame_count > 0);
+    REQUIRE(p.wal[p.active_wal].frame_count > 0);
     REQUIRE(p.wal_transaction_count == 2);
 
     // read-only transactions do not count towards the interval
@@ -966,7 +966,7 @@ PAGER_TEST_CASE("checkpoint interval is honoured with a WAL", "[plexdb.pager.cac
     REQUIRE(p.wal_transaction_count == 2);
 
     co_await cache_test_write(p, pidx, 0x03);
-    REQUIRE(p.wal.frame_count == 0);
+    REQUIRE(p.wal[p.active_wal].frame_count == 0);
     REQUIRE(p.wal_transaction_count == 0);
 
     destroy_test_pager(p);
@@ -1053,7 +1053,7 @@ PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are
     GatedSync          gate{};
     aio::FileIOContext gated = make_gated_sync_context(&gate);
     p.file_io_ctx            = &gated;
-    U64 frames_before        = p.wal.frame_count;
+    U64 frames_before        = p.wal[p.active_wal].frame_count;
     U64 durable_before       = p.durable_seq;
 
     // first writer leads and blocks in its fsync; the rest publish into the next batch,
@@ -1085,7 +1085,7 @@ PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are
     REQUIRE(gate.syncs == 2);
     REQUIRE(p.durable_seq == durable_before + 8);
     // batch one: page 0; batch two: pages 1..6 once each, coalescing the two writes to page 6
-    REQUIRE(p.wal.frame_count == frames_before + 1 + 6);
+    REQUIRE(p.wal[p.active_wal].frame_count == frames_before + 1 + 6);
 
     p.file_io_ctx = &g_test_sync_file_io_ctx;
     for (U64 i = 0; i < 6; i++) {
@@ -1746,11 +1746,11 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
             }
 
             auto reload_wal_index = [&]() {
-                clear(pager.wal.wal_index);
-                U64 base_frame_idx = pager.wal.frame_count;
-                drive_test_pager(wal::append_frames(pager.wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes.data(), n}));
+                clear(pager.wal[pager.active_wal].wal_index);
+                U64 base_frame_idx = pager.wal[pager.active_wal].frame_count;
+                drive_test_pager(wal::append_frames(pager.wal[pager.active_wal], g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes.data(), n}));
                 for (U64 write_idx = 0; write_idx < n; write_idx++) {
-                    insert(pager.wal.wal_index, writes[write_idx].page_idx, base_frame_idx + write_idx);
+                    insert(pager.wal[pager.active_wal].wal_index, writes[write_idx].page_idx, base_frame_idx + write_idx);
                 }
             };
 
@@ -1760,14 +1760,14 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
             // an fsync.
             auto checkpoint_serial = [&]() -> coroutine::Task<> {
                 aio::FileIOContext& ctx = *pager.file_io_ctx;
-                for (auto& pair : pager.wal.wal_index) {
+                for (auto& pair : pager.wal[pager.active_wal].wal_index) {
                     U64 db_start = pager.base_offset + page_size * pair.first;
                     co_await aio::file_write(ctx, pager.file, Rng1U64{.start = db_start, .end = db_start + page_size}, writes[pair.first - 1].data);
                 }
                 os::file_resize_zero(pager.file, pager.base_offset + pager.header.page_count * page_size);
                 co_await aio::file_sync(ctx, pager.file);
-                co_await wal::reset(pager.wal, ctx);
-                clear(pager.wal.wal_index);
+                co_await wal::reset(pager.wal[pager.active_wal], ctx, pager.wal[pager.active_wal].header.generation + 1);
+                clear(pager.wal[pager.active_wal].wal_index);
             };
 
             BENCHMARK_ADVANCED("serial one-write-at-a-time checkpoint")(Catch::Benchmark::Chronometer meter) {
@@ -1869,9 +1869,9 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
         {.page_idx = 3, .data = page3},
     };
     // @note fresh WAL, so frame_idx == write_idx.
-    co_await wal::append_frames(pager.wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes, 3});
+    co_await wal::append_frames(pager.wal[pager.active_wal], g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes, 3});
     for (U64 write_idx = 0; write_idx < 3; write_idx++) {
-        insert(pager.wal.wal_index, writes[write_idx].page_idx, write_idx);
+        insert(pager.wal[pager.active_wal].wal_index, writes[write_idx].page_idx, write_idx);
     }
     // @note pager.page_cache stays empty, so all three entries are uncached and
     // checkpoint must read them back from the WAL under concurrency.
@@ -1912,4 +1912,246 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
 
     destroy_test_pager(pager);
     co_return;
+}
+
+// ============================================================================
+// two WAL segments: background checkpoint
+// ============================================================================
+
+namespace {
+    // Writes to `gated` park until the test releases them; everything else completes at once.
+    struct GatedIO {
+        os::Handle                           gated{};
+        bool                                 open = false;
+        std::vector<std::coroutine_handle<>> parked;
+        U64                                  writes        = 0;
+        U64                                  in_flight     = 0;
+        U64                                  max_in_flight = 0;
+    };
+
+    aio::FileIOContext make_gated_io_context(GatedIO* io) {
+        return aio::FileIOContext{
+            aio::FileReadFunctor{[](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
+                os::file_read(f, rng, out);
+                co_return;
+            }},
+            aio::FileWriteFunctor{[io](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
+                if (f != io->gated) {
+                    os::file_write(f, rng, in);
+                    co_return;
+                }
+                io->writes++;
+                io->in_flight++;
+                io->max_in_flight = max(io->max_in_flight, io->in_flight);
+                if (!io->open) {
+                    co_await coroutine::Awaitable{
+                        [io](std::coroutine_handle<> h) { io->parked.push_back(h); },
+                        []() {}
+                    };
+                }
+                os::file_write(f, rng, in);
+                io->in_flight--;
+            }},
+            aio::FileSyncFunctor{[](os::Handle f) -> coroutine::Task<> {
+                os::file_sync(f);
+                co_return;
+            }}
+        };
+    }
+
+    void release_gated(GatedIO& io) {
+        io.open = true;
+        while (!io.parked.empty()) {
+            auto h = io.parked.front();
+            io.parked.erase(io.parked.begin());
+            h.resume();
+        }
+    }
+
+    os::Handle copy_to_tmp(os::Handle src) {
+        os::Handle      dst = os::file_tmp();
+        U64             n   = os::file_get_stats(src).byte_count;
+        std::vector<U8> bytes(n);
+        os::file_read(src, Rng1U64{.start = 0, .end = n}, bytes.data());
+        os::file_resize_zero(dst, n);
+        os::file_write(dst, Rng1U64{.start = 0, .end = n}, bytes.data());
+        return dst;
+    }
+
+    constexpr U64 SEGMENT_TEST_PAGE_SIZE = 128;
+
+    coroutine::Task<> require_page(Pager& p, U64 idx, U8 expected) {
+        pager::Transaction tx{&p, pager::TxMode::Read};
+        co_await tx.begin();
+        const U8* r = co_await rpage(tx.tx(), idx);
+        for (U64 i = 0; i < SEGMENT_TEST_PAGE_SIZE; i++) {
+            REQUIRE(r[i] == expected);
+        }
+        co_await tx.commit();
+    }
+
+    void require_db_page(os::Handle db, U64 idx, U8 expected) {
+        U8  buf[SEGMENT_TEST_PAGE_SIZE];
+        U64 offset = idx * SEGMENT_TEST_PAGE_SIZE;
+        os::file_read(db, Rng1U64{.start = offset, .end = offset + SEGMENT_TEST_PAGE_SIZE}, buf);
+        for (U64 i = 0; i < SEGMENT_TEST_PAGE_SIZE; i++) {
+            REQUIRE(buf[i] == expected);
+        }
+    }
+}
+
+PAGER_TEST_CASE("background checkpoint lets commits become durable while it writes the db file", "[plexdb.pager.wal]") {
+    os::File db{os::file_tmp()};
+    os::File w1{os::file_tmp()};
+    os::File w2{os::file_tmp()};
+
+    pager::Config config{
+        .checkpoint_interval             = 1,
+        .checkpoint_max_writes_in_flight = 2,
+        .checkpoint_max_write_bytes      = 2 * SEGMENT_TEST_PAGE_SIZE,
+    };
+    auto p = create_test_pager(db, pager::WalFiles{w1, w2}, SEGMENT_TEST_PAGE_SIZE, config);
+
+    GatedIO io{};
+    io.gated                     = db;
+    aio::FileIOContext gated_ctx = make_gated_io_context(&io);
+    p.file_io_ctx                = &gated_ctx;
+
+    // pages 1 (bitset) .. 9, all adjacent
+    constexpr U64 PAGE_COUNT = 8;
+    U64           pages[PAGE_COUNT];
+    {
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        for (U64 i = 0; i < PAGE_COUNT; i++) {
+            pages[i] = co_await new_page(tx.tx());
+            os::memory_set(co_await rwpage(tx.tx(), pages[i]), U8(0x10 + i), SEGMENT_TEST_PAGE_SIZE);
+        }
+        co_await tx.commit();
+    }
+    REQUIRE(pages[0] == 2);
+    REQUIRE(pages[PAGE_COUNT - 1] == 9);
+    REQUIRE(p.checkpoint_state.in_progress);
+    REQUIRE(p.active_wal == 1);
+    REQUIRE(io.parked.size() > 0);
+
+    // commits while the checkpoint is held in the middle of its db writes
+    {
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        os::memory_set(co_await rwpage(tx.tx(), pages[0]), 0xEE, SEGMENT_TEST_PAGE_SIZE);
+        co_await tx.commit();
+    }
+    // reuses page buffers freed by the commit above, which must not include the checkpoint's
+    {
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        os::memory_set(co_await rwpage(tx.tx(), pages[PAGE_COUNT - 1]), 0xDD, SEGMENT_TEST_PAGE_SIZE);
+        co_await tx.commit();
+    }
+    REQUIRE(p.checkpoint_state.in_progress);
+    REQUIRE(p.durable_seq == 3);
+    REQUIRE(p.wal[1].frame_count > 0);
+    co_await require_page(p, pages[0], 0xEE);
+
+    SECTION("a crash mid-checkpoint recovers the newest commit from the active segment") {
+        os::File db_copy{copy_to_tmp(db)};
+        os::File w1_copy{copy_to_tmp(w1)};
+        os::File w2_copy{copy_to_tmp(w2)};
+        auto     recovered = test_pager(db_copy, pager::WalFiles{w1_copy, w2_copy}, config);
+        co_await require_page(recovered, pages[0], 0xEE);
+        for (U64 i = 1; i + 1 < PAGE_COUNT; i++) {
+            co_await require_page(recovered, pages[i], U8(0x10 + i));
+        }
+        co_await require_page(recovered, pages[PAGE_COUNT - 1], 0xDD);
+        REQUIRE(recovered.wal[0].frame_count == 0);
+        REQUIRE(recovered.wal[1].frame_count == 0);
+        destroy_test_pager(recovered);
+    }
+
+    release_gated(io);
+    REQUIRE(!p.checkpoint_state.in_progress);
+    REQUIRE(p.wal[0].frame_count == 0);
+    REQUIRE(io.max_in_flight <= 2);
+    // header, then pages 1..9 in runs of two
+    REQUIRE(io.writes == 1 + 5);
+
+    // the db file holds the sealed segment's snapshot, not the newer commit
+    require_db_page(db, pages[0], 0x10);
+    for (U64 i = 1; i < PAGE_COUNT; i++) {
+        require_db_page(db, pages[i], U8(0x10 + i));
+    }
+
+    p.file_io_ctx = &g_test_sync_file_io_ctx;
+    destroy_test_pager(p);
+
+    auto reopened = test_pager(db, pager::WalFiles{w1, w2}, config);
+    co_await require_page(reopened, pages[0], 0xEE);
+    co_await require_page(reopened, pages[PAGE_COUNT - 1], 0xDD);
+    destroy_test_pager(reopened);
+}
+
+PAGER_TEST_CASE("two WAL segments alternate across checkpoints and recover the latest commits", "[plexdb.pager.wal]") {
+    os::File db{os::file_tmp()};
+    os::File w1{os::file_tmp()};
+    os::File w2{os::file_tmp()};
+
+    pager::Config config{.checkpoint_interval = 3};
+    auto          p = create_test_pager(db, pager::WalFiles{w1, w2}, SEGMENT_TEST_PAGE_SIZE, config);
+
+    U64 page;
+    {
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        page = co_await new_page(tx.tx());
+        co_await tx.commit();
+    }
+    U64 checkpoints = 0;
+    U32 last_active = p.active_wal;
+    for (U8 value = 1; value <= 19; value++) {
+        pager::Transaction tx{&p};
+        co_await tx.begin();
+        os::memory_set(co_await rwpage(tx.tx(), page), value, SEGMENT_TEST_PAGE_SIZE);
+        co_await tx.commit();
+        checkpoints += U64(p.active_wal != last_active);
+        last_active = p.active_wal;
+    }
+    REQUIRE(checkpoints == 6);
+    REQUIRE(!p.checkpoint_state.in_progress);
+    REQUIRE(p.wal[p.active_wal].frame_count > 0);
+    REQUIRE(wal::generation_precedes(p.wal[p.active_wal].header.generation, p.wal[1 - p.active_wal].header.generation));
+    destroy_test_pager(p);
+
+    auto reopened = test_pager(db, pager::WalFiles{w1, w2}, config);
+    co_await require_page(reopened, page, 19);
+    destroy_test_pager(reopened);
+}
+
+PAGER_TEST_CASE("WAL with a legacy version 2 header still replays", "[plexdb.pager.wal]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     pages = co_await wal_test_setup(db, wal_f);
+
+    {
+        Wal w = create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        U8  page_a[WAL_TEST_PAGE_SIZE];
+        os::memory_set(page_a, 0xA6, WAL_TEST_PAGE_SIZE);
+        wal::PageWrite tx1[1] = {
+            {.page_idx = pages.a, .data = page_a}
+        };
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1});
+    }
+    // version 2 left these bytes as padding
+    U8 legacy[8] = {0, 2, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    os::file_write(wal_f, Rng1U64{.start = 8, .end = 16}, legacy);
+
+    co_await wal_test_require(db, wal_f, pages, 0xA6, 0x0B);
+}
+
+TEST_CASE("WAL generations order across wraparound", "[plexdb.pager.wal]") {
+    REQUIRE(wal::generation_precedes(1, 2));
+    REQUIRE(!wal::generation_precedes(2, 1));
+    REQUIRE(!wal::generation_precedes(5, 5));
+    REQUIRE(wal::generation_precedes(MAX_U32, 0));
+    REQUIRE(!wal::generation_precedes(0, MAX_U32));
 }

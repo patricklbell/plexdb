@@ -34,6 +34,12 @@ export {
         return p;
     }
 
+    inline Pager test_pager(os::Handle f, pager::WalFiles wal, pager::Config config) {
+        Pager p;
+        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, wal, config), g_test_sync_consumer, g_test_poll);
+        return p;
+    }
+
     inline Pager create_test_pager(os::Handle f, U64 page_size) {
         pager::Header header = aio::drive(pager::create(g_test_sync_file_io_ctx, f, page_size), g_test_sync_consumer, g_test_poll);
         return Pager{&g_test_sync_file_io_ctx, f, header, TEST_PAGER_CONFIG};
@@ -45,7 +51,14 @@ export {
         return p;
     }
 
-    inline void destroy_test_pager(Pager & p) {
+    inline Pager create_test_pager(os::Handle f, pager::WalFiles wal, U64 page_size, pager::Config config) {
+        Pager         p;
+        pager::Header header = aio::drive(pager::create(g_test_sync_file_io_ctx, f, page_size), g_test_sync_consumer, g_test_poll);
+        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, wal, header, config), g_test_sync_consumer, g_test_poll);
+        return p;
+    }
+
+    inline void destroy_test_pager(Pager& p) {
         aio::drive(pager::destroy(p), g_test_sync_consumer, g_test_poll);
     }
 

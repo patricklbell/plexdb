@@ -82,14 +82,16 @@ namespace plexdb::wal {
     Wal::~Wal() {
     }
 
-    coroutine::Task<Header> create(aio::FileIOContext& ctx, os::Handle file, U64 page_size) {
+    coroutine::Task<Header> create(aio::FileIOContext& ctx, os::Handle file, U64 page_size, U32 generation) {
         assert_true(!os::is_zero_handle(file), "wal::create requires valid file handle");
 
         Header header{
-            .magic     = MAGIC,
-            .version   = CURRENT_VERSION,
-            .page_size = page_size,
-            .salt      = next_salt(file.u64[0]),
+            .magic      = MAGIC,
+            .version    = CURRENT_VERSION,
+            .reserved   = 0,
+            .generation = generation,
+            .page_size  = page_size,
+            .salt       = next_salt(file.u64[0]),
         };
         os::file_resize_zero(file, sizeof(Header));
         co_await aio::file_write(ctx, file, Rng1U64{.start = 0, .end = sizeof(Header)}, &header);
@@ -109,8 +111,13 @@ namespace plexdb::wal {
         Header h{};
         co_await aio::file_read(ctx, wal.file, Rng1U64{.start = 0, .end = sizeof(Header)}, &h);
 
-        if (h.magic != MAGIC || h.version != CURRENT_VERSION || h.page_size != expected_page_size) {
+        bool legacy = h.version == LEGACY_VERSION;
+        if (h.magic != MAGIC || (h.version != CURRENT_VERSION && !legacy) || h.page_size != expected_page_size) {
             co_return false;
+        }
+        if (legacy) {
+            h.reserved   = 0;
+            h.generation = 0;
         }
 
         wal.header      = h;
@@ -220,11 +227,13 @@ namespace plexdb::wal {
         assert_true(frame_out.checksum == expected, "WAL frame checksum mismatch");
     }
 
-    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx) {
+    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx, U32 generation) {
         assert_true(!os::is_zero_handle(wal.file), "wal::reset requires valid file handle");
 
-        wal.header.salt = next_salt(wal.header.salt);
-        wal.frame_count = 0;
+        wal.header.version    = CURRENT_VERSION;
+        wal.header.generation = generation;
+        wal.header.salt       = next_salt(wal.header.salt);
+        wal.frame_count       = 0;
         co_await write_header(wal, ctx);
     }
 }

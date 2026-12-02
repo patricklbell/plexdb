@@ -13,6 +13,7 @@ module;
 #include <dirent.h>
 #include <linux/aio_abi.h>
 #include <linux/io_uring.h>
+#include <linux/capability.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -221,12 +222,32 @@ namespace plexdb::os {
             return read_meminfo_field("MemTotal");
         }
 
-        U64 get_mlock_limit() {
-            struct rlimit rl;
-            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
-                return (rl.rlim_cur == RLIM_INFINITY) ? MAX_U64 : static_cast<U64>(rl.rlim_cur);
+        bool has_ipc_lock_capability() {
+            __user_cap_header_struct header{.version = _LINUX_CAPABILITY_VERSION_3, .pid = 0};
+            __user_cap_data_struct   data[_LINUX_CAPABILITY_U32S_3]{};
+            if (syscall(SYS_capget, &header, data) != 0) {
+                return false;
             }
-            return 0;
+            return (data[CAP_TO_INDEX(CAP_IPC_LOCK)].effective & CAP_TO_MASK(CAP_IPC_LOCK)) != 0;
+        }
+
+        // raises the soft limit to the hard one, which needs no privilege
+        // @note io_uring does not charge registered buffers to RLIMIT_MEMLOCK under CAP_IPC_LOCK
+        U64 get_mlock_limit() {
+            if (has_ipc_lock_capability()) {
+                return MAX_U64;
+            }
+            struct rlimit rl;
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0) {
+                return 0;
+            }
+            if (rl.rlim_cur != rl.rlim_max) {
+                struct rlimit raised{.rlim_cur = rl.rlim_max, .rlim_max = rl.rlim_max};
+                if (setrlimit(RLIMIT_MEMLOCK, &raised) == 0) {
+                    rl = raised;
+                }
+            }
+            return (rl.rlim_cur == RLIM_INFINITY) ? MAX_U64 : static_cast<U64>(rl.rlim_cur);
         }
 
         U32 get_vma_limit() {

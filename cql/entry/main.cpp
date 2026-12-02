@@ -126,6 +126,7 @@ int main(int argc, char* argv[]) {
         auto [file_io_ctx, file_io_consumer] = create_file_io_context(file_io_resource, *scratch.arena, io_poll, file_budget_override);
 
         Optional<os::File> opt_wal_file;
+        Optional<os::File> opt_wal2_file;
         os::File           db_file{os::file_open(db_path)};
 
         U64  page_size = 4_kb;
@@ -139,6 +140,15 @@ int main(int argc, char* argv[]) {
         };
         engine::Catalog catalog;
 
+        // two segments, so checkpoints run while commits continue
+        auto open_wal_files = [&]() {
+            opt_wal_file  = os::File{os::file_open(db_path + ".wal"_as)};
+            opt_wal2_file = os::File{os::file_open(db_path + ".wal2"_as)};
+        };
+        auto wal_files = [&]() {
+            return pager::WalFiles{static_cast<os::Handle>(*opt_wal_file), static_cast<os::Handle>(*opt_wal2_file)};
+        };
+
         auto initialize_database = [&]() -> coroutine::Task<> {
             if (db_create) {
                 // @todo make pager creation safe?
@@ -146,8 +156,8 @@ int main(int argc, char* argv[]) {
                 if (no_wal) {
                     pager = Pager{&file_io_ctx, static_cast<os::Handle>(db_file), header, pager_config};
                 } else {
-                    opt_wal_file = os::File{os::file_open(db_path + ".wal"_as)};
-                    co_await pager::init(pager, &file_io_ctx, db_file, static_cast<os::Handle>(*opt_wal_file), header, pager_config);
+                    open_wal_files();
+                    co_await pager::init(pager, &file_io_ctx, db_file, wal_files(), header, pager_config);
                 }
 
                 {
@@ -162,8 +172,8 @@ int main(int argc, char* argv[]) {
                 if (no_wal) {
                     co_await pager::init(pager, &file_io_ctx, db_file, pager_config);
                 } else {
-                    opt_wal_file = os::File{os::file_open(db_path + ".wal"_as)};
-                    co_await pager::init(pager, &file_io_ctx, db_file, static_cast<os::Handle>(*opt_wal_file), pager_config);
+                    open_wal_files();
+                    co_await pager::init(pager, &file_io_ctx, db_file, wal_files(), pager_config);
                 }
             }
 

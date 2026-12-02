@@ -17,6 +17,22 @@ export namespace plexdb::pager {
         U64 page_cache_pages             = 65536; // cached pages, excluding pinned ones
         U64 group_commit_max_batch_tx    = 256;   // writers wait for the next batch beyond this
         U64 group_commit_max_batch_bytes = 8_mb;
+        // @note bounds the file I/O a checkpoint holds, so WAL writes are not queued behind it
+        U64 checkpoint_max_writes_in_flight = 8;
+        U64 checkpoint_max_write_bytes      = 32_kb; // adjacent pages are written together up to this
+    };
+
+    // The WAL is one or two segments; commits append to the active one. With two, a checkpoint
+    // seals the active segment and copies it into the db file in the background while commits
+    // continue in the other. With one, commits wait for the checkpoint.
+    struct WalFiles {
+        os::Handle primary   = os::zero_handle();
+        os::Handle secondary = os::zero_handle(); // optional
+
+        WalFiles(os::Handle primary, os::Handle secondary = os::zero_handle())
+            : primary(primary)
+            , secondary(secondary) {
+        }
     };
 
     // Transactions:
@@ -56,6 +72,16 @@ export namespace plexdb::pager {
     enum class TxMode : U8 {
         Write,
         Read,
+    };
+
+    struct CheckpointState {
+        bool   in_progress = false;
+        U32    segment     = 0;  // being copied into the db file
+        U64    snap        = 0;  // versions visible at it are kept until the checkpoint ends
+        Header header      = {}; // as of snap
+
+        DynamicArray<coroutine::Task<>> task; // at most one, when running in the background
+        Deque<std::coroutine_handle<>>  done_waiters;
     };
 
     struct Pager;
@@ -127,8 +153,9 @@ export namespace plexdb::pager {
         U64                             open_batch_first_seq = 1;
         bool                            flush_in_progress    = false;
         DynamicArray<coroutine::Task<>> flusher; // at most one
-        bool                            checkpoint_in_progress = false;
-        U64                             wal_reads_in_flight    = 0;
+        Deque<std::coroutine_handle<>>  flush_idle_waiters;
+        CheckpointState                 checkpoint_state;
+        Array<U64, 2>                   wal_reads_in_flight; // by segment
         Deque<DurableWaiter>            durable_waiters;
         Deque<std::coroutine_handle<>>  batch_space_waiters;
         Deque<std::coroutine_handle<>>  wal_read_waiters;
@@ -142,8 +169,9 @@ export namespace plexdb::pager {
         U64                             spare_pages   = 0; // free nodes still holding a page buffer
         U64                             version_count = 0;
 
-        // @note optional
-        Wal wal;
+        // @note optional; segment 1 only with two WAL files
+        Array<Wal, 2> wal;
+        U32           active_wal = 0;
 
         Pager() = default;
         Pager(aio::FileIOContext* file_io_ctx, os::Handle file, const Header& header, Config config = {}, U64 base_offset = 0);
@@ -164,13 +192,14 @@ export namespace plexdb::pager {
 
     // open: reads header from disk and optionally recovers WAL
     coroutine::Task<> init(Pager& pager, aio::FileIOContext* file_io_ctx, os::Handle file, Config config = {}, U64 base_offset = 0);
-    coroutine::Task<> init(Pager& pager, aio::FileIOContext* file_io_ctx, os::Handle file, os::Handle wal_file, Config config = {}, U64 base_offset = 0);
+    coroutine::Task<> init(Pager& pager, aio::FileIOContext* file_io_ctx, os::Handle file, WalFiles wal_files, Config config = {}, U64 base_offset = 0);
     // open with known header
-    coroutine::Task<> init(Pager& pager, aio::FileIOContext* file_io_ctx, os::Handle file, os::Handle wal_file, const Header& header, Config config = {}, U64 base_offset = 0);
+    coroutine::Task<> init(Pager& pager, aio::FileIOContext* file_io_ctx, os::Handle file, WalFiles wal_files, const Header& header, Config config = {}, U64 base_offset = 0);
 
     // flush pending writes and mark pager as closed
     coroutine::Task<> destroy(Pager& pager);
 
+    // copies every durable commit into the db file and empties the WAL
     coroutine::Task<> checkpoint(Pager& pager);
 
     // @note a returned pointer is valid until the transaction ends; within a write transaction
