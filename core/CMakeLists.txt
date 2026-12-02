@@ -149,6 +149,8 @@ target_link_libraries(plexdb_core
 if(PLEXDB_ENABLE_TESTS)
   add_subdirectory(test_macros)
 
+  # integration tests assert with CHECK on client threads while the server asserts on the main thread
+  set(CATCH_CONFIG_THREAD_SAFE_ASSERTIONS ON)
   find_package(Catch2 3.13.0 QUIET)
   if(NOT TARGET Catch2::Catch2WithMain)
     include(FetchContent)
