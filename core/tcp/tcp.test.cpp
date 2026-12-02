@@ -14,6 +14,7 @@ import plexdb.aio;
 import plexdb.os.uring;
 import plexdb.tcp;
 import plexdb.tcp.detail;
+import plexdb.tagged_union;
 
 using namespace plexdb;
 using namespace plexdb::os;
