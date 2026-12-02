@@ -7,6 +7,8 @@ module;
 export module plexdb.coroutine.fiber;
 
 import plexdb.base;
+import plexdb.dynamic.containers;
+import plexdb.os.core;
 
 // ============================================================================
 // Tracy fibers for coroutines
@@ -74,13 +76,10 @@ export namespace plexdb::coroutine::fiber {
         false;
 #endif
 
-    // Tracy keys fibers by name pointer, so the name lives in the frame it names.
     struct FrameState {
-        // "0x" + hex digits for pointer + NUL
-        static constexpr int k_len      = 2 + static_cast<int>(sizeof(void*)) * 2 + 1;
-        char                 own[k_len] = {};
-        const char*          runs_in    = nullptr;
-        const char*          return_to  = nullptr;
+        const char* own       = nullptr;
+        const char* runs_in   = nullptr;
+        const char* return_to = nullptr;
     };
     struct EmptyFrameState {};
     using FrameStateT = Conditional<enabled, FrameState, EmptyFrameState>;
@@ -91,18 +90,34 @@ export namespace plexdb::coroutine::fiber {
     struct EmptyParked {};
     using ParkedT = Conditional<enabled, Parked, EmptyParked>;
 
-    // The frame was just created. `own_fiber` for a coroutine that starts on its own.
-    inline void created(FrameState& s, const void* frame, bool own_fiber) noexcept {
+    // Tracy keys fibers by name pointer and reads the name lazily, possibly after the frame is
+    // freed, so each frame address gets one name that is never freed. Allocators reuse
+    // addresses, so the table stays bounded by the peak number of live frames.
+    inline const char* name_for(const void* frame) noexcept {
+        // "0x" + hex digits for pointer + NUL
+        constexpr int                                     n     = static_cast<int>(sizeof(void*)) * 2;
+        static thread_local DynamicMap<U64, const char*>* names = new DynamicMap<U64, const char*>{};
+        U64                                               key   = reinterpret_cast<uintptr_t>(frame);
+        if (const char** found = find(*names, key)) {
+            return *found;
+        }
         constexpr char k_hex[] = "0123456789abcdef";
-        auto           v       = reinterpret_cast<uintptr_t>(frame);
-        constexpr int  n       = static_cast<int>(sizeof(void*)) * 2;
-        s.own[0]               = '0';
-        s.own[1]               = 'x';
+        char*          name    = reinterpret_cast<char*>(os::allocate(2 + n + 1));
+        U64            v       = key;
+        name[0]                = '0';
+        name[1]                = 'x';
         for (int i = n - 1; i >= 0; --i) {
-            s.own[2 + i] = k_hex[v & 0xf];
+            name[2 + i] = k_hex[v & 0xf];
             v >>= 4;
         }
-        s.own[2 + n] = '\0';
+        name[2 + n] = '\0';
+        insert(*names, key, static_cast<const char*>(name));
+        return name;
+    }
+
+    // The frame was just created. `own_fiber` for a coroutine that starts on its own.
+    inline void created(FrameState& s, const void* frame, bool own_fiber) noexcept {
+        s.own = name_for(frame);
         if (own_fiber) {
             s.runs_in = s.own;
         }

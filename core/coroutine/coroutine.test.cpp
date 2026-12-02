@@ -2,6 +2,7 @@
 #include <coroutine>
 #include <map>
 #include <optional>
+#include <string_view>
 #include <stdexcept>
 #include <vector>
 
@@ -572,5 +573,32 @@ TEST_CASE("tracy fibers: eager task started inside another coroutine", "[corouti
     parked.resume();
     REQUIRE(eager->done());
     eager.reset();
+    require_fiber_state_balanced();
+}
+
+TEST_CASE("tracy fibers: a fiber's name stays readable after its frame is freed", "[coroutine][tracy]") {
+    if constexpr (fiber::enabled) {
+        std::coroutine_handle<> parked{};
+        const char*             name  = nullptr;
+        const void*             frame = nullptr;
+        {
+            auto task = [&]() -> Task<> {
+                name = fiber::current();
+                co_await park(parked);
+            }();
+            task.resume();
+            frame = parked.address();
+        }
+        REQUIRE(name != nullptr);
+        CHECK(name == fiber::name_for(frame));
+
+        // a new frame of the same size usually reuses the freed address and its bytes
+        auto again = [&]() -> Task<> {
+            co_await park(parked);
+        }();
+        again.resume();
+        CHECK(std::string_view(name).size() == 2 + sizeof(void*) * 2);
+        CHECK(std::string_view(name).starts_with("0x"));
+    }
     require_fiber_state_balanced();
 }
