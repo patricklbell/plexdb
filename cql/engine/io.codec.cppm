@@ -53,8 +53,7 @@ export namespace cql::io {
         return row_has_ttl(m) && m.expiry_unix_ms <= now_unix_ms;
     }
 
-    void                         write_row_metadata(Writer w, const RowMetadata& m);
-    coroutine::Task<RowMetadata> read_row_metadata(Reader r);
+    void write_row_metadata(Writer w, const RowMetadata& m);
 
     // @note Variable-width: flags is always present; expiry/writetime are present iff
     // their bit is set. The cell_meta_mask in the row header decides which columns

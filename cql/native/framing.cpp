@@ -45,10 +45,6 @@ namespace cql::native {
     // ========================================================================
     // output
     // ========================================================================
-    coroutine::Task<> send_block(const tcp::Request& req, const U8* data, U64 len) {
-        co_await tcp::send(req, data, len);
-    }
-
     static coroutine::Task<> send_bytes(ConnectionState& c, const U8* data, U64 len) {
         if (!c.write_failed && co_await tcp::send(*c.req, data, len) != tcp::Error::None) {
             c.write_failed = true;

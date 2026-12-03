@@ -92,13 +92,6 @@ namespace cql::native {
         append_bytes(f, data, n);
     }
 
-    void append_cql_bytes_raw(Frame& f, const U8* data, S32 n) {
-        append_be_s32(f, n);
-        if (n > 0) {
-            append_bytes(f, data, U64(n));
-        }
-    }
-
     void append_string_list(Frame& f, const String8* items, U16 n) {
         append_be_u16(f, n);
         for (U16 i = 0; i < n; i++) {

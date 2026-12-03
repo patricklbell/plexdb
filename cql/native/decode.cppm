@@ -107,7 +107,4 @@ export namespace cql::native {
     RawQueryParameters read_raw_query_parameters(Reader& r, U8 version);
     // decodes raw bound values against `specs`, failing `err` on a mismatch
     DynamicArray<Term> decode_bound_values(Reader& err, const RawQueryParameters& raw, const DynamicArray<engine::BindVariableSpec>& specs, U8 version);
-
-    // Reads <query_parameters> and checks the bound values against `bind_specs`.
-    QueryParameters read_query_parameters(Reader& r, const DynamicArray<engine::BindVariableSpec>& bind_specs, U8 version);
 }

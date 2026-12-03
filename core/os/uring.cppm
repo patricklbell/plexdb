@@ -65,8 +65,6 @@ export namespace plexdb::uring {
         explicit operator bool() const;
     };
 
-    U8* get_buffer_ptr(Ring& ring, U32 buffer_idx);
-
     // ========================================================================
     // completion queue entry
     // ========================================================================

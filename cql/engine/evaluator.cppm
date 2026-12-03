@@ -51,7 +51,6 @@ export namespace cql {
     // for FunctionCall terms, so SELECT-projection sites can route generic
     // function calls through it.
     Evaluated call_registered_function(String8 name, TArrayView<const Evaluated> args, const EvalContext& ctx);
-    bool      registered_function_exists(String8 name);
 
     // Extract the outermost TypeHint's asserted basic type from a Term or
     // TermWithIdentifiers. Empty when the outermost node is not a TypeHint or

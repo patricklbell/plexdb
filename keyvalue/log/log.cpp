@@ -4,16 +4,6 @@ import plexdb.base;
 import plexdb.plugin;
 
 namespace keyvalue::log {
-    plugin::Producer resp_protocol_producer{"resp::protocol"};
-
-    void resp_error(const String8& msg) {
-        plugin::message(resp_protocol_producer, plugin::Level::Error, msg);
-    }
-
-    void resp_info(const String8& msg) {
-        plugin::message(resp_protocol_producer, plugin::Level::Info, msg);
-    }
-
     plugin::Producer otlp_db_producer{"otlp.db"};
 
     void db_query_text(const String8& query) {

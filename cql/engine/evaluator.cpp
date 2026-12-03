@@ -392,10 +392,6 @@ namespace cql {
         return fn->fn(args, ctx);
     }
 
-    bool registered_function_exists(String8 name) {
-        return find_function(AutoString8(name)) != nullptr;
-    }
-
     template<typename T>
     static Optional<type::Basic> outer_type_hint_basic_impl(const T& term) {
         return visit(term.value, [](const auto& v) -> Optional<type::Basic> {

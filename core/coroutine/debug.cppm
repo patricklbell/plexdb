@@ -1,5 +1,4 @@
 module;
-#include <source_location>
 
 export module plexdb.coroutine.debug;
 
@@ -16,18 +15,6 @@ export namespace plexdb::coroutine::debug {
     struct FrameLink {
         Frame* ptr = nullptr;
     };
-
-    inline void set_frame_info(std::source_location loc = std::source_location::current()) {
-        if constexpr (!k_debug) {
-            return;
-        }
-        if (!g_async_frame) {
-            return;
-        }
-        g_async_frame->function = loc.function_name();
-        g_async_frame->file     = loc.file_name();
-        g_async_frame->line     = static_cast<U64>(loc.line());
-    }
 
     inline void capture_frame_from_stacktrace(Frame& frame) {
         plexdb::debug::capture_callers(frame);

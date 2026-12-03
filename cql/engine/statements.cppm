@@ -269,15 +269,6 @@ export namespace cql {
     bool        tuple_rhs_is_compatible(const WhereClause::TupleExpressionRelation& r);
     const Term& tuple_value_at(const WhereClause::TupleExpressionRelation& r, U64 i);
 
-    template<class Sel>
-    inline auto* try_subscript_index_term(Sel& sel) {
-        using R = decltype(&get<SimpleSelection::Subscript>(*sel.access).index);
-        if (!sel.access || !type_matches_tag<SimpleSelection::Subscript>(*sel.access)) {
-            return R{nullptr};
-        }
-        return &get<SimpleSelection::Subscript>(*sel.access).index;
-    }
-
     struct ColumnDefinition {
         ColumnName           name;
         type::ast::Type      type;

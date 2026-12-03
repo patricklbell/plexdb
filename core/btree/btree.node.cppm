@@ -330,13 +330,6 @@ export namespace plexdb::btree {
     }
 
     template<KeyPolicy KP>
-    void internal_remove_entry(Node* node, U32 ns, KP kp, CountType idx) noexcept {
-        auto page = internal_page(node, ns, kp);
-        remove(page, idx);
-        node->key_count = page.count;
-    }
-
-    template<KeyPolicy KP>
     void internal_copy_suffix(const Node* src, Node* dst, U32 ns, KP kp, CountType from) noexcept {
         auto sp = internal_page(src, ns, kp);
         auto dp = internal_page(dst, ns, kp);

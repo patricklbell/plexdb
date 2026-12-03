@@ -16,10 +16,8 @@ import plexdb.pager;
 
 export namespace plexdb::blob {
     // ========================================================================
-    // BlobCursor — streaming read cursor over a BlobDynamicPaged.
-    // Holds only page indices (no live page pointers), so it is safe to keep
-    // across transaction boundaries. Each read/skip_varlen call opens and
-    // commits its own short transaction; skip() is pure arithmetic (no I/O).
+    // BlobCursor — streaming read cursor over a BlobDynamicPaged; reads go through
+    // the transaction it was created with.
     // ========================================================================
     struct BlobCursor {
         BlobDynamicPaged blob;
@@ -113,12 +111,6 @@ export namespace plexdb::blob {
 
     template<typename T>
         requires TriviallyCopyable<T>
-    coroutine::Task<void> tappend(Blob auto& blob, const T* in_value) {
-        co_await append(blob, reinterpret_cast<const U8*>(in_value), sizeof(T));
-    }
-
-    template<typename T>
-        requires TriviallyCopyable<T>
     coroutine::Task<void> tinsert(Blob auto& blob, const T* in_value) {
         co_await insert(blob, reinterpret_cast<const U8*>(in_value), sizeof(T));
     }
@@ -138,13 +130,5 @@ export namespace plexdb::blob {
     coroutine::Task<void> read(BlobCursor& cursor, U8* dst, U64 size) {
         co_await get(cursor.blob, dst, size, cursor.offset);
         cursor.offset += size;
-    }
-
-    // Read the U64 length prefix of a variable-length column and skip past it
-    // (length prefix + payload).
-    coroutine::Task<void> skip_varlen(BlobCursor& cursor) {
-        U64 length;
-        co_await get(cursor.blob, reinterpret_cast<U8*>(&length), sizeof(U64), cursor.offset);
-        cursor.offset += sizeof(U64) + length;
     }
 }

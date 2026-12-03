@@ -6,8 +6,6 @@ import plexdb.plugin;
 using namespace plexdb;
 
 export namespace keyvalue::log {
-    void resp_error(const String8& msg);
-    void resp_info(const String8& msg);
 
     // OTel database metrics (https://opentelemetry.io/docs/specs/semconv/db/database-metrics/)
     void db_query_text(const String8& query);

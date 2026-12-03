@@ -61,9 +61,6 @@ namespace keyvalue::resp::protocol {
         append_decimal(buf, count);
         append_crlf(buf);
     }
-    void append_null_array(DynamicArray<U8>& buf) {
-        append_str(buf, "*-1\r\n");
-    }
 
     bool encode_result(const engine::ExecutionResult& result, DynamicArray<U8>& buf) {
         if (result.status == engine::ExecutionStatus::Close) {

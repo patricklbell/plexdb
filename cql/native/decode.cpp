@@ -663,12 +663,4 @@ namespace cql::native {
         }
         return values;
     }
-
-    QueryParameters read_query_parameters(Reader& r, const DynamicArray<engine::BindVariableSpec>& bind_specs, U8 version) {
-        RawQueryParameters raw = read_raw_query_parameters(r, version);
-        if (reader_ok(r)) {
-            raw.params.values = decode_bound_values(r, raw, bind_specs, version);
-        }
-        return move(raw.params);
-    }
 }

@@ -15,6 +15,5 @@ export namespace keyvalue::resp::protocol {
     void append_bulk_string(DynamicArray<U8>& buf, String8 value);
     void append_null_bulk_string(DynamicArray<U8>& buf);
     void append_array_header(DynamicArray<U8>& buf, S64 count);
-    void append_null_array(DynamicArray<U8>& buf);
     bool encode_result(const engine::ExecutionResult& result, DynamicArray<U8>& buf);
 }

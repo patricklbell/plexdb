@@ -196,10 +196,6 @@ export namespace plexdb::btree {
         U16 free_space() const noexcept {
             return static_cast<U16>(data_low - slot_end);
         }
-
-        static constexpr U16 slot_entry_size() noexcept {
-            return static_cast<U16>(sizeof(Entry));
-        }
     };
 
     template<bool VK>

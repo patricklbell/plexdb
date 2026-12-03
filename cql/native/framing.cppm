@@ -59,7 +59,6 @@ export namespace cql::native {
     // Appends whatever arrives next to buf; false once the connection is closed or failed.
     coroutine::Task<bool> try_append_tcp_read(const tcp::Request& req, DynamicArray<U8>& buf);
 
-    coroutine::Task<> send_block(const tcp::Request& req, const U8* data, U64 len);
     // Sends one envelope on f.conn using its negotiated version and framing. Holds the
     // connection's write lock for the whole envelope so concurrent writers never interleave.
     coroutine::Task<> send_frame(Frame& f);

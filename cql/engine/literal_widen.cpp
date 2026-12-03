@@ -33,10 +33,6 @@ namespace cql {
         return result;
     }
 
-    Decimal decimal_from_s64(S64 v) {
-        return Decimal{0, varint_from_s64(v)};
-    }
-
     S64 s64_from_varint_truncating(const VarInt& v) {
         U64 n    = v.magnitude.length;
         U64 take = n < 8 ? n : 8;

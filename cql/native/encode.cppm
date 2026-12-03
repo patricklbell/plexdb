@@ -47,7 +47,6 @@ export namespace cql::native {
 
     void append_cql_string(Frame& f, String8 s);
     void append_cql_short_bytes(Frame& f, const U8* data, U16 n);
-    void append_cql_bytes_raw(Frame& f, const U8* data, S32 n);
     void append_cql_value(Frame& f, const ColumnValue& value, type::Type cdtype);
 
     void                 append_type_codes_option(Frame& f, type::Type cdtype);

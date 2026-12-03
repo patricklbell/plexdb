@@ -78,14 +78,6 @@ export namespace plexdb::btree {
     }
 
     template<BTree BT>
-    coroutine::Task<U8*> update_it(BT& t, BTreeKeyType<BT> key) {
-        if (Search<true> s = co_await search_impl<true>(t, key)) {
-            co_return s.value;
-        }
-        co_return nullptr;
-    }
-
-    template<BTree BT>
     coroutine::Task<bool> find(BT& t, BTreeKeyType<BT> key, U8* out_value, U16 max_size, U16* out_size = nullptr) {
         if (Search<false> s = co_await search_impl<false>(t, key)) {
             U16 copy_len = s.value_length < max_size ? s.value_length : max_size;
@@ -111,12 +103,6 @@ export namespace plexdb::btree {
         requires TriviallyCopyable<T>
     coroutine::Task<bool> tupdate(BT& t, BTreeKeyType<BT> key, T value) {
         co_return co_await update(t, key, {reinterpret_cast<const U8*>(&value), sizeof(T)});
-    }
-
-    template<typename T, BTree BT>
-        requires TriviallyCopyable<T>
-    coroutine::Task<T*> tupdate_it(BT& t, BTreeKeyType<BT> key) {
-        co_return reinterpret_cast<T*>(co_await update_it(t, key));
     }
 
     template<typename T, BTree BT>

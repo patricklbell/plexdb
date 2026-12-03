@@ -175,10 +175,6 @@ namespace plexdb::uring {
         return copy;
     }
 
-    U8* get_buffer_ptr(Ring& ring, U32 buffer_idx) {
-        return &ring.buffers[buffer_idx * ring.buffer_size];
-    }
-
     // @note network rings use provided (unpinned) buffers: bounded by the hard
     // MIN/MAX ring limits only, not by the mlock budget
     NetworkIOBudget compute_network_io_budget(IOBudgetOverride ring_override) {

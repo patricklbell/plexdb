@@ -15,8 +15,7 @@ using namespace cql::column_types;
 // evaluator.cpp (unary minus re-narrowing) — an engine concern, not a property of the types
 // themselves, so this stays out of cql.column_types.
 export namespace cql {
-    VarInt  varint_from_s64(S64 v);
-    Decimal decimal_from_s64(S64 v);
+    VarInt varint_from_s64(S64 v);
     // Truncates to the low 64 bits of the magnitude (sign-applied), matching the wraparound
     // behavior CQL integer literals already had before arbitrary-precision parsing: an
     // out-of-range literal narrowed into an int-family column wraps mod 2^64, it doesn't error.
