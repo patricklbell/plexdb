@@ -12,34 +12,23 @@ few of that plan's choices (§2).
 
 **Already shard-shaped**
 - **Engine per shard:** one writer at a time, readers that never block it (`Tx` handles), and
-  group commit. This is the per-shard engine; it needs no parallel writers.
-- **Request concurrency:** a connection runs many requests at once (`dispatch_envelope`), and
-  responses go back out of order by stream id. A connection's requests will fan out to
-  different shards, so this is required.
+  group commit.
+- **Per-concern state:** node-wide `engine::Catalog` (immutable schema versions that requests
+  pin, prepared cache) and per-shard `engine::ShardStorage` (pager, virtual tables).
+- **Request concurrency:** a connection runs many requests at once, and responses go back out
+  of order by stream id.
 - **Token order:** the partition B-tree is ordered by the Cassandra Murmur3 token
-  (`cql/engine/token.cpp`, `key::compute_partition_token`). A token range is therefore a
-  contiguous key range, so a shard's data, a scan of a range, or a moved range is one range
-  walk.
-- **Prepared metadata:** PREPARED results already carry partition-key indexes
-  (`cql/native/encode.cpp`), so drivers can compute tokens.
-- **Per-thread state:** scratch arenas, Tracy fiber state and the async debug stack are
-  already per thread (`threads::Context`, `coroutine/fiber.cppm`, `debug.cppm`).
+  (`cql/engine/token.cpp`), so a token range is one range walk.
+- **Prepared metadata:** PREPARED results carry partition-key indexes, so drivers can compute
+  tokens.
+- **Threads:** process statics and the plugin registry are thread-safe; two complete databases
+  run on two threads under ThreadSanitizer in CI.
 
-**Single-instance assumptions**
-- **One of everything:** `cql/entry/main.cpp` builds one `Pager`, one `Engine`, one
-  `os::Poll` and one file ring. `native::run` drives all of them on the main thread.
-- **Node-wide state in `Engine`:** `schema`, the prepared cache and `current_keyspace` sit next
-  to per-shard state (`pager`, `virtual_table_cache`).
-- **One `native::Server`:** its `connections` list is how schema-change events reach every
-  connection.
-- **Lazily initialised statics:**
-  - uring ring settings (`g_ring_settings_opt`, sized from the process-wide mlock limit);
-  - `os::get_system_info`, socket init;
-  - the evaluator function registry (`evaluator.cpp:176`);
-  - the plugin producer/stat registry (`plugin.cpp`): plain counters, not thread-safe;
-  - every `static plugin::Stat` registers lazily on first use.
-- **Unused shard code:** `core/shard/token.cppm` (xxhash64) and `spsc.cppm` are not called
-  anywhere. That token does not match the engine's Murmur3 token.
+**Still single-instance**
+- `cql/entry/main.cpp` builds one `Pager`, one `os::Poll` and one file ring, driven on the main
+  thread.
+- `core/shard/token.cppm` (xxhash64) and `spsc.cppm` are not called anywhere; that token does
+  not match the engine's Murmur3 token (D1).
 
 ## 2. Decisions to make first
 
@@ -97,48 +86,12 @@ few of that plan's choices (§2).
 
 | Phase | Threads? | Outcome | Size |
 |---|---|---|---|
-| 1 | no | No shared mutable globals; split `Node` from `Shard` | M |
-| 2 | no | Immutable schema versions; node-wide prepared registry | M |
+| 1 | no | No shared mutable globals; split node-wide from per-shard state | done |
+| 2 | no | Immutable schema versions; node-wide prepared registry | done |
 | 3 | no | Routing seam and scatter-gather, tested with K logical shards on one thread | L |
 | 4 | no | One event loop, pager and WAL per shard; storage layout | M |
 | 5 | **yes** | Shard threads, mailboxes, cross-shard DDL and events | L |
 | 6 | yes | Shard-aware protocol (D6) | S |
-
-### Phase 1: instances, not globals
-
-- **Initialise statics eagerly.** A `process_init()` in `main`, run before any thread starts,
-  fills in ring settings, system info, socket init and the evaluator registry. They are
-  read-only afterwards.
-- **Make the plugin registry thread-safe.**
-  - Registration takes a mutex; `Stat`/`Producer` objects register at startup, not on first
-    use.
-  - Events carry the thread/shard id.
-  - The plugin ABI states that consumers are called from any thread. Update `plugins/log` and
-    `plugins/otel` to match.
-- **Split `Engine`.**
-  - `Node` holds config, port, the schema snapshot (phase 2) and the prepared registry.
-  - `Shard` holds the pager, the virtual table cache and its id.
-  - Move `Engine::current_keyspace` to the callers of the `execute` overloads that default to it
-    (`engine.cpp:4219`, `4826`, `4989`).
-- **Per-shard `native` state.** `native::Server` becomes per shard. Event fan-out goes through
-  a `Node`-level hook that, for now, only calls the local shard.
-- **Exit criteria:**
-  - A test runs two complete engine + pager + event loops on two `threads::launch` threads,
-    each with its own file.
-  - A ThreadSanitizer CI job (core + CQL tests) is clean.
-
-### Phase 2: shared immutable state
-
-- **Versioned schema.** `schema::Schema` becomes a reference-counted, immutable
-  `SchemaVersion`.
-  - DDL builds a new version and publishes it once committed. The DDL path that drains
-    readers (`begin_write(exclusive)`) becomes the shard-local half of the barrier.
-  - Requests pin a version for their whole run. Old versions are freed after the last pin, as
-    retired page versions are.
-- **Prepared registry.** Lives on `Node`, with entries that point to the schema version they
-  were prepared against.
-- **Exit criteria:** single-threaded behaviour unchanged; conformance mustpass and the driver
-  suite unchanged.
 
 ### Phase 3: routing seam (the de-risking step)
 

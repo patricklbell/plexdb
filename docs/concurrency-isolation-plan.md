@@ -26,140 +26,28 @@ Rather than picking a single isolation level and baking it in, this plan layers 
 
 ---
 
-## Phase 1 — Concurrent reads, group commit, and I/O batching
+## Phase 1 — Snapshot reads and group commit (in place)
 
-**Goal:** reads never block behind writers; write throughput scales with batch depth rather than one fsync per transaction; NVMe I/O parallelism via batched SQE submission.
+Within a shard:
+- Committed page versions are immutable and tagged with their commit sequence. A read
+  transaction takes no lock and reads the snapshot that was durable when it began.
+- Writers run one at a time on private page copies. A writer publishes its versions into the
+  open commit batch and releases the lock before any I/O; one WAL write and one fsync make the
+  whole batch durable.
+- DDL is an exclusive write: readers wait until it is durable, then pin the new immutable
+  schema version.
+- Requests on one connection run concurrently.
 
-The primary target is the cassandra-stress workload: 16+ concurrent threads issuing point writes and reads against distributed keys. For this workload the bottleneck is fsync latency per transaction (writes) and read/write lock contention (mixed). Group commit and concurrent snapshot reads address these directly.
+Isolation provided:
+- Reads: **Snapshot Isolation** — a SELECT sees a consistent point-in-time view; it never
+  observes partial writes from a concurrent writer.
+- Writes: **Serializable** within a shard — writers execute one at a time, and the critical
+  section holds no I/O.
+- Cross-shard: **Read Committed** — scatter-gather SELECTs fan out per-shard snapshot reads.
+  No global snapshot across shards (see Phase 3 for causal reads).
 
-### Non-suspending cache reads
-
-Every `co_await read_page(...)` call in the btree and engine is a potential context switch. Most hit the page cache — suspending for them is unnecessary overhead. The existing `Awaitable<OnSuspend, OnResume>` in `coroutine.base` always suspends. A minimal extension — `MaybeAwaitable<OnReady, OnSuspend, OnResume>` — adds an `on_ready` predicate that skips suspension when the result is immediately available:
-
-```cpp
-// coroutine/base.cppm — addition alongside Awaitable
-template<typename OnReady, typename OnSuspend, typename OnResume>
-struct [[nodiscard]] MaybeAwaitable {
-    OnReady   on_ready;
-    OnSuspend on_suspend;
-    OnResume  on_resume;
-
-    bool await_ready() noexcept { return on_ready(); }
-    void await_suspend(std::coroutine_handle<> h) noexcept {
-        on_suspend(h);
-    }
-    decltype(auto) await_resume() noexcept {
-        return on_resume();
-    }
-};
-template<typename OnReady, typename OnSuspend, typename OnResume>
-MaybeAwaitable(OnReady, OnSuspend, OnResume) -> MaybeAwaitable<OnReady, OnSuspend, OnResume>;
-```
-
-Page reads in the pager become:
-
-```cpp
-Page* cached = nullptr;
-co_await MaybeAwaitable{
-    [&]{ return (cached = pager.cache.get(page_id)) != nullptr; },
-    [&](std::coroutine_handle<> h) { pager.io.read_async(page_id, h); },
-    [&]() -> Page* { return cached ? cached : pager.cache.get(page_id); }
-};
-```
-
-A cache-warm transaction then has no yield points in its body at all: it runs to commit as a single uninterrupted execution, holding the write lock for the minimum possible time.
-
-### Private write buffer and dirty page coalescing
-
-Writes during a transaction accumulate in a per-transaction in-memory buffer rather than going directly to the WAL. This decouples btree modification from I/O:
-
-- **Transaction body:** reads from cache (no yield for hits), writes to private buffer (no I/O). Write lock is held but no coroutine switch occurs.
-- **Commit:** dirty pages are flushed from the buffer to the WAL in one batch (yields here — unavoidable), then fsync, then lock released.
-
-Multiple writes to the same page within one transaction coalesce: only the final version is emitted to the WAL, reducing write amplification independently of batching.
-
-**Spill threshold:** if the dirty page buffer exceeds a configurable limit (e.g. 64 pages), pages are flushed to the WAL early with the write lock still held. This is the degraded path for large transactions.
-
-### Group commit
-
-When transaction A is waiting for its WAL fsync, transactions B and C may have completed their btree work and be queued to commit. Group commit batches them:
-
-1. A finishes btree work, moves dirty pages to the group committer, begins WAL flush (yields).
-2. B and C finish their btree work and join the committer: their dirty pages are appended to the pending set and they suspend.
-3. A's WAL write completes. Before fsyncing, A includes all pending dirty pages from B and C in the same WAL batch.
-4. One fsync. A advances `committed_header`, wakes B and C. All three complete simultaneously.
-
-```cpp
-struct GroupCommitter {
-    bool flush_in_progress = false;
-    DirtyPageBuffer pending_dirty;
-    DynamicArray<coroutine_handle<>> pending_waiters;
-};
-```
-
-The transaction that wins the flush race writes all accumulated dirty pages as a single `writev()` to the WAL — one syscall, one sequential write for multiple transactions' records, one fsync. Transactions that join an in-progress flush pay zero I/O cost.
-
-```
-Connection A:  [btree work, no yields] [WAL writev+fsync, yields] [wake B+C] [done]
-Connection B:  [btree work, no yields] [joins pending, suspends  ] [          woken] [done]
-Connection C:  [btree work, no yields]          [joins pending, suspends] [  woken] [done]
-```
-
-**Throughput model:** fsync latency (≈50–200 µs on NVMe) is paid once per batch. With 16 concurrent writers, each fsync round-trip amortizes across all queued transactions, multiplying effective write TPS proportionally.
-
-### Batched I/O submission (NVMe parallelism)
-
-io_uring allows multiple SQEs to be queued before a single `io_uring_submit()` syscall. The event loop should collect all pending I/O requests within one iteration before submitting:
-
-```
-event loop iteration:
-  1. process_completions()   — drain CQEs, resume waiting coroutines
-  2. resume_ready()          — run resumed coroutines; they may queue new SQEs
-  3. io_uring_submit()       — flush all queued SQEs in one syscall
-  4. io_uring_wait_cqe()     — block until next completion
-```
-
-This batching applies to:
-- **Read misses:** concurrent transactions waiting for different pages queue their read SQEs; NVMe services them in parallel within the device's internal queue.
-- **WAL writes:** group commit's `writev` and fsync are submitted together; reads from unblocked transactions queue behind them in the same ring without extra syscalls.
-
-For read-heavy workloads (cassandra-stress read), the event loop naturally groups all in-flight reads from concurrent connections into one submit call per iteration. For write-heavy workloads, group commit's single `writev` per batch already minimises WAL write syscalls.
-
-### Snapshot reads for concurrent SELECTs
-
-The WAL separates committed state (main database file) from in-flight state (WAL + private write buffer). Readers can safely read from the last committed snapshot:
-
-- A **reader** snapshots `committed_header` at query start. All btree reads go through committed pages only.
-- A **writer** holds the write lock and works in its private buffer; readers never see in-flight changes.
-- On commit, the writer atomically advances `committed_header` after flushing and fsyncing.
-
-```cpp
-// Pager additions
-PagerHeader committed_header;   // advanced only on commit
-U32 reader_count = 0;
-
-ReadSnapshot begin_read(Pager& pager) {
-    ++pager.reader_count;
-    return { pager.committed_header, pager };
-}
-
-void end_read(ReadSnapshot& snap) {
-    if (--snap.pager.reader_count == 0)
-        maybe_wake_pending_writer(snap.pager);
-}
-```
-
-`await_begin_transaction` waits for `reader_count == 0` before starting a write, so the committed snapshot remains stable for active readers until they finish.
-
-### Schema mutations under snapshot reads
-
-DDL holds the `ddl_active` flag for its duration. Readers capture the current `schema_epoch` at query start. If the epoch changes during a scan, the query retries (DDL is rare; retries are negligible).
-
-### Isolation level provided
-
-- Reads: **Snapshot Isolation** — a SELECT sees a consistent point-in-time view; it never observes partial writes from a concurrent writer.
-- Writes: **Serializable** within a shard — writers still execute one at a time, but the critical section is I/O-only and the I/O cost is shared across all queued writers.
-- Cross-shard: **Read Committed** — scatter-gather SELECTs fan out per-shard snapshot reads. No global snapshot across shards (see Phase 3 for causal reads).
+Open: `rpage` is a coroutine call even on a cache hit. A synchronous fast path for cached
+pages would cut that per-access cost from warm-cache transactions.
 
 ---
 
@@ -324,13 +212,8 @@ Linearizability across the whole cluster (every read sees the globally latest wr
 
 | State | Issue | Fix | Phase |
 |---|---|---|---|
-| `engine.schema` | DDL + SELECT interleave | `ddl_active` flag + schema epoch + retry | 1 |
-| `pager committed_header` | readers see in-flight writes | snapshot from `committed_header` | 1 |
-| `GroupCommitter` | multiple writers pay per-transaction fsync | batch dirty pages, single writev+fsync | 1 |
-| io_uring submission | one SQE submit per I/O operation | batch SQEs per event loop iteration | 1 |
 | per-partition row version | lost updates across clients | user-managed version column + LWT | 2 |
 | shard `lamport_clock` | cross-shard causal ordering | propagate via SPSC / network messages | 3 |
-| `engine.prepared_cache` | eviction race | low priority; serialize eviction path | — |
 
 ---
 

@@ -1,8 +1,6 @@
 ## CQL type-coercion specification
 
-R2 of the [conformance plan](cql-conformance-plan.md) landed the value-type
-infrastructure this spec builds on: the two value types and the single crossing
-between them.
+The value types this spec builds on, and the single crossing between them:
 
 ```
 Literal   — parse-time, unresolved (S64-for-all-ints, F64-for-all-floats, Hex, Unset, bool)
@@ -10,10 +8,10 @@ Value     — resolved, width-correct, storage/wire/key shape
 resolve(Literal | expr, target : type::Type) -> Value
 ```
 
-`resolve` exists and is total over every value shape, but it currently
-*preserves the pre-R2 coercion behaviour*. This document specifies the coercion
-semantics `resolve` and the expression evaluator must obey — the remaining R2
-work — following Cassandra, expressed as data tables rather than prose so the
+`resolve` exists and is total over every value shape, but its coercion is
+minimal (string→text only, raw S64/F64 arithmetic). This document specifies the
+coercion semantics `resolve` and the expression evaluator must obey, following
+Cassandra, expressed as data tables rather than prose so the
 implementation is a lookup, not a switch forest. It replaces the two ad-hoc
 sites that exist today: `type_compatible_for_assignment` (`evaluator.cpp`,
 strings only) and `evaluate_binary_arithmetic` (`evaluator.cpp`, raw S64/F64
@@ -32,28 +30,15 @@ Complex types (§5) recurse through the same three layers per element.
 
 ---
 
-### Status — remaining R2 work
+### Implementation order
 
-R2's value-type infrastructure is done; the coercion *behaviour* below is what
-remains.
-
-**Landed (R2).** The `Literal`/`Value` split (was
-`Constant`/`Evaluated`/`ColumnValue`/`NestedColumnValue`); `resolve` total over
-scalars, list/set/map/vector, tuple, and UDT — replacing the
-serialize/deserialize round-trip (`materialize_as_column_value`); symmetric io
-encoders (the unreachable string→inet/… write arms were removed). `Evaluated`
-is retained as a thin wrapper. `resolve` reproduces the pre-R2 coercion
-(string→text only, raw S64/F64 arithmetic), so the gate is held while the
-behaviour below is implemented incrementally.
-
-**Remaining (this spec).**
 - §1 — assignability matrix as the authoritative literal→target gate.
 - §2 — numeric precision model: `numeric_result`, magnitude-based literal
   typing, and the `PLEXDB_CQL_WRAP_ON_OVERFLOW` overflow flag (§2.4), replacing
   the raw S64/F64 `evaluate_binary_arithmetic`.
 - §3 — temporal (timestamp/date/time ± duration) arithmetic.
-- §6 — string-parse coercions (string → inet/varint/decimal/timestamp/…), which
-  also re-enable the io write arms R2 removed as unreachable dead code.
+- §6 — string-parse coercions (string → inet/varint/decimal/timestamp/…), with
+  the io write arms they need.
 - Fold `narrow_evaluated` / `apply_typed_conversion` into `demote` (§4).
 
 ---
@@ -89,7 +74,7 @@ Every cell is *weak* (a literal is never an EXACT match — that rank is reserve
 for typed terms during function-overload resolution; for single-receiver column
 assignment, assignable/not is all that matters).
 
-Literal kinds map onto R2's `Literal` variants: `STRING`=AutoString8,
+Literal kinds map onto the `Literal` variants: `STRING`=AutoString8,
 `INTEGER`=S64, `FLOAT`=F64, `BOOL`=bool, `UUID`=UUID, `HEX`=Hex,
 `DURATION`=Duration, plus `NULL`/`UNSET` (assignable to everything).
 
@@ -365,7 +350,7 @@ resolve(UdtLiteral fields, udt{name_i: Ti}):
 
 #### 5.5 Frozen
 
-`frozen<…>` does not change coercion: R2/AGENTS treat frozen and non-frozen
+`frozen<…>` does not change coercion: AGENTS.md treats frozen and non-frozen
 identically. `resolve` ignores the `frozen` flag; recursion is the same. (The
 flag still affects storage layout and mutability elsewhere — out of scope here.)
 
