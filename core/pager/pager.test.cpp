@@ -2073,7 +2073,8 @@ namespace {
                 if (!io->open) {
                     co_await coroutine::Awaitable{
                         [io](std::coroutine_handle<> h) { io->parked.push_back(h); },
-                        []() {}
+                        []() {
+                        }
                     };
                 }
                 os::file_write(f, rng, in);

@@ -63,7 +63,7 @@ export {
         return p;
     }
 
-    inline void destroy_test_pager(Pager& p) {
+    inline void destroy_test_pager(Pager & p) {
         aio::drive(pager::destroy(p), g_test_sync_consumer, g_test_poll);
     }
 
