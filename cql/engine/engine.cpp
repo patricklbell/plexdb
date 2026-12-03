@@ -79,9 +79,9 @@ namespace cql::engine {
 
     coroutine::Task<> load_catalog(Catalog& catalog, Pager& pager) {
         pager::Transaction tx{&pager};
-        co_await tx.begin();
+        co_await pager::begin(tx);
         SchemaPin loaded = co_await load_schema_version(pager);
-        co_await tx.commit();
+        co_await pager::commit(tx);
         publish(catalog.schemas, move(loaded));
     }
 
@@ -4267,21 +4267,21 @@ namespace cql::engine {
     }
 
     coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, const Statement& statement, AutoString8& current_keyspace) {
-        bool               is_select = visit(statement.value, []<typename T>(const T&) { return SameAs<T, Select>; });
-        bool               is_ddl    = visit(statement.value, []<typename T>(const T&) {
+        bool is_select = visit(statement.value, []<typename T>(const T&) { return SameAs<T, Select>; });
+        bool is_ddl    = visit(statement.value, []<typename T>(const T&) {
             return !(SameAs<T, Select> || SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete> || SameAs<T, Batch> || SameAs<T, UseKeyspace>);
         });
-        pager::Transaction tx{shard.pager, is_select ? pager::TxMode::Read : pager::TxMode::Write};
         // @note DDL holds the lock until durable so the next version is published only once its
         // storage is, and no other DDL can load a version that misses this one
-        tx.hold_lock_until_durable = is_ddl;
-        co_await tx.begin();
+        pager::TxMode      mode = is_select ? pager::TxMode::Read : (is_ddl ? pager::TxMode::ExclusiveWrite : pager::TxMode::Write);
+        pager::Transaction tx{shard.pager, mode};
+        co_await pager::begin(tx);
 
         if (is_ddl) {
             SchemaPin next   = co_await load_schema_version(*shard.pager);
             U64       loaded = next.version->schema.version;
-            auto      result = co_await execute_inside_transaction(shard, next.version->schema, tx.tx(), statement, EvalContext{}, current_keyspace);
-            co_await tx.commit();
+            auto      result = co_await execute_inside_transaction(shard, next.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
+            co_await pager::commit(tx);
             if (next.version->schema.version != loaded) {
                 publish(catalog.schemas, move(next));
             }
@@ -4289,12 +4289,12 @@ namespace cql::engine {
         }
 
         SchemaPin schema = pin(catalog.schemas);
-        auto      result = co_await execute_inside_transaction(shard, schema.version->schema, tx.tx(), statement, EvalContext{}, current_keyspace);
+        auto      result = co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
         if (result.kind == ResultKind::Rows && result.status == ExecutionStatus::Success) {
             result.deferred_tx = move(tx);
             result.schema      = move(schema);
         } else {
-            co_await tx.commit();
+            co_await pager::commit(tx);
         }
         co_return result;
     }

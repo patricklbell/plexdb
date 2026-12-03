@@ -412,9 +412,9 @@ namespace keyvalue::engine {
         if constexpr (SameAs<E, PagedEngine>) {
             pager::Transaction tx{&engine.pager};
 
-            co_await tx.begin();
+            co_await pager::begin(tx);
             auto result = co_await execute_inside_transaction(engine, statement);
-            co_await tx.commit();
+            co_await pager::commit(tx);
 
             co_return result;
         } else {

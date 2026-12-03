@@ -73,6 +73,9 @@ export namespace plexdb::pager {
     enum class TxMode : U8 {
         Write,
         Read,
+        // a write that also keeps read transactions out from begin until its commit is durable,
+        // for writers whose effects also live outside the pager
+        ExclusiveWrite,
     };
 
     struct CheckpointState {
@@ -83,8 +86,8 @@ export namespace plexdb::pager {
         U64    checkpointed_seq = 0;     // every commit up to it is in the db file
         Header header           = {};    // as of snap
 
-        DynamicArray<coroutine::Task<>> task; // at most one, when running in the background
-        Deque<std::coroutine_handle<>>  done_waiters;
+        Optional<coroutine::Task<>>    task; // when running in the background
+        Deque<std::coroutine_handle<>> done_waiters;
     };
 
     struct Pager;
@@ -102,9 +105,7 @@ export namespace plexdb::pager {
         U32    generation = 0;
     };
 
-    inline Tx writer(Pager& pager) {
-        return Tx{.pager = &pager, .slot = WRITER_TX_SLOT, .generation = 0};
-    }
+    Tx writer(Pager& pager);
 
     struct ReaderState {
         U32                       slot       = 0;
@@ -152,16 +153,16 @@ export namespace plexdb::pager {
         Deque<std::coroutine_handle<>> reader_gate_waiters;
         Deque<std::coroutine_handle<>> readers_drained_waiters;
 
-        CommitBatch                     open_batch;
-        U64                             open_batch_first_seq = 1;
-        bool                            flush_in_progress    = false;
-        DynamicArray<coroutine::Task<>> flusher; // at most one
-        Deque<std::coroutine_handle<>>  flush_idle_waiters;
-        CheckpointState                 checkpoint_state;
-        Array<U64, 2>                   wal_reads_in_flight; // by segment
-        Deque<DurableWaiter>            durable_waiters;
-        Deque<std::coroutine_handle<>>  batch_space_waiters;
-        Deque<std::coroutine_handle<>>  wal_read_waiters;
+        CommitBatch                    open_batch;
+        U64                            open_batch_first_seq = 1;
+        bool                           flush_in_progress    = false;
+        Optional<coroutine::Task<>>    flusher;
+        Deque<std::coroutine_handle<>> flush_idle_waiters;
+        CheckpointState                checkpoint_state;
+        Array<U64, 2>                  wal_reads_in_flight; // by segment
+        Deque<DurableWaiter>           durable_waiters;
+        Deque<std::coroutine_handle<>> batch_space_waiters;
+        Deque<std::coroutine_handle<>> wal_read_waiters;
 
         U64 wal_transaction_count = 0;
 
@@ -220,14 +221,7 @@ export namespace plexdb::pager {
         bool   started_transaction = false;
         Pager* p                   = nullptr;
         TxMode mode                = TxMode::Write;
-        // excludes read transactions from begin until the commit is durable, for writers whose
-        // effects also live outside the pager (e.g. an engine's in-memory schema)
-        bool hold_lock_until_durable = false;
-        Tx   handle                  = {};
-
-        Tx tx() const {
-            return handle;
-        }
+        Tx     handle              = {};
 
         Transaction();
         explicit Transaction(Pager* in_pager, TxMode mode = TxMode::Write);
@@ -237,11 +231,11 @@ export namespace plexdb::pager {
 
         Transaction(const Transaction&)            = delete;
         Transaction& operator=(const Transaction&) = delete;
-
-        coroutine::Task<> begin();
-        coroutine::Task<> commit();
-        void              rollback(); // synchronous; used by destructor and explicit rollback callers
     };
+
+    coroutine::Task<> begin(Transaction& tx);
+    coroutine::Task<> commit(Transaction& tx);
+    void              rollback(Transaction& tx);
 }
 
 export namespace plexdb {

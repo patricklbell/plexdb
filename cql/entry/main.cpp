@@ -168,9 +168,9 @@ int main(int argc, char* argv[]) {
 
                 {
                     pager::Transaction tx{&pager};
-                    co_await tx.begin();
+                    co_await pager::begin(tx);
                     co_await engine::create_database(pager);
-                    co_await tx.commit();
+                    co_await pager::commit(tx);
                 }
 
                 println("created new database \"", db_path, "\"");

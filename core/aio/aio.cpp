@@ -178,7 +178,6 @@ namespace plexdb::aio {
                         co_return idx;
                     }
                     ZoneScopedNC("uring::file_buf_wait", 0xC04040);
-                    // Block scope ensures node outlives ~Awaitable (reverse construction order).
                     Deque<std::coroutine_handle<>>::Node node{};
                     co_await coroutine::Awaitable{
                         [s = this, n = &node](std::coroutine_handle<> h) { n->value = h; push_back(s->buf_waiters, n); },

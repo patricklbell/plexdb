@@ -210,11 +210,8 @@ export namespace cql::engine {
         // For SELECT results: the schema version `resolved_table` belongs to.
         SchemaPin schema = {};
 
-        // For SELECT results: holds the open execute-transaction so that row iteration
-        // (which uses the own_tx borrowing pattern) always sees a stable active transaction
-        // that cannot be committed by another connection mid-iteration.
-        // The caller must co_await deferred_tx.commit() after consuming all rows.
-        // If not explicitly committed, the destructor rolls back (borrowing is safe for reads).
+        // For SELECT results: the read transaction `rows` iterate in; commit it once the rows are
+        // consumed (dropping it ends it too).
         pager::Transaction deferred_tx = {};
     };
 

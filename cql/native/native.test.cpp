@@ -684,9 +684,9 @@ PAGER_TEST_CASE("Native protocol data persists across restarts", "[cql.native]")
         Pager pager = create_test_pager(db_file, 4_kb);
         {
             pager::Transaction tx{&pager};
-            co_await tx.begin();
+            co_await pager::begin(tx);
             co_await engine::create_database(pager);
-            co_await tx.commit();
+            co_await pager::commit(tx);
         }
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
@@ -738,9 +738,9 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
         Pager  pager = create_test_pager(db, wal, 4_kb);
         {
             pager::Transaction tx{&pager};
-            co_await tx.begin();
+            co_await pager::begin(tx);
             co_await engine::create_database(pager);
-            co_await tx.commit();
+            co_await pager::commit(tx);
         }
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
@@ -803,9 +803,9 @@ PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
         Pager pager = create_test_pager(db_file, wal_file, 4_kb);
         {
             pager::Transaction tx{&pager};
-            co_await tx.begin();
+            co_await pager::begin(tx);
             co_await engine::create_database(pager);
-            co_await tx.commit();
+            co_await pager::commit(tx);
         }
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
@@ -878,9 +878,9 @@ PAGER_TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]")
         Pager  pager = create_test_pager(db, wal, 4_kb);
         {
             pager::Transaction tx{&pager};
-            co_await tx.begin();
+            co_await pager::begin(tx);
             co_await engine::create_database(pager);
-            co_await tx.commit();
+            co_await pager::commit(tx);
         }
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;

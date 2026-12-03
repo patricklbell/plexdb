@@ -36,11 +36,11 @@ PAGER_TEST_CASE("write and check read back", "[plexdb.pager]") {
     {
         auto               pager = create_test_pager(f, page_size);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        pidx       = co_await new_page(tx.tx());
-        U8* buffer = co_await rwpage(tx.tx(), pidx);
+        co_await pager::begin(tx);
+        pidx       = co_await new_page(tx.handle);
+        U8* buffer = co_await rwpage(tx.handle, pidx);
         os::memory_copy(buffer, data, sizeof(data));
-        co_await tx.commit();
+        co_await pager::commit(tx);
         destroy_test_pager(pager);
     }
 
@@ -48,9 +48,9 @@ PAGER_TEST_CASE("write and check read back", "[plexdb.pager]") {
         auto pager = test_pager(f);
         REQUIRE(pager.header.page_size == page_size);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        REQUIRE(ArrayView(data) == co_await rpage(tx.tx(), pidx));
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        REQUIRE(ArrayView(data) == co_await rpage(tx.handle, pidx));
+        co_await pager::commit(tx);
         destroy_test_pager(pager);
     }
 }
@@ -63,23 +63,23 @@ PAGER_TEST_CASE("write many pages and check free reclaims space", "[plexdb.pager
     auto pager     = create_test_pager(f, page_size);
 
     pager::Transaction tx{&pager};
-    co_await tx.begin();
+    co_await pager::begin(tx);
     U64 initial_pages = pager.header.page_count;
     U64 initial_bytes = os::file_get_stats(f).byte_count;
 
     std::vector<U64> pages{};
     for (int i = 0; i < 1000; i++) {
-        pages.push_back(co_await new_page(tx.tx()));
+        pages.push_back(co_await new_page(tx.handle));
     }
 
     SECTION("forward free") {
         for (const auto& page : std::views::reverse(pages)) {
-            co_await delete_page(tx.tx(), page);
+            co_await delete_page(tx.handle, page);
         }
     }
     SECTION("reverse free") {
         for (const auto& page : pages) {
-            co_await delete_page(tx.tx(), page);
+            co_await delete_page(tx.handle, page);
         }
     }
     SECTION("random free") {
@@ -87,11 +87,11 @@ PAGER_TEST_CASE("write many pages and check free reclaims space", "[plexdb.pager
         std::shuffle(pages.begin(), pages.end(), rng);
 
         for (const auto& page : pages) {
-            co_await delete_page(tx.tx(), page);
+            co_await delete_page(tx.handle, page);
         }
     }
 
-    co_await tx.commit();
+    co_await pager::commit(tx);
     destroy_test_pager(pager);
     REQUIRE(pager.header.page_count == initial_pages);
     REQUIRE(os::file_get_stats(f).byte_count == initial_bytes);
@@ -109,11 +109,11 @@ PAGER_TEST_CASE("write many pages and check random free does not increase size",
     {
         auto               pager = create_test_pager(f, page_size);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
+        co_await pager::begin(tx);
         for (int i = 0; i < 1000; i++) {
-            pages.push_back(co_await new_page(tx.tx()));
+            pages.push_back(co_await new_page(tx.handle));
         }
-        co_await tx.commit();
+        co_await pager::commit(tx);
         total_pages_after_write = pager.header.page_count;
         total_bytes_after_write = os::file_get_stats(f).byte_count;
         destroy_test_pager(pager);
@@ -125,11 +125,11 @@ PAGER_TEST_CASE("write many pages and check random free does not increase size",
 
         auto               pager = test_pager(f);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
+        co_await pager::begin(tx);
         for (int i = 0; i < 100; i++) {
-            co_await delete_page(tx.tx(), pages[i]);
+            co_await delete_page(tx.handle, pages[i]);
         }
-        co_await tx.commit();
+        co_await pager::commit(tx);
 
         REQUIRE(pager.header.page_count <= total_pages_after_write);
         REQUIRE(os::file_get_stats(f).byte_count <= total_bytes_after_write);
@@ -145,17 +145,17 @@ PAGER_TEST_CASE("pager handles different page sizes and writes", "[plexdb.pager]
 
     auto               pager = create_test_pager(f, page_size);
     pager::Transaction tx{&pager};
-    co_await tx.begin();
+    co_await pager::begin(tx);
 
     std::vector<U8> buffer(page_size, 0xAA);
-    U64             pidx = co_await new_page(tx.tx());
-    os::memory_copy(co_await rwpage(tx.tx(), pidx), buffer.data(), buffer.size());
-    REQUIRE(ArrayView(buffer.data(), sizeof(U8), buffer.size()) == co_await rpage(tx.tx(), pidx));
+    U64             pidx = co_await new_page(tx.handle);
+    os::memory_copy(co_await rwpage(tx.handle, pidx), buffer.data(), buffer.size());
+    REQUIRE(ArrayView(buffer.data(), sizeof(U8), buffer.size()) == co_await rpage(tx.handle, pidx));
 
-    os::memory_copy(co_await rwpage(tx.tx(), pidx), buffer.data(), 0);
-    REQUIRE(ArrayView(buffer.data(), sizeof(U8), buffer.size()) == co_await rpage(tx.tx(), pidx));
+    os::memory_copy(co_await rwpage(tx.handle, pidx), buffer.data(), 0);
+    REQUIRE(ArrayView(buffer.data(), sizeof(U8), buffer.size()) == co_await rpage(tx.handle, pidx));
 
-    co_await tx.commit();
+    co_await pager::commit(tx);
     destroy_test_pager(pager);
 }
 
@@ -166,23 +166,23 @@ PAGER_TEST_CASE("pager randomized stress and reuse freed pages", "[plexdb.pager]
     U64                page_size = 64;
     auto               pager     = create_test_pager(f, page_size);
     pager::Transaction tx{&pager};
-    co_await tx.begin();
+    co_await pager::begin(tx);
 
     std::vector<U64> pages;
     for (int i = 0; i < 500; ++i) {
-        pages.push_back(co_await new_page(tx.tx()));
+        pages.push_back(co_await new_page(tx.handle));
     }
 
     std::mt19937 rng(123);
     std::shuffle(pages.begin(), pages.end(), rng);
     for (int i = 0; i < 200; ++i) {
-        co_await delete_page(tx.tx(), pages[i]);
+        co_await delete_page(tx.handle, pages[i]);
     }
 
     for (int i = 0; i < 200; ++i) {
-        co_await new_page(tx.tx());
+        co_await new_page(tx.handle);
     }
-    co_await tx.commit();
+    co_await pager::commit(tx);
     destroy_test_pager(pager);
 }
 
@@ -196,11 +196,11 @@ PAGER_TEST_CASE("pager flush and file size consistency", "[plexdb.pager]") {
     auto pager     = create_test_pager(f, walf, page_size);
 
     pager::Transaction tx{&pager};
-    co_await tx.begin();
-    U64             pidx = co_await new_page(tx.tx());
+    co_await pager::begin(tx);
+    U64             pidx = co_await new_page(tx.handle);
     std::vector<U8> buffer(page_size, 0x55);
-    os::memory_copy(co_await rwpage(tx.tx(), pidx), buffer.data(), buffer.size());
-    co_await tx.commit();
+    os::memory_copy(co_await rwpage(tx.handle, pidx), buffer.data(), buffer.size());
+    co_await pager::commit(tx);
     REQUIRE(os::file_get_stats(f).byte_count >= page_size);
     destroy_test_pager(pager);
 }
@@ -212,14 +212,14 @@ PAGER_TEST_CASE("pager large-scale allocation", "[plexdb.pager]") {
     U64                page_size = 32;
     auto               pager     = create_test_pager(f, page_size);
     pager::Transaction tx{&pager};
-    co_await tx.begin();
+    co_await pager::begin(tx);
 
     for (int i = 0; i < 600; ++i) {
-        co_await new_page(tx.tx());
+        co_await new_page(tx.handle);
     }
     REQUIRE(pager.header.page_count >= 600);
 
-    co_await tx.commit();
+    co_await pager::commit(tx);
     destroy_test_pager(pager);
 }
 
@@ -230,12 +230,12 @@ PAGER_TEST_CASE("pager alignment and padding", "[plexdb.pager]") {
     U64                page_size = 40;
     auto               pager     = create_test_pager(f, page_size);
     pager::Transaction tx{&pager};
-    co_await tx.begin();
+    co_await pager::begin(tx);
 
-    co_await new_page(tx.tx());
+    co_await new_page(tx.handle);
     REQUIRE(os::file_get_stats(f).byte_count % page_size == 0);
 
-    co_await tx.commit();
+    co_await pager::commit(tx);
     destroy_test_pager(pager);
 }
 
@@ -248,22 +248,22 @@ PAGER_TEST_CASE("pager partial writes do not corrupt", "[plexdb.pager]") {
     {
         auto               pager = create_test_pager(f, page_size);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        pidx = co_await new_page(tx.tx());
+        co_await pager::begin(tx);
+        pidx = co_await new_page(tx.handle);
         std::vector<U8> buffer(page_size, 0xAA);
-        os::memory_copy(co_await rwpage(tx.tx(), pidx), buffer.data(), page_size / 2);
-        co_await tx.commit();
+        os::memory_copy(co_await rwpage(tx.handle, pidx), buffer.data(), page_size / 2);
+        co_await pager::commit(tx);
         destroy_test_pager(pager);
     }
 
     auto               pager = test_pager(f);
     pager::Transaction tx{&pager};
-    co_await tx.begin();
-    auto readback = co_await rpage(tx.tx(), pidx);
+    co_await pager::begin(tx);
+    auto readback = co_await rpage(tx.handle, pidx);
     for (U64 i = 0; i < page_size / 2; ++i) {
         REQUIRE(readback[i] == 0xAA);
     }
-    co_await tx.commit();
+    co_await pager::commit(tx);
     destroy_test_pager(pager);
 }
 
@@ -274,20 +274,20 @@ PAGER_TEST_CASE("pager repeated reopen and free consistency", "[plexdb.pager]") 
     {
         auto               pager = create_test_pager(f, 32);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        U64 pidx = co_await new_page(tx.tx());
-        co_await delete_page(tx.tx(), pidx);
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        U64 pidx = co_await new_page(tx.handle);
+        co_await delete_page(tx.handle, pidx);
+        co_await pager::commit(tx);
         destroy_test_pager(pager);
     }
 
     {
         auto               pager = test_pager(f);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        U64 pidx = co_await new_page(tx.tx());
-        co_await delete_page(tx.tx(), pidx);
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        U64 pidx = co_await new_page(tx.handle);
+        co_await delete_page(tx.handle, pidx);
+        co_await pager::commit(tx);
         destroy_test_pager(pager);
     }
 }
@@ -318,10 +318,10 @@ PAGER_TEST_CASE("write and read back via WAL-enabled pager", "[plexdb.pager.wal]
         {
             auto               p = create_test_pager(db, wal, page_size);
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            pidx = co_await new_page(tx.tx());
-            os::memory_copy(co_await rwpage(tx.tx(), pidx), data, sizeof(data));
-            co_await tx.commit();
+            co_await pager::begin(tx);
+            pidx = co_await new_page(tx.handle);
+            os::memory_copy(co_await rwpage(tx.handle, pidx), data, sizeof(data));
+            co_await pager::commit(tx);
             destroy_test_pager(p);
         }
         os::file_close(db);
@@ -334,12 +334,12 @@ PAGER_TEST_CASE("write and read back via WAL-enabled pager", "[plexdb.pager.wal]
         {
             auto               p = test_pager(db, wal);
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            const U8* rb = co_await rpage(tx.tx(), pidx);
+            co_await pager::begin(tx);
+            const U8* rb = co_await rpage(tx.handle, pidx);
             for (U64 i = 0; i < sizeof(data); i++) {
                 REQUIRE(rb[i] == data[i]);
             }
-            co_await tx.commit();
+            co_await pager::commit(tx);
             destroy_test_pager(p);
         }
         os::file_close(db);
@@ -372,10 +372,10 @@ PAGER_TEST_CASE("committed WAL replays after abrupt process exit", "[plexdb.page
         {
             auto               p = create_test_pager(db, page_size);
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            pidx = co_await new_page(tx.tx());
-            os::memory_copy(co_await rwpage(tx.tx(), pidx), original, sizeof(original));
-            co_await tx.commit();
+            co_await pager::begin(tx);
+            pidx = co_await new_page(tx.handle);
+            os::memory_copy(co_await rwpage(tx.handle, pidx), original, sizeof(original));
+            co_await pager::commit(tx);
             destroy_test_pager(p);
         }
     }
@@ -407,12 +407,12 @@ PAGER_TEST_CASE("committed WAL replays after abrupt process exit", "[plexdb.page
         {
             auto               p = test_pager(db, wal);
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            const U8* rb = co_await rpage(tx.tx(), pidx);
+            co_await pager::begin(tx);
+            const U8* rb = co_await rpage(tx.handle, pidx);
             for (U64 i = 0; i < sizeof(modified); i++) {
                 REQUIRE(rb[i] == modified[i]);
             }
-            co_await tx.commit();
+            co_await pager::commit(tx);
             destroy_test_pager(p);
         }
         os::file_close(db);
@@ -445,10 +445,10 @@ PAGER_TEST_CASE("uncommitted frames do not modify the database", "[plexdb.pager.
         {
             auto               p = create_test_pager(db, wal, page_size);
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            pidx = co_await new_page(tx.tx());
-            os::memory_copy(co_await rwpage(tx.tx(), pidx), original, sizeof(original));
-            co_await tx.commit();
+            co_await pager::begin(tx);
+            pidx = co_await new_page(tx.handle);
+            os::memory_copy(co_await rwpage(tx.handle, pidx), original, sizeof(original));
+            co_await pager::commit(tx);
             destroy_test_pager(p);
         }
     }
@@ -481,12 +481,12 @@ PAGER_TEST_CASE("uncommitted frames do not modify the database", "[plexdb.pager.
         {
             auto               p = test_pager(db, wal);
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            const U8* rb = co_await rpage(tx.tx(), pidx);
+            co_await pager::begin(tx);
+            const U8* rb = co_await rpage(tx.handle, pidx);
             for (U64 i = 0; i < sizeof(original); i++) {
                 REQUIRE(rb[i] == original[i]);
             }
-            co_await tx.commit();
+            co_await pager::commit(tx);
             destroy_test_pager(p);
         }
         os::file_close(db);
@@ -519,10 +519,10 @@ PAGER_TEST_CASE("SIGKILL after commit triggers WAL recovery", "[plexdb.pager.wal
         {
             auto               p = create_test_pager(db, wal, page_size);
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            pidx = co_await new_page(tx.tx());
-            os::memory_copy(co_await rwpage(tx.tx(), pidx), original, sizeof(original));
-            co_await tx.commit();
+            co_await pager::begin(tx);
+            pidx = co_await new_page(tx.handle);
+            os::memory_copy(co_await rwpage(tx.handle, pidx), original, sizeof(original));
+            co_await pager::commit(tx);
             destroy_test_pager(p);
         }
     }
@@ -561,12 +561,12 @@ PAGER_TEST_CASE("SIGKILL after commit triggers WAL recovery", "[plexdb.pager.wal
         {
             auto               p = test_pager(db, wal);
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            const U8* rb = co_await rpage(tx.tx(), pidx);
+            co_await pager::begin(tx);
+            const U8* rb = co_await rpage(tx.handle, pidx);
             for (U64 i = 0; i < sizeof(modified); i++) {
                 REQUIRE(rb[i] == modified[i]);
             }
-            co_await tx.commit();
+            co_await pager::commit(tx);
             destroy_test_pager(p);
         }
         os::file_close(db);
@@ -594,12 +594,12 @@ namespace {
         auto         p = create_test_pager(db, wal_f, WAL_TEST_PAGE_SIZE);
         {
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            pages.a = co_await new_page(tx.tx());
-            pages.b = co_await new_page(tx.tx());
-            os::memory_set(co_await rwpage(tx.tx(), pages.a), 0x0A, WAL_TEST_PAGE_SIZE);
-            os::memory_set(co_await rwpage(tx.tx(), pages.b), 0x0B, WAL_TEST_PAGE_SIZE);
-            co_await tx.commit();
+            co_await pager::begin(tx);
+            pages.a = co_await new_page(tx.handle);
+            pages.b = co_await new_page(tx.handle);
+            os::memory_set(co_await rwpage(tx.handle, pages.a), 0x0A, WAL_TEST_PAGE_SIZE);
+            os::memory_set(co_await rwpage(tx.handle, pages.b), 0x0B, WAL_TEST_PAGE_SIZE);
+            co_await pager::commit(tx);
         }
         REQUIRE(p.wal[p.active_wal].frame_count == 0);
         destroy_test_pager(p);
@@ -610,14 +610,14 @@ namespace {
     coroutine::Task<> wal_test_require(os::Handle db, os::Handle wal_f, WalTestPages pages, U8 expected_a, U8 expected_b) {
         auto               p = test_pager(db, wal_f);
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        const U8* ra = co_await rpage(tx.tx(), pages.a);
-        const U8* rb = co_await rpage(tx.tx(), pages.b);
+        co_await pager::begin(tx);
+        const U8* ra = co_await rpage(tx.handle, pages.a);
+        const U8* rb = co_await rpage(tx.handle, pages.b);
         for (U64 i = 0; i < WAL_TEST_PAGE_SIZE; i++) {
             REQUIRE(ra[i] == expected_a);
             REQUIRE(rb[i] == expected_b);
         }
-        co_await tx.commit();
+        co_await pager::commit(tx);
         destroy_test_pager(p);
     }
 
@@ -680,19 +680,19 @@ PAGER_TEST_CASE("WAL commit issues one sync per write transaction and none for r
     U64 pidx;
     {
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        pidx = co_await new_page(tx.tx());
-        os::memory_set(co_await rwpage(tx.tx(), pidx), 0x5A, WAL_TEST_PAGE_SIZE);
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        pidx = co_await new_page(tx.handle);
+        os::memory_set(co_await rwpage(tx.handle, pidx), 0x5A, WAL_TEST_PAGE_SIZE);
+        co_await pager::commit(tx);
     }
     REQUIRE(sync_count == 1);
 
     {
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        const U8* r = co_await rpage(tx.tx(), pidx);
+        co_await pager::begin(tx);
+        const U8* r = co_await rpage(tx.handle, pidx);
         REQUIRE(r[0] == 0x5A);
-        co_await tx.commit();
+        co_await pager::commit(tx);
     }
     REQUIRE(sync_count == 1);
     REQUIRE(p.wal_transaction_count == 1);
@@ -795,9 +795,9 @@ PAGER_TEST_CASE("WAL records of an older generation after the end are not replay
         auto p                       = test_pager(db, wal_f);
         p.config.checkpoint_interval = MAX_U64;
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        os::memory_set(co_await rwpage(tx.tx(), pages.a), 0xA5, WAL_TEST_PAGE_SIZE);
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        os::memory_set(co_await rwpage(tx.handle, pages.a), 0xA5, WAL_TEST_PAGE_SIZE);
+        co_await pager::commit(tx);
         REQUIRE(p.wal[p.active_wal].frame_count == 1);
         destroy_test_pager(p);
     }
@@ -958,24 +958,24 @@ namespace {
 
     coroutine::Task<U64> cache_test_write(Pager& p, U64 pidx, U8 fill) {
         pager::Transaction tx{&p};
-        co_await tx.begin();
+        co_await pager::begin(tx);
         if (pidx == 0) {
-            pidx = co_await new_page(tx.tx());
+            pidx = co_await new_page(tx.handle);
         }
-        os::memory_set(co_await rwpage(tx.tx(), pidx), fill, CACHE_TEST_PAGE_SIZE);
-        co_await tx.commit();
+        os::memory_set(co_await rwpage(tx.handle, pidx), fill, CACHE_TEST_PAGE_SIZE);
+        co_await pager::commit(tx);
         co_return pidx;
     }
 
     coroutine::Task<U8> cache_test_read(Pager& p, U64 pidx, pager::TxMode mode) {
         pager::Transaction tx{&p, mode};
-        co_await tx.begin();
-        const U8* r     = co_await rpage(tx.tx(), pidx);
+        co_await pager::begin(tx);
+        const U8* r     = co_await rpage(tx.handle, pidx);
         U8        first = r[0];
         for (U64 i = 0; i < CACHE_TEST_PAGE_SIZE; i++) {
             REQUIRE(r[i] == first);
         }
-        co_await tx.commit();
+        co_await pager::commit(tx);
         co_return first;
     }
 }
@@ -1014,15 +1014,15 @@ PAGER_TEST_CASE("write transaction returns one buffer per page for reads and wri
 
     {
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        const U8* before_write = co_await rpage(tx.tx(), pidx);
-        U8*       w            = co_await rwpage(tx.tx(), pidx);
+        co_await pager::begin(tx);
+        const U8* before_write = co_await rpage(tx.handle, pidx);
+        U8*       w            = co_await rwpage(tx.handle, pidx);
         REQUIRE(before_write == w);
         w[0] = 0x22;
         REQUIRE(before_write[0] == 0x22);
         // the committed version is untouched until commit
         REQUIRE(find(p.page_cache, pidx)->versions.top->value.data[0] == 0x11);
-        co_await tx.commit();
+        co_await pager::commit(tx);
     }
     REQUIRE(find(p.page_cache, pidx)->versions.top->value.data[0] == 0x22);
 
@@ -1038,11 +1038,11 @@ PAGER_TEST_CASE("rollback discards private copies and leaves committed versions 
 
     {
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        os::memory_set(co_await rwpage(tx.tx(), pidx), 0x99, CACHE_TEST_PAGE_SIZE);
-        U64 created = co_await new_page(tx.tx());
-        os::memory_set(co_await rwpage(tx.tx(), created), 0x98, CACHE_TEST_PAGE_SIZE);
-        tx.rollback();
+        co_await pager::begin(tx);
+        os::memory_set(co_await rwpage(tx.handle, pidx), 0x99, CACHE_TEST_PAGE_SIZE);
+        U64 created = co_await new_page(tx.handle);
+        os::memory_set(co_await rwpage(tx.handle, created), 0x98, CACHE_TEST_PAGE_SIZE);
+        pager::rollback(tx);
     }
 
     REQUIRE(length(p.tx_pages) == 0);
@@ -1156,18 +1156,17 @@ namespace {
     }
 
     coroutine::Task<> gc_write(Pager* p, U64 pidx, U8 fill, bool hold_lock) {
-        pager::Transaction tx{p};
-        tx.hold_lock_until_durable = hold_lock;
-        co_await tx.begin();
-        os::memory_set(co_await rwpage(tx.tx(), pidx), fill, CACHE_TEST_PAGE_SIZE);
-        co_await tx.commit();
+        pager::Transaction tx{p, hold_lock ? pager::TxMode::ExclusiveWrite : pager::TxMode::Write};
+        co_await pager::begin(tx);
+        os::memory_set(co_await rwpage(tx.handle, pidx), fill, CACHE_TEST_PAGE_SIZE);
+        co_await pager::commit(tx);
     }
 
     coroutine::Task<U8> gc_read(Pager* p, U64 pidx, pager::TxMode mode) {
         pager::Transaction tx{p, mode};
-        co_await tx.begin();
-        U8 value = (co_await rpage(tx.tx(), pidx))[0];
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        U8 value = (co_await rpage(tx.handle, pidx))[0];
+        co_await pager::commit(tx);
         co_return value;
     }
 
@@ -1297,7 +1296,7 @@ PAGER_TEST_CASE("group commit: a writer that writes nothing waits for the batch 
     destroy_test_pager(p);
 }
 
-PAGER_TEST_CASE("group commit: hold_lock_until_durable keeps readers out until durable", "[plexdb.pager.group_commit]") {
+PAGER_TEST_CASE("group commit: an exclusive write keeps readers out until durable", "[plexdb.pager.group_commit]") {
     os::File db{os::file_tmp()};
     os::File wal_f{os::file_tmp()};
     auto     p     = co_await cache_test_pager(db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
@@ -1376,17 +1375,17 @@ PAGER_TEST_CASE("read transactions keep their own snapshot while writers commit 
     co_await cache_test_write(p, pages[5], 0x55);
 
     pager::Transaction old_reader{&p, pager::TxMode::Read};
-    co_await old_reader.begin();
-    const U8* held = co_await rpage(old_reader.tx(), pages[0]);
+    co_await pager::begin(old_reader);
+    const U8* held = co_await rpage(old_reader.handle, pages[0]);
     REQUIRE(held[0] == 0x00);
     // never written again, so its cache entry can be evicted while this pointer is held
-    const U8* held_unchanged = co_await rpage(old_reader.tx(), pages[5]);
+    const U8* held_unchanged = co_await rpage(old_reader.handle, pages[5]);
 
     co_await cache_test_write(p, pages[0], 0x01);
 
     pager::Transaction new_reader{&p, pager::TxMode::Read};
-    co_await new_reader.begin();
-    REQUIRE((co_await rpage(new_reader.tx(), pages[0]))[0] == 0x01);
+    co_await pager::begin(new_reader);
+    REQUIRE((co_await rpage(new_reader.handle, pages[0]))[0] == 0x01);
 
     // enough writes to evict pages[5] from the cache, reuse its memory, and checkpoint
     for (U64 round = 0; round < 3; round++) {
@@ -1400,12 +1399,12 @@ PAGER_TEST_CASE("read transactions keep their own snapshot while writers commit 
         REQUIRE(held[i] == 0x00);
         REQUIRE(held_unchanged[i] == 0x55);
     }
-    REQUIRE((co_await rpage(old_reader.tx(), pages[0]))[0] == 0x00);
-    REQUIRE((co_await rpage(old_reader.tx(), pages[3]))[0] == 0x00);
-    REQUIRE((co_await rpage(new_reader.tx(), pages[3]))[0] == 0x00);
+    REQUIRE((co_await rpage(old_reader.handle, pages[0]))[0] == 0x00);
+    REQUIRE((co_await rpage(old_reader.handle, pages[3]))[0] == 0x00);
+    REQUIRE((co_await rpage(new_reader.handle, pages[3]))[0] == 0x00);
 
-    co_await old_reader.commit();
-    co_await new_reader.commit();
+    co_await pager::commit(old_reader);
+    co_await pager::commit(new_reader);
     REQUIRE(co_await cache_test_read(p, pages[0], pager::TxMode::Read) == 0x01);
     REQUIRE(co_await cache_test_read(p, pages[3], pager::TxMode::Read) == 0x13);
     destroy_test_pager(p);
@@ -1418,7 +1417,7 @@ PAGER_TEST_CASE("a writer that holds the lock until durable waits for readers an
     auto     pages = co_await gc_setup(p, 1);
 
     pager::Transaction reader{&p, pager::TxMode::Read};
-    co_await reader.begin();
+    co_await pager::begin(reader);
 
     auto writer = gc_write(&p, pages[0], 0x66, true);
     writer.resume();
@@ -1429,7 +1428,7 @@ PAGER_TEST_CASE("a writer that holds the lock until durable waits for readers an
     REQUIRE(!later_reader.done());
 
     // ending the active reader lets the writer through; the writer's commit then admits the reader
-    co_await reader.commit();
+    co_await pager::commit(reader);
     REQUIRE(writer.done());
     REQUIRE(later_reader.done());
     REQUIRE(later_reader.value() == 0x66);
@@ -1451,22 +1450,22 @@ PAGER_TEST_CASE("begin and commit without WAL writes data to disk", "[plexdb.pag
     {
         auto               pager = create_test_pager(f, page_size);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        pidx = co_await new_page(tx.tx());
-        os::memory_copy(co_await rwpage(tx.tx(), pidx), data, sizeof(data));
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        pidx = co_await new_page(tx.handle);
+        os::memory_copy(co_await rwpage(tx.handle, pidx), data, sizeof(data));
+        co_await pager::commit(tx);
         destroy_test_pager(pager);
     }
 
     {
         auto               pager = test_pager(f);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        const U8* rb = co_await rpage(tx.tx(), pidx);
+        co_await pager::begin(tx);
+        const U8* rb = co_await rpage(tx.handle, pidx);
         for (U64 i = 0; i < sizeof(data); i++) {
             REQUIRE(rb[i] == data[i]);
         }
-        co_await tx.commit();
+        co_await pager::commit(tx);
         destroy_test_pager(pager);
     }
 }
@@ -1482,10 +1481,10 @@ PAGER_TEST_CASE("rollback without WAL discards writes and restores page_count", 
     {
         auto               pager = create_test_pager(f, page_size);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        pidx = co_await new_page(tx.tx());
-        os::memory_copy(co_await rwpage(tx.tx(), pidx), original, sizeof(original));
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        pidx = co_await new_page(tx.handle);
+        os::memory_copy(co_await rwpage(tx.handle, pidx), original, sizeof(original));
+        co_await pager::commit(tx);
         destroy_test_pager(pager);
     }
 
@@ -1494,11 +1493,11 @@ PAGER_TEST_CASE("rollback without WAL discards writes and restores page_count", 
         U64  count_before = pager.header.page_count;
 
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        co_await new_page(tx.tx());
+        co_await pager::begin(tx);
+        co_await new_page(tx.handle);
         U8 modified[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
-        os::memory_copy(co_await rwpage(tx.tx(), pidx), modified, sizeof(modified));
-        tx.rollback();
+        os::memory_copy(co_await rwpage(tx.handle, pidx), modified, sizeof(modified));
+        pager::rollback(tx);
 
         REQUIRE(pager.header.page_count == count_before);
         destroy_test_pager(pager);
@@ -1507,12 +1506,12 @@ PAGER_TEST_CASE("rollback without WAL discards writes and restores page_count", 
     {
         auto               pager = test_pager(f);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        const U8* rb = co_await rpage(tx.tx(), pidx);
+        co_await pager::begin(tx);
+        const U8* rb = co_await rpage(tx.handle, pidx);
         for (U64 i = 0; i < sizeof(original); i++) {
             REQUIRE(rb[i] == original[i]);
         }
-        co_await tx.commit();
+        co_await pager::commit(tx);
         destroy_test_pager(pager);
     }
 }
@@ -1531,18 +1530,18 @@ PAGER_TEST_CASE("multiple sequential transactions without WAL all persist", "[pl
 
         {
             pager::Transaction tx{&pager};
-            co_await tx.begin();
-            p1 = co_await new_page(tx.tx());
-            os::memory_copy(co_await rwpage(tx.tx(), p1), data1, sizeof(data1));
-            co_await tx.commit();
+            co_await pager::begin(tx);
+            p1 = co_await new_page(tx.handle);
+            os::memory_copy(co_await rwpage(tx.handle, p1), data1, sizeof(data1));
+            co_await pager::commit(tx);
         }
 
         {
             pager::Transaction tx{&pager};
-            co_await tx.begin();
-            p2 = co_await new_page(tx.tx());
-            os::memory_copy(co_await rwpage(tx.tx(), p2), data2, sizeof(data2));
-            co_await tx.commit();
+            co_await pager::begin(tx);
+            p2 = co_await new_page(tx.handle);
+            os::memory_copy(co_await rwpage(tx.handle, p2), data2, sizeof(data2));
+            co_await pager::commit(tx);
         }
 
         destroy_test_pager(pager);
@@ -1551,16 +1550,16 @@ PAGER_TEST_CASE("multiple sequential transactions without WAL all persist", "[pl
     {
         auto               pager = test_pager(f);
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        const U8* rb1 = co_await rpage(tx.tx(), p1);
+        co_await pager::begin(tx);
+        const U8* rb1 = co_await rpage(tx.handle, p1);
         for (U64 i = 0; i < sizeof(data1); i++) {
             REQUIRE(rb1[i] == data1[i]);
         }
-        const U8* rb2 = co_await rpage(tx.tx(), p2);
+        const U8* rb2 = co_await rpage(tx.handle, p2);
         for (U64 i = 0; i < sizeof(data2); i++) {
             REQUIRE(rb2[i] == data2[i]);
         }
-        co_await tx.commit();
+        co_await pager::commit(tx);
         destroy_test_pager(pager);
     }
 }
@@ -1587,10 +1586,10 @@ PAGER_TEST_CASE("rollback with WAL discards in-memory writes", "[plexdb.pager.tr
         {
             auto               p = create_test_pager(db, wal, page_size);
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            pidx = co_await new_page(tx.tx());
-            os::memory_copy(co_await rwpage(tx.tx(), pidx), original, sizeof(original));
-            co_await tx.commit();
+            co_await pager::begin(tx);
+            pidx = co_await new_page(tx.handle);
+            os::memory_copy(co_await rwpage(tx.handle, pidx), original, sizeof(original));
+            co_await pager::commit(tx);
             destroy_test_pager(p);
         }
         os::file_close(db);
@@ -1604,9 +1603,9 @@ PAGER_TEST_CASE("rollback with WAL discards in-memory writes", "[plexdb.pager.tr
             auto               p           = test_pager(db, wal);
             U8                 modified[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            os::memory_copy(co_await rwpage(tx.tx(), pidx), modified, sizeof(modified));
-            tx.rollback();
+            co_await pager::begin(tx);
+            os::memory_copy(co_await rwpage(tx.handle, pidx), modified, sizeof(modified));
+            pager::rollback(tx);
             destroy_test_pager(p);
         }
         os::file_close(db);
@@ -1619,12 +1618,12 @@ PAGER_TEST_CASE("rollback with WAL discards in-memory writes", "[plexdb.pager.tr
         {
             auto               p = test_pager(db, wal);
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            const U8* rb = co_await rpage(tx.tx(), pidx);
+            co_await pager::begin(tx);
+            const U8* rb = co_await rpage(tx.handle, pidx);
             for (U64 i = 0; i < sizeof(original); i++) {
                 REQUIRE(rb[i] == original[i]);
             }
-            co_await tx.commit();
+            co_await pager::commit(tx);
             destroy_test_pager(p);
         }
         os::file_close(db);
@@ -1660,18 +1659,18 @@ PAGER_TEST_CASE("multiple sequential WAL transactions all persist", "[plexdb.pag
 
             {
                 pager::Transaction tx{&p};
-                co_await tx.begin();
-                p1 = co_await new_page(tx.tx());
-                os::memory_copy(co_await rwpage(tx.tx(), p1), data1, sizeof(data1));
-                co_await tx.commit();
+                co_await pager::begin(tx);
+                p1 = co_await new_page(tx.handle);
+                os::memory_copy(co_await rwpage(tx.handle, p1), data1, sizeof(data1));
+                co_await pager::commit(tx);
             }
 
             {
                 pager::Transaction tx{&p};
-                co_await tx.begin();
-                p2 = co_await new_page(tx.tx());
-                os::memory_copy(co_await rwpage(tx.tx(), p2), data2, sizeof(data2));
-                co_await tx.commit();
+                co_await pager::begin(tx);
+                p2 = co_await new_page(tx.handle);
+                os::memory_copy(co_await rwpage(tx.handle, p2), data2, sizeof(data2));
+                co_await pager::commit(tx);
             }
 
             destroy_test_pager(p);
@@ -1686,16 +1685,16 @@ PAGER_TEST_CASE("multiple sequential WAL transactions all persist", "[plexdb.pag
         {
             auto               p = test_pager(db, wal);
             pager::Transaction tx{&p};
-            co_await tx.begin();
-            const U8* rb1 = co_await rpage(tx.tx(), p1);
+            co_await pager::begin(tx);
+            const U8* rb1 = co_await rpage(tx.handle, p1);
             for (U64 i = 0; i < sizeof(data1); i++) {
                 REQUIRE(rb1[i] == data1[i]);
             }
-            const U8* rb2 = co_await rpage(tx.tx(), p2);
+            const U8* rb2 = co_await rpage(tx.handle, p2);
             for (U64 i = 0; i < sizeof(data2); i++) {
                 REQUIRE(rb2[i] == data2[i]);
             }
-            co_await tx.commit();
+            co_await pager::commit(tx);
             destroy_test_pager(p);
         }
         os::file_close(db);
@@ -1727,15 +1726,15 @@ PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue
     // immediately-invoked lambda temporary would dangle after the first one.
     auto task1_fn = [&]() -> coroutine::Task<U64> {
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        U64 p1 = co_await pager::new_page(tx.tx());
+        co_await pager::begin(tx);
+        U64 p1 = co_await pager::new_page(tx.handle);
         // Pause mid-transaction so task2 can attempt to begin_transaction
         co_await coroutine::Awaitable{
             [&](std::coroutine_handle<> h) { yield_point = h; },
             [] {
             }
         };
-        co_await tx.commit();
+        co_await pager::commit(tx);
         co_return p1;
     };
     auto task1 = task1_fn();
@@ -1744,9 +1743,9 @@ PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue
     U64  p2       = 0;
     auto task2_fn = [&]() -> coroutine::Task<> {
         pager::Transaction tx{&pager};
-        co_await tx.begin();
-        p2 = co_await pager::new_page(tx.tx());
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        p2 = co_await pager::new_page(tx.handle);
+        co_await pager::commit(tx);
     };
     auto task2 = task2_fn();
 
@@ -2110,12 +2109,12 @@ namespace {
 
     coroutine::Task<> require_page(Pager& p, U64 idx, U8 expected) {
         pager::Transaction tx{&p, pager::TxMode::Read};
-        co_await tx.begin();
-        const U8* r = co_await rpage(tx.tx(), idx);
+        co_await pager::begin(tx);
+        const U8* r = co_await rpage(tx.handle, idx);
         for (U64 i = 0; i < SEGMENT_TEST_PAGE_SIZE; i++) {
             REQUIRE(r[i] == expected);
         }
-        co_await tx.commit();
+        co_await pager::commit(tx);
     }
 
     void require_db_page(os::Handle db, U64 idx, U8 expected) {
@@ -2150,12 +2149,12 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
     U64           pages[PAGE_COUNT];
     {
         pager::Transaction tx{&p};
-        co_await tx.begin();
+        co_await pager::begin(tx);
         for (U64 i = 0; i < PAGE_COUNT; i++) {
-            pages[i] = co_await new_page(tx.tx());
-            os::memory_set(co_await rwpage(tx.tx(), pages[i]), U8(0x10 + i), SEGMENT_TEST_PAGE_SIZE);
+            pages[i] = co_await new_page(tx.handle);
+            os::memory_set(co_await rwpage(tx.handle, pages[i]), U8(0x10 + i), SEGMENT_TEST_PAGE_SIZE);
         }
-        co_await tx.commit();
+        co_await pager::commit(tx);
     }
     REQUIRE(pages[0] == 2);
     REQUIRE(pages[PAGE_COUNT - 1] == 9);
@@ -2166,16 +2165,16 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
     // commits while the checkpoint is held in the middle of its db writes
     {
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        os::memory_set(co_await rwpage(tx.tx(), pages[0]), 0xEE, SEGMENT_TEST_PAGE_SIZE);
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        os::memory_set(co_await rwpage(tx.handle, pages[0]), 0xEE, SEGMENT_TEST_PAGE_SIZE);
+        co_await pager::commit(tx);
     }
     // reuses page buffers freed by the commit above, which must not include the checkpoint's
     {
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        os::memory_set(co_await rwpage(tx.tx(), pages[PAGE_COUNT - 1]), 0xDD, SEGMENT_TEST_PAGE_SIZE);
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        os::memory_set(co_await rwpage(tx.handle, pages[PAGE_COUNT - 1]), 0xDD, SEGMENT_TEST_PAGE_SIZE);
+        co_await pager::commit(tx);
     }
     REQUIRE(p.checkpoint_state.in_progress);
     REQUIRE(p.durable_seq == 3);
@@ -2230,17 +2229,17 @@ PAGER_TEST_CASE("two WAL segments alternate across checkpoints and recover the l
     U64 page;
     {
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        page = co_await new_page(tx.tx());
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        page = co_await new_page(tx.handle);
+        co_await pager::commit(tx);
     }
     U64 checkpoints = 0;
     U32 last_active = p.active_wal;
     for (U8 value = 1; value <= 19; value++) {
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        os::memory_set(co_await rwpage(tx.tx(), page), value, SEGMENT_TEST_PAGE_SIZE);
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        os::memory_set(co_await rwpage(tx.handle, page), value, SEGMENT_TEST_PAGE_SIZE);
+        co_await pager::commit(tx);
         checkpoints += U64(p.active_wal != last_active);
         last_active = p.active_wal;
     }
@@ -2276,10 +2275,10 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
     U64 first;
     {
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        first = co_await new_page(tx.tx());
-        os::memory_set(co_await rwpage(tx.tx(), first), 0x01, SEGMENT_TEST_PAGE_SIZE);
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        first = co_await new_page(tx.handle);
+        os::memory_set(co_await rwpage(tx.handle, first), 0x01, SEGMENT_TEST_PAGE_SIZE);
+        co_await pager::commit(tx);
     }
     REQUIRE(p.checkpoint_state.in_progress);
     U32 sealed = p.checkpoint_state.segment;
@@ -2292,13 +2291,13 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
     U64           pages[COMMITS] = {};
     for (U64 c = 0; c < COMMITS; c++) {
         pager::Transaction tx{&p};
-        co_await tx.begin();
+        co_await pager::begin(tx);
         for (U64 i = 0; i < PAGES_PER_TX; i++) {
-            U64 page = co_await new_page(tx.tx());
-            os::memory_set(co_await rwpage(tx.tx(), page), U8(0x40 + c), SEGMENT_TEST_PAGE_SIZE);
+            U64 page = co_await new_page(tx.handle);
+            os::memory_set(co_await rwpage(tx.handle, page), U8(0x40 + c), SEGMENT_TEST_PAGE_SIZE);
             pages[c] = i == 0 ? page : pages[c];
         }
-        co_await tx.commit();
+        co_await pager::commit(tx);
         REQUIRE(p.checkpoint_state.in_progress);
         REQUIRE(p.active_wal == active);
     }
@@ -2344,10 +2343,10 @@ PAGER_TEST_CASE("two WAL files recover in generation order, and a new second fil
     {
         Pager              single = create_test_pager(db, pager::WalFiles{w1}, SEGMENT_TEST_PAGE_SIZE, config);
         pager::Transaction tx{&single};
-        co_await tx.begin();
-        page = co_await new_page(tx.tx());
-        os::memory_set(co_await rwpage(tx.tx(), page), 0x31, SEGMENT_TEST_PAGE_SIZE);
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        page = co_await new_page(tx.handle);
+        os::memory_set(co_await rwpage(tx.handle, page), 0x31, SEGMENT_TEST_PAGE_SIZE);
+        co_await pager::commit(tx);
         destroy_test_pager(single);
     }
 
@@ -2359,18 +2358,18 @@ PAGER_TEST_CASE("two WAL files recover in generation order, and a new second fil
 
     {
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        os::memory_set(co_await rwpage(tx.tx(), page), 0x32, SEGMENT_TEST_PAGE_SIZE);
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        os::memory_set(co_await rwpage(tx.handle, page), 0x32, SEGMENT_TEST_PAGE_SIZE);
+        co_await pager::commit(tx);
     }
     // seal the active file by hand, then commit into the other: both hold the page
     U32 older    = p.active_wal;
     p.active_wal = 1 - older;
     {
         pager::Transaction tx{&p};
-        co_await tx.begin();
-        os::memory_set(co_await rwpage(tx.tx(), page), 0x33, SEGMENT_TEST_PAGE_SIZE);
-        co_await tx.commit();
+        co_await pager::begin(tx);
+        os::memory_set(co_await rwpage(tx.handle, page), 0x33, SEGMENT_TEST_PAGE_SIZE);
+        co_await pager::commit(tx);
     }
     REQUIRE(find(p.wal[older].wal_index, page) != nullptr);
     REQUIRE(find(p.wal[1 - older].wal_index, page) != nullptr);

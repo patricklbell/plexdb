@@ -407,13 +407,18 @@ namespace plexdb::pager {
         insert(pager.tx_pages, idx, PrivatePage{.node = alloc_version(pager, 0, true), .dirty = true});
     }
 
+    // a page the transaction wrote that still exists at commit (deleted trailing pages are not)
+    static bool is_written(const Pager& pager, U64 idx, const PrivatePage& page) {
+        return page.dirty && idx < pager.header.page_count;
+    }
+
     // publishes the active writer's dirty pages as versions `seq`, adding them to `batch` if given
     // @note a version from the still-open batch is replaced in place: no snapshot can see it
     // (seq > durable_seq) and no writer holds it, so the batch writes one frame per page
     static void publish(Pager& pager, U64 seq, CommitBatch* batch) {
         U64 min_snap = min_active_snap(pager);
         for (auto& pair : pager.tx_pages) {
-            if (!pair.second.dirty || pair.first >= pager.header.page_count) {
+            if (!is_written(pager, pair.first, pair.second)) {
                 free_version(pager, pair.second.node);
                 continue;
             }
@@ -592,14 +597,14 @@ namespace plexdb::pager {
         // @note the flusher or checkpoint task may have resumed this from inside its own frame;
         // resuming from an I/O completion instead lets it finish before it is freed here
         auto tasks_done = [&p]() {
-            return (p.flusher.length == 0 || p.flusher[0].done()) && (p.checkpoint_state.task.length == 0 || p.checkpoint_state.task[0].done());
+            return (!p.flusher || p.flusher->done()) && (!p.checkpoint_state.task || p.checkpoint_state.task->done());
         };
         if (!tasks_done()) {
             co_await aio::file_sync(*p.file_io_ctx, p.file);
         }
         assert_true(tasks_done(), "pager destroyed while its flush or checkpoint task is running");
-        clear(p.flusher);
-        clear(p.checkpoint_state.task);
+        p.flusher.reset();
+        p.checkpoint_state.task.reset();
         free_cache(p);
         p.file_io_ctx = nullptr;
     }
@@ -710,15 +715,7 @@ namespace plexdb::pager {
         if (pager.writer_active) {
             ZoneScopedNC("pager::tx_lock_wait", 0xC04040);
             TracyPlot("pager.tx_waiters", S64(pager.tx_waiters.length + 1));
-            // Block scope ensures node outlives ~Awaitable (reverse construction order).
-            Deque<std::coroutine_handle<>>::Node node{};
-            co_await coroutine::Awaitable{
-                [p = &pager, n = &node](std::coroutine_handle<> h) { n->value = h; push_back(p->tx_waiters, n); },
-                []() {},
-                [p = &pager, n = &node]() {
-                    remove(p->tx_waiters, n);
-                }
-            };
+            co_await wait_on(pager.tx_waiters);
         }
         pager.writer_active = true;
         pager.writer_generation++;
@@ -778,6 +775,10 @@ namespace plexdb::pager {
         }
     }
 
+    Tx writer(Pager& pager) {
+        return Tx{.pager = &pager, .slot = WRITER_TX_SLOT, .generation = 0};
+    }
+
     static void check_writer(Tx tx) {
         Pager& pager = *tx.pager;
         assert_true(tx.slot == WRITER_TX_SLOT, "operation requires a write transaction");
@@ -790,9 +791,8 @@ namespace plexdb::pager {
 
     // @note owned by the pager, so commits continue while it runs
     static void start_background_checkpoint(Pager& pager) {
-        clear(pager.checkpoint_state.task);
-        push_back(pager.checkpoint_state.task, checkpoint_segment(pager, begin_checkpoint(pager)));
-        pager.checkpoint_state.task[0].resume();
+        pager.checkpoint_state.task.emplace(checkpoint_segment(pager, begin_checkpoint(pager)));
+        pager.checkpoint_state.task->resume();
     }
 
     // writes sealed batches until none is open: one WAL write and one fsync per batch
@@ -862,9 +862,8 @@ namespace plexdb::pager {
 
     // @note owned by the pager, so a writer's commit waits only for its own batch
     static void start_flush(Pager& pager) {
-        clear(pager.flusher);
-        push_back(pager.flusher, flush_loop(pager));
-        pager.flusher[0].resume();
+        pager.flusher.emplace(flush_loop(pager));
+        pager.flusher->resume();
     }
 
     static bool open_batch_full(const Pager& pager) {
@@ -878,7 +877,7 @@ namespace plexdb::pager {
         // @note gathering does not suspend so page state cannot change
         U64 dirty_count = 0;
         for (auto& pair : pager.tx_pages) {
-            dirty_count += U64(pair.second.dirty && pair.first < pager.header.page_count);
+            dirty_count += U64(is_written(pager, pair.first, pair.second));
         }
         U64 write_count = dirty_count + U64(pager.header_in_write_set);
 
@@ -897,7 +896,7 @@ namespace plexdb::pager {
             TArrayView<wal::PageWrite> writes{write_storage, write_count};
             U64                        n = 0;
             for (auto& pair : pager.tx_pages) {
-                if (pair.second.dirty && pair.first < pager.header.page_count) {
+                if (is_written(pager, pair.first, pair.second)) {
                     writes[n++] = wal::PageWrite{.page_idx = pair.first, .data = pair.second.node->value.data};
                 }
             }
@@ -948,7 +947,7 @@ namespace plexdb::pager {
     }
 
     static void rollback_transaction(Pager& pager) {
-        plugin::message(pager_producer, plugin::Level::Error, "pager: transaction rolled back");
+        plugin::message(pager_producer, plugin::Level::Debug, "pager: transaction rolled back");
         plugin::stat(stat_tx_rolled_back, 1);
         pager.header              = pager.saved_header;
         pager.header_in_write_set = false;
@@ -974,61 +973,59 @@ namespace plexdb::pager {
         : started_transaction(other.started_transaction)
         , p(other.p)
         , mode(other.mode)
-        , hold_lock_until_durable(other.hold_lock_until_durable)
         , handle(other.handle) {
         other.started_transaction = false;
         other.p                   = nullptr;
     }
 
     Transaction& Transaction::operator=(Transaction&& other) {
-        this->started_transaction     = other.started_transaction;
-        this->p                       = other.p;
-        this->mode                    = other.mode;
-        this->hold_lock_until_durable = other.hold_lock_until_durable;
-        this->handle                  = other.handle;
-        other.started_transaction     = false;
-        other.p                       = nullptr;
+        this->started_transaction = other.started_transaction;
+        this->p                   = other.p;
+        this->mode                = other.mode;
+        this->handle              = other.handle;
+        other.started_transaction = false;
+        other.p                   = nullptr;
         return *this;
     }
 
     Transaction::~Transaction() {
         if (started_transaction && p) {
-            if (mode == TxMode::Write) {
+            if (mode != TxMode::Read) {
                 plugin::message(pager_producer, plugin::Level::Error, "pager: Transaction destroyed with active transaction — rolling back");
             }
-            rollback();
+            rollback(*this);
         }
     }
 
-    coroutine::Task<> Transaction::begin() {
-        assert_true(p != nullptr, "Transaction::begin called with null pager");
-        assert_true(!started_transaction, "Transaction::begin called on already-started transaction (double-begin)");
-        if (mode == TxMode::Read) {
-            handle = co_await begin_read(*p);
+    coroutine::Task<> begin(Transaction& tx) {
+        assert_true(tx.p != nullptr, "transaction begun without a pager");
+        assert_true(!tx.started_transaction, "transaction begun twice");
+        if (tx.mode == TxMode::Read) {
+            tx.handle = co_await begin_read(*tx.p);
         } else {
-            co_await begin_write(*p, hold_lock_until_durable);
-            handle = Tx{.pager = p, .slot = WRITER_TX_SLOT, .generation = p->writer_generation};
+            co_await begin_write(*tx.p, tx.mode == TxMode::ExclusiveWrite);
+            tx.handle = Tx{.pager = tx.p, .slot = WRITER_TX_SLOT, .generation = tx.p->writer_generation};
         }
-        started_transaction = true;
+        tx.started_transaction = true;
     }
 
-    coroutine::Task<> Transaction::commit() {
-        assert_true(started_transaction, "Transaction::commit called before begin");
-        started_transaction = false;
-        if (mode == TxMode::Read) {
-            end_read(handle);
+    coroutine::Task<> commit(Transaction& tx) {
+        assert_true(tx.started_transaction, "transaction committed before begin");
+        tx.started_transaction = false;
+        if (tx.mode == TxMode::Read) {
+            end_read(tx.handle);
             co_return;
         }
-        co_await commit_transaction(*p);
+        co_await commit_transaction(*tx.p);
     }
 
-    void Transaction::rollback() {
-        started_transaction = false;
-        if (mode == TxMode::Read) {
-            end_read(handle);
+    void rollback(Transaction& tx) {
+        tx.started_transaction = false;
+        if (tx.mode == TxMode::Read) {
+            end_read(tx.handle);
             return;
         }
-        rollback_transaction(*p);
+        rollback_transaction(*tx.p);
     }
 
     // ========================================================================

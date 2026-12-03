@@ -85,9 +85,9 @@ namespace cql::test {
         f.pager = create_test_pager(f.db_file, f.page_size);
         {
             pager::Transaction tx{&f.pager};
-            co_await tx.begin();
+            co_await pager::begin(tx);
             co_await engine::create_database(f.pager);
-            co_await tx.commit();
+            co_await pager::commit(tx);
         }
         f.shard = engine::ShardStorage{.pager = &f.pager, .virtual_tables = {}};
         co_await engine::load_catalog(f.catalog, f.pager);

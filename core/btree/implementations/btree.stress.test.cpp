@@ -190,7 +190,7 @@ PAGER_TEST_CASE("btree stress", "[plexdb.btree.stress]") {
             auto     pager = create_test_pager(pfile, static_cast<U64>(page_size));
 
             pager::Transaction tx{&pager};
-            co_await tx.begin();
+            co_await pager::begin(tx);
             U64        header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(U64)>{});
             BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(U64)>{});
 
@@ -234,7 +234,7 @@ PAGER_TEST_CASE("btree stress", "[plexdb.btree.stress]") {
                 REQUIRE(*found == v);
             }
 
-            co_await tx.commit();
+            co_await pager::commit(tx);
             destroy_test_pager(pager);
         }
     }

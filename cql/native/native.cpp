@@ -138,7 +138,7 @@ namespace cql::native {
                     row_count = co_await append_result_rows(frame, result, tbl);
                 }
                 if (result.deferred_tx.started_transaction) {
-                    co_await result.deferred_tx.commit();
+                    co_await pager::commit(result.deferred_tx);
                 }
                 co_await send_frame(frame);
                 cql::log::db_response_returned_rows(row_count);
