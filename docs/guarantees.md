@@ -51,11 +51,12 @@ Each item is a property a client might assume that the code does not provide.
 - Liveness: there are no timeouts, and an I/O error ends the process (G7).
 - On `CQL` and `CQL-W`: order among requests in flight at the same time, including pipelined
   requests on one connection. Only `resp < inv` orders them.
-- Distinct keys stay separate. On `CQL`, partition keys with the same Murmur3 token share one
-  partition. On `KV`, keys with the same 64-bit hash share one entry.
 - Time-consistent snapshots: TTL expiry and `WRITETIME` use the wall clock when the statement
   runs, so expiry can change what a SELECT returns from its `S_n`.
-- Detection of damage to the db file. Only the WAL is checksummed.
+- Detection of damage to the db file. Only the WAL is checksummed; storage that checksums its
+  blocks (e.g. btrfs or ZFS) provides this for the db file.
+- Opening a database written by a build with another storage or WAL format. It is refused, not
+  converted.
 - Conditional writes (`IF`, `IF NOT EXISTS`) and `USING TIMESTAMP`. Both are rejected, and
   conflicting writes resolve by commit order.
 - Any data surviving a `KV` process exit.

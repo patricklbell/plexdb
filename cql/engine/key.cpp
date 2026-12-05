@@ -90,14 +90,28 @@ namespace cql::key {
         return out;
     }
 
-    DynamicArray<U8> encode_index_pk_component(const schema::Table& tbl, S64 pk_token, TArrayView<const ColumnValue, U64> row_values) {
-        DynamicArray<U8> out;
-        append_component(out, ColumnValue{pk_token}, type::Basic::bigint);
+    DynamicArray<U8> encode_partition_key(const schema::Table& tbl, TArrayView<const ColumnValue, U64> row_values) {
+        DynamicArray<U8> out = encode_token_prefix(compute_partition_token(tbl, row_values));
         for (U64 pk_ci : tbl.partition_key_col_indices) {
             assert_true(pk_ci < row_values.length, "partition column index out of range");
             type::Basic dtype = get<type::Basic>(tbl.cols[pk_ci].type.value);
             append_component(out, row_values[pk_ci], dtype);
         }
+        return out;
+    }
+
+    DynamicArray<U8> encode_partition_key_from_evals(const schema::Table& tbl, TArrayView<const Evaluated, U64> evals) {
+        DynamicArray<U8> out = encode_token_prefix(compute_partition_token_from_evals(tbl, evals));
+        for (U64 i = 0; i < evals.length; i++) {
+            type::Basic dtype = get<type::Basic>(tbl.cols[tbl.partition_key_col_indices[i]].type.value);
+            append_component(out, eval_to_cv(evals[i], dtype), dtype);
+        }
+        return out;
+    }
+
+    DynamicArray<U8> encode_token_prefix(S64 token) {
+        DynamicArray<U8> out;
+        append_component(out, ColumnValue{token}, type::Basic::bigint);
         return out;
     }
 

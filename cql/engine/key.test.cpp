@@ -419,3 +419,40 @@ TEST_CASE("compute_partition_token_from_evals accepts a ColumnValue-arm Evaluate
         CHECK(from_columnvalue_eval == expected);
     }
 }
+
+TEST_CASE("partition keys sharing a token stay distinct and order by token, then key", "[cql.key]") {
+    auto tbl = make_single_pk_table(type::Basic::text);
+    push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{type::Basic::bigint, Sort::ASC});
+    push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{type::Basic::text, Sort::ASC});
+    clustering_compare::ClusteringKeyComparator cmp{
+        TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.partition_key_specs.ptr, tbl.partition_key_specs.length)
+    };
+    auto view = [](const DynamicArray<U8>& k) {
+        return TArrayView<const U8, U16>(k.ptr, static_cast<U16>(k.length));
+    };
+    // a partition key with a chosen token, as two colliding keys would have
+    auto with_token = [](S64 token, String8 pk) {
+        DynamicArray<U8> k = key::encode_token_prefix(token);
+        encode_component(k, ColumnValue{AutoString8(pk)}, type::Basic::text);
+        return k;
+    };
+
+    DynamicArray<U8> a = with_token(7, "a");
+    DynamicArray<U8> b = with_token(7, "b");
+    CHECK(cmp(view(a), view(b)) == Ordering::Less);
+    CHECK(cmp(view(a), view(with_token(7, "a"))) == Ordering::Equal);
+    CHECK(cmp(view(with_token(6, "z")), view(a)) == Ordering::Less);
+    CHECK(cmp(view(b), view(with_token(8, "a"))) == Ordering::Less);
+    // a token prefix compares equal to every key with that token, so a first-greater-equal seek
+    // on it finds the first of them
+    CHECK(cmp(view(key::encode_token_prefix(7)), view(a)) == Ordering::Equal);
+    CHECK(cmp(view(key::encode_token_prefix(7)), view(b)) == Ordering::Equal);
+    CHECK(cmp(view(key::encode_token_prefix(7)), view(with_token(6, "z"))) == Ordering::Greater);
+    CHECK(cmp(view(b), view(key::encode_token_prefix(8))) == Ordering::Less);
+
+    ColumnValue      pk_value{AutoString8("a")};
+    DynamicArray<U8> real   = key::encode_partition_key(tbl, {&pk_value, 1});
+    DynamicArray<U8> prefix = key::encode_token_prefix(key::compute_partition_token(tbl, {&pk_value, 1}));
+    REQUIRE(real.length > prefix.length);
+    CHECK(os::memory_compare(real.ptr, prefix.ptr, prefix.length) == 0);
+}

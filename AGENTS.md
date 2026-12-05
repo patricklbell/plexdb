@@ -27,7 +27,7 @@ Module layers: `cql.parsers` → `cql.engine` (types, schema, key, iterator, sta
 
 Non-obvious invariants:
 - Tables with clustering keys use a two-level BTree: the partition BTree value points to a per-partition clustering BTree root (plus an optional static row page). Tables without clustering keys store the row blob page directly in the partition BTree value.
-- Partition and clustering key bytes must be lexicographically comparable — any change to key serialization must preserve this.
+- Partition, clustering and index keys are compared per component (`clustering_compare::ClusteringKeyComparator`), not by `memcmp`. A partition key is its token followed by its columns. Any change to stored key or record layout must bump `schema::SCHEMA_FORMAT_VERSION`.
 - Frozen collection types (LIST, SET, MAP) are parsed and stored but treated identically to non-frozen counterparts; this is intentional.
 - Row count from `btree::size` is incorrect for filtered or range queries; always count from actual iteration.
 

@@ -97,19 +97,40 @@ export namespace keyvalue::engine {
         AutoString8                         error_message;
     };
 
+    // Index key: the hash of the entry's key, then its blob id. Keys whose hashes collide get
+    // adjacent entries and are told apart by the key stored in each blob (see lookup).
+    struct IndexKey {
+        U64 hash;
+        U64 id;
+
+        friend bool operator<(IndexKey a, IndexKey b) {
+            return a.hash != b.hash ? a.hash < b.hash : a.id < b.id;
+        }
+        friend bool operator>(IndexKey a, IndexKey b) {
+            return b < a;
+        }
+        friend bool operator<=(IndexKey a, IndexKey b) {
+            return !(b < a);
+        }
+        friend bool operator==(IndexKey a, IndexKey b) {
+            return a.hash == b.hash && a.id == b.id;
+        }
+    };
+    using IndexKeyPolicy = btree::FixedKeyPolicy<IndexKey>;
+
     struct InMemoryEngine {
-        btree::BTreeInMemory<btree::FixedKeyPolicy<U64>, btree::FixedValuePolicy<sizeof(U64)>> index;
-        DynamicMap<U64, blob::BlobInMemory>                                                    blobs;
-        U64                                                                                    next_blob_id = 0;
+        btree::BTreeInMemory<IndexKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>> index;
+        DynamicMap<U64, blob::BlobInMemory>                                        blobs;
+        U64                                                                        next_blob_id = 0;
 
         InMemoryEngine()
-            : index{btree::FixedKeyPolicy<U64>{}, btree::FixedValuePolicy<sizeof(U64)>{}, 544u} {
+            : index{IndexKeyPolicy{}, btree::FixedValuePolicy<sizeof(U64)>{}, 544u} {
         }
     };
 
     struct PagedEngine {
-        btree::BTreePaged<btree::FixedKeyPolicy<U64>, btree::FixedValuePolicy<sizeof(U64)>> index;
-        Pager*                                                                              pager = nullptr;
+        btree::BTreePaged<IndexKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>> index;
+        Pager*                                                                  pager = nullptr;
     };
 
     template<typename E>
@@ -238,6 +259,29 @@ export namespace keyvalue::engine {
             co_await blob::remove(b);
         }
     }
+
+    coroutine::Task<Optional<IndexKey>> lookup(Engine auto& engine, String8 key) {
+        U64  key_hash = hash(key);
+        auto it       = co_await btree::find_it<U64, btree::SearchStrategy::FirstGreaterEqual>(engine.index, IndexKey{key_hash, 0});
+        auto end_it   = btree::end<U64>(engine.index);
+        while (it != end_it && it.key().hash == key_hash) {
+            if (co_await read_key(engine, it.key().id) == key) {
+                co_return it.key();
+            }
+            co_await it.advance();
+        }
+        co_return {};
+    }
+
+    coroutine::Task<void> set_entry(Engine auto& engine, Optional<IndexKey> existing, String8 key, String8 value) {
+        if (existing) {
+            co_await write_entry(engine, existing->id, key, value);
+            co_return;
+        }
+        U64 id = co_await alloc_blob(engine);
+        co_await write_entry(engine, id, key, value);
+        co_await btree::tinsert(engine.index, IndexKey{hash(key), id}, id);
+    }
 }
 
 // ============================================================================
@@ -256,45 +300,37 @@ namespace keyvalue::engine {
             } else if constexpr (SameAs<T, Quit>) {
                 co_return create_close();
             } else if constexpr (SameAs<T, Get>) {
-                auto id_opt = co_await btree::tfind<U64>(engine.index, hash(String8{v.key}));
-                if (!id_opt) {
+                auto entry = co_await lookup(engine, String8{v.key});
+                if (!entry) {
                     co_return create_not_found();
                 }
-                co_return create_bulk(co_await read_value(engine, *id_opt));
+                co_return create_bulk(co_await read_value(engine, entry->id));
             } else if constexpr (SameAs<T, Set>) {
-                U64  key_hash = hash(String8{v.key});
-                auto id_opt   = co_await btree::tfind<U64>(engine.index, key_hash);
-                if (v.nx && id_opt) {
+                auto entry = co_await lookup(engine, String8{v.key});
+                if (v.nx && entry) {
                     co_return create_not_found();
                 }
-                if (v.xx && !id_opt) {
+                if (v.xx && !entry) {
                     co_return create_not_found();
                 }
-                if (id_opt) {
-                    co_await write_entry(engine, *id_opt, String8{v.key}, String8{v.value});
-                } else {
-                    U64 id = co_await alloc_blob(engine);
-                    co_await write_entry(engine, id, String8{v.key}, String8{v.value});
-                    co_await btree::tinsert(engine.index, key_hash, id);
-                }
+                co_await set_entry(engine, entry, String8{v.key}, String8{v.value});
                 co_return create_simple("OK");
             } else if constexpr (SameAs<T, Del>) {
                 U64 count = 0;
                 for (U64 i = 0; i < v.keys.length; i++) {
-                    U64  key_hash = hash(String8{v.keys[i]});
-                    auto id_opt   = co_await btree::tfind<U64>(engine.index, key_hash);
-                    if (!id_opt) {
+                    auto entry = co_await lookup(engine, String8{v.keys[i]});
+                    if (!entry) {
                         continue;
                     }
-                    co_await free_blob(engine, *id_opt);
-                    co_await btree::remove(engine.index, key_hash);
+                    co_await free_blob(engine, entry->id);
+                    co_await btree::remove(engine.index, *entry);
                     count++;
                 }
                 co_return create_int(S64(count));
             } else if constexpr (SameAs<T, Exists>) {
                 U64 count = 0;
                 for (U64 i = 0; i < v.keys.length; i++) {
-                    if (co_await btree::tfind<U64>(engine.index, hash(String8{v.keys[i]}))) {
+                    if (co_await lookup(engine, String8{v.keys[i]})) {
                         count++;
                     }
                 }
@@ -302,9 +338,9 @@ namespace keyvalue::engine {
             } else if constexpr (SameAs<T, Mget>) {
                 DynamicArray<Optional<AutoString8>> vals;
                 for (U64 i = 0; i < v.keys.length; i++) {
-                    auto id_opt = co_await btree::tfind<U64>(engine.index, hash(String8{v.keys[i]}));
-                    if (id_opt) {
-                        push_back(vals, Optional<AutoString8>{co_await read_value(engine, *id_opt)});
+                    auto entry = co_await lookup(engine, String8{v.keys[i]});
+                    if (entry) {
+                        push_back(vals, Optional<AutoString8>{co_await read_value(engine, entry->id)});
                     } else {
                         push_back(vals, Optional<AutoString8>{});
                     }
@@ -312,15 +348,8 @@ namespace keyvalue::engine {
                 co_return create_null_arr(move(vals));
             } else if constexpr (SameAs<T, Mset>) {
                 for (U64 i = 0; i < v.pairs.length; i++) {
-                    U64  key_hash = hash(String8{v.pairs[i].first});
-                    auto id_opt   = co_await btree::tfind<U64>(engine.index, key_hash);
-                    if (id_opt) {
-                        co_await write_entry(engine, *id_opt, String8{v.pairs[i].first}, String8{v.pairs[i].second});
-                    } else {
-                        U64 id = co_await alloc_blob(engine);
-                        co_await write_entry(engine, id, String8{v.pairs[i].first}, String8{v.pairs[i].second});
-                        co_await btree::tinsert(engine.index, key_hash, id);
-                    }
+                    String8 key = String8{v.pairs[i].first};
+                    co_await set_entry(engine, co_await lookup(engine, key), key, String8{v.pairs[i].second});
                 }
                 co_return create_simple("OK");
             } else if constexpr (SameAs<T, Keys>) {
@@ -341,9 +370,7 @@ namespace keyvalue::engine {
                 U64                       count   = v.count ? *v.count : 10;
                 DynamicArray<AutoString8> result;
 
-                auto it     = v.cursor == 0
-                                ? co_await btree::begin<U64>(engine.index)
-                                : co_await btree::find_it<U64, btree::SearchStrategy::FirstGreaterEqual>(engine.index, v.cursor);
+                auto it     = co_await btree::find_it<U64, btree::SearchStrategy::FirstGreaterEqual>(engine.index, IndexKey{v.cursor, 0});
                 auto end_it = btree::end<U64>(engine.index);
 
                 U64 scanned = 0;
@@ -356,10 +383,10 @@ namespace keyvalue::engine {
                     co_await it.advance();
                 }
 
+                // @note a cursor resumes at a hash, so keys sharing the cursor's hash may repeat
                 U64 next_cursor = 0;
                 if (it != end_it) {
-                    AutoString8 next_key = co_await read_key(engine, *it);
-                    next_cursor          = hash(String8{next_key});
+                    next_cursor = it.key().hash;
                 }
                 co_return create_scan(to_str(next_cursor), move(result));
             } else if constexpr (SameAs<T, FlushDb> || SameAs<T, FlushAll>) {
@@ -379,7 +406,7 @@ namespace keyvalue::engine {
             } else if constexpr (SameAs<T, DbSize>) {
                 co_return create_int(S64(co_await btree::size(engine.index)));
             } else if constexpr (SameAs<T, TypeOf>) {
-                bool found = static_cast<bool>(co_await btree::tfind<U64>(engine.index, hash(String8{v.key})));
+                bool found = static_cast<bool>(co_await lookup(engine, String8{v.key}));
                 co_return create_simple(found ? "string" : "none");
             } else if constexpr (SameAs<T, Cmd>) {
                 co_return create_arr({});

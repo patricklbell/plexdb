@@ -83,6 +83,13 @@ namespace cql::schema {
             type::Basic   dtype = type_matches_tag<type::Basic>(col.type.value) ? get<type::Basic>(col.type.value) : type::Basic::COUNT;
             push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{dtype, col.clustering_order});
         }
+        clear(tbl.partition_key_specs);
+        push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{type::Basic::bigint, Sort::ASC});
+        for (U64 ci : tbl.partition_key_col_indices) {
+            const Column& col   = tbl.cols[ci];
+            type::Basic   dtype = type_matches_tag<type::Basic>(col.type.value) ? get<type::Basic>(col.type.value) : type::Basic::COUNT;
+            push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{dtype, Sort::ASC});
+        }
 
         reserve(tbl.select_star_col_indices, tbl.partition_key_col_indices.length + tbl.clustering_key_col_indices.length + tbl.static_col_indices.length + tbl.regular_col_indices.length);
         for (U64 ci : tbl.partition_key_col_indices) {
@@ -104,6 +111,7 @@ namespace cql::schema {
 
         SchemaHeader schema_header{};
         co_await blob::tget(schema.schema_blob, &schema_header);
+        assert_true_always(schema_header.format_version == SCHEMA_FORMAT_VERSION, "database was written by a build with another storage format");
 
         co_await blob::load(schema.keyspaces_blob, in_pager, schema_header.keyspaces_page);
         co_await blob::load(schema.tables_blob, in_pager, schema_header.tables_page);
@@ -154,14 +162,11 @@ namespace cql::schema {
             for (U64 tbl_storage_idx : ks_storage.tables) {
                 const TableStorage& tbl_storage = schema.storage.tables[tbl_storage_idx];
                 Table               tbl{};
-                tbl.idx       = tbl_storage_idx;
-                tbl.tombstone = tbl_storage.header.tombstone != 0;
-                tbl.name      = String8{tbl_storage.name.c_str, tbl_storage.name.length};
-                tbl.options   = tbl_storage.header.options;
-                tbl.btree     = PartitionBTree{
-                    in_pager, tbl_storage.header.btree_page,
-                    btree::FixedKeyPolicy<S64>{}, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}
-                };
+                tbl.idx            = tbl_storage_idx;
+                tbl.tombstone      = tbl_storage.header.tombstone != 0;
+                tbl.name           = String8{tbl_storage.name.c_str, tbl_storage.name.length};
+                tbl.options        = tbl_storage.header.options;
+                tbl.partition_page = tbl_storage.header.btree_page;
                 push_back(ks.tbls, move(tbl));
             }
             push_back(schema.keyspaces, move(ks));
@@ -365,6 +370,7 @@ namespace cql::schema {
             .columns_page   = co_await blob::create_paged_dynamic(pager, 0),
             .udts_page      = co_await blob::create_paged_dynamic(pager, 0),
             .indexes_page   = co_await blob::create_paged_dynamic(pager, 0),
+            .format_version = SCHEMA_FORMAT_VERSION,
         };
 
         blob::BlobStaticPaged schema_blob;
@@ -372,6 +378,20 @@ namespace cql::schema {
         co_await blob::tupdate(schema_blob, &header);
 
         co_return schema_page;
+    }
+}
+
+// ============================================================================
+// partition BTree
+// ============================================================================
+namespace cql::schema {
+    PartitionBTree partition_btree(const Table& tbl, pager::Tx tx) {
+        ClusteringKeyPolicy policy{
+            clustering_compare::ClusteringKeyComparator{
+                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.partition_key_specs.ptr, tbl.partition_key_specs.length)
+            }
+        };
+        return PartitionBTree{tx, tbl.partition_page, policy, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}};
     }
 }
 
@@ -936,7 +956,7 @@ namespace cql::schema {
 
         U64 btree_page = co_await btree::create_paged(
             schema.tables_blob.tx,
-            btree::FixedKeyPolicy<S64>{}, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}
+            ClusteringKeyPolicy{}, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}
         );
 
         U64          off = schema.tables_blob.size_bytes;
@@ -957,15 +977,12 @@ namespace cql::schema {
         push_back(schema.storage.keyspaces[ks.idx].tables, schema.storage.tables.length - 1);
 
         Table tbl{};
-        tbl.idx       = schema.storage.tables.length - 1;
-        tbl.tombstone = false;
-        tbl.name      = String8{ts_ref.name.c_str, ts_ref.name.length};
-        tbl.options   = popts.value.options;
-        tbl.btree     = PartitionBTree{
-            schema.tables_blob.tx, btree_page,
-            btree::FixedKeyPolicy<S64>{}, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}
-        };
-        Table& tbl_ref = push_back(ks.tbls, move(tbl));
+        tbl.idx            = schema.storage.tables.length - 1;
+        tbl.tombstone      = false;
+        tbl.name           = String8{ts_ref.name.c_str, ts_ref.name.length};
+        tbl.options        = popts.value.options;
+        tbl.partition_page = btree_page;
+        Table& tbl_ref     = push_back(ks.tbls, move(tbl));
         insert(ks.tbls_by_name, tbl_ref.name, ks.tbls.length - 1);
 
         // create columns (resolving types against the parent keyspace)

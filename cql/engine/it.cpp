@@ -411,7 +411,7 @@ namespace cql {
     RowIterator create_table_end_it(pager::Tx tx, schema::Table* table) {
         RowIterator it;
         it.tx              = tx;
-        it.partition_btree = btree::bind(table->btree, tx);
+        it.partition_btree = schema::partition_btree(*table, tx);
         it.table           = table;
         it.partition_it    = btree::end<schema::PartitionEntry>(it.partition_btree);
         return it;
@@ -420,7 +420,7 @@ namespace cql {
     coroutine::Task<RowIterator> create_table_begin_it(pager::Tx tx, schema::Table* table) {
         RowIterator it;
         it.tx              = tx;
-        it.partition_btree = btree::bind(table->btree, tx);
+        it.partition_btree = schema::partition_btree(*table, tx);
         it.table           = table;
         {
             it.partition_it = co_await btree::begin<schema::PartitionEntry>(it.partition_btree);
@@ -429,10 +429,10 @@ namespace cql {
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_eq_it(pager::Tx tx, schema::Table* table, S64 pk_key) {
+    coroutine::Task<RowIterator> create_table_eq_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
         RowIterator it;
         it.tx              = tx;
-        it.partition_btree = btree::bind(table->btree, tx);
+        it.partition_btree = schema::partition_btree(*table, tx);
         it.table           = table;
         {
             it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::RequireEquality>(it.partition_btree, pk_key);
@@ -441,10 +441,10 @@ namespace cql {
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_lt_it(pager::Tx tx, schema::Table* table, S64 pk_key) {
+    coroutine::Task<RowIterator> create_table_lt_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
         RowIterator it;
         it.tx              = tx;
-        it.partition_btree = btree::bind(table->btree, tx);
+        it.partition_btree = schema::partition_btree(*table, tx);
         it.table           = table;
         {
             it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreaterEqual>(it.partition_btree, pk_key);
@@ -452,10 +452,10 @@ namespace cql {
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_le_it(pager::Tx tx, schema::Table* table, S64 pk_key) {
+    coroutine::Task<RowIterator> create_table_le_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
         RowIterator it;
         it.tx              = tx;
-        it.partition_btree = btree::bind(table->btree, tx);
+        it.partition_btree = schema::partition_btree(*table, tx);
         it.table           = table;
         {
             it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreater>(it.partition_btree, pk_key);
@@ -463,10 +463,10 @@ namespace cql {
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_gt_it(pager::Tx tx, schema::Table* table, S64 pk_key) {
+    coroutine::Task<RowIterator> create_table_gt_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
         RowIterator it;
         it.tx              = tx;
-        it.partition_btree = btree::bind(table->btree, tx);
+        it.partition_btree = schema::partition_btree(*table, tx);
         it.table           = table;
         {
             it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreater>(it.partition_btree, pk_key);
@@ -475,10 +475,10 @@ namespace cql {
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_ge_it(pager::Tx tx, schema::Table* table, S64 pk_key) {
+    coroutine::Task<RowIterator> create_table_ge_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
         RowIterator it;
         it.tx              = tx;
-        it.partition_btree = btree::bind(table->btree, tx);
+        it.partition_btree = schema::partition_btree(*table, tx);
         it.table           = table;
         {
             it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreaterEqual>(it.partition_btree, pk_key);

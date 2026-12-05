@@ -16,11 +16,9 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 export namespace cql::planner {
-    // Shared bound description for partition and clustering keys, generic over the BTree's
-    // key representation: T = S64 (the Murmur3 token) for the partition BTree's
-    // FixedKeyPolicy<S64>, T = DynamicArray<U8> (composite-encoded bytes) for the clustering
-    // BTree's VarlenKeyPolicy. `is_partial` is meaningful only for composite clustering keys
-    // where the bound covers a prefix shorter than the full CK column count.
+    // Bound description for partition and clustering keys, as encoded key bytes.
+    // `is_partial` is meaningful only for clustering keys where the bound covers a prefix
+    // shorter than the full CK column count.
     template<typename T>
     struct BoundsT {
         T    begin{};
@@ -36,12 +34,14 @@ export namespace cql::planner {
         // Non-empty when WHERE uses IN; each entry is a fully serialized key.
         DynamicArray<T> in_values{};
     };
-    using TokenBounds = BoundsT<S64>;              // Murmur3 token
-    using KeyBounds   = BoundsT<DynamicArray<U8>>; // encoded bytes
+    using KeyBounds = BoundsT<DynamicArray<U8>>;
 
     struct RowLocator {
-        TokenBounds pk;
-        KeyBounds   ck;
+        // Equality and IN hold full partition keys (key::encode_partition_key); a token range
+        // holds token prefixes (key::encode_token_prefix), which compare equal to every key
+        // with their token.
+        KeyBounds pk;
+        KeyBounds ck;
 
         // @note needed for mutations since token doesn't encode PK
         DynamicArray<Evaluated> pk_evals;

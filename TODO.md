@@ -53,8 +53,6 @@
 - Write timestamps: per-cell timestamp reconciliation and timestamped (range) tombstones, so
   `USING TIMESTAMP` and client default timestamps can be honoured instead of rejected / treated
   as arrival time.
-- Partition BTree is keyed by token only (`schema.cppm` PartitionBTree): key by (token, pk bytes)
-  so distinct partition keys with colliding tokens stay separate.
 - Avoid storing pager pointer per btree/blob
 - avoid allocation in iterator
 - immutability check for cql frozen type

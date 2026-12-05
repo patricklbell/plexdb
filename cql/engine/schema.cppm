@@ -23,7 +23,7 @@ using namespace cql::column_types;
 // On-disk layout (see Schema below):
 //
 //   schema_blob (static, sizeof(SchemaHeader)):
-//     SchemaHeader { U64 keyspaces_page, tables_page, columns_page, udts_page, indexes_page }
+//     SchemaHeader { U64 keyspaces_page, tables_page, columns_page, udts_page, indexes_page, format_version }
 //
 //   keyspaces_blob (dynamic, append-only):
 //     [KeyspaceHeader][name bytes]  repeated, one record per keyspace
@@ -68,14 +68,16 @@ export namespace cql::schema {
     static_assert(sizeof(PartitionEntry) == 16);
 #pragma pack(pop)
 
-    // Outer partition BTree: Murmur3 token (S64) → PartitionEntry
-    // @todo key by (token, partition key bytes): two distinct partition keys with the same
-    // 64-bit token currently share one partition (Cassandra orders by token, then key).
-    using PartitionBTree = btree::BTreePaged<btree::FixedKeyPolicy<S64>, btree::FixedValuePolicy<sizeof(PartitionEntry)>>;
+    // Keys of typed components compared per component; used by the partition, clustering and
+    // index BTrees
+    using ClusteringKeyPolicy = btree::VarlenKeyPolicy<NumericLimits<U16>::max(), clustering_compare::ClusteringKeyComparator>;
+
+    // Outer partition BTree: [bigint: Murmur3 token] ++ [partition-key columns] → PartitionEntry.
+    // Ordered by token, then key, as Cassandra orders partitions; see key::encode_partition_key.
+    using PartitionBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(PartitionEntry)>>;
 
     // Inner clustering BTree: ck_bytes → row_page (U64)
-    using ClusteringKeyPolicy = btree::VarlenKeyPolicy<NumericLimits<U16>::max(), clustering_compare::ClusteringKeyComparator>;
-    using ClusteringBTree     = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>>;
+    using ClusteringBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>>;
 
 #pragma pack(push, 1)
     // static_page/row_page of the indexed row, captured at index-entry-write time so a hit
@@ -174,6 +176,8 @@ export namespace cql::schema {
         DynamicArray<U64>    clustering_key_col_indices; // sorted by key_position
         // One entry per clustering_key_col_indices entry, same order — feeds ClusteringKeyComparator.
         DynamicArray<clustering_compare::ClusteringColumnSpec> clustering_key_specs;
+        // [bigint: token] ++ one entry per partition_key_col_indices entry — the partition key
+        DynamicArray<clustering_compare::ClusteringColumnSpec> partition_key_specs;
         DynamicArray<U64>                                      static_col_indices;  // sorted alphabetically by name
         DynamicArray<U64>                                      regular_col_indices; // sorted alphabetically by name
         // Cassandra SELECT * ordering: partition, clustering, static (alphabetical), regular (alphabetical).
@@ -181,9 +185,12 @@ export namespace cql::schema {
         DynamicArray<Index>      indexes;
         DynamicMap<String8, U64> cols_by_name;
         DynamicMap<String8, U64> indexes_by_name;
-        PartitionBTree           btree;
+        U64                      partition_page = 0; // header page of the PartitionBTree
         TableOptions             options;
     };
+
+    // the table's partition BTree accessed through `tx`
+    PartitionBTree partition_btree(const Table& tbl, pager::Tx tx);
 
     bool has_clustering_keys(const Table& tbl) {
         return tbl.clustering_key_col_indices.length > 0;
@@ -199,9 +206,8 @@ export namespace cql::schema {
 
     // Builds Index::key_specs: the flat component sequence an index-BTree key encodes.
     // [indexed value component(s) — 1, or 2 for IndexKind::Entries (map key then map value)]
-    // ++ [bigint: the embedded partition token, see key::serialize_partition_index_bytes]
-    // ++ [table's partition-key columns, ASC — pk order never varies] ++ [table's
-    // clustering-key columns, verbatim]. Called once at index create/load time (schema.cpp),
+    // ++ [the partition key, = tbl.partition_key_specs] ++ [table's clustering-key columns,
+    // verbatim]. Called once at index create/load time (schema.cpp),
     // not per BTree construction — mirrors clustering_key_specs' lifetime.
     DynamicArray<clustering_compare::ClusteringColumnSpec> make_index_key_specs(const Table& tbl, U64 col_idx, IndexKind kind) {
         DynamicArray<clustering_compare::ClusteringColumnSpec> specs;
@@ -239,10 +245,8 @@ export namespace cql::schema {
             }
         });
 
-        push(type::Basic::bigint); // embedded partition token
-        for (U64 pk_ci : tbl.partition_key_col_indices) {
-            assert_true(type_matches_tag<type::Basic>(tbl.cols[pk_ci].type.value), "partition key must be a basic type");
-            push(get<type::Basic>(tbl.cols[pk_ci].type.value));
+        for (const auto& s : tbl.partition_key_specs) {
+            push_back(specs, s);
         }
         for (const auto& s : tbl.clustering_key_specs) {
             push_back(specs, s);
@@ -274,14 +278,19 @@ export namespace cql::schema {
     // on-disk headers
     // ========================================================================
 #pragma pack(push, 1)
+    // @note bumped whenever stored keys or records change layout; a database of another version
+    // is refused rather than misread
+    constexpr U64 SCHEMA_FORMAT_VERSION = 1;
+
     struct SchemaHeader {
         U64 keyspaces_page;
         U64 tables_page;
         U64 columns_page;
         U64 udts_page;
         U64 indexes_page;
+        U64 format_version; // SCHEMA_FORMAT_VERSION; 0 in databases from before it existed
     };
-    static_assert(sizeof(SchemaHeader) == 40);
+    static_assert(sizeof(SchemaHeader) == 48);
 
     struct KeyspaceHeader {
         U8               tombstone;

@@ -67,14 +67,8 @@ These changes are prerequisites for almost every later phase.
 
 ### 1a. Binary-safe key storage
 
-**Problem:** The engine stores `hash(key)` as the BTree key
-(`FixedKeyPolicy<U64>`). Different string keys can collide; binary keys with identical
-hashes silently corrupt data. `test_binary_get_set` exposes this.
-
-**Fix:** Migrate `InMemoryEngine` and `PagedEngine` to variable-length BTree keys using
-the actual key bytes. The BTree already supports variable-length key policies; update
-`engine.cppm` to use the appropriate `VarKeyPolicy` so key comparison is byte-exact.
-The blob then stores only the value; the key lives in the BTree node.
+**Done:** the index is keyed by `(hash(key), entry id)` and every lookup compares the stored
+key bytes, so keys with equal hashes, binary keys included, stay separate.
 
 ### 1b. Multiple database support
 

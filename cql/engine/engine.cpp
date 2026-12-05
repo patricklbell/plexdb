@@ -1289,15 +1289,12 @@ namespace cql::engine {
     // @note empty old_cv/old_present means "row did not exist"; empty new_cv/new_present means "row was deleted".
     // entry_value is the {static_page,row_page} to store for any newly-added entry — the
     // current location of the row/partition after this mutation.
-    static coroutine::Task<void> update_indexes(schema::Table* tbl, S64 pk_token, TArrayView<const U8, U16> ck_bytes, schema::IndexEntry entry_value, const DynamicArray<ColumnValue>& old_cv, const DynamicArray<bool>& old_present, const DynamicArray<ColumnValue>& new_cv, const DynamicArray<bool>& new_present) {
+    // @note `pk_view` is the row's partition key, which is also the partition component of its
+    // index keys
+    static coroutine::Task<void> update_indexes(schema::Table* tbl, TArrayView<const U8, U16> pk_view, TArrayView<const U8, U16> ck_bytes, schema::IndexEntry entry_value, const DynamicArray<ColumnValue>& old_cv, const DynamicArray<bool>& old_present, const DynamicArray<ColumnValue>& new_cv, const DynamicArray<bool>& new_present) {
         if (tbl->indexes.length == 0) {
             co_return;
         }
-        // Partition key values are present in whichever of old_cv/new_cv is populated (pk
-        // never changes across an UPDATE); see encode_index_pk_component.
-        const DynamicArray<ColumnValue>& pk_source = new_cv.length > 0 ? new_cv : old_cv;
-        DynamicArray<U8>                 pk_bytes  = key::encode_index_pk_component(*tbl, pk_token, {pk_source.ptr, pk_source.length});
-        auto                             pk_view   = TArrayView<const U8, U16>(pk_bytes.ptr, static_cast<U16>(pk_bytes.length));
 
         for (auto& idx : tbl->indexes) {
             if (idx.tombstone) {
@@ -1376,11 +1373,18 @@ namespace cql::engine {
         type::Basic       basic_dtype = is_basic ? get<type::Basic>(col_type.value) : type::Basic::int_;
         U64               ci          = idx.col_idx;
 
-        auto part_it  = co_await btree::begin<schema::PartitionEntry>(tbl->btree);
-        auto part_end = btree::end<schema::PartitionEntry>(tbl->btree);
+        auto partitions = schema::partition_btree(*tbl, pager::writer(*pager));
+        auto part_it    = co_await btree::begin<schema::PartitionEntry>(partitions);
+        auto part_end   = btree::end<schema::PartitionEntry>(partitions);
 
         while (part_it != part_end) {
-            S64 pk_token = part_it.key();
+            DynamicArray<U8> pk_bytes;
+            {
+                auto pk_key = part_it.key();
+                resize(pk_bytes, U64(pk_key.length));
+                os::memory_copy(pk_bytes.ptr, pk_key.ptr, pk_key.length);
+            }
+            auto pk_view = TArrayView<const U8, U16>(pk_bytes.ptr, static_cast<U16>(pk_bytes.length));
 
             schema::PartitionEntry entry = *part_it;
 
@@ -1403,8 +1407,6 @@ namespace cql::engine {
                     co_await read_row_into(pager::writer(*pager), tbl, *ck_it, entry.static_page, cv, present, nullptr, nullptr, ck_bytes);
 
                     if (ci < cv.length && present[ci] && !type_matches_tag<Null>(cv[ci])) {
-                        DynamicArray<U8>   pk_bytes    = key::encode_index_pk_component(*tbl, pk_token, {cv.ptr, cv.length});
-                        auto               pk_view     = TArrayView<const U8, U16>(pk_bytes.ptr, static_cast<U16>(pk_bytes.length));
                         schema::IndexEntry entry_value = {entry.static_page, *ck_it};
                         if (is_basic) {
                             DynamicArray<U8> ikey = key::make_full_index_key(
@@ -1431,8 +1433,6 @@ namespace cql::engine {
                 co_await read_row_into(pager::writer(*pager), tbl, entry.data_page, entry.static_page, cv, present);
 
                 if (ci < cv.length && present[ci] && !type_matches_tag<Null>(cv[ci])) {
-                    DynamicArray<U8>   pk_bytes    = key::encode_index_pk_component(*tbl, pk_token, {cv.ptr, cv.length});
-                    auto               pk_view     = TArrayView<const U8, U16>(pk_bytes.ptr, static_cast<U16>(pk_bytes.length));
                     schema::IndexEntry entry_value = {entry.static_page, entry.data_page};
                     if (is_basic) {
                         DynamicArray<U8> ikey = key::make_full_index_key(
@@ -1959,9 +1959,9 @@ namespace cql::engine {
         DynamicArray<CollectedRow> collected;
         S64                        now_unix_ms = S64(os::unix_ms_now());
 
-        auto part_tree = btree::bind(tbl->btree, tx);
-        for (S64 pk_token : sp.locator.pk.in_values) {
-            auto entry_opt = co_await btree::tfind<schema::PartitionEntry>(part_tree, pk_token);
+        auto part_tree = schema::partition_btree(*tbl, tx);
+        for (const auto& pk_key : sp.locator.pk.in_values) {
+            auto entry_opt = co_await btree::tfind<schema::PartitionEntry>(part_tree, pk_key);
             if (!entry_opt) {
                 continue;
             }
@@ -2573,7 +2573,7 @@ namespace cql::engine {
     }
 
     static coroutine::Task<void> clear_indexes_for_deleted_row(
-        schema::Table* tbl, S64 pk_bytes, TArrayView<const U8, U16> ck_bytes, bool have_indexes,
+        schema::Table* tbl, TArrayView<const U8, U16> pk_bytes, TArrayView<const U8, U16> ck_bytes, bool have_indexes,
         const DynamicArray<ColumnValue>& old_cv, const DynamicArray<bool>& old_present
     ) {
         if (have_indexes) {
@@ -2585,7 +2585,7 @@ namespace cql::engine {
 
     // Removes a clustering table's partition once it has neither clustering rows nor live
     // static cells.
-    static coroutine::Task<void> remove_partition_if_empty(Pager* pager, schema::Table* tbl, S64 pk_bytes, const schema::PartitionEntry& entry) {
+    static coroutine::Task<void> remove_partition_if_empty(Pager* pager, schema::Table* tbl, TArrayView<const U8, U16> pk_bytes, const schema::PartitionEntry& entry) {
         schema::ClusteringBTree ck_btree{
             pager, entry.data_page,
             schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
@@ -2605,7 +2605,8 @@ namespace cql::engine {
             co_await blob::load(static_blob, pager, entry.static_page);
             co_await blob::remove(static_blob);
         }
-        co_await btree::remove(tbl->btree, pk_bytes);
+        auto partitions = schema::partition_btree(*tbl, pager::writer(*pager));
+        co_await btree::remove(partitions, pk_bytes);
     }
 
     // After a regular column is dropped, rewrites every row without its cells. A row that was
@@ -2614,20 +2615,26 @@ namespace cql::engine {
         const bool have_indexes = tbl->indexes.length > 0;
 
         struct PartitionRef {
-            S64                    token;
+            DynamicArray<U8>       key;
             schema::PartitionEntry entry;
         };
+        auto                       partition_tree = schema::partition_btree(*tbl, pager::writer(*pager));
         DynamicArray<PartitionRef> partitions;
         {
-            auto it  = co_await btree::begin<schema::PartitionEntry>(tbl->btree);
-            auto end = btree::end<schema::PartitionEntry>(tbl->btree);
+            auto it  = co_await btree::begin<schema::PartitionEntry>(partition_tree);
+            auto end = btree::end<schema::PartitionEntry>(partition_tree);
             while (it != end) {
-                push_back(partitions, PartitionRef{it.key(), *it});
+                auto         key = it.key();
+                PartitionRef ref{.key = {}, .entry = *it};
+                resize(ref.key, U64(key.length));
+                os::memory_copy(ref.key.ptr, key.ptr, key.length);
+                push_back(partitions, move(ref));
                 co_await it.advance();
             }
         }
 
         for (const PartitionRef& part : partitions) {
+            auto part_key = TArrayView<const U8, U16>(part.key.ptr, static_cast<U16>(part.key.length));
             if (!schema::has_clustering_keys(*tbl)) {
                 DynamicArray<ColumnValue>                cv;
                 DynamicArray<bool>                       present;
@@ -2642,8 +2649,8 @@ namespace cql::engine {
                 blob::BlobDynamicPaged row_blob;
                 co_await blob::load(row_blob, pager, part.entry.data_page);
                 co_await blob::remove(row_blob);
-                co_await btree::remove(tbl->btree, part.token);
-                co_await clear_indexes_for_deleted_row(tbl, part.token, NO_CK_BYTES, have_indexes, cv, present);
+                co_await btree::remove(partition_tree, part_key);
+                co_await clear_indexes_for_deleted_row(tbl, part_key, NO_CK_BYTES, have_indexes, cv, present);
                 continue;
             }
 
@@ -2685,11 +2692,11 @@ namespace cql::engine {
                 co_await blob::load(row_blob, pager, row.page);
                 co_await blob::remove(row_blob);
                 co_await btree::remove(ck_btree, ck_v);
-                co_await clear_indexes_for_deleted_row(tbl, part.token, ck_v, have_indexes, cv, present);
+                co_await clear_indexes_for_deleted_row(tbl, part_key, ck_v, have_indexes, cv, present);
                 removed_any = true;
             }
             if (removed_any) {
-                co_await remove_partition_if_empty(pager, tbl, part.token, part.entry);
+                co_await remove_partition_if_empty(pager, tbl, part_key, part.entry);
             }
         }
     }
@@ -2701,11 +2708,12 @@ namespace cql::engine {
         const io::CellMetadata&      new_cell_meta,
         const EvalContext&           ctx
     ) {
-        S64  pk_bytes     = locator.pk.begin;
-        bool have_indexes = tbl->indexes.length > 0;
+        TArrayView<const U8, U16> pk_bytes     = locator.pk.begin;
+        bool                      have_indexes = tbl->indexes.length > 0;
+        auto                      partitions   = schema::partition_btree(*tbl, pager::writer(*pager));
 
         if (schema::has_clustering_keys(*tbl)) {
-            auto                    entry_opt = co_await btree::tfind<schema::PartitionEntry>(tbl->btree, pk_bytes);
+            auto                    entry_opt = co_await btree::tfind<schema::PartitionEntry>(partitions, pk_bytes);
             const DynamicArray<U8>& ck_bytes  = locator.ck.begin;
 
             if (spec.is_full_delete) {
@@ -2809,7 +2817,7 @@ namespace cql::engine {
                             co_await blob::load(static_blob, pager, entry.static_page);
                             co_await blob::remove(static_blob);
                         }
-                        co_await btree::remove(tbl->btree, pk_bytes);
+                        co_await btree::remove(partitions, pk_bytes);
                     }
                 } else {
                     co_await remove_partition_if_empty(pager, tbl, pk_bytes, entry);
@@ -2835,7 +2843,7 @@ namespace cql::engine {
                 }
 
                 if (new_partition && any_static) {
-                    co_await btree::tinsert(tbl->btree, pk_bytes, entry);
+                    co_await btree::tinsert(partitions, pk_bytes, entry);
                 } else if (new_partition && !any_static) {
                     // @note nothing to create — rewrite_static still allocated a static page
                     // for the (unused) pk preamble; free it rather than leaking it.
@@ -2852,7 +2860,7 @@ namespace cql::engine {
                     };
                     auto ck_begin_it = co_await btree::begin<U64>(ck_check);
                     if (ck_begin_it == btree::end<U64>(ck_check)) {
-                        co_await btree::remove(tbl->btree, pk_bytes);
+                        co_await btree::remove(partitions, pk_bytes);
                     }
                 }
                 // !new_partition && any_static: entry unchanged in place, nothing to persist.
@@ -2926,7 +2934,7 @@ namespace cql::engine {
                     co_await rewrite_static(pager, entry, tbl, st.col_values, st.col_present, st.cell_meta);
                 }
                 if (new_partition) {
-                    co_await btree::tinsert(tbl->btree, pk_bytes, entry);
+                    co_await btree::tinsert(partitions, pk_bytes, entry);
                 } else if (!row_meta && !has_statics) {
                     co_await remove_partition_if_empty(pager, tbl, pk_bytes, entry);
                 }
@@ -2942,7 +2950,7 @@ namespace cql::engine {
             }
         } else {
             // Non-clustering table: data_page is the row blob directly.
-            auto entry_opt = co_await btree::tfind<schema::PartitionEntry>(tbl->btree, pk_bytes);
+            auto entry_opt = co_await btree::tfind<schema::PartitionEntry>(partitions, pk_bytes);
 
             if (spec.is_full_delete) {
                 if (entry_opt) {
@@ -2954,7 +2962,7 @@ namespace cql::engine {
                     blob::BlobDynamicPaged row_blob;
                     co_await blob::load(row_blob, pager, entry_opt->data_page);
                     co_await blob::remove(row_blob);
-                    co_await btree::remove(tbl->btree, pk_bytes);
+                    co_await btree::remove(partitions, pk_bytes);
                     co_await clear_indexes_for_deleted_row(tbl, pk_bytes, NO_CK_BYTES, have_indexes, old_cv, old_present);
                 }
             } else {
@@ -2972,14 +2980,14 @@ namespace cql::engine {
                         blob::BlobDynamicPaged row_blob;
                         co_await blob::load(row_blob, pager, entry.data_page);
                         co_await blob::remove(row_blob);
-                        co_await btree::remove(tbl->btree, pk_bytes);
+                        co_await btree::remove(partitions, pk_bytes);
                         co_await clear_indexes_for_deleted_row(tbl, pk_bytes, NO_CK_BYTES, have_indexes, st.old_cv, st.old_present);
                     }
                     co_return;
                 }
                 U64 new_row_page = co_await write_row_blob(pager, tbl, st.col_values, st.col_present, st.cell_meta, *row_meta, entry.data_page);
                 if (new_partition) {
-                    co_await btree::tinsert(tbl->btree, pk_bytes, schema::PartitionEntry{new_row_page, entry.static_page});
+                    co_await btree::tinsert(partitions, pk_bytes, schema::PartitionEntry{new_row_page, entry.static_page});
                 }
                 // !new_partition: write_row_blob reused entry.data_page in place, so
                 // new_row_page == entry.data_page — nothing to persist.
@@ -3198,7 +3206,8 @@ namespace cql::engine {
                     co_return create_table_not_found(ks_name, stmt.table.table_name);
                 }
 
-                co_await btree::truncate(tbl->btree);
+                auto partitions = schema::partition_btree(*tbl, tx);
+                co_await btree::truncate(partitions);
 
                 co_return create_void_success();
             } else if constexpr (SameAs<T, Select>) {
@@ -3577,7 +3586,8 @@ namespace cql::engine {
                         for (U64 pk_ci : tbl->partition_key_col_indices) {
                             push_back(partition_evals, evaluate(v.values[*try_get_names_idx(tbl->cols[pk_ci].name)], ctx));
                         }
-                        S64 pk_bytes = key::compute_partition_token_from_evals(*tbl, partition_evals);
+                        DynamicArray<U8> pk_bytes   = key::encode_partition_key_from_evals(*tbl, partition_evals);
+                        auto             partitions = schema::partition_btree(*tbl, tx);
 
                         bool have_indexes = tbl->indexes.length > 0;
 
@@ -3607,7 +3617,7 @@ namespace cql::engine {
 
                         if (schema::has_clustering_keys(*tbl)) {
                             // look up or create the partition entry
-                            auto                   entry_opt = co_await btree::tfind<schema::PartitionEntry>(tbl->btree, pk_bytes);
+                            auto                   entry_opt = co_await btree::tfind<schema::PartitionEntry>(partitions, pk_bytes);
                             schema::PartitionEntry entry;
                             bool                   new_partition;
                             if (entry_opt) {
@@ -3653,7 +3663,7 @@ namespace cql::engine {
                             // persist the partition entry (new partitions only — an existing
                             // entry's data_page/static_page are unchanged in place)
                             if (new_partition) {
-                                co_await btree::tinsert(tbl->btree, pk_bytes, entry);
+                                co_await btree::tinsert(partitions, pk_bytes, entry);
                             }
 
                             if (needs_clustering_row) {
@@ -3701,12 +3711,12 @@ namespace cql::engine {
                             // @note Cassandra INSERT writes per cell: omitted or UNSET-bound
                             // columns keep their existing values, so existing partitions take
                             // a read-modify-write path rather than overwriting the row blob.
-                            auto entry_opt = co_await btree::tfind<schema::PartitionEntry>(tbl->btree, pk_bytes);
+                            auto entry_opt = co_await btree::tfind<schema::PartitionEntry>(partitions, pk_bytes);
                             if (!entry_opt) {
                                 // @note row_page's blob already carries the pk preamble (written
                                 // above alongside the row header) — no separate static page.
                                 U64 row_page = co_await write_blob_in_place(shard.pager, 0, row_buffer.ptr, row_buffer.length);
-                                co_await btree::tinsert(tbl->btree, pk_bytes, schema::PartitionEntry{row_page, 0});
+                                co_await btree::tinsert(partitions, pk_bytes, schema::PartitionEntry{row_page, 0});
 
                                 if (have_indexes) {
                                     DynamicArray<ColumnValue> old_cv;

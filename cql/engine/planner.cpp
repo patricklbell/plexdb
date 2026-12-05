@@ -636,24 +636,25 @@ namespace cql::planner {
                             // Also add as filter predicate for SELECT (no ALLOW FILTERING needed for PK IN).
                             push_back(filter.predicates, rel);
                         } else if (n_pk == 1 && *pk_pos == 0) {
+                            DynamicArray<U8> token = key::encode_token_prefix(key::compute_partition_token_from_evals(tbl, {&eval, 1}));
                             switch (r.operator_) {
                                 case Operator::lt:
-                                    locator.pk.end           = key::compute_partition_token_from_evals(tbl, {&eval, 1});
+                                    locator.pk.end           = move(token);
                                     locator.pk.has_end       = true;
                                     locator.pk.end_inclusive = false;
                                     break;
                                 case Operator::le:
-                                    locator.pk.end           = key::compute_partition_token_from_evals(tbl, {&eval, 1});
+                                    locator.pk.end           = move(token);
                                     locator.pk.has_end       = true;
                                     locator.pk.end_inclusive = true;
                                     break;
                                 case Operator::gt:
-                                    locator.pk.begin           = key::compute_partition_token_from_evals(tbl, {&eval, 1});
+                                    locator.pk.begin           = move(token);
                                     locator.pk.has_begin       = true;
                                     locator.pk.begin_inclusive = false;
                                     break;
                                 case Operator::ge:
-                                    locator.pk.begin           = key::compute_partition_token_from_evals(tbl, {&eval, 1});
+                                    locator.pk.begin           = move(token);
                                     locator.pk.has_begin       = true;
                                     locator.pk.begin_inclusive = true;
                                     break;
@@ -913,7 +914,7 @@ namespace cql::planner {
         }
 
         auto serialize_pk = [&](const DynamicArray<Evaluated>& combo) {
-            return key::compute_partition_token_from_evals(tbl, combo);
+            return key::encode_partition_key_from_evals(tbl, combo);
         };
         auto serialize_ck = [&](const DynamicArray<Evaluated>& combo) {
             return key::encode_clustering(tbl, combo);

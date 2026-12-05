@@ -185,3 +185,43 @@ CQL_NATIVE_TEST_CASE("Row liveness: dropping a column removes rows it alone kept
     });
     co_return;
 }
+
+CQL_NATIVE_TEST_CASE("Partition lookups, IN lists and token ranges find exactly their partitions", "[cql.native][partitions]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE p;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE p.t (k int PRIMARY KEY, v int);").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE p.c (pk text, ck int, v int, PRIMARY KEY (pk, ck));").opcode == op::RESULT);
+        for (S32 i = 0; i < 20; i++) {
+            AutoString8 insert = AutoString8(fmt("INSERT INTO p.t (k, v) VALUES (%d, %d);", i, i));
+            CHECK(send_query(s, String8(insert)).opcode == op::RESULT);
+            for (S32 ck = 0; ck < 3; ck++) {
+                AutoString8 row = AutoString8(fmt("INSERT INTO p.c (pk, ck, v) VALUES ('p%d', %d, %d);", i, ck, i));
+                CHECK(send_query(s, String8(row)).opcode == op::RESULT);
+            }
+        }
+
+        CHECK(count_rows(s, "SELECT k FROM p.t;") == 20);
+        CHECK(count_rows(s, "SELECT k FROM p.t WHERE k = 7;") == 1);
+        CHECK(count_rows(s, "SELECT k FROM p.t WHERE k IN (1, 2, 99);") == 2);
+        CHECK(count_rows(s, "SELECT pk, ck FROM p.c WHERE pk = 'p3';") == 3);
+        CHECK(count_rows(s, "SELECT pk, ck FROM p.c WHERE pk IN ('p3', 'p4', 'none');") == 6);
+        CHECK(count_rows(s, "SELECT pk, ck FROM p.c;") == 60);
+
+        // a single-column partition key range is a token range
+        S32 lt = count_rows(s, "SELECT k FROM p.t WHERE k < 5;");
+        S32 le = count_rows(s, "SELECT k FROM p.t WHERE k <= 5;");
+        S32 gt = count_rows(s, "SELECT k FROM p.t WHERE k > 5;");
+        S32 ge = count_rows(s, "SELECT k FROM p.t WHERE k >= 5;");
+        CHECK(le == lt + 1);
+        CHECK(lt + ge == 20);
+        CHECK(le + gt == 20);
+        CHECK(le == count_rows(s, "SELECT k FROM p.t WHERE token(k) <= token(5) ALLOW FILTERING;"));
+
+        CHECK(send_query(s, "DELETE FROM p.t WHERE k = 7;").opcode == op::RESULT);
+        CHECK(send_query(s, "DELETE FROM p.c WHERE pk = 'p3';").opcode == op::RESULT);
+        CHECK(count_rows(s, "SELECT k FROM p.t;") == 19);
+        CHECK(count_rows(s, "SELECT pk, ck FROM p.c;") == 57);
+        signal_notify_safe(interrupt);
+    });
+    co_return;
+}
