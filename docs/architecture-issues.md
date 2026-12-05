@@ -29,40 +29,35 @@ on a read transaction's handle is an assert rather than a type error.
 
 ## CQL engine
 
-### `engine.cpp` is ~5,000 lines; `execute_inside_transaction` is ~1,270
-`cql/engine/engine.cpp` grew from ~1,300 lines (June) to ~5,000. `execute_inside_transaction` is
-one `visit` lambda with an `if constexpr` arm per statement. Split into one function per
-statement kind (DDL, DML, SELECT in separate units). The plan-tree redesign (R1 in
-`cql-conformance-plan.md`) is the full fix.
+The engine is split by statement kind: `engine.cpp` classifies each statement by storage access
+and opens its transaction, then dispatches to `select`, `mutation`, `ddl` or `execute_use`.
+Results are a tagged union (`result.cppm`); a SELECT streams its rows to the request's `RowSink`.
 
-### Parameter clumps in the SELECT executors
-`execute_select_index`, `execute_select_pk_in{,_ordered}`, `execute_select_with_meta` and
-`execute_select_aggregate` take the same 8–10 parameters (table, keyspace name, table name, plan,
-column indices, aliases, limit, context). Replacing `Engine&` with `Tx` touched ~100 call sites
-because of this. Bundle them into one `SelectRequest`.
+### Prepared statements are re-parsed on every execute
+`execute(…, prepared_id, …)` (`engine.cpp`) re-parses the query string, re-qualifies it and
+substitutes the bound values into the tree on every execution. The prepared cache stores only the
+query text and bind specs. Caching a bound plan is part of R1 in `cql-conformance-plan.md`.
 
-### DDL is classified by exclusion
-`execute` (`engine.cpp`) treats a statement as DDL when it is *not* one of
-Select/Insert/Update/Delete/Batch/UseKeyspace. A new DML statement silently takes the exclusive
-DDL path. Classify positively (a trait per statement type, or a compile error for unclassified
-types).
+### Row decoding suspends per column
+`ColumnIterator` (`it.cpp`) `co_await`s `io::read_column_value` for each column, so decoding a
+row resumes the coroutine once per column even when the row's pages are already resident. Decode
+a whole row from its pinned pages once the pager's page access API settles.
 
-### `ExecutionResult` is every result kind at once
-`engine.cppm` `struct ExecutionResult` flattens status, message storage, schema-change target,
-row range, virtual rows, resolved table, projection indices and aliases, filter predicates and
-context, a schema pin and an open read transaction. Every result pays for every field and every
-consumer must know which fields go with which `kind`. Make it a tagged union of result kinds; the
-open transaction and schema pin belong to the request that streams the rows.
+### `mutation.cpp` holds collection patching and read-modify-write together
+`mutation.cpp` (~1,600 lines) is the largest unit: USING parameters, collection patch
+application, read-modify-write of a row, and the four statement functions. Collection patching
+(`apply_collection_patch`, `apply_merged_{map,set}_patches`) is independent of storage and can
+move to its own unit with direct tests.
 
 ### ALTER KEYSPACE does not persist
-The `AlterKeyspace` arm in `execute_inside_transaction` validates the options, logs and returns
+`execute_ddl(…, const AlterKeyspace&)` (`ddl.cpp`) validates the options, logs and returns
 success without changing anything. `schema::alter_keyspace` (`schema.cpp`) writes the new
 options but has no caller, so `system_schema.keyspaces` keeps the old replication settings.
 
-### No direct tests for the engine and planner
-`engine.cpp` and `planner.cpp` are tested only through the native protocol
-(`cql/native/*.test.cpp`). Engine-level tests would localise failures and make the R1 rewrite
-safer.
+### No direct tests for the planner or mutations
+`engine.select.test.cpp` tests the SELECT pipeline through a collecting sink. `planner.cpp`, and
+INSERT/UPDATE/DELETE beyond what a SELECT can observe, are still tested only through the native
+protocol (`cql/native/*.test.cpp`).
 
 ## CQL native
 
