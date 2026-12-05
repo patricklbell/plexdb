@@ -172,55 +172,83 @@ export namespace cql::engine {
         return "KEYSPACE";
     }
 
-    enum class ResultKind : U8 {
-        Void = 0,     // No result (INSERT, UPDATE, DELETE)
-        Rows,         // SELECT result
-        VirtualRows,  // Virtual/system table result (not backed by storage)
-        SchemaChange, // CREATE/DROP/ALTER result
-        UseKeyspace,  // USE keyspace
+    enum class SchemaChangeType : U8 {
+        Created,
+        Updated,
+        Dropped,
     };
+
+    constexpr String8 to_str(SchemaChangeType change) {
+        switch (change) {
+            case SchemaChangeType::Created:
+                return "CREATED";
+            case SchemaChangeType::Updated:
+                return "UPDATED";
+            case SchemaChangeType::Dropped:
+                return "DROPPED";
+        }
+        return "UNKNOWN";
+    }
 
     // ========================================================================
     // execution result
     // ========================================================================
-    struct ExecutionResult {
-        ExecutionStatus status          = ExecutionStatus::Success;
-        ResultKind      kind            = ResultKind::Void;
-        String8         message         = "";
-        AutoString8     message_storage = {}; // @note owns message string when dynamic (message.data points here)
-        AutoString8     keyspace        = {};
-        AutoString8     table           = {}; // @note holds the type name for SchemaChangeTarget::Type
+    // `keyspace` and `table` name the subject of an ALREADY_EXISTS error.
+    struct Failure {
+        ExecutionStatus status   = ExecutionStatus::ServerError;
+        AutoString8     message  = {};
+        AutoString8     keyspace = {};
+        AutoString8     table    = {};
+    };
 
-        // SchemaChange results: `message` is the change type (CREATED / UPDATED / DROPPED).
-        SchemaChangeTarget schema_target = SchemaChangeTarget::Keyspace;
+    struct Done {};
 
-        U64                   row_limit_count = MAX_U64;
-        bool                  is_distinct     = false;
-        Optional<RowRange>    rows            = {};
-        Optional<VirtualRows> virtual_rows    = {};
+    // A SELECT's rows went to the request's RowSink.
+    struct Rows {
+        U64 count = 0;
+    };
 
-        const schema::Table* resolved_table     = nullptr;
-        DynamicArray<U64>    select_col_indices = {};
-        // Parallel to select_col_indices when populated; an alias overrides the
-        // schema column name in the result frame's column spec. Empty Optional
-        // means "no alias — use the underlying column name".
-        DynamicArray<Optional<AutoString8>> select_col_aliases = {};
+    struct KeyspaceSet {
+        AutoString8 keyspace;
+    };
 
-        DynamicArray<cql::WhereClause::Relation> filter_predicates = {};
-        cql::EvalContext                         filter_ctx        = {};
+    // `name` is the table or type; empty for a keyspace.
+    struct SchemaChanged {
+        SchemaChangeType   change;
+        SchemaChangeTarget target;
+        AutoString8        keyspace;
+        AutoString8        name = {};
+    };
 
-        // For SELECT results: the schema version `resolved_table` belongs to.
-        SchemaPin schema = {};
+    using ExecutionResult = TaggedUnion<Done, Rows, KeyspaceSet, SchemaChanged, Failure>;
 
-        // For SELECT results: the read transaction `rows` iterate in; end it once the rows are
-        // consumed.
-        pager::ReadTx read_tx = {};
+    // ========================================================================
+    // row sink
+    //   A SELECT delivers its result while the statement executes: `begin` once with the result's
+    //   columns, then `row` once per row with one value per column. Everything passed to the sink
+    //   is valid until `execute` returns.
+    // ========================================================================
+    struct ResultColumn {
+        AutoString8 name;
+        type::Type  type;
+    };
+
+    struct ResultSpec {
+        String8                        keyspace;
+        String8                        table;
+        TArrayView<const ResultColumn> columns;
+    };
+
+    struct RowSink {
+        void* context                                                    = nullptr;
+        void (*begin)(void* context, const ResultSpec& spec)             = nullptr;
+        void (*row)(void* context, TArrayView<const ColumnValue> values) = nullptr;
     };
 
     // `current_keyspace` is the session keyspace: it resolves unqualified names, and USE replaces it.
-    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, const Statement& statement, AutoString8& current_keyspace);
-    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, Statement& statement, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace);
-    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, U64 prepared_id, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace);
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, const Statement& statement, AutoString8& current_keyspace, RowSink sink);
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, Statement& statement, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace, RowSink sink);
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, U64 prepared_id, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace, RowSink sink);
 
     // Substitutes `bound_values` into the statement's bind markers in query-text order. Returns
     // an error message (empty on success) when the count or a value cannot be placed.
@@ -240,13 +268,12 @@ export namespace cql::engine {
     // ========================================================================
     // prepared statements
     // ========================================================================
-    struct PrepareResult {
-        ExecutionStatus status          = ExecutionStatus::Success;
-        String8         message         = "";
-        AutoString8     message_storage = {}; // @note owns message string when dynamic (message.data points here)
-        U64             id              = 0;
-        PreparedEntry*  entry           = nullptr;
+    struct Prepared {
+        U64            id    = 0;
+        PreparedEntry* entry = nullptr;
     };
+
+    using PrepareResult = TaggedUnion<Prepared, Failure>;
 
     PrepareResult prepare(Catalog& catalog, String8 query, String8 current_keyspace);
     // Returns nullptr when the id is unknown or was prepared against an older schema, in which

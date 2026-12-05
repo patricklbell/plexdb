@@ -47,16 +47,25 @@ export namespace cql::native {
 
     void append_cql_string(Frame& f, String8 s);
     void append_cql_short_bytes(Frame& f, const U8* data, U16 n);
-    void append_cql_value(Frame& f, const ColumnValue& value, type::Type cdtype);
+    void append_cql_value(Frame& f, const ColumnValue& value, const type::Type& cdtype);
 
-    void                 append_type_codes_option(Frame& f, type::Type cdtype);
-    void                 append_error_body(Frame& f, engine::ExecutionStatus status, String8 message, String8 keyspace = "", String8 table = "");
-    void                 append_unprepared_error(Frame& f, const U8* id, U16 id_len);
-    void                 append_result_void(Frame& f);
-    void                 append_result_set_keyspace(Frame& f, String8 keyspace);
-    void                 append_schema_change_body(Frame& f, const engine::ExecutionResult& result);
-    coroutine::Task<S32> append_result_rows(Frame& f, engine::ExecutionResult& result, schema::Table* tbl);
-    void                 append_result_virtual_rows(Frame& f, engine::VirtualRows& vr);
+    void append_type_codes_option(Frame& f, const type::Type& cdtype);
+    void append_error_body(Frame& f, engine::ExecutionStatus status, String8 message, String8 keyspace = "", String8 table = "");
+    void append_unprepared_error(Frame& f, const U8* id, U16 id_len);
+    void append_result_void(Frame& f);
+    void append_result_set_keyspace(Frame& f, String8 keyspace);
+    void append_schema_change_body(Frame& f, const engine::SchemaChanged& change);
+
+    // A ROWS result written into `frame` as a SELECT delivers it; `finish_rows` fills in the row count.
+    struct RowsFrame {
+        Frame*                                 frame     = nullptr;
+        TArrayView<const engine::ResultColumn> columns   = {nullptr, 0};
+        U64                                    count_pos = 0;
+        S32                                    count     = 0;
+    };
+
+    engine::RowSink rows_sink(RowsFrame& rows);
+    void            finish_rows(RowsFrame& rows);
 
     void append_string_list(Frame& f, const String8* items, U16 n);
     void append_result_prepared(Frame& f, U64 id, const engine::PreparedEntry& entry);

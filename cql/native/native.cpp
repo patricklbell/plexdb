@@ -73,7 +73,7 @@ namespace cql::native {
         }
     };
 
-    static coroutine::Task<> broadcast_schema_change(const SchemaChangeSubscribers& subscribers, const engine::ExecutionResult& result) {
+    static coroutine::Task<> broadcast_schema_change(const SchemaChangeSubscribers& subscribers, const engine::SchemaChanged& change) {
         RetainedSubscribers targets{subscribers};
         for (ConnectionState* target : targets.list) {
             if (target->write_failed) {
@@ -81,7 +81,7 @@ namespace cql::native {
             }
             Frame frame{.body = {}, .conn = target, .op = op_codes::EVENT, .stream = -1};
             append_cql_string(frame, "SCHEMA_CHANGE");
-            append_schema_change_body(frame, result);
+            append_schema_change_body(frame, change);
             co_await send_frame(frame);
         }
     }
@@ -99,55 +99,39 @@ namespace cql::native {
     // ========================================================================
     // results
     // ========================================================================
-    static coroutine::Task<> send_execution_result(ConnectionState& c, const SchemaChangeSubscribers& subscribers, S16 stream, engine::ExecutionResult& result) {
-        if (result.status != engine::ExecutionStatus::Success) {
-            Frame   frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
-            String8 msg = result.message.length ? result.message : engine::to_str(result.status);
-            append_error_body(frame, result.status, msg, String8(result.keyspace), String8(result.table));
+    // A SELECT has already written its rows into `rows` while it executed.
+    static coroutine::Task<> send_execution_result(ConnectionState& c, const SchemaChangeSubscribers& subscribers, S16 stream, const engine::ExecutionResult& result, RowsFrame& rows) {
+        if (type_matches_tag<engine::Failure>(result)) {
+            const auto& failure = get<engine::Failure>(result);
+            Frame       frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
+            String8     msg = failure.message.length ? String8(failure.message) : engine::to_str(failure.status);
+            append_error_body(frame, failure.status, msg, String8(failure.keyspace), String8(failure.table));
             co_await send_frame(frame);
             co_return;
         }
+        if (type_matches_tag<engine::Rows>(result)) {
+            finish_rows(rows);
+            co_await send_frame(*rows.frame);
+            cql::log::db_response_returned_rows(get<engine::Rows>(result).count);
+            co_return;
+        }
 
-        switch (result.kind) {
-            case engine::ResultKind::Void: {
-                Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+        Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+        visit(result, [&frame]<typename T>(const T& r) {
+            if constexpr (SameAs<T, engine::Done>) {
                 append_result_void(frame);
-                co_await send_frame(frame);
-            } break;
-            case engine::ResultKind::SchemaChange: {
-                Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+            } else if constexpr (SameAs<T, engine::KeyspaceSet>) {
+                append_result_set_keyspace(frame, String8(r.keyspace));
+            } else if constexpr (SameAs<T, engine::SchemaChanged>) {
                 append_be_s32(frame, result_codes::SCHEMA_CHANGE);
-                append_schema_change_body(frame, result);
-                co_await send_frame(frame);
-                co_await broadcast_schema_change(subscribers, result);
-            } break;
-            case engine::ResultKind::UseKeyspace: {
-                Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
-                append_result_set_keyspace(frame, result.keyspace);
-                co_await send_frame(frame);
-            } break;
-            case engine::ResultKind::Rows: {
-                auto ks = schema::read_keyspace(result.schema.version->schema, result.keyspace).value;
-                assert_true(ks != nullptr, "keyspace not found for rows result");
-                auto tbl = schema::read_table(*ks, result.table).value;
-                assert_true(tbl != nullptr, "table not found for rows result");
-                Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
-                S32   row_count = 0;
-                {
-                    ZoneScopedN("select::iterate_rows (tx held)");
-                    row_count = co_await append_result_rows(frame, result, tbl);
-                }
-                pager::end(result.read_tx);
-                co_await send_frame(frame);
-                cql::log::db_response_returned_rows(row_count);
-            } break;
-            case engine::ResultKind::VirtualRows: {
-                assert_true(result.virtual_rows.has_value(), "virtual rows missing");
-                Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
-                append_result_virtual_rows(frame, *result.virtual_rows);
-                co_await send_frame(frame);
-                cql::log::db_response_returned_rows(result.virtual_rows->rows.length);
-            } break;
+                append_schema_change_body(frame, r);
+            } else {
+                static_assert(SameAs<T, engine::Rows> || SameAs<T, engine::Failure>, "unhandled execution result");
+            }
+        });
+        co_await send_frame(frame);
+        if (type_matches_tag<engine::SchemaChanged>(result)) {
+            co_await broadcast_schema_change(subscribers, get<engine::SchemaChanged>(result));
         }
     }
 
@@ -160,16 +144,18 @@ namespace cql::native {
         c.keyspace = move(keyspace);
     }
 
-    // Executes with `keyspace` as the statement's current keyspace; a successful USE updates
-    // the connection's keyspace.
-    static coroutine::Task<engine::ExecutionResult> execute_in_keyspace(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, Statement& stmt, DynamicArray<Term>&& values, String8 keyspace) {
+    // Executes with `keyspace` as the statement's current keyspace and sends the result; a
+    // successful USE updates the connection's keyspace.
+    static coroutine::Task<> execute_and_respond(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Statement& stmt, DynamicArray<Term>&& values, String8 keyspace) {
+        Frame       rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+        RowsFrame   rows{.frame = &rows_frame};
         AutoString8 ks{keyspace};
         ZoneScopedN("engine::execute");
-        auto result = co_await engine::execute(shard, catalog, stmt, move(values), ks);
-        if (result.status == engine::ExecutionStatus::Success && result.kind == engine::ResultKind::UseKeyspace) {
+        auto result = co_await engine::execute(shard, catalog, stmt, move(values), ks, rows_sink(rows));
+        if (type_matches_tag<engine::KeyspaceSet>(result)) {
             set_keyspace(c, move(ks));
         }
-        co_return result;
+        co_await send_execution_result(c, subscribers, stream, result, rows);
     }
 
     static U64 prepared_id_from_bytes(TArrayView<const U8> id) {
@@ -328,8 +314,7 @@ namespace cql::native {
             co_await send_reader_error(c, stream, r);
             co_return;
         }
-        auto result = co_await execute_in_keyspace(c, shard, catalog, stmt, move(values), keyspace);
-        co_await send_execution_result(c, subscribers, stream, result);
+        co_await execute_and_respond(c, shard, catalog, subscribers, stream, stmt, move(values), keyspace);
     }
 
     static coroutine::Task<> handle_query(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
@@ -380,14 +365,16 @@ namespace cql::native {
         }
 
         auto result = engine::prepare(catalog, query, keyspace);
-        if (result.status != engine::ExecutionStatus::Success) {
-            String8 msg = result.message.length ? result.message : engine::to_str(result.status);
-            co_await send_status_error(c, stream, result.status, msg);
+        if (type_matches_tag<engine::Failure>(result)) {
+            const auto& failure = get<engine::Failure>(result);
+            String8     msg     = failure.message.length ? String8(failure.message) : engine::to_str(failure.status);
+            co_await send_status_error(c, stream, failure.status, msg);
             co_return;
         }
+        const auto& prepared = get<engine::Prepared>(result);
 
         Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
-        append_result_prepared(frame, result.id, *result.entry);
+        append_result_prepared(frame, prepared.id, *prepared.entry);
         co_await send_frame(frame);
     }
 
@@ -424,13 +411,15 @@ namespace cql::native {
             co_await send_reader_error(c, stream, r);
             co_return;
         }
+        Frame       rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+        RowsFrame   rows{.frame = &rows_frame};
         AutoString8 keyspace{String8(c.keyspace)};
         ZoneScopedN("engine::execute(prepared)");
-        auto result = co_await engine::execute(shard, catalog, prepared_id, move(values), keyspace);
-        if (result.status == engine::ExecutionStatus::Success && result.kind == engine::ResultKind::UseKeyspace) {
+        auto result = co_await engine::execute(shard, catalog, prepared_id, move(values), keyspace, rows_sink(rows));
+        if (type_matches_tag<engine::KeyspaceSet>(result)) {
             set_keyspace(c, move(keyspace));
         }
-        co_await send_execution_result(c, subscribers, stream, result);
+        co_await send_execution_result(c, subscribers, stream, result, rows);
     }
 
     static coroutine::Task<> handle_batch(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
@@ -567,9 +556,8 @@ namespace cql::native {
         }
 
         Statement stmt;
-        stmt.value  = move(batch);
-        auto result = co_await execute_in_keyspace(c, shard, catalog, stmt, DynamicArray<Term>{}, keyspace);
-        co_await send_execution_result(c, subscribers, stream, result);
+        stmt.value = move(batch);
+        co_await execute_and_respond(c, shard, catalog, subscribers, stream, stmt, DynamicArray<Term>{}, keyspace);
     }
 
     // ========================================================================

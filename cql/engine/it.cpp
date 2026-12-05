@@ -232,6 +232,13 @@ namespace cql {
         };
     }
 
+    TArrayView<const U8, U16> clustering_key(const RowIterator& it) {
+        if (!schema::has_clustering_keys(*it.table) || it.static_only_row) {
+            return {nullptr, 0};
+        }
+        return it.clustering_it.key();
+    }
+
     static bool ck_key_has_prefix(TArrayView<const U8, U16> key, const DynamicArray<U8>& bound) {
         if (key.length < static_cast<U16>(bound.length)) {
             return false;

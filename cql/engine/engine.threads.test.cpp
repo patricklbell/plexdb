@@ -12,6 +12,7 @@ import plexdb.test.pager_helpers;
 
 import cql.engine;
 import cql.parsers;
+import cql.test.engine_helpers;
 
 using namespace plexdb;
 using namespace cql;
@@ -28,9 +29,8 @@ namespace {
             co_return false;
         }
         AutoString8 keyspace{""};
-        auto        result = co_await engine::execute(shard, catalog, *pr.statement, keyspace);
-        pager::end(result.read_tx);
-        co_return result.status == engine::ExecutionStatus::Success;
+        auto        result = co_await engine::execute(shard, catalog, *pr.statement, keyspace, test::discard_rows());
+        co_return !type_matches_tag<engine::Failure>(result);
     }
 
     // DDL (schema publishing), writes calling a builtin function, point reads, system tables
@@ -52,7 +52,7 @@ namespace {
                 record(co_await run(shard, catalog, "SELECT * FROM system_schema.tables;"));
             }
         }
-        record(engine::prepare(catalog, "SELECT v FROM ks.t WHERE k = ?;", "").status == engine::ExecutionStatus::Success);
+        record(type_matches_tag<engine::Prepared>(engine::prepare(catalog, "SELECT v FROM ks.t WHERE k = ?;", "")));
     }
 
     // One complete database, with its own file, pager, catalog and event loop.

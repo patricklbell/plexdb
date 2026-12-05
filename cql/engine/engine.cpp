@@ -172,12 +172,8 @@ namespace cql::engine {
     // ========================================================================
     static const TArrayView<const U8, U16> NO_CK_BYTES{nullptr, 0};
 
-    static ColumnValue column_value_or_null(const ColumnValue& cv, bool present) {
-        return (present && static_cast<bool>(cv)) ? cv : ColumnValue{Null{}};
-    }
-
-    // Drain `col_it` into parallel col_values/col_present arrays sized to tbl->cols.length.
-    // If out_cell_meta is non-null, also populates per-column cell metadata observed during iteration.
+    // Drains `col_it` into col_values/col_present (and out_cell_meta when non-null), one slot per
+    // table column. Every slot is written, so the arrays can be reused from row to row.
     static coroutine::Task<void> drain_columns(const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& col_values, DynamicArray<bool>& col_present, DynamicArray<Optional<io::CellMetadata>>* out_cell_meta = nullptr) {
         resize(col_values, tbl->cols.length);
         resize(col_present, tbl->cols.length);
@@ -190,8 +186,8 @@ namespace cql::engine {
             ColumnValue val = co_await col_it.deref();
             col_present[ci] = !type_matches_tag<Null>(val);
             col_values[ci]  = move(val);
-            if (out_cell_meta != nullptr && col_present[ci] && col_it.current_cell_metadata.flags != 0) {
-                (*out_cell_meta)[ci] = col_it.current_cell_metadata;
+            if (out_cell_meta != nullptr) {
+                (*out_cell_meta)[ci] = (col_present[ci] && col_it.current_cell_metadata.flags != 0) ? Optional<io::CellMetadata>{col_it.current_cell_metadata} : Optional<io::CellMetadata>{};
             }
             co_await col_it.advance();
             ++ci;
@@ -199,7 +195,10 @@ namespace cql::engine {
         // Columns the iterator never reached are still default-constructed (invalid) slots.
         for (U64 j = ci; j < tbl->cols.length; j++) {
             col_present[j] = false;
-            col_values[j]  = column_value_or_null(col_values[j], false);
+            col_values[j]  = ColumnValue{Null{}};
+            if (out_cell_meta != nullptr) {
+                (*out_cell_meta)[j] = {};
+            }
         }
     }
 
@@ -232,48 +231,6 @@ namespace cql::engine {
         co_await drain_columns(tbl, col_it, col_values, col_present, out_cell_meta);
     }
 
-    static DynamicArray<U64> build_select_col_order(const schema::Table& tbl, const DynamicArray<U64>& select_col_indices) {
-        if (select_col_indices.length > 0) {
-            return select_col_indices;
-        }
-        return tbl.select_star_col_indices;
-    }
-
-    // Build the column-metadata header for a VirtualRows result. When `aliases`
-    // is populated and aliases[i] holds a value, that label overrides the
-    // underlying schema column name. The owned alias bytes live in
-    // vr.column_name_storage so the String8 view stays valid for the result.
-    static VirtualRows make_virtual_rows_shell(const schema::Table& tbl, String8 ks_name, String8 table_name, const DynamicArray<U64>& col_order, const DynamicArray<Optional<AutoString8>>& aliases = {}) {
-        VirtualRows vr;
-        vr.keyspace = AutoString8(ks_name);
-        vr.table    = AutoString8(table_name);
-        reserve(vr.column_name_storage, col_order.length);
-        for (U64 i = 0; i < col_order.length; i++) {
-            U64        ci   = col_order[i];
-            type::Type type = tbl.cols[ci].type;
-            if (i < aliases.length && aliases[i].has_value()) {
-                push_back(vr.column_name_storage, AutoString8(*aliases[i]));
-                const auto& s = vr.column_name_storage[vr.column_name_storage.length - 1];
-                push_back(vr.columns, VirtualColumn{String8(s.c_str, s.length), type});
-            } else {
-                push_back(vr.columns, VirtualColumn{tbl.cols[ci].name, type});
-            }
-        }
-        return vr;
-    }
-
-    // Project a fully-materialized (cv, present) row into a VirtualRow following
-    // col_order; missing cells stay default-constructed (Null in protocol output).
-    static VirtualRow project_virtual_row(const DynamicArray<U64>& col_order, const DynamicArray<ColumnValue>& cv, const DynamicArray<bool>& present) {
-        VirtualRow vrow;
-        resize(vrow.values, col_order.length);
-        for (U64 i = 0; i < col_order.length; i++) {
-            U64 ci         = col_order[i];
-            vrow.values[i] = (ci < cv.length) ? column_value_or_null(cv[ci], present[ci]) : ColumnValue{Null{}};
-        }
-        return vrow;
-    }
-
     // @note explicit USING TTL of 0 disables TTL (overrides default_ttl_ms); only a missing/unset
     // USING TTL falls back to the default.
     static S64 resolve_using_ttl_ms(const DynamicArray<UpdateParameter>& params, S64 default_ttl_ms) {
@@ -293,7 +250,7 @@ namespace cql::engine {
     // Mirrors Cassandra/Scylla: max TTL is 20 years in seconds, not configurable.
     constexpr S64 MAX_TTL_SECONDS = 20_s64 * 365_s64 * 24_s64 * 60_s64 * 60_s64;
 
-    static Optional<ExecutionResult> validate_using_ttl(const DynamicArray<UpdateParameter>& params) {
+    static Optional<Failure> validate_using_ttl(const DynamicArray<UpdateParameter>& params) {
         for (const auto& p : params) {
             if (p.kind != UpdateParameter::Kind::TTL) {
                 continue;
@@ -303,10 +260,10 @@ namespace cql::engine {
             }
             S64 secs = get<S64>(p.value);
             if (secs < 0) {
-                return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "A TTL must be greater or equal to 0"};
+                return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("A TTL must be greater or equal to 0")};
             }
             if (secs > MAX_TTL_SECONDS) {
-                return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "ttl is too large."};
+                return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("ttl is too large.")};
             }
             break;
         }
@@ -318,10 +275,10 @@ namespace cql::engine {
     // timestamp would be silently honoured only when it happens to agree with arrival order, so
     // it is rejected rather than ignored.
     // @todo per-cell timestamp reconciliation and timestamped (range) tombstones
-    static Optional<ExecutionResult> reject_using_timestamp(const DynamicArray<UpdateParameter>& params) {
+    static Optional<Failure> reject_using_timestamp(const DynamicArray<UpdateParameter>& params) {
         for (const auto& p : params) {
             if (p.kind == UpdateParameter::Kind::TIMESTAMP) {
-                return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "USING TIMESTAMP is not supported: writes are ordered by arrival"};
+                return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("USING TIMESTAMP is not supported: writes are ordered by arrival")};
             }
         }
         return {};
@@ -1558,77 +1515,50 @@ namespace cql::engine {
         vr.rows = move(kept);
     }
 
-    static ExecutionResult create_void_success() {
-        return {.status = ExecutionStatus::Success, .kind = ResultKind::Void};
+    // ========================================================================
+    // results
+    // ========================================================================
+    static SchemaChanged schema_changed(SchemaChangeType change, SchemaChangeTarget target, String8 keyspace, String8 name = "") {
+        return {.change = change, .target = target, .keyspace = AutoString8(keyspace), .name = AutoString8(name)};
     }
-    // @note msg should be static storage duration
-    static ExecutionResult create_server_error(const char* msg) {
-        return {.status = ExecutionStatus::ServerError, .message = msg};
+
+    static Failure create_server_error(String8 msg) {
+        return {.status = ExecutionStatus::ServerError, .message = AutoString8(msg)};
     }
-    static ExecutionResult create_invalid(AutoString8 msg) {
-        ExecutionResult r;
-        r.status          = ExecutionStatus::Invalid;
-        r.message_storage = move(msg);
-        r.message         = String8(r.message_storage);
-        return r;
+    static Failure create_invalid(AutoString8 msg) {
+        return {.status = ExecutionStatus::Invalid, .message = move(msg)};
     }
-    static ExecutionResult create_system_keyspace_invalid() {
-        return {.status = ExecutionStatus::Invalid, .message = "system keyspaces cannot be modified"};
+    static Failure create_system_keyspace_invalid() {
+        return {.status = ExecutionStatus::Invalid, .message = AutoString8("system keyspaces cannot be modified")};
     }
-    static ExecutionResult create_keyspace_already_exists(const String8& keyspace_name) {
+    static Failure create_keyspace_already_exists(String8 keyspace_name) {
+        return {.status = ExecutionStatus::AlreadyExists, .message = AutoString8("Keyspace already exists"), .keyspace = AutoString8(keyspace_name)};
+    }
+    static Failure create_keyspace_not_found(String8 keyspace_name) {
+        return {.status = ExecutionStatus::Invalid, .message = AutoString8("Keyspace '") + AutoString8(keyspace_name) + "' does not exist", .keyspace = AutoString8(keyspace_name)};
+    }
+    static Failure create_no_keyspace_specified() {
+        return {.status = ExecutionStatus::Invalid, .message = AutoString8("No keyspace has been specified. USE a keyspace, or explicitly specify keyspace.tablename")};
+    }
+    static Failure create_table_already_exists(String8 keyspace_name, String8 table_name) {
+        return {.status = ExecutionStatus::AlreadyExists, .message = AutoString8("Table already exists"), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
+    }
+    static Failure create_table_not_found(String8 keyspace_name, String8 table_name) {
         return {
-            .status   = ExecutionStatus::AlreadyExists,
-            .message  = "Keyspace already exists",
-            .keyspace = AutoString8(keyspace_name),
-        };
-    }
-    static ExecutionResult create_keyspace_created(const String8& keyspace_name) {
-        return {
-            .status   = ExecutionStatus::Success,
-            .kind     = ResultKind::SchemaChange,
-            .message  = "CREATED",
-            .keyspace = AutoString8(keyspace_name),
-        };
-    }
-    static ExecutionResult create_keyspace_not_found(const String8& keyspace_name) {
-        ExecutionResult r;
-        r.status          = ExecutionStatus::Invalid;
-        r.keyspace        = AutoString8(keyspace_name);
-        r.message_storage = "Keyspace '" + r.keyspace + "' does not exist";
-        r.message         = String8(r.message_storage);
-        return r;
-    }
-    static ExecutionResult create_no_keyspace_specified() {
-        return {.status = ExecutionStatus::Invalid, .message = "No keyspace has been specified. USE a keyspace, or explicitly specify keyspace.tablename"};
-    }
-    static ExecutionResult create_use_keyspace(const String8& keyspace_name) {
-        return {.status = ExecutionStatus::Success, .kind = ResultKind::UseKeyspace, .keyspace = AutoString8(keyspace_name)};
-    }
-    static ExecutionResult create_table_already_exists(const String8& keyspace_name, const String8& table_name) {
-        return {
-            .status   = ExecutionStatus::AlreadyExists,
-            .message  = "Table already exists",
+            .status   = ExecutionStatus::Invalid,
+            .message  = AutoString8("Table '") + AutoString8(keyspace_name) + "." + AutoString8(table_name) + "' does not exist",
             .keyspace = AutoString8(keyspace_name),
             .table    = AutoString8(table_name),
         };
-    }
-    static ExecutionResult create_table_not_found(const String8& keyspace_name, const String8& table_name) {
-        ExecutionResult r;
-        r.status          = ExecutionStatus::Invalid;
-        r.keyspace        = AutoString8(keyspace_name);
-        r.table           = AutoString8(table_name);
-        r.message_storage = "Table '" + r.keyspace + "." + r.table + "' does not exist";
-        r.message         = String8(r.message_storage);
-        return r;
     }
     static String8 resolve_ks_name(const Optional<AutoString8>& stmt_ks_name, String8 current_keyspace) {
         return stmt_ks_name ? String8(*stmt_ks_name) : current_keyspace;
     }
 
     struct KsResolution {
-        schema::Keyspace*         ks = nullptr;
-        Optional<ExecutionResult> error;
-        bool                      not_found = false; // true only when error is specifically "keyspace not found"
+        schema::Keyspace* ks = nullptr;
+        Optional<Failure> error;
+        bool              not_found = false; // true only when error is specifically "keyspace not found"
     };
 
     // Validates ks_name (non-empty, non-system) and looks it up; on failure `error` is set
@@ -1648,115 +1578,32 @@ namespace cql::engine {
         return {ks, {}, false};
     }
 
-    static ExecutionResult create_table_created(const String8& keyspace_name, const String8& table_name) {
-        return {
-            .status        = ExecutionStatus::Success,
-            .kind          = ResultKind::SchemaChange,
-            .message       = "CREATED",
-            .keyspace      = AutoString8(keyspace_name),
-            .table         = AutoString8(table_name),
-            .schema_target = SchemaChangeTarget::Table,
-        };
+    static Failure create_insert_column_does_not_match_value_count(String8 keyspace_name, String8 table_name) {
+        return {.status = ExecutionStatus::Invalid, .message = AutoString8("Column count does not match value count"), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
     }
-    static ExecutionResult create_schema_changed(const String8& keyspace_name) {
-        return {
-            .status        = ExecutionStatus::Success,
-            .kind          = ResultKind::SchemaChange,
-            .message       = "UPDATED",
-            .keyspace      = AutoString8(keyspace_name),
-            .schema_target = SchemaChangeTarget::Keyspace,
-        };
+    static Failure create_insert_into_unknown_column(String8 keyspace_name, String8 table_name, String8 col_name) {
+        return {.status = ExecutionStatus::Invalid, .message = AutoString8("Undefined column name ") + AutoString8(col_name), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
     }
-    static ExecutionResult create_schema_changed(const String8& keyspace_name, const String8& table_name) {
-        return {
-            .status        = ExecutionStatus::Success,
-            .kind          = ResultKind::SchemaChange,
-            .message       = "UPDATED",
-            .keyspace      = AutoString8(keyspace_name),
-            .table         = AutoString8(table_name),
-            .schema_target = SchemaChangeTarget::Table,
-        };
+    static Failure create_insert_duplicate_column(String8 keyspace_name, String8 table_name, String8 col_name) {
+        return {.status = ExecutionStatus::Invalid, .message = AutoString8("Multiple definitions of identifier ") + AutoString8(col_name), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
     }
-    static ExecutionResult create_schema_change(String8 change, SchemaChangeTarget target, const String8& keyspace_name, const String8& name) {
-        return {
-            .status        = ExecutionStatus::Success,
-            .kind          = ResultKind::SchemaChange,
-            .message       = change,
-            .keyspace      = AutoString8(keyspace_name),
-            .table         = AutoString8(name),
-            .schema_target = target,
-        };
+    static Failure create_insert_incompatible_literal(String8 keyspace_name, String8 table_name) {
+        return {.status = ExecutionStatus::Invalid, .message = AutoString8("Incompatible literal for column type"), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
     }
-    static ExecutionResult create_insert_column_does_not_match_value_count(const String8& keyspace_name, const String8& table_name) {
-        return {
-            .status   = ExecutionStatus::Invalid,
-            .message  = "Column count does not match value count",
-            .keyspace = AutoString8(keyspace_name),
-            .table    = AutoString8(table_name),
-        };
+    static Failure create_missing_primary_key_part(String8 keyspace_name, String8 table_name, String8 col_name) {
+        return {.status = ExecutionStatus::Invalid, .message = AutoString8("Missing mandatory PRIMARY KEY part ") + AutoString8(col_name), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
     }
-
-    static ExecutionResult create_insert_into_unknown_column(const String8& keyspace_name, const String8& table_name, const String8& col_name) {
-        ExecutionResult r;
-        r.status          = ExecutionStatus::Invalid;
-        r.keyspace        = AutoString8(keyspace_name);
-        r.table           = AutoString8(table_name);
-        r.message_storage = "Undefined column name " + AutoString8(col_name);
-        r.message         = String8(r.message_storage);
-        return r;
+    static Failure create_unset_on_key_column(String8 keyspace_name, String8 table_name, String8 col_name) {
+        return {.status = ExecutionStatus::Invalid, .message = AutoString8("Invalid unset value for column ") + AutoString8(col_name), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
     }
-    static ExecutionResult create_insert_duplicate_column(const String8& keyspace_name, const String8& table_name, const String8& col_name) {
-        ExecutionResult r;
-        r.status          = ExecutionStatus::Invalid;
-        r.keyspace        = AutoString8(keyspace_name);
-        r.table           = AutoString8(table_name);
-        r.message_storage = "Multiple definitions of identifier " + AutoString8(col_name);
-        r.message         = String8(r.message_storage);
-        return r;
-    }
-    static ExecutionResult create_insert_incompatible_literal(const String8& keyspace_name, const String8& table_name) {
-        return {
-            .status   = ExecutionStatus::Invalid,
-            .message  = "Incompatible literal for column type",
-            .keyspace = AutoString8(keyspace_name),
-            .table    = AutoString8(table_name),
-        };
-    }
-    static ExecutionResult create_insert_missing_pk(const String8& keyspace_name, const String8& table_name, const String8& col_name) {
-        ExecutionResult r;
-        r.status          = ExecutionStatus::Invalid;
-        r.keyspace        = AutoString8(keyspace_name);
-        r.table           = AutoString8(table_name);
-        r.message_storage = "Missing mandatory PRIMARY KEY part " + AutoString8(col_name);
-        r.message         = String8(r.message_storage);
-        return r;
-    }
-    static ExecutionResult create_insert_missing_ck(const String8& keyspace_name, const String8& table_name, const String8& col_name) {
-        ExecutionResult r;
-        r.status          = ExecutionStatus::Invalid;
-        r.keyspace        = AutoString8(keyspace_name);
-        r.table           = AutoString8(table_name);
-        r.message_storage = "Missing mandatory PRIMARY KEY part " + AutoString8(col_name);
-        r.message         = String8(r.message_storage);
-        return r;
-    }
-    static ExecutionResult create_unset_on_key_column(const String8& keyspace_name, const String8& table_name, const String8& col_name) {
-        ExecutionResult r;
-        r.status          = ExecutionStatus::Invalid;
-        r.keyspace        = AutoString8(keyspace_name);
-        r.table           = AutoString8(table_name);
-        r.message_storage = "Invalid unset value for column " + AutoString8(col_name);
-        r.message         = String8(r.message_storage);
-        return r;
-    }
-    static Optional<ExecutionResult> create_error_if_plan_invalid(const planner::PlanResult& result) {
+    static Optional<Failure> create_error_if_plan_invalid(const planner::PlanResult& result) {
         switch (result.error) {
             case planner::PlanError::None:
                 return {};
             case planner::PlanError::RequiresAllowFiltering:
-                return ExecutionResult{
+                return Failure{
                     .status  = ExecutionStatus::Invalid,
-                    .message = "Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to execute this query despite the performance unpredictability, use ALLOW FILTERING",
+                    .message = AutoString8("Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to execute this query despite the performance unpredictability, use ALLOW FILTERING"),
                 };
             case planner::PlanError::ClusteringRestrictedAfterNonEq:
             case planner::PlanError::ClusteringRestrictedWithoutPrefix: {
@@ -1769,19 +1616,19 @@ namespace cql::engine {
                 return create_invalid("Some clustering keys are missing: " + result.context);
             }
             case planner::PlanError::StaticOnlyUpdateWithCK:
-                return ExecutionResult{
+                return Failure{
                     .status  = ExecutionStatus::Invalid,
-                    .message = "Invalid restrictions on clustering columns since the UPDATE statement modifies only static columns",
+                    .message = AutoString8("Invalid restrictions on clustering columns since the UPDATE statement modifies only static columns"),
                 };
             case planner::PlanError::StaticOnlyDeleteWithCK:
-                return ExecutionResult{
+                return Failure{
                     .status  = ExecutionStatus::Invalid,
-                    .message = "Invalid restrictions on clustering columns since the DELETE statement modifies only static columns",
+                    .message = AutoString8("Invalid restrictions on clustering columns since the DELETE statement modifies only static columns"),
                 };
             case planner::PlanError::RangeDeletionOnSpecificColumns:
-                return ExecutionResult{
+                return Failure{
                     .status  = ExecutionStatus::Invalid,
-                    .message = "Range deletions are not supported for specific columns",
+                    .message = AutoString8("Range deletions are not supported for specific columns"),
                 };
             case planner::PlanError::OrderByOnNonClusteringColumn: {
                 return create_invalid("Order by is currently only supported on the clustered columns of the PRIMARY KEY, got " + result.context);
@@ -1793,9 +1640,9 @@ namespace cql::engine {
                 return create_invalid(result.context.length > 0 ? AutoString8(result.context) : AutoString8("Type mismatch for key column"));
             }
             case planner::PlanError::TokenFunctionInMutation:
-                return ExecutionResult{
+                return Failure{
                     .status  = ExecutionStatus::Invalid,
-                    .message = "The token function cannot be used in WHERE clauses for UPDATE",
+                    .message = AutoString8("The token function cannot be used in WHERE clauses for UPDATE"),
                 };
             case planner::PlanError::DuplicateColumnInMutation: {
                 return create_invalid("Column " + result.context + " is assigned twice in UPDATE");
@@ -1804,15 +1651,11 @@ namespace cql::engine {
                 return create_invalid("Non PRIMARY KEY columns found in where clause: " + result.context);
             }
             case planner::PlanError::NonEqInOnPartitionKeyMutation: {
-                ExecutionResult r;
-                r.status = ExecutionStatus::Invalid;
+                AutoString8 message{"Only EQ and IN relation are supported on the partition key (unless you use the token() function)"};
                 if (result.context.length > 0) {
-                    r.message_storage = AutoString8("Only EQ and IN relation are supported on the partition key (unless you use the token() function) — ") + result.context + " is not supported";
-                } else {
-                    r.message_storage = AutoString8("Only EQ and IN relation are supported on the partition key (unless you use the token() function)");
+                    message = message + " — " + result.context + " is not supported";
                 }
-                r.message = String8(r.message_storage);
-                return r;
+                return create_invalid(move(message));
             }
             case planner::PlanError::CounterOperationOnNonCounter: {
                 return create_invalid("Cannot apply counter operations on non-counter column " + result.context);
@@ -1821,16 +1664,16 @@ namespace cql::engine {
                 return create_invalid("Invalid operation for counter column " + result.context);
             }
             case planner::PlanError::NullValueForCounter:
-                return ExecutionResult{
+                return Failure{
                     .status  = ExecutionStatus::Invalid,
-                    .message = "Invalid null value for counter increment/decrement",
+                    .message = AutoString8("Invalid null value for counter increment/decrement"),
                 };
             case planner::PlanError::SliceOnDuration:
                 return create_invalid(AutoString8("Slice restrictions are not supported on duration columns"));
             case planner::PlanError::DistinctRestrictionInvalid:
-                return ExecutionResult{
+                return Failure{
                     .status  = ExecutionStatus::Invalid,
-                    .message = "SELECT DISTINCT with WHERE clause only supports restriction by partition key and/or static columns.",
+                    .message = AutoString8("SELECT DISTINCT with WHERE clause only supports restriction by partition key and/or static columns."),
                 };
             case planner::PlanError::InvalidCollectionMutation: {
                 return create_invalid(result.context);
@@ -1842,9 +1685,9 @@ namespace cql::engine {
                 return create_invalid(AutoString8("Invalid unset value for argument in call to subscript on ") + result.context);
             }
             case planner::PlanError::UnsetValueInWhere:
-                return ExecutionResult{
+                return Failure{
                     .status  = ExecutionStatus::Invalid,
-                    .message = "Invalid unset value in where clause",
+                    .message = AutoString8("Invalid unset value in where clause"),
                 };
             case planner::PlanError::InvalidTtlArgument:
             case planner::PlanError::InvalidWritetimeArgument: {
@@ -1852,267 +1695,6 @@ namespace cql::engine {
             }
         }
         return {};
-    }
-
-    struct IndexRowHit {
-        DynamicArray<ColumnValue> cv;
-        DynamicArray<bool>        present;
-    };
-
-    // Reads the row an index entry points to (IndexEntry already carries static_page/
-    // row_page directly, so this needs no partition/clustering BTree lookup) and applies
-    // the row's TTL expiry check. Returns nullopt if the entry has no data or is expired.
-    static coroutine::Task<Optional<IndexRowHit>> read_index_hit_row(
-        pager::Tx tx, const schema::Table* tbl, const schema::Index& idx,
-        TArrayView<const U8, U16> key_view, schema::IndexEntry entry, S64 now_unix_ms
-    ) {
-        if (entry.row_page == 0 && entry.static_page == 0) {
-            co_return {};
-        }
-        U16              ck_start = key::index_key_ck_start(*tbl, idx, key_view);
-        U16              ck_len   = key_view.length > ck_start ? static_cast<U16>(key_view.length - ck_start) : 0;
-        DynamicArray<U8> ck_buf;
-        if (ck_len > 0) {
-            resize(ck_buf, U64(ck_len));
-            os::memory_copy(ck_buf.ptr, key_view.ptr + ck_start, ck_len);
-        }
-        IndexRowHit     hit;
-        io::RowMetadata row_meta;
-        auto            ck_v = TArrayView<const U8, U16>{ck_buf.ptr, ck_len};
-        co_await read_row_into(tx, tbl, entry.row_page, entry.static_page, hit.cv, hit.present, &row_meta, nullptr, ck_v);
-        if (io::row_is_expired(row_meta, now_unix_ms)) {
-            co_return {};
-        }
-        co_return move(hit);
-    }
-
-    // @note caller must have set sp.locator.index_col_idx.
-    static coroutine::Task<ExecutionResult> execute_select_index(
-        pager::Tx tx, schema::Table* tbl, String8 ks_name, String8 table_name,
-        const planner::SelectPlan& sp, DynamicArray<U64> select_col_indices,
-        DynamicArray<Optional<AutoString8>> select_col_aliases,
-        U64 limit_count, EvalContext ctx
-    ) {
-        schema::Index* active_idx = nullptr;
-        for (auto& idx : tbl->indexes) {
-            if (!idx.tombstone && idx.col_idx == *sp.locator.index_col_idx) {
-                active_idx = &idx;
-                break;
-            }
-        }
-        if (active_idx == nullptr) {
-            co_return create_server_error("secondary index not found");
-        }
-
-        DynamicArray<U64> col_order = build_select_col_order(*tbl, select_col_indices);
-        VirtualRows       vr        = make_virtual_rows_shell(*tbl, ks_name, table_name, col_order, select_col_aliases);
-
-        const DynamicArray<U8>& prefix      = sp.locator.index_key_prefix;
-        auto                    prefix_view = TArrayView<const U8, U16>(prefix.ptr, static_cast<U16>(prefix.length));
-        auto                    idx_tree    = schema::index_btree(*active_idx, tx);
-        auto                    idx_it      = co_await btree::find_it<schema::IndexEntry, btree::SearchStrategy::FirstGreaterEqual>(
-            idx_tree, prefix_view
-        );
-        auto idx_end = btree::end<schema::IndexEntry>(idx_tree);
-
-        U64 row_count   = 0;
-        S64 now_unix_ms = S64(os::unix_ms_now());
-        while (idx_it != idx_end && row_count < limit_count) {
-            auto key_view = idx_it.key();
-            if (key_view.length < prefix_view.length || os::memory_compare(key_view.ptr, prefix_view.ptr, prefix_view.length) != 0) {
-                break;
-            }
-
-            schema::IndexEntry entry = *idx_it;
-            auto               hit   = co_await read_index_hit_row(tx, tbl, *active_idx, key_view, entry, now_unix_ms);
-            if (hit) {
-                EvalContext row_ctx = ctx;
-                row_ctx.table       = tbl;
-                row_ctx.row_values  = hit->cv.ptr;
-                if (evaluate_where(sp.filter.predicates, row_ctx)) {
-                    push_back(vr.rows, project_virtual_row(col_order, hit->cv, hit->present));
-                    row_count++;
-                }
-            }
-            co_await idx_it.advance();
-        }
-
-        co_return ExecutionResult{
-            .status       = ExecutionStatus::Success,
-            .kind         = ResultKind::VirtualRows,
-            .keyspace     = AutoString8(ks_name),
-            .table        = AutoString8(table_name),
-            .virtual_rows = move(vr),
-        };
-    }
-
-    // @profile materializes all matching rows then sorts; LIMIT applied last.
-    static coroutine::Task<ExecutionResult> execute_select_pk_in_ordered(
-        pager::Tx tx, schema::Table* tbl, String8 ks_name, String8 table_name,
-        const planner::SelectPlan& sp, DynamicArray<U64> select_col_indices,
-        DynamicArray<Optional<AutoString8>> select_col_aliases,
-        U64 limit_count, EvalContext ctx
-    ) {
-        DynamicArray<U64> col_order = build_select_col_order(*tbl, select_col_indices);
-        VirtualRows       vr        = make_virtual_rows_shell(*tbl, ks_name, table_name, col_order, select_col_aliases);
-
-        struct CollectedRow {
-            DynamicArray<U8>          ck_bytes;
-            DynamicArray<ColumnValue> values;
-        };
-        DynamicArray<CollectedRow> collected;
-        S64                        now_unix_ms = S64(os::unix_ms_now());
-
-        auto part_tree = schema::partition_btree(*tbl, tx);
-        for (const auto& pk_key : sp.locator.pk.in_values) {
-            auto entry_opt = co_await btree::tfind<schema::PartitionEntry>(part_tree, pk_key);
-            if (!entry_opt) {
-                continue;
-            }
-
-            if (schema::has_clustering_keys(*tbl)) {
-                schema::ClusteringBTree ck_btree{
-                    tx, entry_opt->data_page,
-                    schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
-                };
-                auto ck_it  = co_await btree::begin<U64>(ck_btree);
-                auto ck_end = btree::end<U64>(ck_btree);
-                while (ck_it != ck_end) {
-                    auto             ck_view = ck_it.key();
-                    DynamicArray<U8> ck_buf;
-                    resize(ck_buf, U64(ck_view.length));
-                    os::memory_copy(ck_buf.ptr, ck_view.ptr, ck_view.length);
-
-                    DynamicArray<ColumnValue> cv;
-                    DynamicArray<bool>        present;
-                    io::RowMetadata           row_meta;
-                    auto                      ck_v = TArrayView<const U8, U16>{ck_buf.ptr, static_cast<U16>(ck_buf.length)};
-                    co_await read_row_into(tx, tbl, *ck_it, entry_opt->static_page, cv, present, &row_meta, nullptr, ck_v);
-                    if (io::row_is_expired(row_meta, now_unix_ms)) {
-                        co_await ck_it.advance();
-                        continue;
-                    }
-
-                    EvalContext row_ctx = ctx;
-                    row_ctx.table       = tbl;
-                    row_ctx.row_values  = cv.ptr;
-                    if (evaluate_where(sp.filter.predicates, row_ctx)) {
-                        VirtualRow vrow = project_virtual_row(col_order, cv, present);
-                        push_back(collected, CollectedRow{move(ck_buf), move(vrow.values)});
-                    }
-                    co_await ck_it.advance();
-                }
-            } else if (entry_opt->data_page != 0 || entry_opt->static_page != 0) {
-                DynamicArray<ColumnValue> cv;
-                DynamicArray<bool>        present;
-                io::RowMetadata           row_meta;
-                co_await read_row_into(tx, tbl, entry_opt->data_page, entry_opt->static_page, cv, present, &row_meta);
-                if (io::row_is_expired(row_meta, now_unix_ms)) {
-                    continue;
-                }
-                EvalContext row_ctx = ctx;
-                row_ctx.table       = tbl;
-                row_ctx.row_values  = cv.ptr;
-                if (evaluate_where(sp.filter.predicates, row_ctx)) {
-                    VirtualRow vrow = project_virtual_row(col_order, cv, present);
-                    push_back(collected, CollectedRow{{}, move(vrow.values)});
-                }
-            }
-        }
-
-        bool reverse = sp.locator.reverse_clustering;
-        auto ck_lt   = [tbl, reverse](const CollectedRow& x, const CollectedRow& y) {
-            auto     a   = TArrayView<const U8, U16>(x.ck_bytes.ptr, static_cast<U16>(x.ck_bytes.length));
-            auto     b   = TArrayView<const U8, U16>(y.ck_bytes.ptr, static_cast<U16>(y.ck_bytes.length));
-            Ordering ord = key::compare_clustering(*tbl, a, b);
-            return reverse ? ord == Ordering::Greater : ord == Ordering::Less;
-        };
-        support::sort::sort<CollectedRow, U64>(collected, ck_lt);
-
-        U64 cap = min(collected.length, limit_count);
-        for (U64 i = 0; i < cap; i++) {
-            VirtualRow vrow;
-            vrow.values = move(collected[i].values);
-            push_back(vr.rows, move(vrow));
-        }
-
-        co_return ExecutionResult{
-            .status       = ExecutionStatus::Success,
-            .kind         = ResultKind::VirtualRows,
-            .keyspace     = AutoString8(ks_name),
-            .table        = AutoString8(table_name),
-            .virtual_rows = move(vr),
-        };
-    }
-
-    // @note partitions are iterated in IN-list input order to match the order
-    // Cassandra returns for SELECT...WHERE pk IN (...). The BTree's natural
-    // order is Murmur3 token order, which differs from input order.
-    static coroutine::Task<ExecutionResult> execute_select_pk_in(
-        pager::Tx tx, schema::Table* tbl, String8 ks_name, String8 table_name,
-        const Select& stmt, const planner::SelectPlan& sp,
-        DynamicArray<U64>                   select_col_indices,
-        DynamicArray<Optional<AutoString8>> select_col_aliases,
-        U64 limit_count, EvalContext ctx
-    ) {
-        DynamicArray<U64> col_order   = build_select_col_order(*tbl, select_col_indices);
-        VirtualRows       vr          = make_virtual_rows_shell(*tbl, ks_name, table_name, col_order, select_col_aliases);
-        bool              is_distinct = static_cast<bool>(stmt.transform);
-        S64               now_unix_ms = S64(os::unix_ms_now());
-
-        for (const auto& pk_bytes : sp.locator.pk.in_values) {
-            if (vr.rows.length >= limit_count) {
-                break;
-            }
-            planner::RowLocator one_locator = sp.locator;
-            one_locator.pk.is_equality      = true;
-            one_locator.pk.has_in           = false;
-            one_locator.pk.begin            = pk_bytes;
-            one_locator.pk.has_begin        = true;
-            one_locator.pk.begin_inclusive  = true;
-            auto range                      = co_await create_table_range_it(tx, tbl, one_locator);
-
-            auto advance = [&]() -> coroutine::Task<void> {
-                if (is_distinct) {
-                    co_await range.start.advance_partition();
-                } else {
-                    co_await range.start.advance(range.stop);
-                }
-            };
-
-            while (range.start != range.stop && vr.rows.length < limit_count) {
-                ColumnRange col_range = co_await range.start.deref();
-                if (io::row_is_expired(col_range.start.metadata, now_unix_ms)) {
-                    co_await advance();
-                    continue;
-                }
-
-                DynamicArray<ColumnValue> row_values;
-                DynamicArray<bool>        row_present;
-                co_await drain_columns(tbl, col_range.start, row_values, row_present);
-
-                bool pass = true;
-                if (sp.filter.predicates.length > 0) {
-                    EvalContext row_ctx = ctx;
-                    row_ctx.table       = tbl;
-                    row_ctx.row_values  = row_values.ptr;
-                    pass                = evaluate_where(sp.filter.predicates, row_ctx);
-                }
-                if (pass) {
-                    push_back(vr.rows, project_virtual_row(col_order, row_values, row_present));
-                }
-
-                co_await advance();
-            }
-        }
-
-        co_return ExecutionResult{
-            .status       = ExecutionStatus::Success,
-            .kind         = ResultKind::VirtualRows,
-            .keyspace     = AutoString8(ks_name),
-            .table        = AutoString8(table_name),
-            .virtual_rows = move(vr),
-        };
     }
 
     // @note `decode_to_s32` distinguishes ColumnValue's storage tag for the integer-shaped
@@ -2248,318 +1830,518 @@ namespace cql::engine {
         });
     }
 
-    static VirtualRow project_row_via_ops(const schema::Table& tbl, const DynamicArray<planner::SelectOp>& ops, const DynamicArray<ColumnValue>& cv, const DynamicArray<bool>& present, const DynamicArray<Optional<io::CellMetadata>>& cell_meta, S64 now_unix_ms, const EvalContext& base_ctx) {
-        VirtualRow vrow;
-        for (const auto& op : ops) {
-            ColumnValue base;
-            bool        is_null = false;
-            visit(op.value, [&](const auto& o) {
-                using OT = RemoveCVRef<decltype(o)>;
-                if constexpr (SameAs<OT, planner::SelectOp::ColumnRef>) {
-                    if (present[o.col_idx]) {
-                        base = cv[o.col_idx];
-                    } else {
-                        is_null = true;
-                    }
-                } else if constexpr (SameAs<OT, planner::SelectOp::TtlOf>) {
-                    if (present[o.col_idx] && cell_meta[o.col_idx] && io::cell_has_ttl(*cell_meta[o.col_idx])) {
-                        S64 remain = (cell_meta[o.col_idx]->expiry_unix_ms - now_unix_ms) / 1000;
-                        base       = ColumnValue{S32(max(S64(0), remain))};
-                    } else {
-                        is_null = true;
-                    }
-                } else if constexpr (SameAs<OT, planner::SelectOp::WritetimeOf>) {
-                    if (present[o.col_idx] && cell_meta[o.col_idx] && io::cell_has_writetime(*cell_meta[o.col_idx])) {
-                        base = ColumnValue{cell_meta[o.col_idx]->writetime_us};
-                    } else {
-                        is_null = true;
-                    }
-                } else if constexpr (SameAs<OT, planner::SelectOp::Token>) {
-                    base = ColumnValue{key::compute_partition_token(tbl, {cv.ptr, cv.length})};
-                } else if constexpr (SameAs<OT, planner::SelectOp::FuncCall>) {
-                    DynamicArray<Evaluated> args;
-                    for (const auto& a : o.args) {
-                        if (type_matches_tag<U64>(a.value)) {
-                            U64 ci = get<U64>(a.value);
-                            if (ci < present.length && present[ci]) {
-                                push_back(args, Evaluated{cv[ci]});
-                            } else {
-                                push_back(args, Evaluated{Literal{Null{}}});
-                            }
-                        } else {
-                            push_back(args, Evaluated{get<Literal>(a.value)});
-                        }
-                    }
-                    EvalContext rc = base_ctx;
-                    rc.table       = &tbl;
-                    rc.row_values  = cv.ptr;
-                    Evaluated res  = call_registered_function(String8(o.name.c_str, o.name.length), {args.ptr, args.length}, rc);
-                    base           = narrow_evaluated(res, o.return_type);
-                } else if constexpr (SameAs<OT, planner::SelectOp::CountStar>) {
-                    assert_not_implemented("CountStar reached project_row_via_ops; aggregate path should handle it");
-                }
-            });
-            if (is_null) {
-                push_back(vrow.values, ColumnValue{Null{}});
-            } else {
-                push_back(vrow.values, apply_conversion_stack(move(base), op.conversions));
-            }
-        }
-        return vrow;
-    }
+    // ========================================================================
+    // select
+    //   Every SELECT runs one pipeline. A source finds rows and skips expired ones; the pipeline
+    //   filters each live row, then streams it to the sink, keeps it for sorting, or counts it.
+    // ========================================================================
 
-    // Build the VirtualRows header from select ops. The order of ops corresponds to the
-    // order of stmt.select.clauses; labels honor AS. Owned labels live in vr.column_name_storage
-    // so the String8 views in vr.columns stay valid for the lifetime of the VirtualRows.
-    static VirtualRows make_virtual_rows_shell_from_ops(const schema::Table& tbl, String8 ks_name, String8 table_name, const Select& stmt, const planner::ProjectionPlan& projection) {
-        VirtualRows vr;
-        vr.keyspace = AutoString8(ks_name);
-        vr.table    = AutoString8(table_name);
-        // @note column_name_storage views are taken into vr.columns; reserve up-front so push_back never reallocates.
-        reserve(vr.column_name_storage, projection.ops.length);
-        auto add_owned_column = [&](AutoString8 label, type::Type t) {
-            push_back(vr.column_name_storage, move(label));
-            const auto& s = vr.column_name_storage[vr.column_name_storage.length - 1];
-            push_back(vr.columns, VirtualColumn{String8(s.c_str, s.length), t});
-        };
-        for (U64 i = 0; i < projection.ops.length; i++) {
-            const auto& op        = projection.ops[i];
-            bool        has_alias = (i < stmt.select.clauses.length && stmt.select.clauses[i].as.has_value());
-            type::Type  out_type;
-            AutoString8 default_label;
-            visit(op.value, [&](const auto& o) {
-                using OT = RemoveCVRef<decltype(o)>;
-                if constexpr (SameAs<OT, planner::SelectOp::ColumnRef>) {
-                    out_type      = tbl.cols[o.col_idx].type;
-                    default_label = AutoString8(tbl.cols[o.col_idx].name);
-                } else if constexpr (SameAs<OT, planner::SelectOp::TtlOf>) {
-                    out_type      = type::create_basic(type::Basic::int_);
-                    default_label = AutoString8("ttl(") + AutoString8(tbl.cols[o.col_idx].name) + AutoString8(")");
-                } else if constexpr (SameAs<OT, planner::SelectOp::WritetimeOf>) {
-                    out_type      = type::create_basic(type::Basic::bigint);
-                    default_label = AutoString8("writetime(") + AutoString8(tbl.cols[o.col_idx].name) + AutoString8(")");
-                } else if constexpr (SameAs<OT, planner::SelectOp::Token>) {
-                    out_type      = type::create_basic(type::Basic::bigint);
-                    default_label = AutoString8("system.token(");
-                    for (U64 ti = 0; ti < o.pk_col_indices.length; ti++) {
-                        if (ti > 0) {
-                            default_label = default_label + AutoString8(", ");
-                        }
-                        default_label = default_label + AutoString8(tbl.cols[o.pk_col_indices[ti]].name);
-                    }
-                    default_label = default_label + AutoString8(")");
-                } else if constexpr (SameAs<OT, planner::SelectOp::FuncCall>) {
-                    out_type      = type::create_basic(o.return_type);
-                    default_label = AutoString8(o.name) + AutoString8("(");
-                    for (U64 ai = 0; ai < o.args.length; ai++) {
-                        if (ai > 0) {
-                            default_label = default_label + AutoString8(", ");
-                        }
-                        if (type_matches_tag<U64>(o.args[ai].value)) {
-                            default_label = default_label + AutoString8(tbl.cols[get<U64>(o.args[ai].value)].name);
-                        } else {
-                            default_label = default_label + AutoString8("?");
-                        }
-                    }
-                    default_label = default_label + AutoString8(")");
-                } else if constexpr (SameAs<OT, planner::SelectOp::CountStar>) {
-                    out_type      = type::create_basic(type::Basic::bigint);
-                    default_label = AutoString8("count");
-                }
-            });
-            if (op.conversions.length > 0) {
-                out_type = type::create_basic(op.conversions[op.conversions.length - 1].to);
-            }
-            AutoString8 label = has_alias ? AutoString8(*stmt.select.clauses[i].as) : move(default_label);
-            add_owned_column(move(label), out_type);
-        }
-        return vr;
-    }
+    // What a source decodes from each row.
+    enum class RowRead : U8 {
+        Nothing,           // liveness only: COUNT(*) without a filter
+        Values,            // column values
+        ValuesAndCellMeta, // column values and per-cell TTL/writetime
+    };
 
-    static bool projection_needs_cell_meta(const planner::ProjectionPlan& p) {
-        for (const auto& op : p.ops) {
+    enum class SelectOutput : U8 {
+        Stream, // each row goes to the sink as it is read
+        Sorted, // PK IN with ORDER BY: partitions are read in IN order, so rows are sorted first
+        Count,  // COUNT(*): one row holding the number of rows
+    };
+
+    // A stored row, decoded. A source reuses one for every row it reads.
+    struct StoredRow {
+        DynamicArray<ColumnValue>                values; // by table column
+        DynamicArray<bool>                       present;
+        DynamicArray<Optional<io::CellMetadata>> cell_meta;
+        DynamicArray<U8>                         clustering_key; // read for sorted output only
+    };
+
+    struct SortedRow {
+        DynamicArray<U8>          clustering_key;
+        DynamicArray<ColumnValue> values;
+    };
+
+    struct SelectPipeline {
+        const schema::Table*       table;
+        const planner::SelectPlan* plan; // projection.ops has one op per result column
+        EvalContext                ctx;
+        SelectOutput               output;
+        RowRead                    read;
+        U64                        limit;
+        S64                        now_unix_ms;
+        RowSink                    sink;
+        DynamicArray<bool>         moves_value; // per op; see `movable_ops`
+        U64                        accepted  = 0;
+        DynamicArray<ColumnValue>  projected = {};
+        DynamicArray<SortedRow>    sorted    = {};
+    };
+
+    static bool reads_cell_meta(const planner::ProjectionPlan& projection) {
+        for (const auto& op : projection.ops) {
             if (type_matches_tag<planner::SelectOp::TtlOf>(op.value) || type_matches_tag<planner::SelectOp::WritetimeOf>(op.value)) {
-                return true;
-            }
-            // @note Token and FuncCall both need full row materialization
-            // (Token reads PK columns; FuncCall may take column refs as args).
-            // Route through the same projection pipeline.
-            if (type_matches_tag<planner::SelectOp::Token>(op.value)) {
-                return true;
-            }
-            if (type_matches_tag<planner::SelectOp::FuncCall>(op.value)) {
-                return true;
-            }
-            // @note `<T>As<U>` selectors (intAsBlob, blobAsInt, ...) lower to a plain
-            // ColumnRef with a conversion stack (planner.cpp) rather than a FuncCall — the
-            // fast col_order path below doesn't apply conversions, only project_row_via_ops
-            // does, so any op carrying one must route through this pipeline too.
-            if (op.conversions.length > 0) {
                 return true;
             }
         }
         return false;
     }
 
-    // Iteration + projection for SELECTs that need per-cell metadata (TTL/WRITETIME).
-    // Produces a fully materialized VirtualRows result; uses the standard locator so it
-    // composes with WHERE filters, ORDER BY reverse_clustering, and LIMIT.
-    static coroutine::Task<ExecutionResult> execute_select_with_meta(
-        pager::Tx tx, schema::Table* tbl, String8 ks_name, String8 table_name,
-        const Select& stmt, const planner::SelectPlan& sp, EvalContext ctx, U64 limit_count
-    ) {
-        VirtualRows vr  = make_virtual_rows_shell_from_ops(*tbl, ks_name, table_name, stmt, sp.projection);
-        S64         now = S64(os::unix_ms_now());
-
-        auto iterate_range = [&](RowIterator& start, RowIterator& stop) -> coroutine::Task<void> {
-            while (start != stop && vr.rows.length < limit_count) {
-                ColumnRange col_range = co_await start.deref();
-                if (io::row_is_expired(col_range.start.metadata, now)) {
-                    co_await start.advance(stop);
-                    continue;
-                }
-                DynamicArray<ColumnValue>                row_values;
-                DynamicArray<bool>                       row_present;
-                DynamicArray<Optional<io::CellMetadata>> cell_meta;
-                co_await drain_columns(tbl, col_range.start, row_values, row_present, &cell_meta);
-                bool pass = true;
-                if (sp.filter.predicates.length > 0) {
-                    EvalContext rc = ctx;
-                    rc.table       = tbl;
-                    rc.row_values  = row_values.ptr;
-                    pass           = evaluate_where(sp.filter.predicates, rc);
-                }
-                if (pass) {
-                    push_back(vr.rows, project_row_via_ops(*tbl, sp.projection.ops, row_values, row_present, cell_meta, now, ctx));
-                }
-                co_await start.advance(stop);
+    // @profile a column selector moves its value out of the stored row, instead of copying it,
+    // when no later selector reads that column. Token and function selectors may read any column,
+    // so they disable moving.
+    static DynamicArray<bool> movable_ops(const DynamicArray<planner::SelectOp>& ops) {
+        DynamicArray<bool> moves;
+        resize(moves, ops.length);
+        for (const auto& op : ops) {
+            if (type_matches_tag<planner::SelectOp::Token>(op.value) || type_matches_tag<planner::SelectOp::FuncCall>(op.value)) {
+                return moves;
             }
-        };
-
-        if (sp.locator.pk.in_values.length > 0) {
-            planner::RowLocator pk_eq_locator = sp.locator;
-            pk_eq_locator.pk.is_equality      = true;
-            pk_eq_locator.pk.has_in           = false;
-            for (const auto& pk_bytes : sp.locator.pk.in_values) {
-                if (vr.rows.length >= limit_count) {
-                    break;
-                }
-                pk_eq_locator.pk.begin = pk_bytes;
-                auto row_range         = co_await create_table_range_it(tx, tbl, pk_eq_locator);
-                co_await iterate_range(row_range.start, row_range.stop);
-            }
-        } else if (!sp.locator.pk.has_in) {
-            auto row_range = co_await create_table_range_it(tx, tbl, sp.locator);
-            co_await iterate_range(row_range.start, row_range.stop);
         }
-        // else: empty PK IN → no rows
-
-        co_return ExecutionResult{
-            .status       = ExecutionStatus::Success,
-            .kind         = ResultKind::VirtualRows,
-            .keyspace     = AutoString8(ks_name),
-            .table        = AutoString8(table_name),
-            .virtual_rows = move(vr),
-        };
+        for (U64 i = 0; i < ops.length; i++) {
+            if (!type_matches_tag<planner::SelectOp::ColumnRef>(ops[i].value) || ops[i].conversions.length > 0) {
+                continue;
+            }
+            U64  col        = get<planner::SelectOp::ColumnRef>(ops[i].value).col_idx;
+            bool read_later = false;
+            for (U64 j = i + 1; j < ops.length; j++) {
+                read_later |= type_matches_tag<planner::SelectOp::ColumnRef>(ops[j].value) && get<planner::SelectOp::ColumnRef>(ops[j].value).col_idx == col;
+            }
+            moves[i] = !read_later;
+        }
+        return moves;
     }
 
-    // @note LIMIT and ORDER BY have no effect on aggregate SELECT (Cassandra
-    // semantics): the result is always a single row, and ordering does not
-    // change the count.
-    static coroutine::Task<ExecutionResult> execute_select_aggregate(
-        pager::Tx tx, schema::Table* tbl, String8 ks_name, String8 table_name,
-        const Select& stmt, const planner::SelectPlan& sp, EvalContext ctx
-    ) {
-        VirtualRows vr;
-        vr.keyspace      = AutoString8(ks_name);
-        vr.table         = AutoString8(table_name);
-        String8 col_name = (stmt.select.clauses.length > 0 && stmt.select.clauses[0].as)
-                             ? String8(*stmt.select.clauses[0].as)
-                             : String8("count");
-        emplace_back(vr.columns, VirtualColumn{col_name, type::create_basic(type::Basic::bigint)});
-
-        bool has_filter = sp.filter.predicates.length > 0;
-        S64  count      = 0;
-
-        auto eval_filter = [&](const DynamicArray<ColumnValue>& row_values) -> bool {
-            EvalContext row_ctx = ctx;
-            row_ctx.table       = tbl;
-            row_ctx.row_values  = row_values.ptr;
-            return evaluate_where(sp.filter.predicates, row_ctx);
-        };
-
-        if (sp.locator.index_col_idx) {
-            schema::Index* active_idx = nullptr;
-            for (auto& idx : tbl->indexes) {
-                if (!idx.tombstone && idx.col_idx == *sp.locator.index_col_idx) {
-                    active_idx = &idx;
-                    break;
+    static ColumnValue select_value(const SelectPipeline& p, const planner::SelectOp& op, bool move_value, StoredRow& row) {
+        const schema::Table& tbl = *p.table;
+        return visit(op.value, [&](const auto& o) -> ColumnValue {
+            using OT = RemoveCVRef<decltype(o)>;
+            if constexpr (SameAs<OT, planner::SelectOp::ColumnRef>) {
+                if (!row.present[o.col_idx]) {
+                    return Null{};
                 }
-            }
-            if (active_idx == nullptr) {
-                co_return create_server_error("secondary index not found");
-            }
-            const DynamicArray<U8>& prefix      = sp.locator.index_key_prefix;
-            auto                    prefix_view = TArrayView<const U8, U16>(prefix.ptr, static_cast<U16>(prefix.length));
-            auto                    idx_tree    = schema::index_btree(*active_idx, tx);
-            auto                    idx_it      = co_await btree::find_it<schema::IndexEntry, btree::SearchStrategy::FirstGreaterEqual>(
-                idx_tree, prefix_view
-            );
-            auto idx_end     = btree::end<schema::IndexEntry>(idx_tree);
-            S64  now_unix_ms = S64(os::unix_ms_now());
-
-            while (idx_it != idx_end) {
-                auto key_view = idx_it.key();
-                if (key_view.length < prefix_view.length || os::memory_compare(key_view.ptr, prefix_view.ptr, prefix_view.length) != 0) {
-                    break;
+                return move_value ? move(row.values[o.col_idx]) : row.values[o.col_idx];
+            } else if constexpr (SameAs<OT, planner::SelectOp::TtlOf>) {
+                const auto& meta = row.cell_meta[o.col_idx];
+                if (!row.present[o.col_idx] || !meta || !io::cell_has_ttl(*meta)) {
+                    return Null{};
                 }
-
-                schema::IndexEntry entry = *idx_it;
-                auto               hit   = co_await read_index_hit_row(tx, tbl, *active_idx, key_view, entry, now_unix_ms);
-                if (hit && (!has_filter || eval_filter(hit->cv))) {
-                    count++;
+                return S32(max(S64(0), (meta->expiry_unix_ms - p.now_unix_ms) / 1000));
+            } else if constexpr (SameAs<OT, planner::SelectOp::WritetimeOf>) {
+                const auto& meta = row.cell_meta[o.col_idx];
+                if (!row.present[o.col_idx] || !meta || !io::cell_has_writetime(*meta)) {
+                    return Null{};
                 }
-                co_await idx_it.advance();
-            }
-        } else {
-            auto row_range   = co_await create_table_range_it(tx, tbl, sp.locator);
-            S64  now_unix_ms = S64(os::unix_ms_now());
-            while (row_range.start != row_range.stop) {
-                ColumnRange col_range = co_await row_range.start.deref();
-                if (io::row_is_expired(col_range.start.metadata, now_unix_ms)) {
-                    co_await row_range.start.advance(row_range.stop);
-                    continue;
-                }
-                if (!has_filter) {
-                    count++;
-                } else {
-                    DynamicArray<ColumnValue> row_values;
-                    while (col_range.start != col_range.stop && row_values.length < tbl->cols.length) {
-                        push_back(row_values, co_await col_range.start.deref());
-                        co_await col_range.start.advance();
-                    }
-                    while (row_values.length < tbl->cols.length) {
-                        push_back(row_values, ColumnValue{Null{}});
-                    }
-                    if (eval_filter(row_values)) {
-                        count++;
+                return meta->writetime_us;
+            } else if constexpr (SameAs<OT, planner::SelectOp::Token>) {
+                return key::compute_partition_token(tbl, {row.values.ptr, row.values.length});
+            } else if constexpr (SameAs<OT, planner::SelectOp::FuncCall>) {
+                DynamicArray<Evaluated> args;
+                for (const auto& a : o.args) {
+                    if (type_matches_tag<U64>(a.value)) {
+                        U64 ci = get<U64>(a.value);
+                        push_back(args, (ci < row.present.length && row.present[ci]) ? Evaluated{row.values[ci]} : Evaluated{Literal{Null{}}});
+                    } else {
+                        push_back(args, Evaluated{get<Literal>(a.value)});
                     }
                 }
-                co_await row_range.start.advance(row_range.stop);
+                EvalContext ctx = p.ctx;
+                ctx.table       = &tbl;
+                ctx.row_values  = row.values.ptr;
+                return narrow_evaluated(call_registered_function(String8(o.name.c_str, o.name.length), {args.ptr, args.length}, ctx), o.return_type);
+            } else {
+                static_assert(SameAs<OT, planner::SelectOp::CountStar>, "unhandled selector");
+                assert_true_always(false, "COUNT(*) is counted, not projected");
+                return Null{};
+            }
+        });
+    }
+
+    static void project_row(const SelectPipeline& p, StoredRow& row, DynamicArray<ColumnValue>& out) {
+        const auto& ops = p.plan->projection.ops;
+        resize(out, ops.length);
+        for (U64 i = 0; i < ops.length; i++) {
+            ColumnValue value = select_value(p, ops[i], p.moves_value[i], row);
+            out[i]            = type_matches_tag<Null>(value) ? move(value) : apply_conversion_stack(move(value), ops[i].conversions);
+        }
+    }
+
+    static bool passes_filter(const SelectPipeline& p, const StoredRow& row) {
+        if (p.plan->filter.predicates.length == 0) {
+            return true;
+        }
+        EvalContext ctx = p.ctx;
+        ctx.table       = p.table;
+        ctx.row_values  = row.values.ptr;
+        return evaluate_where(p.plan->filter.predicates, ctx);
+    }
+
+    // Takes one live row; false once the pipeline wants no more rows.
+    static bool accept_row(SelectPipeline& p, StoredRow& row) {
+        if (!passes_filter(p, row)) {
+            return true;
+        }
+        switch (p.output) {
+            case SelectOutput::Stream:
+                project_row(p, row, p.projected);
+                p.sink.row(p.sink.context, {p.projected.ptr, p.projected.length});
+                return ++p.accepted < p.limit;
+            case SelectOutput::Sorted: {
+                SortedRow sorted{.clustering_key = move(row.clustering_key), .values = {}};
+                project_row(p, row, sorted.values);
+                push_back(p.sorted, move(sorted));
+                return true;
+            }
+            case SelectOutput::Count:
+                p.accepted++;
+                return true;
+        }
+        return false;
+    }
+
+    // Sends what the pipeline held back to the sink; returns the number of result rows.
+    static U64 finish(SelectPipeline& p) {
+        switch (p.output) {
+            case SelectOutput::Stream:
+                return p.accepted;
+            case SelectOutput::Sorted: {
+                const schema::Table* tbl     = p.table;
+                bool                 reverse = p.plan->locator.reverse_clustering;
+                support::sort::sort<SortedRow, U64>(p.sorted, [tbl, reverse](const SortedRow& x, const SortedRow& y) {
+                    Ordering ord = key::compare_clustering(
+                        *tbl,
+                        TArrayView<const U8, U16>(x.clustering_key.ptr, U16(x.clustering_key.length)),
+                        TArrayView<const U8, U16>(y.clustering_key.ptr, U16(y.clustering_key.length))
+                    );
+                    return reverse ? ord == Ordering::Greater : ord == Ordering::Less;
+                });
+                U64 count = min(p.sorted.length, p.limit);
+                for (U64 i = 0; i < count; i++) {
+                    p.sink.row(p.sink.context, {p.sorted[i].values.ptr, p.sorted[i].values.length});
+                }
+                return count;
+            }
+            case SelectOutput::Count: {
+                ColumnValue count = S64(p.accepted);
+                p.sink.row(p.sink.context, {&count, 1});
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    // ── sources ──────────────────────────────────────────────────────────────
+    // Each source reads live rows into `row` and hands them to the pipeline until it is exhausted
+    // or the pipeline wants no more.
+
+    // Reads the row `it` points at; false when it has expired.
+    static coroutine::Task<bool> read_stored_row(RowIterator& it, const SelectPipeline& p, StoredRow& row) {
+        if (p.output == SelectOutput::Sorted) {
+            TArrayView<const U8, U16> ck = clustering_key(it);
+            resize(row.clustering_key, U64(ck.length));
+            os::memory_copy(row.clustering_key.ptr, ck.ptr, ck.length);
+        }
+        ColumnRange columns = co_await it.deref();
+        if (io::row_is_expired(columns.start.metadata, p.now_unix_ms)) {
+            co_return false;
+        }
+        if (p.read != RowRead::Nothing) {
+            co_await drain_columns(p.table, columns.start, row.values, row.present, p.read == RowRead::ValuesAndCellMeta ? &row.cell_meta : nullptr);
+        }
+        co_return true;
+    }
+
+    // Returns false once the pipeline wants no more rows.
+    static coroutine::Task<bool> scan_range(RowRange range, bool distinct, SelectPipeline& p, StoredRow& row) {
+        while (range.start != range.stop) {
+            bool live = co_await read_stored_row(range.start, p, row);
+            if (live && !accept_row(p, row)) {
+                co_return false;
+            }
+            if (distinct) {
+                co_await range.start.advance_partition();
+            } else {
+                co_await range.start.advance(range.stop);
+            }
+        }
+        co_return true;
+    }
+
+    // @note partitions are read in IN-list order, which is the order Cassandra returns them in;
+    // the partition BTree is in token order. An empty IN list reads nothing.
+    static coroutine::Task<void> scan_partitions(pager::Tx tx, schema::Table* tbl, const planner::RowLocator& locator, bool distinct, SelectPipeline& p, StoredRow& row) {
+        planner::RowLocator one = locator;
+        one.pk.in_values        = {};
+        one.pk.has_in           = false;
+        one.pk.is_equality      = true;
+        one.pk.has_begin        = true;
+        one.pk.begin_inclusive  = true;
+        for (const auto& pk : locator.pk.in_values) {
+            one.pk.begin = pk;
+            if (!co_await scan_range(co_await create_table_range_it(tx, tbl, one), distinct, p, row)) {
+                co_return;
+            }
+        }
+    }
+
+    // Reads the row an index entry points to. The entry carries the row's pages, so this needs no
+    // partition or clustering BTree lookup. False when the entry has no data or the row expired.
+    static coroutine::Task<bool> read_indexed_row(pager::Tx tx, const schema::Index& index, TArrayView<const U8, U16> index_key, schema::IndexEntry entry, const SelectPipeline& p, StoredRow& row) {
+        if (entry.row_page == 0 && entry.static_page == 0) {
+            co_return false;
+        }
+        // @note the key is copied out first: reading the row can evict the index page it lives on
+        U16 ck_start = key::index_key_ck_start(*p.table, index, index_key);
+        U16 ck_len   = max(index_key.length, ck_start) - ck_start;
+        resize(row.clustering_key, U64(ck_len));
+        os::memory_copy(row.clustering_key.ptr, index_key.ptr + ck_start, ck_len);
+
+        io::RowMetadata metadata;
+        auto*           cell_meta = p.read == RowRead::ValuesAndCellMeta ? &row.cell_meta : nullptr;
+        co_await read_row_into(tx, p.table, entry.row_page, entry.static_page, row.values, row.present, &metadata, cell_meta, {row.clustering_key.ptr, ck_len});
+        co_return !io::row_is_expired(metadata, p.now_unix_ms);
+    }
+
+    static coroutine::Task<void> scan_index(pager::Tx tx, const schema::Index& index, const planner::RowLocator& locator, SelectPipeline& p, StoredRow& row) {
+        auto prefix = TArrayView<const U8, U16>(locator.index_key_prefix.ptr, U16(locator.index_key_prefix.length));
+        auto tree   = schema::index_btree(index, tx);
+        auto it     = co_await btree::find_it<schema::IndexEntry, btree::SearchStrategy::FirstGreaterEqual>(tree, prefix);
+        auto end    = btree::end<schema::IndexEntry>(tree);
+        while (it != end) {
+            auto key = it.key();
+            if (key.length < prefix.length || os::memory_compare(key.ptr, prefix.ptr, prefix.length) != 0) {
+                co_return;
+            }
+            bool live = co_await read_indexed_row(tx, index, key, *it, p, row);
+            if (live && !accept_row(p, row)) {
+                co_return;
+            }
+            co_await it.advance();
+        }
+    }
+
+    // ── result columns ───────────────────────────────────────────────────────
+    static AutoString8 selector_label(const schema::Table& tbl, const planner::SelectOp& op) {
+        return visit(op.value, [&](const auto& o) -> AutoString8 {
+            using OT = RemoveCVRef<decltype(o)>;
+            if constexpr (SameAs<OT, planner::SelectOp::ColumnRef>) {
+                return AutoString8(tbl.cols[o.col_idx].name);
+            } else if constexpr (SameAs<OT, planner::SelectOp::TtlOf>) {
+                return "ttl(" + AutoString8(tbl.cols[o.col_idx].name) + ")";
+            } else if constexpr (SameAs<OT, planner::SelectOp::WritetimeOf>) {
+                return "writetime(" + AutoString8(tbl.cols[o.col_idx].name) + ")";
+            } else if constexpr (SameAs<OT, planner::SelectOp::Token>) {
+                AutoString8 label{"system.token("};
+                for (U64 i = 0; i < o.pk_col_indices.length; i++) {
+                    label = label + (i > 0 ? ", " : "") + AutoString8(tbl.cols[o.pk_col_indices[i]].name);
+                }
+                return label + ")";
+            } else if constexpr (SameAs<OT, planner::SelectOp::FuncCall>) {
+                AutoString8 label = AutoString8(o.name) + "(";
+                for (U64 i = 0; i < o.args.length; i++) {
+                    String8 arg = type_matches_tag<U64>(o.args[i].value) ? tbl.cols[get<U64>(o.args[i].value)].name : String8("?");
+                    label       = label + (i > 0 ? ", " : "") + AutoString8(arg);
+                }
+                return label + ")";
+            } else {
+                static_assert(SameAs<OT, planner::SelectOp::CountStar>, "unhandled selector");
+                return AutoString8("count");
+            }
+        });
+    }
+
+    static type::Type selector_type(const schema::Table& tbl, const planner::SelectOp& op) {
+        if (op.conversions.length > 0) {
+            return type::create_basic(op.conversions[op.conversions.length - 1].to);
+        }
+        return visit(op.value, [&](const auto& o) -> type::Type {
+            using OT = RemoveCVRef<decltype(o)>;
+            if constexpr (SameAs<OT, planner::SelectOp::ColumnRef>) {
+                return tbl.cols[o.col_idx].type;
+            } else if constexpr (SameAs<OT, planner::SelectOp::TtlOf>) {
+                return type::create_basic(type::Basic::int_);
+            } else if constexpr (SameAs<OT, planner::SelectOp::FuncCall>) {
+                return type::create_basic(o.return_type);
+            } else {
+                return type::create_basic(type::Basic::bigint); // writetime, token, count
+            }
+        });
+    }
+
+    // One column per op, labelled by its clause's alias when it has one.
+    static DynamicArray<ResultColumn> result_columns(const schema::Table& tbl, const Select& stmt, const DynamicArray<planner::SelectOp>& ops) {
+        DynamicArray<ResultColumn> columns;
+        reserve(columns, ops.length);
+        for (U64 i = 0; i < ops.length; i++) {
+            bool has_alias = i < stmt.select.clauses.length && stmt.select.clauses[i].as.has_value();
+            push_back(columns, ResultColumn{
+                                   .name = has_alias ? AutoString8(*stmt.select.clauses[i].as) : selector_label(tbl, ops[i]),
+                                   .type = selector_type(tbl, ops[i]),
+                               });
+        }
+        return columns;
+    }
+
+    // ── system tables ────────────────────────────────────────────────────────
+    // @note a projection applies only when every clause names a column; otherwise the full row is
+    // returned
+    static ExecutionResult select_virtual_rows(VirtualRows rows, const Select& stmt, const EvalContext& ctx, String8 keyspace, RowSink sink) {
+        if (stmt.where) {
+            apply_virtual_where(rows, *stmt.where, ctx);
+        }
+
+        DynamicArray<U64> kept;
+        for (const auto& clause : stmt.select.clauses) {
+            U64 hit = rows.columns.length;
+            if (type_matches_tag<ColumnName>(clause.column.value)) {
+                String8 name = get<ColumnName>(clause.column.value).identifier;
+                for (U64 ci = 0; ci < rows.columns.length && hit == rows.columns.length; ci++) {
+                    hit = rows.columns[ci].name == name ? ci : hit;
+                }
+            }
+            if (hit == rows.columns.length) {
+                clear(kept);
+                break;
+            }
+            push_back(kept, hit);
+        }
+        if (kept.length == 0) {
+            for (U64 ci = 0; ci < rows.columns.length; ci++) {
+                push_back(kept, ci);
             }
         }
 
-        VirtualRow row;
-        emplace_back(row.values, ColumnValue{S64(count)});
-        push_back(vr.rows, move(row));
+        DynamicArray<ResultColumn> columns;
+        for (U64 ci : kept) {
+            push_back(columns, ResultColumn{.name = AutoString8(rows.columns[ci].name), .type = rows.columns[ci].type});
+        }
+        sink.begin(sink.context, ResultSpec{
+                                     .keyspace = keyspace, .table = stmt.from.table_name, .columns = {columns.ptr, columns.length}
+        });
 
-        co_return ExecutionResult{
-            .status       = ExecutionStatus::Success,
-            .kind         = ResultKind::VirtualRows,
-            .keyspace     = AutoString8(ks_name),
-            .table        = AutoString8(table_name),
-            .virtual_rows = move(vr),
+        DynamicArray<ColumnValue> values;
+        resize(values, kept.length);
+        for (auto& row : rows.rows) {
+            for (U64 i = 0; i < kept.length; i++) {
+                values[i] = move(row.values[kept[i]]);
+            }
+            sink.row(sink.context, {values.ptr, values.length});
+        }
+        return Rows{.count = rows.rows.length};
+    }
+
+    // ── statement ────────────────────────────────────────────────────────────
+    static schema::Index* find_live_index(schema::Table& tbl, U64 col_idx) {
+        for (auto& idx : tbl.indexes) {
+            if (!idx.tombstone && idx.col_idx == col_idx) {
+                return &idx;
+            }
+        }
+        return nullptr;
+    }
+
+    static coroutine::Task<ExecutionResult> execute_select(ShardStorage& shard, schema::Schema& schema, pager::Tx tx, const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink) {
+        ZoneScopedN("engine::select");
+        String8 ks_name = resolve_ks_name(stmt.from.keyspace_name, current_keyspace);
+        if (ks_name.length == 0) {
+            co_return create_no_keyspace_specified();
+        }
+        if (auto system_rows = try_system_select(shard.virtual_tables, schema, ks_name, stmt.from.table_name)) {
+            co_return select_virtual_rows(move(*system_rows), stmt, ctx, ks_name, sink);
+        }
+        // reading a system table that isn't implemented is a missing table, not a modification
+        if (is_system_keyspace(ks_name)) {
+            co_return create_table_not_found(ks_name, stmt.from.table_name);
+        }
+        auto ks = schema::read_keyspace(schema, ks_name).value;
+        if (ks == nullptr) {
+            co_return create_keyspace_not_found(ks_name);
+        }
+        auto tbl = schema::read_table(*ks, stmt.from.table_name).value;
+        if (tbl == nullptr) {
+            co_return create_table_not_found(ks_name, stmt.from.table_name);
+        }
+
+        if (stmt.transform && *stmt.transform == Select::Transform::JSON) {
+            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("SELECT JSON is not supported")};
+        }
+        if (stmt.group_by) {
+            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("GROUP BY is not supported")};
+        }
+        if (stmt.per_partition_limit.value) {
+            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("PER PARTITION LIMIT is not supported")};
+        }
+        U64 limit = MAX_U64;
+        if (type_matches_tag<S64>(stmt.limit.value)) {
+            if (get<S64>(stmt.limit.value) <= 0) {
+                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("LIMIT must be strictly positive")};
+            }
+            limit = U64(get<S64>(stmt.limit.value));
+        }
+
+        planner::SelectPlan plan = planner::plan_select(stmt, *tbl, ctx);
+        if (auto err = create_error_if_plan_invalid(plan.result)) {
+            co_return move(*err);
+        }
+        if (plan.projection.ops.length == 0) {
+            for (U64 ci : tbl->select_star_col_indices) {
+                push_back(plan.projection.ops, planner::SelectOp{planner::SelectOp::ColumnRef{ci}, {}});
+            }
+        }
+        schema::Index* index = nullptr;
+        if (plan.locator.index_col_idx) {
+            index = find_live_index(*tbl, *plan.locator.index_col_idx);
+            if (index == nullptr) {
+                co_return create_server_error("secondary index not found");
+            }
+        }
+        bool by_partition = plan.locator.pk.has_in || plan.locator.pk.in_values.length > 0;
+
+        // @note LIMIT and ORDER BY do not apply to COUNT(*): the result is always one row
+        SelectOutput output = SelectOutput::Stream;
+        if (plan.projection.is_aggregate) {
+            output = SelectOutput::Count;
+        } else if (stmt.order_by && by_partition && index == nullptr) {
+            output = SelectOutput::Sorted;
+        }
+        RowRead read = RowRead::Values;
+        if (reads_cell_meta(plan.projection)) {
+            read = RowRead::ValuesAndCellMeta;
+        } else if (output == SelectOutput::Count && plan.filter.predicates.length == 0) {
+            read = RowRead::Nothing;
+        }
+
+        DynamicArray<ResultColumn> columns;
+        if (output == SelectOutput::Count) {
+            bool has_alias = stmt.select.clauses.length > 0 && stmt.select.clauses[0].as.has_value();
+            push_back(columns, ResultColumn{.name = has_alias ? AutoString8(*stmt.select.clauses[0].as) : AutoString8("count"), .type = type::create_basic(type::Basic::bigint)});
+        } else {
+            columns = result_columns(*tbl, stmt, plan.projection.ops);
+        }
+        sink.begin(sink.context, ResultSpec{
+                                     .keyspace = ks_name, .table = stmt.from.table_name, .columns = {columns.ptr, columns.length}
+        });
+
+        SelectPipeline p{
+            .table       = tbl,
+            .plan        = &plan,
+            .ctx         = ctx,
+            .output      = output,
+            .read        = read,
+            .limit       = limit,
+            .now_unix_ms = S64(os::unix_ms_now()),
+            .sink        = sink,
+            .moves_value = movable_ops(plan.projection.ops),
         };
+        bool      distinct = static_cast<bool>(stmt.transform);
+        StoredRow row;
+        if (index != nullptr) {
+            co_await scan_index(tx, *index, plan.locator, p, row);
+        } else if (by_partition) {
+            co_await scan_partitions(tx, tbl, plan.locator, distinct, p, row);
+        } else {
+            co_await scan_range(co_await create_table_range_it(tx, tbl, plan.locator), distinct, p, row);
+        }
+        co_return Rows{.count = finish(p)};
     }
 
     // @note locator.pk.is_equality must be true. `new_cell_meta` is the per-cell metadata
@@ -3003,47 +2785,51 @@ namespace cql::engine {
         }
     }
 
-    static coroutine::Task<ExecutionResult> execute_inside_transaction(ShardStorage& shard, schema::Schema& schema, pager::Tx tx, const Statement& statement, EvalContext ctx, AutoString8& current_keyspace) {
-        co_return co_await visit(statement.value, [&shard, &schema, tx, ctx, &current_keyspace](const auto& stmt) -> coroutine::Task<ExecutionResult> {
+    static coroutine::Task<ExecutionResult> execute_inside_transaction(ShardStorage& shard, schema::Schema& schema, pager::Tx tx, const Statement& statement, EvalContext ctx, AutoString8& current_keyspace, RowSink sink) {
+        co_return co_await visit(statement.value, [&shard, &schema, tx, ctx, &current_keyspace, sink](const auto& stmt) -> coroutine::Task<ExecutionResult> {
             using T = RemoveCVRef<decltype(stmt)>;
 
             if constexpr (SameAs<T, CreateKeyspace>) {
                 if (is_system_keyspace(stmt.name)) {
-                    co_return (stmt.if_not_exists) ? create_void_success() : create_keyspace_already_exists(stmt.name);
+                    if (stmt.if_not_exists) {
+                        co_return Done{};
+                    }
+                    co_return create_keyspace_already_exists(stmt.name);
                 }
 
                 // @note Cassandra/Scylla allow keyspace names up to 192 chars.
                 if (stmt.name.length > 192) {
-                    co_return ExecutionResult{
+                    co_return Failure{
                         .status  = ExecutionStatus::Invalid,
-                        .message = "Keyspace name exceeds 192 characters",
+                        .message = AutoString8("Keyspace name exceeds 192 characters"),
                     };
                 }
 
                 if (auto existing = schema::read_keyspace(schema, stmt.name).value; existing != nullptr) {
-                    co_return (stmt.if_not_exists) ? create_void_success() : create_keyspace_already_exists(stmt.name);
+                    if (stmt.if_not_exists) {
+                        co_return Done{};
+                    }
+                    co_return create_keyspace_already_exists(stmt.name);
                 }
 
                 auto ks_res = co_await schema::create_keyspace(schema, stmt);
                 if (ks_res.value == nullptr) {
                     if (ks_res.error == schema::Error::SyntaxOptions) {
-                        ExecutionResult r;
-                        r.status          = ExecutionStatus::SyntaxError;
-                        r.message_storage = AutoString8(ks_res.message);
-                        r.message         = String8(r.message_storage);
-                        co_return r;
+                        co_return Failure{
+                            .status  = ExecutionStatus::SyntaxError,
+                            .message = AutoString8(ks_res.message),
+                        };
                     }
                     if (ks_res.error == schema::Error::InvalidOptions) {
-                        ExecutionResult r;
-                        r.status          = ExecutionStatus::ConfigError;
-                        r.message_storage = AutoString8(ks_res.message);
-                        r.message         = String8(r.message_storage);
-                        co_return r;
+                        co_return Failure{
+                            .status  = ExecutionStatus::ConfigError,
+                            .message = AutoString8(ks_res.message),
+                        };
                     }
                     co_return create_server_error("Failed to create keyspace");
                 }
 
-                co_return create_keyspace_created(stmt.name);
+                co_return schema_changed(SchemaChangeType::Created, SchemaChangeTarget::Keyspace, stmt.name);
             } else if constexpr (SameAs<T, CreateTable>) {
                 String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
                 auto    ksr     = resolve_ks(schema, ks_name);
@@ -3053,17 +2839,19 @@ namespace cql::engine {
                 auto ks = ksr.ks;
 
                 if (auto existing = schema::read_table(*ks, stmt.name.table_name); existing.value != nullptr) {
-                    co_return (stmt.if_not_exists) ? create_void_success() : create_table_already_exists(ks_name, stmt.name.table_name);
+                    if (stmt.if_not_exists) {
+                        co_return Done{};
+                    }
+                    co_return create_table_already_exists(ks_name, stmt.name.table_name);
                 }
 
                 for (U64 i = 0; i < stmt.column_definitions.length; i++) {
                     for (U64 j = i + 1; j < stmt.column_definitions.length; j++) {
                         if (stmt.column_definitions[i].name.identifier == stmt.column_definitions[j].name.identifier) {
-                            ExecutionResult r;
-                            r.status          = ExecutionStatus::Invalid;
-                            r.message_storage = AutoString8("Multiple definition of identifier ") + AutoString8(stmt.column_definitions[i].name.identifier);
-                            r.message         = String8(r.message_storage);
-                            co_return r;
+                            co_return Failure{
+                                .status  = ExecutionStatus::Invalid,
+                                .message = AutoString8("Multiple definition of identifier ") + AutoString8(stmt.column_definitions[i].name.identifier),
+                            };
                         }
                     }
                 }
@@ -3071,33 +2859,31 @@ namespace cql::engine {
                 auto tbl_res = co_await schema::create_table(schema, *ks, stmt);
                 if (tbl_res.value == nullptr) {
                     if (tbl_res.error == schema::Error::SyntaxOptions) {
-                        ExecutionResult r;
-                        r.status          = ExecutionStatus::SyntaxError;
-                        r.message_storage = AutoString8(tbl_res.message);
-                        r.message         = String8(r.message_storage);
-                        co_return r;
+                        co_return Failure{
+                            .status  = ExecutionStatus::SyntaxError,
+                            .message = AutoString8(tbl_res.message),
+                        };
                     }
                     if (tbl_res.error == schema::Error::InvalidOptions) {
-                        ExecutionResult r;
-                        r.status          = ExecutionStatus::Invalid;
-                        r.message_storage = AutoString8(tbl_res.message);
-                        r.message         = String8(r.message_storage);
-                        co_return r;
+                        co_return Failure{
+                            .status  = ExecutionStatus::Invalid,
+                            .message = AutoString8(tbl_res.message),
+                        };
                     }
                     if (tbl_res.error == schema::Error::MissingPrimaryKey) {
-                        co_return ExecutionResult{
+                        co_return Failure{
                             .status  = ExecutionStatus::Invalid,
-                            .message = "No PRIMARY KEY specified (exactly one required)",
+                            .message = AutoString8("No PRIMARY KEY specified (exactly one required)"),
                         };
                     }
                     co_return create_server_error("Failed to create table");
                 }
 
-                co_return create_table_created(ks_name, stmt.name.table_name);
+                co_return schema_changed(SchemaChangeType::Created, SchemaChangeTarget::Table, ks_name, stmt.name.table_name);
             } else if constexpr (SameAs<T, UseKeyspace>) {
                 if (is_system_keyspace(stmt.keyspace)) {
                     current_keyspace = stmt.keyspace;
-                    co_return create_use_keyspace(current_keyspace);
+                    co_return KeyspaceSet{AutoString8(current_keyspace)};
                 }
 
                 auto ks = schema::read_keyspace(schema, stmt.keyspace).value;
@@ -3106,7 +2892,7 @@ namespace cql::engine {
                 }
                 current_keyspace = stmt.keyspace;
 
-                co_return create_use_keyspace(current_keyspace);
+                co_return KeyspaceSet{AutoString8(current_keyspace)};
             } else if constexpr (SameAs<T, AlterKeyspace>) {
                 if (is_system_keyspace(stmt.keyspace)) {
                     co_return create_system_keyspace_invalid();
@@ -3114,15 +2900,17 @@ namespace cql::engine {
 
                 auto ks = schema::read_keyspace(schema, stmt.keyspace).value;
                 if (ks == nullptr) {
-                    co_return (stmt.if_exists) ? create_void_success() : create_keyspace_not_found(stmt.keyspace);
+                    if (stmt.if_exists) {
+                        co_return Done{};
+                    }
+                    co_return create_keyspace_not_found(stmt.keyspace);
                 }
 
                 if (auto vr = schema::parse_keyspace_options(stmt.options); vr.error != schema::Error::None) {
-                    ExecutionResult r;
-                    r.status          = (vr.error == schema::Error::SyntaxOptions) ? ExecutionStatus::SyntaxError : ExecutionStatus::ConfigError;
-                    r.message_storage = AutoString8(vr.message);
-                    r.message         = String8(r.message_storage);
-                    co_return r;
+                    co_return Failure{
+                        .status  = (vr.error == schema::Error::SyntaxOptions) ? ExecutionStatus::SyntaxError : ExecutionStatus::ConfigError,
+                        .message = AutoString8(vr.message),
+                    };
                 }
 
                 // ALTER KEYSPACE must specify at least one replication option when changing
@@ -3150,9 +2938,9 @@ namespace cql::engine {
                         }
                     }
                     if (non_class_count == 0) {
-                        co_return ExecutionResult{
+                        co_return Failure{
                             .status  = ExecutionStatus::ConfigError,
-                            .message = "ALTER KEYSPACE requires at least one replication option",
+                            .message = AutoString8("ALTER KEYSPACE requires at least one replication option"),
                         };
                     }
                 }
@@ -3167,7 +2955,7 @@ namespace cql::engine {
                     }
                 }
 
-                co_return create_schema_changed(stmt.keyspace);
+                co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Keyspace, stmt.keyspace);
             } else if constexpr (SameAs<T, DropKeyspace>) {
                 if (is_system_keyspace(stmt.keyspace)) {
                     co_return create_system_keyspace_invalid();
@@ -3175,28 +2963,34 @@ namespace cql::engine {
 
                 auto ks = schema::read_keyspace(schema, stmt.keyspace).value;
                 if (ks == nullptr) {
-                    co_return (stmt.if_exists) ? create_void_success() : create_keyspace_not_found(stmt.keyspace);
+                    if (stmt.if_exists) {
+                        co_return Done{};
+                    }
+                    co_return create_keyspace_not_found(stmt.keyspace);
                 }
 
                 co_await schema::delete_keyspace(schema, stmt.keyspace);
 
-                co_return create_schema_change("DROPPED", SchemaChangeTarget::Keyspace, stmt.keyspace, "");
+                co_return schema_changed(SchemaChangeType::Dropped, SchemaChangeTarget::Keyspace, stmt.keyspace, "");
             } else if constexpr (SameAs<T, DropTable>) {
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
                 auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
-                    co_return (stmt.if_exists && ksr.not_found) ? create_void_success() : move(*ksr.error);
+                    if (stmt.if_exists && ksr.not_found) {
+                        co_return Done{};
+                    }
+                    co_return move(*ksr.error);
                 }
                 auto ks = ksr.ks;
 
                 if ((co_await schema::delete_table(schema, *ks, stmt.table.table_name)).error != schema::Error::None) {
                     if (stmt.if_exists) {
-                        co_return create_void_success();
+                        co_return Done{};
                     }
                     co_return create_table_not_found(ks_name, stmt.table.table_name);
                 }
 
-                co_return create_schema_change("DROPPED", SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
+                co_return schema_changed(SchemaChangeType::Dropped, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
             } else if constexpr (SameAs<T, TruncateTable>) {
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
                 auto    ksr     = resolve_ks(schema, ks_name);
@@ -3213,175 +3007,9 @@ namespace cql::engine {
                 auto partitions = schema::partition_btree(*tbl, tx);
                 co_await btree::truncate(partitions);
 
-                co_return create_void_success();
+                co_return Done{};
             } else if constexpr (SameAs<T, Select>) {
-                ZoneScopedN("engine::select");
-                String8 ks_name = resolve_ks_name(stmt.from.keyspace_name, current_keyspace);
-                if (ks_name.length == 0) {
-                    co_return create_no_keyspace_specified();
-                }
-
-                auto system_vr = try_system_select(shard.virtual_tables, schema, ks_name, stmt.from.table_name);
-                if (system_vr) {
-                    if (stmt.where) {
-                        apply_virtual_where(*system_vr, *stmt.where, ctx);
-                    }
-                    // Apply column projection for `SELECT col1, col2 FROM system.X` shapes.
-                    // SELECT * leaves clauses empty and keeps the full row.
-                    if (stmt.select.clauses.length > 0) {
-                        DynamicArray<U64> keep_idx;
-                        bool              all_simple = true;
-                        for (const auto& sc : stmt.select.clauses) {
-                            if (!type_matches_tag<ColumnName>(sc.column.value)) {
-                                all_simple = false;
-                                break;
-                            }
-                            const auto& cn  = get<ColumnName>(sc.column.value);
-                            U64         hit = system_vr->columns.length;
-                            for (U64 ci = 0; ci < system_vr->columns.length; ci++) {
-                                if (system_vr->columns[ci].name == String8(cn.identifier)) {
-                                    hit = ci;
-                                    break;
-                                }
-                            }
-                            if (hit == system_vr->columns.length) {
-                                all_simple = false;
-                                break;
-                            }
-                            push_back(keep_idx, hit);
-                        }
-                        if (all_simple) {
-                            VirtualRows projected;
-                            projected.keyspace = move(system_vr->keyspace);
-                            projected.table    = move(system_vr->table);
-                            for (U64 i = 0; i < keep_idx.length; i++) {
-                                push_back(projected.columns, system_vr->columns[keep_idx[i]]);
-                            }
-                            for (const auto& row : system_vr->rows) {
-                                VirtualRow new_row;
-                                for (U64 i = 0; i < keep_idx.length; i++) {
-                                    push_back(new_row.values, row.values[keep_idx[i]]);
-                                }
-                                push_back(projected.rows, move(new_row));
-                            }
-                            system_vr = move(projected);
-                        }
-                    }
-                    co_return ExecutionResult{
-                        .status       = ExecutionStatus::Success,
-                        .kind         = ResultKind::VirtualRows,
-                        .keyspace     = AutoString8(ks_name),
-                        .table        = AutoString8(stmt.from.table_name),
-                        .virtual_rows = move(system_vr),
-                    };
-                }
-                // reading a system table that isn't implemented is a missing table, not a modification
-                if (is_system_keyspace(ks_name)) {
-                    co_return create_table_not_found(ks_name, stmt.from.table_name);
-                }
-
-                auto ks = schema::read_keyspace(schema, ks_name).value;
-                if (ks == nullptr) {
-                    co_return create_keyspace_not_found(ks_name);
-                }
-
-                auto tbl = schema::read_table(*ks, stmt.from.table_name).value;
-                if (tbl == nullptr) {
-                    co_return create_table_not_found(ks_name, stmt.from.table_name);
-                }
-
-                if (stmt.transform && *stmt.transform == Select::Transform::JSON) {
-                    co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "SELECT JSON is not supported"};
-                }
-                if (stmt.group_by) {
-                    co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "GROUP BY is not supported"};
-                }
-                if (stmt.per_partition_limit.value) {
-                    co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "PER PARTITION LIMIT is not supported"};
-                }
-
-                U64 limit_count = MAX_U64;
-                if (type_matches_tag<S64>(stmt.limit.value)) {
-                    if (get<S64>(stmt.limit.value) <= 0) {
-                        co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "LIMIT must be strictly positive"};
-                    }
-                    limit_count = U64(get<S64>(stmt.limit.value));
-                }
-
-                planner::SelectPlan sp = planner::plan_select(stmt, *tbl, ctx);
-                if (auto err = create_error_if_plan_invalid(sp.result)) {
-                    co_return move(*err);
-                }
-
-                if (sp.projection.is_aggregate) {
-                    co_return co_await execute_select_aggregate(
-                        tx, tbl, ks_name, stmt.from.table_name, stmt, sp, ctx
-                    );
-                }
-
-                if (projection_needs_cell_meta(sp.projection)) {
-                    co_return co_await execute_select_with_meta(
-                        tx, tbl, ks_name, stmt.from.table_name, stmt, sp, ctx, limit_count
-                    );
-                }
-
-                // Extract column indices for native layer from projection ops.
-                DynamicArray<U64>                   select_col_indices;
-                DynamicArray<Optional<AutoString8>> select_col_aliases;
-                {
-                    // @note projection-op index → SELECT-clause index. In this raw-Rows path
-                    // every clause is a plain ColumnName (Function / Cast clauses route to the
-                    // VirtualRows path), so each ColumnRef op corresponds 1:1 to a clause.
-                    U64 clause_idx = 0;
-                    for (const auto& op : sp.projection.ops) {
-                        if (type_matches_tag<planner::SelectOp::ColumnRef>(op.value)) {
-                            push_back(select_col_indices, get<planner::SelectOp::ColumnRef>(op.value).col_idx);
-                            if (clause_idx < stmt.select.clauses.length && stmt.select.clauses[clause_idx].as.has_value()) {
-                                push_back(select_col_aliases, Optional<AutoString8>{*stmt.select.clauses[clause_idx].as});
-                            } else {
-                                push_back(select_col_aliases, Optional<AutoString8>{});
-                            }
-                        }
-                        clause_idx++;
-                    }
-                }
-
-                if (sp.locator.index_col_idx) {
-                    co_return co_await execute_select_index(
-                        tx, tbl, ks_name, stmt.from.table_name, sp, move(select_col_indices), move(select_col_aliases), limit_count, ctx
-                    );
-                }
-
-                if (stmt.order_by && sp.locator.pk.in_values.length > 0) {
-                    co_return co_await execute_select_pk_in_ordered(
-                        tx, tbl, ks_name, stmt.from.table_name, sp, move(select_col_indices), move(select_col_aliases), limit_count, ctx
-                    );
-                }
-
-                // @note PK IN must iterate listed partitions individually in input order
-                // (Cassandra semantics). A BTree range walk would return them in token order.
-                // has_in with empty in_values means an empty IN list (zero rows).
-                if (sp.locator.pk.in_values.length > 0 || sp.locator.pk.has_in) {
-                    co_return co_await execute_select_pk_in(
-                        tx, tbl, ks_name, stmt.from.table_name, stmt, sp, move(select_col_indices), move(select_col_aliases), limit_count, ctx
-                    );
-                }
-
-                auto row_range = co_await create_table_range_it(tx, tbl, sp.locator);
-                co_return ExecutionResult{
-                    .status             = ExecutionStatus::Success,
-                    .kind               = ResultKind::Rows,
-                    .keyspace           = AutoString8(ks_name),
-                    .table              = AutoString8(stmt.from.table_name),
-                    .row_limit_count    = limit_count,
-                    .is_distinct        = static_cast<bool>(stmt.transform),
-                    .rows               = move(row_range),
-                    .resolved_table     = tbl,
-                    .select_col_indices = move(select_col_indices),
-                    .select_col_aliases = move(select_col_aliases),
-                    .filter_predicates  = move(sp.filter.predicates),
-                    .filter_ctx         = ctx,
-                };
+                co_return co_await execute_select(shard, schema, tx, stmt, ctx, current_keyspace, sink);
             } else if constexpr (SameAs<T, Insert>) {
                 ZoneScopedN("engine::insert");
                 if (auto bad_ts = reject_using_timestamp(stmt.using_parameters)) {
@@ -3405,9 +3033,9 @@ namespace cql::engine {
                 }
 
                 if (planner::table_has_counter(*tbl)) {
-                    co_return ExecutionResult{
+                    co_return Failure{
                         .status  = ExecutionStatus::Invalid,
-                        .message = "INSERT statements are not allowed on counter tables, use UPDATE instead",
+                        .message = AutoString8("INSERT statements are not allowed on counter tables, use UPDATE instead"),
                     };
                 }
 
@@ -3471,7 +3099,7 @@ namespace cql::engine {
 
                         for (U64 pk_ci : tbl->partition_key_col_indices) {
                             if (!try_get_names_idx(tbl->cols[pk_ci].name)) {
-                                co_return create_insert_missing_pk(ks->name, tbl->name, tbl->cols[pk_ci].name);
+                                co_return create_missing_primary_key_part(ks->name, tbl->name, tbl->cols[pk_ci].name);
                             }
                         }
 
@@ -3504,7 +3132,7 @@ namespace cql::engine {
                             if (needs_clustering_row) {
                                 for (U64 ck_ci : tbl->clustering_key_col_indices) {
                                     if (!try_get_names_idx(tbl->cols[ck_ci].name)) {
-                                        co_return create_insert_missing_ck(ks->name, tbl->name, tbl->cols[ck_ci].name);
+                                        co_return create_missing_primary_key_part(ks->name, tbl->name, tbl->cols[ck_ci].name);
                                     }
                                 }
                                 DynamicArray<Evaluated> clustering_evals;
@@ -3519,7 +3147,7 @@ namespace cql::engine {
                         }
 
                         if (stmt.if_not_exists) {
-                            co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "INSERT ... IF NOT EXISTS is not supported"};
+                            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("INSERT ... IF NOT EXISTS is not supported")};
                         }
 
                         io::CellMetadata insert_cell_meta = resolve_mutation_cell_meta(stmt.using_parameters, tbl->options.default_ttl_ms);
@@ -3750,9 +3378,9 @@ namespace cql::engine {
                             }
                         }
 
-                        co_return create_void_success();
+                        co_return Done{};
                     } else if constexpr (SameAs<T, Insert::JsonClause>) {
-                        co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "INSERT ... JSON is not supported"};
+                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("INSERT ... JSON is not supported")};
                     } else {
                         static_assert(!SameAs<T, T>, "missing type case");
                     }
@@ -3766,7 +3394,7 @@ namespace cql::engine {
                     co_return move(*bad_ttl);
                 }
                 if (stmt.if_) {
-                    co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "UPDATE ... IF is not supported"};
+                    co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("UPDATE ... IF is not supported")};
                 }
 
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
@@ -3808,7 +3436,7 @@ namespace cql::engine {
                     co_await apply_for_ck(mp);
                 }
                 // else: empty PK IN → no-op
-                co_return create_void_success();
+                co_return Done{};
             } else if constexpr (SameAs<T, Delete>) {
                 ZoneScopedN("engine::delete");
                 if (auto bad_ts = reject_using_timestamp(stmt.using_parameters)) {
@@ -3816,11 +3444,11 @@ namespace cql::engine {
                 }
                 for (const auto& param : stmt.using_parameters) {
                     if (param.kind == UpdateParameter::Kind::TTL) {
-                        co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "DELETE USING TTL is not implemented"};
+                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("DELETE USING TTL is not implemented")};
                     }
                 }
                 if (stmt.if_) {
-                    co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "DELETE ... IF is not supported"};
+                    co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("DELETE ... IF is not supported")};
                 }
 
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
@@ -3862,18 +3490,24 @@ namespace cql::engine {
                     co_await apply_for_ck_del(mp);
                 }
                 // else: empty PK IN → no-op
-                co_return create_void_success();
+                co_return Done{};
             } else if constexpr (SameAs<T, AlterTable>) {
                 String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
                 auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
-                    co_return (stmt.if_exists && ksr.not_found) ? create_void_success() : move(*ksr.error);
+                    if (stmt.if_exists && ksr.not_found) {
+                        co_return Done{};
+                    }
+                    co_return move(*ksr.error);
                 }
                 auto ks = ksr.ks;
 
                 auto tbl = schema::read_table(*ks, stmt.table.table_name).value;
                 if (tbl == nullptr) {
-                    co_return (stmt.if_exists) ? create_void_success() : create_table_not_found(ks_name, stmt.table.table_name);
+                    if (stmt.if_exists) {
+                        co_return Done{};
+                    }
+                    co_return create_table_not_found(ks_name, stmt.table.table_name);
                 }
 
                 co_return co_await visit(stmt.alter_table_instruction, [tx, &schema, tbl, &ks_name, &stmt](const auto& instr) -> coroutine::Task<ExecutionResult> {
@@ -3882,19 +3516,18 @@ namespace cql::engine {
                         for (const auto& col_def : instr.column_definitions) {
                             auto resolved = schema::resolve_type_ast(schema, ks_name, col_def.type);
                             if (resolved.error != schema::Error::None) {
-                                ExecutionResult er;
-                                er.status          = ExecutionStatus::Invalid;
-                                er.keyspace        = AutoString8(ks_name);
-                                er.message_storage = AutoString8(resolved.message);
-                                er.message         = String8(er.message_storage);
-                                co_return er;
+                                co_return Failure{
+                                    .status   = ExecutionStatus::Invalid,
+                                    .message  = AutoString8(resolved.message),
+                                    .keyspace = AutoString8(ks_name),
+                                };
                             }
                             auto existing = schema::read_column(*tbl, col_def.name.identifier);
                             if (existing.error == schema::Error::None) {
                                 if (instr.if_not_exists) {
                                     continue;
                                 }
-                                co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "Column already exists"};
+                                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Column already exists")};
                             }
                             bool found_tombstoned = false;
                             for (const auto& col : tbl->cols) {
@@ -3906,7 +3539,7 @@ namespace cql::engine {
                                         if (instr.if_not_exists) {
                                             goto next_col;
                                         }
-                                        co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "Cannot re-add previously dropped column"};
+                                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Cannot re-add previously dropped column")};
                                     }
                                     break;
                                 }
@@ -3919,7 +3552,7 @@ namespace cql::engine {
                             }
                         next_col:;
                         }
-                        co_return create_schema_changed(ks_name, stmt.table.table_name);
+                        co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
                     } else if constexpr (SameAs<I, AlterTable::DropColumnInstruction>) {
                         // Validate every column before dropping any, so a rejected statement changes nothing.
                         for (const auto& col_name : instr.columns) {
@@ -3928,19 +3561,18 @@ namespace cql::engine {
                                 if (instr.if_exists) {
                                     continue;
                                 }
-                                co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "Column does not exist"};
+                                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Column does not exist")};
                             }
-                            ExecutionResult rejected{.status = ExecutionStatus::Invalid};
+                            Failure rejected{.status = ExecutionStatus::Invalid};
                             if (col_res.value->key_kind != schema::KeyKind::None) {
-                                rejected.message_storage = AutoString8("Cannot drop PRIMARY KEY part ") + String8(col_name.identifier);
+                                rejected.message = AutoString8("Cannot drop PRIMARY KEY part ") + String8(col_name.identifier);
                             }
                             for (const auto& idx : tbl->indexes) {
                                 if (!idx.tombstone && String8(tbl->cols[idx.col_idx].name) == String8(col_name.identifier)) {
-                                    rejected.message_storage = AutoString8("Cannot drop column ") + String8(col_name.identifier) + " because it has dependent secondary indexes (" + idx.name + ")";
+                                    rejected.message = AutoString8("Cannot drop column ") + String8(col_name.identifier) + " because it has dependent secondary indexes (" + idx.name + ")";
                                 }
                             }
-                            if (rejected.message_storage.length > 0) {
-                                rejected.message = String8(rejected.message_storage);
+                            if (rejected.message.length > 0) {
                                 co_return rejected;
                             }
                         }
@@ -3956,11 +3588,11 @@ namespace cql::engine {
                         if (dropped_regular) {
                             co_await compact_after_column_drop(tx, tbl);
                         }
-                        co_return create_schema_changed(ks_name, stmt.table.table_name);
+                        co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
                     } else if constexpr (SameAs<I, AlterTable::RenameColumnInstruction>) {
-                        co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "ALTER TABLE ... RENAME is not supported"};
+                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("ALTER TABLE ... RENAME is not supported")};
                     } else if constexpr (SameAs<I, AlterTable::AlterColumnInstruction>) {
-                        co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "ALTER TABLE ... ALTER is not supported"};
+                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("ALTER TABLE ... ALTER is not supported")};
                     } else if constexpr (SameAs<I, Options>) {
                         // Wrap loose Options in a TableOptions AST node so we can reuse schema::parse_table_options
                         CreateTable::TableOptions wrapped{};
@@ -3969,11 +3601,10 @@ namespace cql::engine {
                         }
                         auto popts = schema::parse_table_options(wrapped);
                         if (popts.error != schema::Error::None) {
-                            ExecutionResult r;
-                            r.status          = ExecutionStatus::SyntaxError;
-                            r.message_storage = AutoString8(popts.message);
-                            r.message         = String8(r.message_storage);
-                            co_return r;
+                            co_return Failure{
+                                .status  = ExecutionStatus::SyntaxError,
+                                .message = AutoString8(popts.message),
+                            };
                         }
                         // Merge: start with current options, overwrite only those mentioned in WITH.
                         schema::TableOptions merged = tbl->options;
@@ -3992,7 +3623,7 @@ namespace cql::engine {
                             }
                         }
                         co_await schema::set_table_options(schema, *tbl, merged);
-                        co_return create_schema_changed(ks_name, stmt.table.table_name);
+                        co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
                     } else {
                         static_assert(!SameAs<I, I>);
                         co_return ExecutionResult{};
@@ -4012,7 +3643,7 @@ namespace cql::engine {
 
                 Optional<U64> col_idx = schema::find_column(*tbl, stmt.column_name);
                 if (!col_idx) {
-                    co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "column not found"};
+                    co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("column not found")};
                 }
                 const auto& col_type = tbl->cols[*col_idx].type.value;
 
@@ -4028,35 +3659,35 @@ namespace cql::engine {
                     } else if (sel == "full") {
                         kind = schema::IndexKind::Full;
                     } else {
-                        co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "Unsupported index selector function"};
+                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Unsupported index selector function")};
                     }
                 }
 
                 if (type_matches_tag<type::Basic>(col_type)) {
                     if (stmt.selector) {
-                        co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "Selector function on non-collection column"};
+                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Selector function on non-collection column")};
                     }
                 } else if (type_matches_tag<type::List>(col_type) || type_matches_tag<type::Set>(col_type)) {
                     if (kind == schema::IndexKind::Keys || kind == schema::IndexKind::Entries) {
-                        co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "Cannot create keys() or entries() index on a list/set column"};
+                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Cannot create keys() or entries() index on a list/set column")};
                     }
                     const auto& el = type_matches_tag<type::List>(col_type)
                                        ? get<type::List>(col_type).element
                                        : get<type::Set>(col_type).key;
                     if (!type_matches_tag<type::Basic>(el.value)) {
-                        co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "Cannot index collection of complex element type"};
+                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Cannot index collection of complex element type")};
                     }
                 } else if (type_matches_tag<type::Map>(col_type)) {
                     // @note Cassandra/Scylla default plain `CREATE INDEX ON map_col` to values(map_col).
                     const auto& m = get<type::Map>(col_type);
                     if (!type_matches_tag<type::Basic>(m.key.value) || !type_matches_tag<type::Basic>(m.value.value)) {
-                        co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "Cannot index map with complex key or value type"};
+                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Cannot index map with complex key or value type")};
                     }
                 } else {
-                    co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "Cannot create index on column of this type"};
+                    co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Cannot create index on column of this type")};
                 }
                 if (tbl->cols[*col_idx].key_kind == schema::KeyKind::PartitionKey && tbl->partition_key_col_indices.length == 1) {
-                    co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "cannot create secondary index on the only partition key column"};
+                    co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("cannot create secondary index on the only partition key column")};
                 }
 
                 AutoString8 index_name;
@@ -4070,29 +3701,33 @@ namespace cql::engine {
                 }
 
                 if (schema::read_index(*tbl, index_name).error == schema::Error::None) {
-                    co_return stmt.if_not_exists ? create_void_success()
-                                                 : ExecutionResult{.status = ExecutionStatus::AlreadyExists, .message = "index already exists"};
+                    if (stmt.if_not_exists) {
+                        co_return Done{};
+                    }
+                    co_return Failure{.status = ExecutionStatus::AlreadyExists, .message = AutoString8("index already exists")};
                 }
 
                 auto res = co_await schema::create_index(schema, *tbl, *col_idx, index_name, kind);
                 if (res.error == schema::Error::InvalidOptions) {
-                    ExecutionResult r;
-                    r.status          = ExecutionStatus::Invalid;
-                    r.message_storage = AutoString8(res.message);
-                    r.message         = String8(r.message_storage);
-                    co_return r;
+                    co_return Failure{
+                        .status  = ExecutionStatus::Invalid,
+                        .message = AutoString8(res.message),
+                    };
                 }
                 if (res.error != schema::Error::None) {
                     co_return create_server_error("failed to create index");
                 }
                 co_await backfill_index(tx, tbl, *res.value);
 
-                co_return create_schema_changed(ks_name, stmt.table.table_name);
+                co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
             } else if constexpr (SameAs<T, DropIndex>) {
                 String8 ks_name = resolve_ks_name(stmt.index_name.keyspace_name, current_keyspace);
                 auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
-                    co_return (stmt.if_exists && ksr.not_found) ? create_void_success() : move(*ksr.error);
+                    if (stmt.if_exists && ksr.not_found) {
+                        co_return Done{};
+                    }
+                    co_return move(*ksr.error);
                 }
                 auto ks = ksr.ks;
 
@@ -4108,11 +3743,13 @@ namespace cql::engine {
                     }
                 }
                 if (found_tbl == nullptr) {
-                    co_return (stmt.if_exists) ? create_void_success()
-                                               : ExecutionResult{.status = ExecutionStatus::Invalid, .message = "index not found"};
+                    if (stmt.if_exists) {
+                        co_return Done{};
+                    }
+                    co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("index not found")};
                 }
                 co_await schema::delete_index(schema, *found_tbl, idx_name_str);
-                co_return create_schema_changed(ks_name, found_tbl->name);
+                co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, found_tbl->name);
             } else if constexpr (SameAs<T, CreateType>) {
                 String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
                 auto    ksr     = resolve_ks(schema, ks_name);
@@ -4122,14 +3759,13 @@ namespace cql::engine {
                 auto ks = ksr.ks;
                 if (schema::read_udt(*ks, stmt.name.table_name).value != nullptr) {
                     if (stmt.if_not_exists) {
-                        co_return create_void_success();
+                        co_return Done{};
                     }
-                    ExecutionResult r;
-                    r.status          = ExecutionStatus::AlreadyExists;
-                    r.keyspace        = AutoString8(ks_name);
-                    r.message_storage = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " already exists";
-                    r.message         = String8(r.message_storage);
-                    co_return r;
+                    co_return Failure{
+                        .status   = ExecutionStatus::AlreadyExists,
+                        .message  = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " already exists",
+                        .keyspace = AutoString8(ks_name),
+                    };
                 }
 
                 DynamicArray<AutoString8> field_names;
@@ -4137,26 +3773,24 @@ namespace cql::engine {
                 for (const auto& fd : stmt.fields) {
                     auto resolved = schema::resolve_type_ast(schema, ks_name, fd.type);
                     if (resolved.error != schema::Error::None) {
-                        ExecutionResult er;
-                        er.status          = ExecutionStatus::Invalid;
-                        er.keyspace        = AutoString8(ks_name);
-                        er.message_storage = AutoString8(resolved.message);
-                        er.message         = String8(er.message_storage);
-                        co_return er;
+                        co_return Failure{
+                            .status   = ExecutionStatus::Invalid,
+                            .message  = AutoString8(resolved.message),
+                            .keyspace = AutoString8(ks_name),
+                        };
                     }
                     push_back(field_names, AutoString8(fd.name.identifier));
                     push_back(field_types, move(resolved.value));
                 }
                 auto res = co_await schema::create_udt(schema, *ks, stmt.name.table_name, move(field_names), move(field_types));
                 if (res.error != schema::Error::None) {
-                    ExecutionResult er;
-                    er.status          = ExecutionStatus::Invalid;
-                    er.keyspace        = AutoString8(ks_name);
-                    er.message_storage = AutoString8(res.message);
-                    er.message         = String8(er.message_storage);
-                    co_return er;
+                    co_return Failure{
+                        .status   = ExecutionStatus::Invalid,
+                        .message  = AutoString8(res.message),
+                        .keyspace = AutoString8(ks_name),
+                    };
                 }
-                co_return create_schema_change("CREATED", SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
+                co_return schema_changed(SchemaChangeType::Created, SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
             } else if constexpr (SameAs<T, AlterType>) {
                 String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
                 auto    ksr     = resolve_ks(schema, ks_name);
@@ -4165,76 +3799,73 @@ namespace cql::engine {
                 }
                 auto ks = ksr.ks;
                 if (schema::read_udt(*ks, stmt.name.table_name).value == nullptr) {
-                    ExecutionResult r;
-                    r.status          = ExecutionStatus::Invalid;
-                    r.keyspace        = AutoString8(ks_name);
-                    r.message_storage = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " does not exist";
-                    r.message         = String8(r.message_storage);
-                    co_return r;
+                    co_return Failure{
+                        .status   = ExecutionStatus::Invalid,
+                        .message  = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " does not exist",
+                        .keyspace = AutoString8(ks_name),
+                    };
                 }
                 if (type_matches_tag<AlterType::AddFieldInstruction>(stmt.instruction)) {
                     const auto& ins = get<AlterType::AddFieldInstruction>(stmt.instruction);
                     for (const auto& fd : ins.fields) {
                         auto resolved = schema::resolve_type_ast(schema, ks_name, fd.type);
                         if (resolved.error != schema::Error::None) {
-                            ExecutionResult er;
-                            er.status          = ExecutionStatus::Invalid;
-                            er.keyspace        = AutoString8(ks_name);
-                            er.message_storage = AutoString8(resolved.message);
-                            er.message         = String8(er.message_storage);
-                            co_return er;
+                            co_return Failure{
+                                .status   = ExecutionStatus::Invalid,
+                                .message  = AutoString8(resolved.message),
+                                .keyspace = AutoString8(ks_name),
+                            };
                         }
                         auto res = co_await schema::alter_udt_add_field(schema, *ks, stmt.name.table_name, AutoString8(fd.name.identifier), move(resolved.value));
                         if (res.error != schema::Error::None) {
-                            ExecutionResult er;
-                            er.status          = ExecutionStatus::Invalid;
-                            er.keyspace        = AutoString8(ks_name);
-                            er.message_storage = AutoString8(res.message);
-                            er.message         = String8(er.message_storage);
-                            co_return er;
+                            co_return Failure{
+                                .status   = ExecutionStatus::Invalid,
+                                .message  = AutoString8(res.message),
+                                .keyspace = AutoString8(ks_name),
+                            };
                         }
                     }
                 } else {
                     const auto& ins = get<AlterType::RenameFieldInstruction>(stmt.instruction);
                     auto        res = co_await schema::alter_udt_rename_fields(schema, *ks, stmt.name.table_name, ins.old_to_new_fields);
                     if (res.error != schema::Error::None) {
-                        ExecutionResult er;
-                        er.status          = ExecutionStatus::Invalid;
-                        er.keyspace        = AutoString8(ks_name);
-                        er.message_storage = AutoString8(res.message);
-                        er.message         = String8(er.message_storage);
-                        co_return er;
+                        co_return Failure{
+                            .status   = ExecutionStatus::Invalid,
+                            .message  = AutoString8(res.message),
+                            .keyspace = AutoString8(ks_name),
+                        };
                     }
                 }
-                co_return create_schema_change("UPDATED", SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
+                co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
             } else if constexpr (SameAs<T, DropType>) {
                 String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
                 auto    ksr     = resolve_ks(schema, ks_name);
                 if (ksr.error) {
-                    co_return (stmt.if_exists && ksr.not_found) ? create_void_success() : move(*ksr.error);
+                    if (stmt.if_exists && ksr.not_found) {
+                        co_return Done{};
+                    }
+                    co_return move(*ksr.error);
                 }
                 auto ks = ksr.ks;
                 if (schema::read_udt(*ks, stmt.name.table_name).value == nullptr) {
                     if (stmt.if_exists) {
-                        co_return create_void_success();
+                        co_return Done{};
                     }
-                    ExecutionResult r;
-                    r.status          = ExecutionStatus::Invalid;
-                    r.keyspace        = AutoString8(ks_name);
-                    r.message_storage = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " does not exist";
-                    r.message         = String8(r.message_storage);
-                    co_return r;
+                    co_return Failure{
+                        .status   = ExecutionStatus::Invalid,
+                        .message  = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " does not exist",
+                        .keyspace = AutoString8(ks_name),
+                    };
                 }
                 auto res = co_await schema::delete_udt(schema, *ks, stmt.name.table_name);
                 if (res.error != schema::Error::None) {
-                    ExecutionResult er;
-                    er.status          = ExecutionStatus::Invalid;
-                    er.keyspace        = AutoString8(ks_name);
-                    er.message_storage = AutoString8(res.message);
-                    er.message         = String8(er.message_storage);
-                    co_return er;
+                    co_return Failure{
+                        .status   = ExecutionStatus::Invalid,
+                        .message  = AutoString8(res.message),
+                        .keyspace = AutoString8(ks_name),
+                    };
                 }
-                co_return create_schema_change("DROPPED", SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
+                co_return schema_changed(SchemaChangeType::Dropped, SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
             } else if constexpr (SameAs<T, Batch>) {
                 ZoneScopedN("engine::batch");
                 // @note batch-level USING TIMESTAMP/TTL falls through to children that don't supply their own.
@@ -4242,7 +3873,7 @@ namespace cql::engine {
                     co_return move(*bad_ts);
                 }
 
-                auto dispatch_child = [&shard, &schema, tx, &ctx, &current_keyspace, &stmt](const auto& m) -> coroutine::Task<ExecutionResult> {
+                auto dispatch_child = [&shard, &schema, tx, &ctx, &current_keyspace, &stmt, sink](const auto& m) -> coroutine::Task<ExecutionResult> {
                     using M     = Decay<decltype(m)>;
                     M child_mod = m;
                     if (child_mod.using_parameters.length == 0) {
@@ -4257,23 +3888,23 @@ namespace cql::engine {
                         has_conditional = static_cast<bool>(child_mod.if_);
                     }
                     if (has_conditional) {
-                        co_return ExecutionResult{
+                        co_return Failure{
                             .status  = ExecutionStatus::Invalid,
-                            .message = "Conditional statements (IF / IF NOT EXISTS) inside BATCH are not supported",
+                            .message = AutoString8("Conditional statements (IF / IF NOT EXISTS) inside BATCH are not supported"),
                         };
                     }
                     Statement child;
                     child.value = move(child_mod);
-                    co_return co_await execute_inside_transaction(shard, schema, tx, child, ctx, current_keyspace);
+                    co_return co_await execute_inside_transaction(shard, schema, tx, child, ctx, current_keyspace, sink);
                 };
 
                 for (const auto& mod : stmt.statements) {
                     ExecutionResult child_res = co_await visit(mod.value, dispatch_child);
-                    if (child_res.status != ExecutionStatus::Success) {
+                    if (type_matches_tag<Failure>(child_res)) {
                         co_return child_res;
                     }
                 }
-                co_return create_void_success();
+                co_return Done{};
             } else {
                 static_assert(false, "Unhandled statement type in engine::execute_inside_transaction");
             }
@@ -4319,29 +3950,24 @@ namespace cql::engine {
         return visit(statement.value, []<typename T>(const T&) { return access_of<T>(); });
     }
 
-    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, const Statement& statement, AutoString8& current_keyspace) {
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, const Statement& statement, AutoString8& current_keyspace, RowSink sink) {
         // @note an exclusive write keeps every other request out until its schema version is
         // published, so each request pins the version its pager state was written with
         switch (access_of(statement)) {
             case StatementAccess::Session: {
                 SchemaPin schema = pin(catalog.schemas);
-                co_return co_await execute_inside_transaction(shard, schema.version->schema, pager::Tx{}, statement, EvalContext{}, current_keyspace);
+                co_return co_await execute_inside_transaction(shard, schema.version->schema, pager::Tx{}, statement, EvalContext{}, current_keyspace, sink);
             }
             case StatementAccess::Read: {
                 pager::ReadTx tx     = co_await pager::begin_read(*shard.pager);
                 SchemaPin     schema = pin(catalog.schemas);
-                auto          result = co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
-                if (result.status == ExecutionStatus::Success && result.kind == ResultKind::Rows) {
-                    result.read_tx = move(tx);
-                    result.schema  = move(schema);
-                }
-                co_return result;
+                co_return co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace, sink);
             }
             case StatementAccess::Write: {
                 pager::WriteTx tx     = co_await pager::begin_write(*shard.pager, pager::WriteKind::Normal);
                 SchemaPin      schema = pin(catalog.schemas);
-                auto           result = co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
-                if (result.status != ExecutionStatus::Success) {
+                auto           result = co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace, sink);
+                if (type_matches_tag<Failure>(result)) {
                     co_await pager::abort(tx);
                 } else {
                     co_await pager::commit(tx);
@@ -4352,8 +3978,8 @@ namespace cql::engine {
                 pager::WriteTx tx     = co_await pager::begin_write(*shard.pager, pager::WriteKind::Exclusive);
                 SchemaPin      next   = co_await load_schema_version(tx.handle);
                 U64            loaded = next.version->schema.version;
-                auto           result = co_await execute_inside_transaction(shard, next.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
-                if (result.status != ExecutionStatus::Success) {
+                auto           result = co_await execute_inside_transaction(shard, next.version->schema, tx.handle, statement, EvalContext{}, current_keyspace, sink);
+                if (type_matches_tag<Failure>(result)) {
                     co_await pager::abort(tx);
                     co_return result;
                 }
@@ -4953,15 +4579,12 @@ namespace cql::engine {
         return error;
     }
 
-    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, Statement& statement, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace) {
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, Statement& statement, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace, RowSink sink) {
         AutoString8 bind_error = bind_values_to_statement(statement, bound_values);
         if (bind_error.length > 0) {
-            ExecutionResult r{.status = ExecutionStatus::Invalid};
-            r.message_storage = move(bind_error);
-            r.message         = String8(r.message_storage);
-            co_return r;
+            co_return create_invalid(move(bind_error));
         }
-        co_return co_await execute(shard, catalog, statement, current_keyspace);
+        co_return co_await execute(shard, catalog, statement, current_keyspace, sink);
     }
 
     // ========================================================================
@@ -5036,26 +4659,20 @@ namespace cql::engine {
 
         auto* existing = find(cache.entries, id);
         if (existing != nullptr && (existing->query_string != query || existing->prepare_keyspace != current_keyspace)) {
-            return {.status = ExecutionStatus::ServerError, .message = "Prepared statement id collision"};
+            return create_server_error("Prepared statement id collision");
         }
         if (existing != nullptr && existing->schema_version == schema.version) {
-            return {.status = ExecutionStatus::Success, .id = id, .entry = existing};
+            return Prepared{.id = id, .entry = existing};
         }
 
         auto pr = parsers::parse(query);
         if (!pr.statement) {
-            PrepareResult r{.status = ExecutionStatus::SyntaxError};
-            r.message_storage = move(pr.err);
-            r.message         = (r.message_storage.length > 0) ? String8(r.message_storage.c_str, r.message_storage.length) : String8("Failed to parse CQL");
-            return r;
+            return Failure{.status = ExecutionStatus::SyntaxError, .message = pr.err.length > 0 ? move(pr.err) : AutoString8("Failed to parse CQL")};
         }
 
         BindCollection binds = collect_bind_variables(schema, *pr.statement, current_keyspace);
         if (binds.error.length > 0) {
-            PrepareResult r{.status = ExecutionStatus::Invalid};
-            r.message_storage = move(binds.error);
-            r.message         = String8(r.message_storage);
-            return r;
+            return create_invalid(move(binds.error));
         }
 
         if (existing == nullptr && cache.count >= MAX_LIVE_PREPARED_STATEMENTS) {
@@ -5101,7 +4718,7 @@ namespace cql::engine {
             entry.pk_indices = partition_key_bind_indices(*tbl, entry.bind_variables);
         });
 
-        return {.status = ExecutionStatus::Success, .id = id, .entry = &entry};
+        return Prepared{.id = id, .entry = &entry};
     }
 
     PreparedEntry* try_get_prepared(Catalog& catalog, U64 prepared_id) {
@@ -5117,21 +4734,21 @@ namespace cql::engine {
 
     // @note a prepared statement resolves unqualified names against the keyspace it was
     // prepared in, not the connection's keyspace at execution time.
-    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, U64 prepared_id, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace) {
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, U64 prepared_id, DynamicArray<Term>&& bound_values, AutoString8& current_keyspace, RowSink sink) {
         auto* entry = try_get_prepared(catalog, prepared_id);
         if (entry == nullptr) {
-            co_return ExecutionResult{.status = ExecutionStatus::Invalid, .message = "Prepared statement not found"};
+            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Prepared statement not found")};
         }
 
         auto pr = parsers::parse(String8(entry->query_string));
         if (!pr.statement) {
-            co_return ExecutionResult{.status = ExecutionStatus::ServerError, .message = "Failed to re-parse prepared query"};
+            co_return Failure{.status = ExecutionStatus::ServerError, .message = AutoString8("Failed to re-parse prepared query")};
         }
         qualify_statement(*pr.statement, String8(entry->prepare_keyspace));
 
         AutoString8 statement_keyspace = entry->prepare_keyspace;
-        auto        result             = co_await execute(shard, catalog, *pr.statement, move(bound_values), statement_keyspace);
-        if (result.status == ExecutionStatus::Success && result.kind == ResultKind::UseKeyspace) {
+        auto        result             = co_await execute(shard, catalog, *pr.statement, move(bound_values), statement_keyspace, sink);
+        if (type_matches_tag<KeyspaceSet>(result)) {
             current_keyspace = statement_keyspace;
         }
         co_return result;

@@ -214,6 +214,10 @@ export namespace cql {
     coroutine::Task<RowIterator> create_table_gt_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key);
     coroutine::Task<RowIterator> create_table_ge_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key);
 
+    // The clustering key of the row `it` points at: empty for a static-only row or a table without
+    // clustering keys. Valid until `it` moves.
+    TArrayView<const U8, U16> clustering_key(const RowIterator& it);
+
     struct RowRange {
         RowIterator start;
         RowIterator stop;
