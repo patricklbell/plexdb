@@ -13,7 +13,7 @@ import cql.column_types;
 import cql.engine.storage.io;
 import cql.engine.storage.key;
 import cql.engine.storage.rows;
-import cql.engine.language.types;
+import cql.language.types;
 
 using namespace cql::column_types;
 

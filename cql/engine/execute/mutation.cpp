@@ -13,16 +13,16 @@ import plexdb.os;
 import plexdb.tagged_union;
 
 import cql.column_types;
-import cql.engine.language.column_value;
+import cql.language.column_value;
 import cql.engine.storage.indexes;
 import cql.engine.storage.io;
 import cql.engine.storage.column_iterator;
 import cql.engine.storage.key;
-import cql.engine.language.literal_widen;
+import cql.engine.execute.literal_widen;
 import cql.engine.schema.name_resolution;
 import cql.engine.execute.planner;
 import cql.engine.storage.rows;
-import cql.engine.language.types;
+import cql.language.types;
 
 using namespace cql::column_types;
 

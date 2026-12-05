@@ -7,11 +7,11 @@ import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
-import cql.engine.language.column_value;
-import cql.engine.language.evaluator;
+import cql.language.column_value;
+import cql.engine.execute.evaluator;
 import cql.engine.storage.io;
-import cql.engine.language.statements;
-import cql.engine.language.types;
+import cql.language.statements;
+import cql.language.types;
 
 using namespace plexdb;
 using namespace cql;
@@ -82,7 +82,7 @@ namespace {
     }
 }
 
-TEST_CASE("evaluator - arithmetic", "[cql.engine.language.evaluator]") {
+TEST_CASE("evaluator - arithmetic", "[cql.engine.execute.evaluator]") {
     EvalContext ctx{};
 
     SECTION("integer addition") {
@@ -131,7 +131,7 @@ TEST_CASE("evaluator - arithmetic", "[cql.engine.language.evaluator]") {
     }
 }
 
-TEST_CASE("evaluator - bind markers and type hints", "[cql.engine.language.evaluator]") {
+TEST_CASE("evaluator - bind markers and type hints", "[cql.engine.execute.evaluator]") {
     DynamicArray<Literal> positional{};
     push_back(positional, Literal{S64(41)});
 
@@ -166,7 +166,7 @@ TEST_CASE("evaluator - bind markers and type hints", "[cql.engine.language.evalu
     }
 }
 
-TEST_CASE("evaluator - builtins", "[cql.engine.language.evaluator]") {
+TEST_CASE("evaluator - builtins", "[cql.engine.execute.evaluator]") {
     EvalContext ctx{};
 
     SECTION("uuid() returns a version 4 uuid") {
@@ -221,7 +221,7 @@ TEST_CASE("evaluator - builtins", "[cql.engine.language.evaluator]") {
     }
 }
 
-IO_TEST_CASE("evaluator - nested expression evaluation in collection writes", "[cql.engine.language.evaluator]") {
+IO_TEST_CASE("evaluator - nested expression evaluation in collection writes", "[cql.engine.execute.evaluator]") {
     DynamicArray<Literal> positional{};
     push_back(positional, Literal{S64(4)});
 

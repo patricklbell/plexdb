@@ -7,7 +7,7 @@ import plexdb.dynamic.containers;
 import cql.column_types;
 import cql.column_types.twos_complement;
 import cql.column_types.vint;
-import cql.engine.storage.io.types;
+import cql.column_types.io;
 
 using namespace plexdb;
 using namespace cql;

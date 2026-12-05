@@ -1,4 +1,4 @@
-export module cql.engine.language.literal_widen;
+export module cql.engine.execute.literal_widen;
 
 import plexdb.base;
 import cql.column_types;

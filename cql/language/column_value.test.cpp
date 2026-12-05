@@ -3,7 +3,7 @@
 import plexdb.base;
 import plexdb.dynamic.containers;
 
-import cql.engine.language.column_value;
+import cql.language.column_value;
 
 using namespace plexdb;
 using namespace cql;
@@ -13,7 +13,7 @@ using namespace cql::column_types;
 // load-triggered rehashing, so two instances holding identical elements can have different
 // slots.length and therefore iterate in different orders. NestedColumnValue equality/hash for the
 // Set/Map arms must not depend on that iteration order.
-TEST_CASE("NestedColumnValue set equality and hash are independent of bucket layout", "[cql.engine.language.column_value]") {
+TEST_CASE("NestedColumnValue set equality and hash are independent of bucket layout", "[cql.language.column_value]") {
     DynamicSet<NestedColumnValue> a{};
     insert(a, NestedColumnValue{ColumnValue{S64(1)}});
     insert(a, NestedColumnValue{ColumnValue{S64(2)}});
@@ -32,7 +32,7 @@ TEST_CASE("NestedColumnValue set equality and hash are independent of bucket lay
     REQUIRE(hash(va) == hash(vb));
 }
 
-TEST_CASE("NestedColumnValue map equality and hash are independent of bucket layout", "[cql.engine.language.column_value]") {
+TEST_CASE("NestedColumnValue map equality and hash are independent of bucket layout", "[cql.language.column_value]") {
     DynamicMap<NestedColumnValue, NestedColumnValue> a{};
     insert(a, NestedColumnValue{ColumnValue{AutoString8("k1")}}, NestedColumnValue{ColumnValue{S64(1)}});
     insert(a, NestedColumnValue{ColumnValue{AutoString8("k2")}}, NestedColumnValue{ColumnValue{S64(2)}});
@@ -49,7 +49,7 @@ TEST_CASE("NestedColumnValue map equality and hash are independent of bucket lay
     REQUIRE(hash(va) == hash(vb));
 }
 
-TEST_CASE("NestedColumnValue set inequality still detected across bucket layouts", "[cql.engine.language.column_value]") {
+TEST_CASE("NestedColumnValue set inequality still detected across bucket layouts", "[cql.language.column_value]") {
     DynamicSet<NestedColumnValue> a{};
     insert(a, NestedColumnValue{ColumnValue{S64(1)}});
     insert(a, NestedColumnValue{ColumnValue{S64(2)}});
@@ -65,7 +65,7 @@ TEST_CASE("NestedColumnValue set inequality still detected across bucket layouts
     REQUIRE_FALSE(va == vb);
 }
 
-TEST_CASE("NestedColumnValue float hash agrees with equality for signed zero", "[cql.engine.language.column_value]") {
+TEST_CASE("NestedColumnValue float hash agrees with equality for signed zero", "[cql.language.column_value]") {
     NestedColumnValue pos_zero{ColumnValue{F64(0.0)}};
     NestedColumnValue neg_zero{ColumnValue{F64(-0.0)}};
 

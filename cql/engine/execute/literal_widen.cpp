@@ -1,7 +1,7 @@
 module;
 #include <charconv>
 
-module cql.engine.language.literal_widen;
+module cql.engine.execute.literal_widen;
 
 import plexdb.base;
 import plexdb.os;

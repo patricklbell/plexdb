@@ -1,4 +1,4 @@
-export module cql.engine.language.types;
+export module cql.language.types;
 
 export import cql.column_types;
 

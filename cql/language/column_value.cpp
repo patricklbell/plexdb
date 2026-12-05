@@ -1,10 +1,10 @@
-module cql.engine.language.column_value;
+module cql.language.column_value;
 
 import plexdb.base;
 import plexdb.os;
 import plexdb.dynamic.containers;
 
-import cql.engine.language.types;
+import cql.language.types;
 
 using namespace plexdb;
 using namespace cql::column_types;

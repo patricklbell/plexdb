@@ -12,7 +12,7 @@ import plexdb.os;
 import plexdb.support.sort;
 
 import cql.engine.schema.types;
-import cql.engine.language.types;
+import cql.language.types;
 import cql.engine.storage.clustering_compare;
 import cql.log;
 

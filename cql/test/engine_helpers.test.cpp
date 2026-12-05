@@ -9,7 +9,7 @@ import plexdb.pager.types;
 import plexdb.test.pager_helpers;
 
 import cql.column_types;
-import cql.engine.language.column_value;
+import cql.language.column_value;
 import cql.parsers;
 
 using namespace cql::column_types;

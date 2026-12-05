@@ -12,7 +12,7 @@ import cql.engine.schema.name_resolution;
 import cql.engine.schema;
 import cql.engine.execute.planner;
 import cql.engine.schema.types;
-import cql.engine.language.types;
+import cql.language.types;
 import cql.parsers;
 
 import xxhash;

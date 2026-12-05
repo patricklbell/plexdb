@@ -10,10 +10,10 @@ import plexdb.pager;
 
 import cql.engine.database;
 import cql.engine.row_sink;
-import cql.engine.language.evaluator;
+import cql.engine.execute.evaluator;
 import cql.engine.result;
 import cql.engine.schema;
-import cql.engine.language.statements;
+import cql.language.statements;
 
 using namespace plexdb;
 

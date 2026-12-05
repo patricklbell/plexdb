@@ -6,10 +6,8 @@ export module cql.engine;
 export import cql.engine.database;
 export import cql.engine.result;
 export import cql.engine.row_sink;
-export import cql.engine.schema;
-export import cql.engine.schema.types;
-export import cql.engine.language.statements;
-export import cql.engine.language.types;
+
+import cql.language.statements;
 
 import plexdb.base;
 import plexdb.coroutine;

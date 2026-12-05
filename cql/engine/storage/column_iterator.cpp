@@ -15,8 +15,8 @@ import plexdb.blob;
 import cql.engine.storage.io;
 import cql.engine.storage.key;
 import cql.engine.schema;
-import cql.engine.language.types;
-import cql.engine.language.statements;
+import cql.language.types;
+import cql.language.statements;
 
 using namespace cql::column_types;
 

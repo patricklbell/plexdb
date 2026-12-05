@@ -14,6 +14,7 @@ import plexdb.test.server_helpers;
 import cql.crc;
 import cql.lz4;
 import cql.engine;
+import cql.column_types;
 import cql.native;
 import cql.test_helpers;
 

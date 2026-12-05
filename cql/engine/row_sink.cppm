@@ -5,7 +5,7 @@ export module cql.engine.row_sink;
 import plexdb.base;
 
 import cql.column_types;
-import cql.engine.language.types;
+import cql.language.types;
 
 using namespace plexdb;
 using namespace cql::column_types;

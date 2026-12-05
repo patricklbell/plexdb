@@ -4,7 +4,7 @@ import plexdb.base;
 
 import cql.engine.result;
 import cql.engine.schema;
-import cql.engine.language.statements;
+import cql.language.statements;
 
 using namespace plexdb;
 

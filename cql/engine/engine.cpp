@@ -8,7 +8,9 @@ import plexdb.pager.types;
 import plexdb.tagged_union;
 
 import cql.engine.execute.ddl;
-import cql.engine.language.evaluator;
+import cql.engine.schema;
+import cql.language;
+import cql.engine.execute.evaluator;
 import cql.engine.execute.mutation;
 import cql.engine.execute.select;
 import cql.engine.schema.system_tables;

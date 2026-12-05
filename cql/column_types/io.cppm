@@ -1,7 +1,7 @@
 module;
 #include <coroutine>
 
-export module cql.engine.storage.io.types;
+export module cql.column_types.io;
 
 import plexdb.base;
 import plexdb.os;

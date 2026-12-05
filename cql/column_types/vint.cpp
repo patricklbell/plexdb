@@ -2,7 +2,7 @@ module cql.column_types.vint;
 
 import plexdb.base;
 
-import cql.engine.storage.io.types;
+import cql.column_types.io;
 
 using namespace plexdb;
 

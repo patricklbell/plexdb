@@ -1,4 +1,4 @@
-module cql.engine.language.statements;
+module cql.language.statements;
 
 import plexdb.base;
 import plexdb.os;
@@ -6,8 +6,8 @@ import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
-import cql.engine.language.types;
-import cql.engine.language.column_value;
+import cql.language.types;
+import cql.language.column_value;
 
 using namespace plexdb;
 using namespace cql::column_types;

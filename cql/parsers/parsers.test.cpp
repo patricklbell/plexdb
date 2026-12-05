@@ -9,8 +9,8 @@ import plexdb.dynamic.tagged_union;
 import plexdb.dynamic.containers;
 
 import cql.parsers;
-import cql.engine.language.statements;
-import cql.engine.language.types;
+import cql.language.statements;
+import cql.language.types;
 
 using namespace plexdb;
 using namespace cql;

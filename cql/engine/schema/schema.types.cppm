@@ -5,7 +5,7 @@ import plexdb.coroutine;
 import plexdb.blob;
 import plexdb.pager;
 
-import cql.engine.language.types;
+import cql.language.types;
 import cql.engine.schema;
 
 using namespace plexdb;

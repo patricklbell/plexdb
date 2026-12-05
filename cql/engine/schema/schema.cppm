@@ -9,8 +9,8 @@ import plexdb.btree;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
-import cql.engine.language.statements;
-import cql.engine.language.types;
+import cql.language.statements;
+import cql.language.types;
 import cql.engine.storage.clustering_compare;
 
 using namespace plexdb;

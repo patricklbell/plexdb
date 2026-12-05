@@ -1,10 +1,10 @@
 module cql.engine.schema.system_tables;
 
-import cql.engine.language.column_value;
+import cql.language.column_value;
 import cql.engine.schema;
-import cql.engine.language.types;
-import cql.engine.language.evaluator;
-import cql.engine.language.statements;
+import cql.language.types;
+import cql.engine.execute.evaluator;
+import cql.language.statements;
 
 using namespace plexdb;
 using namespace cql::column_types;

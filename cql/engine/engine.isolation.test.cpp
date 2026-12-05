@@ -10,6 +10,7 @@ import plexdb.coroutine;
 import plexdb.test.pager_helpers;
 
 import cql.engine;
+import cql.engine.schema;
 import cql.parsers;
 import cql.test.engine_helpers;
 

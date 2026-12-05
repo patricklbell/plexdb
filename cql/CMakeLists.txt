@@ -55,6 +55,7 @@ target_sources(plexdb_cql
             column_types/vint.cppm
             crc/crc.cppm
             engine/database.cppm
+            language/language.cppm
             engine/engine.cppm
             engine/execute/ddl.cppm
             engine/execute/mutation.cppm
@@ -65,11 +66,11 @@ target_sources(plexdb_cql
             engine/row_sink.cppm
             engine/execute/planner.cppm
             engine/execute/select.cppm
-            engine/language/column_value.cppm
-            engine/language/evaluator.cppm
-            engine/language/literal_widen.cppm
-            engine/language/statements.cppm
-            engine/language/types.cppm
+            language/column_value.cppm
+            engine/execute/evaluator.cppm
+            engine/execute/literal_widen.cppm
+            language/statements.cppm
+            language/types.cppm
             engine/schema/schema.cppm
             engine/schema/schema.types.cppm
             engine/schema/system_tables.cppm
@@ -80,7 +81,7 @@ target_sources(plexdb_cql
             engine/storage/io.codec.cppm
             engine/storage/io.cppm
             engine/storage/io.evaluator.cppm
-            engine/storage/io.types.cppm
+            column_types/io.cppm
             engine/storage/key.cppm
             engine/storage/rows.cppm
             engine/storage/token.cppm
@@ -111,11 +112,11 @@ target_sources(plexdb_cql
         engine/result.cpp
         engine/execute/planner.cpp
         engine/execute/select.cpp
-        engine/language/column_value.cpp
-        engine/language/evaluator.cpp
-        engine/language/literal_widen.cpp
-        engine/language/statements.cpp
-        engine/language/types.cpp
+        language/column_value.cpp
+        engine/execute/evaluator.cpp
+        engine/execute/literal_widen.cpp
+        language/statements.cpp
+        language/types.cpp
         engine/schema/schema.cpp
         engine/schema/schema.types.cpp
         engine/schema/system_tables.cpp

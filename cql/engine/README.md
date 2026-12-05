@@ -10,16 +10,16 @@ needs:
 | INSERT, UPDATE, DELETE      | write                                                |
 | DDL                         | write; publishes the next schema version             |
 
-A request reaches it through `cql.prepared` (parse, type and bind the values) and is answered by
+Statements and value types come from `cql.language`, shared with the parser and the protocol.
+A request reaches the engine through `cql.prepared` (parse, type and bind the values) and is answered by
 `cql.native` (decodes requests, encodes results and maps failures to protocol error codes).
 
 | Folder      | Contents                                                                   |
 |-------------|----------------------------------------------------------------------------|
 | `.`         | `execute`, `Database`, results, the row sink                               |
-| `execute/`  | one executor per statement kind, and the planner they share                |
+| `execute/`  | one executor per statement kind, the planner and expression evaluation     |
 | `schema/`   | the schema, name resolution, and the system tables built from it           |
 | `storage/`  | key encoding, row records, B-tree iteration, indexes                       |
-| `language/` | statements, value types and expression evaluation (shared with the parser and protocol) |
 
 ## Schema versions
 

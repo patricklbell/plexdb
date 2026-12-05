@@ -11,7 +11,7 @@ import plexdb.btree.types;
 import plexdb.os;
 
 import cql.engine.storage.key;
-import cql.engine.language.types;
+import cql.language.types;
 
 using namespace cql::column_types;
 

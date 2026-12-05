@@ -1,7 +1,7 @@
 module;
 #include <string.h>
 
-module cql.engine.language.evaluator;
+module cql.engine.execute.evaluator;
 
 import plexdb.base;
 import plexdb.os;
@@ -10,13 +10,13 @@ import plexdb.dynamic.containers;
 import plexdb.dynamic.tagged_union;
 
 import cql.column_types;
-import cql.engine.language.column_value;
+import cql.language.column_value;
 import cql.engine.storage.io.evaluator;
 import cql.engine.storage.key;
-import cql.engine.language.literal_widen;
+import cql.engine.execute.literal_widen;
 import cql.engine.schema;
-import cql.engine.language.statements;
-import cql.engine.language.types;
+import cql.language.statements;
+import cql.language.types;
 import plexdb.support.sort;
 
 using namespace plexdb;

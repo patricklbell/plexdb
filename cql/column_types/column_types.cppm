@@ -11,8 +11,8 @@ using namespace plexdb;
 // The physical value shapes a CQL column can hold, and the tag (type::Basic) that selects
 // among them. Deliberately independent of cql.engine (no Schema/Table/AST dependency) so that
 // cql.native's wire codecs can depend on these shapes directly instead of on the engine as a
-// whole. cql.engine.language.types/cql.engine.language.column_value re-export this module unchanged, so existing
-// `import cql.engine.language.types;`/`import cql.engine.language.column_value;` call sites need no changes as
+// whole. cql.language.types/cql.language.column_value re-export this module unchanged, so existing
+// `import cql.language.types;`/`import cql.language.column_value;` call sites need no changes as
 // long as they also add `using namespace cql::column_types;` (this namespace is not itself
 // `cql`, so it isn't picked up implicitly the way plain `cql::` members are from code already
 // nested under `namespace cql { ... }`).
@@ -212,7 +212,7 @@ export namespace cql::column_types {
     // @note NOT nested in a `type` sub-namespace (unlike cql::engine::type::Type, the schema
     // tree) — a second namespace also named `type` here would collide with cql::type wherever
     // both get pulled in via `using namespace`, making every `type::X` reference ambiguous.
-    // cql.engine.language.types re-exposes this as `cql::type::Basic` via a using-declaration so existing
+    // cql.language.types re-exposes this as `cql::type::Basic` via a using-declaration so existing
     // `type::Basic::X` call sites keep working without touching them.
     // @warn be careful about changing these values as they are encoded directly in the schema's
     // type registry, see schema.cppm

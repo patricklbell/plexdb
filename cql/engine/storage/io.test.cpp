@@ -8,10 +8,10 @@ import plexdb.tagged_union;
 import plexdb.dynamic.containers;
 import plexdb.dynamic.tagged_union;
 
-import cql.engine.language.column_value;
-import cql.engine.language.types;
-import cql.engine.language.statements;
-import cql.engine.language.evaluator;
+import cql.language.column_value;
+import cql.language.types;
+import cql.language.statements;
+import cql.engine.execute.evaluator;
 import cql.engine.storage.io;
 
 using namespace plexdb;

@@ -2,7 +2,7 @@ module;
 #include <coroutine>
 
 module cql.engine.storage.io.codec;
-import cql.engine.storage.io.types;
+import cql.column_types.io;
 import cql.engine.storage.io.codec.wire;
 
 import plexdb.base;
@@ -12,8 +12,8 @@ import plexdb.dynamic.containers;
 import plexdb.dynamic.tagged_union;
 import plexdb.coroutine;
 
-import cql.engine.language.column_value;
-import cql.engine.language.types;
+import cql.language.column_value;
+import cql.language.types;
 
 using namespace plexdb;
 using namespace cql::column_types;

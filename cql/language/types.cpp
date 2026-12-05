@@ -1,4 +1,4 @@
-module cql.engine.language.types;
+module cql.language.types;
 
 import plexdb.base;
 import plexdb.os;

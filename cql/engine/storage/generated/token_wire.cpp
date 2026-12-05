@@ -14,7 +14,7 @@ import cql.column_types.twos_complement;
 import plexdb.base;
 import plexdb.os;
 
-import cql.engine.language.types;
+import cql.language.types;
 
 using namespace plexdb;
 using namespace cql::column_types;

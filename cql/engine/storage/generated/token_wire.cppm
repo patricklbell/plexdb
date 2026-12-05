@@ -9,7 +9,7 @@ import cql.column_types;
 
 import plexdb.base;
 
-import cql.engine.language.types;
+import cql.language.types;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 

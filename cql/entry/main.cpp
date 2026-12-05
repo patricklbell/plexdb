@@ -16,6 +16,7 @@ import plexdb.arena;
 import plexdb.aio;
 
 import cql.engine;
+import cql.column_types;
 import cql.prepared;
 import cql.native;
 

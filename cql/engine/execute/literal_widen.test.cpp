@@ -4,7 +4,7 @@ import plexdb.base;
 import plexdb.dynamic.containers;
 
 import cql.column_types;
-import cql.engine.language.literal_widen;
+import cql.engine.execute.literal_widen;
 
 using namespace plexdb;
 using namespace cql;

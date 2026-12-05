@@ -18,7 +18,7 @@ import cql.engine.schema.name_resolution;
 import cql.engine.execute.planner;
 import cql.engine.storage.rows;
 import cql.engine.schema.system_tables;
-import cql.engine.language.types;
+import cql.language.types;
 
 using namespace cql::column_types;
 

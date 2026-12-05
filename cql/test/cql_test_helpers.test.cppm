@@ -15,6 +15,7 @@ import plexdb.test.pager_helpers;
 import plexdb.test.server_helpers;
 
 import cql.engine;
+import cql.column_types;
 import cql.prepared;
 import cql.native;
 

@@ -3,8 +3,8 @@ export module cql.parsers;
 import plexdb.base;
 import plexdb.plugin;
 import plexdb.tagged_union;
-import cql.engine.language.types;
-import cql.engine.language.statements;
+import cql.language.types;
+import cql.language.statements;
 import cql.log;
 
 using namespace plexdb;

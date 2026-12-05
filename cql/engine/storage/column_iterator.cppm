@@ -7,11 +7,11 @@ import plexdb.pager;
 import plexdb.btree;
 import plexdb.blob;
 
-import cql.engine.language.column_value;
+import cql.language.column_value;
 import cql.engine.storage.io;
 import cql.engine.execute.planner;
 import cql.engine.schema;
-import cql.engine.language.statements;
+import cql.language.statements;
 
 using namespace plexdb;
 using namespace cql::column_types;
