@@ -22,13 +22,6 @@ namespace {
         U64 failed    = 0;
     };
 
-    coroutine::Task<> create_database(Pager& p) {
-        pager::Transaction tx{&p};
-        co_await pager::begin(tx);
-        co_await engine::create_database(p);
-        co_await pager::commit(tx);
-    }
-
     coroutine::Task<bool> run(engine::ShardStorage& shard, engine::Catalog& catalog, String8 cql) {
         auto pr = parsers::parse(cql);
         if (!pr.statement) {
@@ -36,9 +29,7 @@ namespace {
         }
         AutoString8 keyspace{""};
         auto        result = co_await engine::execute(shard, catalog, *pr.statement, keyspace);
-        if (result.deferred_tx.started_transaction) {
-            co_await pager::commit(result.deferred_tx);
-        }
+        pager::end(result.read_tx);
         co_return result.status == engine::ExecutionStatus::Success;
     }
 
@@ -73,10 +64,15 @@ namespace {
         aio::EventConsumer consumer{};
         os::Poll           poll{};
 
-        os::Handle    file   = os::file_tmp();
-        pager::Header header = aio::run(poll, pager::create(io, file, 4_kb), consumer);
-        Pager         p{&io, file, header, TEST_PAGER_CONFIG};
-        aio::run(poll, create_database(p), consumer);
+        os::Handle file = os::file_tmp();
+        os::Handle wal  = os::file_tmp();
+        Pager      p;
+        aio::run(poll, pager::open(p, io, pager::PagerFiles{
+                                              .db = file, .wal = {wal, os::zero_handle()}
+        },
+                                   TEST_PAGER_CONFIG),
+                 consumer);
+        aio::run(poll, engine::create_database(p), consumer);
 
         // @note heap: the prepared cache is large for a thread stack
         auto*                catalog = new (os::allocate_zero(sizeof(engine::Catalog))) engine::Catalog{};
@@ -86,8 +82,9 @@ namespace {
 
         catalog->~Catalog();
         os::deallocate(catalog);
-        aio::run(poll, pager::destroy(p), consumer);
+        aio::run(poll, pager::close(p), consumer);
         os::file_close(file);
+        os::file_close(wal);
     }
 }
 

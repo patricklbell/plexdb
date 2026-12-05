@@ -22,8 +22,10 @@ export namespace plexdb::blob {
     // *note pages do not have to be contiguous
     //
     // This allows offset reads without traversing any extra pages.
+    // @note a blob read through a `pager::ReadHandle` cannot be written
+    template<pager::Handle H>
     struct BlobStaticPaged {
-        pager::Tx            tx = {};
+        H                    tx = {};
         U64                  size_bytes;
         U64                  header_bytes;
         TArrayView<U64, U64> pages;
@@ -37,16 +39,10 @@ export namespace plexdb::blob {
 
         BlobStaticPaged(const BlobStaticPaged& other)            = delete;
         BlobStaticPaged& operator=(const BlobStaticPaged& other) = delete;
-
-        explicit operator bool() const {
-            return tx.pager == nullptr;
-        }
     };
-    coroutine::Task<U64> create_paged_static(pager::Tx tx, U64 size);
-    coroutine::Task<>    load(BlobStaticPaged& blob, pager::Tx tx, U64 in_page, U64 in_size);
-    // through whichever write transaction is active
-    coroutine::Task<U64> create_paged_static(Pager& pager, U64 size);
-    coroutine::Task<>    load(BlobStaticPaged& blob, Pager* pager, U64 in_page, U64 in_size);
+    coroutine::Task<U64> create_paged_static(pager::WriteHandle tx, U64 size);
+    template<pager::Handle H>
+    coroutine::Task<> load(BlobStaticPaged<H>& blob, H tx, U64 in_page, U64 in_size);
 
     // A dynamic blob is divided into two parts, the header and body. The header
     // (if present) is a singly linked list, with header containing as entries
@@ -62,8 +58,9 @@ export namespace plexdb::blob {
     // This allows appending/truncating without copying or shifting, while
     // preserving offset reads. Disadvantage in that reading offset into large
     // blob requires reading first data page.
+    template<pager::Handle H>
     struct BlobDynamicPaged {
-        pager::Tx            tx         = {};
+        H                    tx         = {};
         U64                  size_bytes = 0;
         TArrayView<U64, U64> header_pages;
         TArrayView<U64, U64> data_pages;
@@ -79,9 +76,7 @@ export namespace plexdb::blob {
         BlobDynamicPaged(const BlobDynamicPaged& other)            = delete;
         BlobDynamicPaged& operator=(const BlobDynamicPaged& other) = delete;
     };
-    coroutine::Task<U64> create_paged_dynamic(pager::Tx tx, U64 initial_size = 0);
-    coroutine::Task<>    load(BlobDynamicPaged& blob, pager::Tx tx, U64 in_page);
-    // through whichever write transaction is active
-    coroutine::Task<U64> create_paged_dynamic(Pager& pager, U64 initial_size = 0);
-    coroutine::Task<>    load(BlobDynamicPaged& blob, Pager* pager, U64 in_page);
+    coroutine::Task<U64> create_paged_dynamic(pager::WriteHandle tx, U64 initial_size = 0);
+    template<pager::Handle H>
+    coroutine::Task<> load(BlobDynamicPaged<H>& blob, H tx, U64 in_page);
 }

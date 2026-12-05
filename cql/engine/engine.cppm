@@ -66,10 +66,7 @@ export namespace cql::engine {
     //   before any other request can begin.
     //   Requests pin the version they started with, which stays alive until its last pin goes.
     // ========================================================================
-    struct SchemaVersion {
-        schema::Schema   schema;
-        std::atomic<U64> pins{0};
-    };
+    struct SchemaVersion;
 
     struct SchemaPin {
         SchemaVersion* version = nullptr;
@@ -84,11 +81,22 @@ export namespace cql::engine {
         SchemaPin& operator=(SchemaPin&& o) noexcept;
     };
 
+    struct SchemaVersion {
+        schema::Schema   schema;
+        std::atomic<U64> pins{0};
+        U64              commit_seq = 0; // the commit that wrote it
+        SchemaPin        previous;       // kept while a read transaction may still see it
+    };
+
     struct SchemaVersions {
-        SchemaPin current;
+        SchemaPin current; // the newest, possibly of a commit that is not yet durable
     };
 
     SchemaPin pin(const SchemaVersions& versions);
+    // the version a read transaction with `snapshot` sees: the newest committed at or before it
+    SchemaPin pin_at(const SchemaVersions& versions, U64 snapshot);
+    // drops versions no read transaction can see
+    void prune(SchemaVersions& versions, U64 oldest_snapshot);
 
     // ========================================================================
     // catalog: node-wide, shared by every shard
@@ -120,7 +128,8 @@ export namespace cql::engine {
     };
 
     // Publishes the schema stored in `pager` as the catalog's first version.
-    coroutine::Task<>     load_catalog(Catalog& catalog, Pager& pager);
+    coroutine::Task<> load_catalog(Catalog& catalog, Pager& pager);
+    // in its own write transaction
     coroutine::Task<void> create_database(Pager& pager);
 
     enum class ExecutionStatus : U16 {
@@ -211,9 +220,9 @@ export namespace cql::engine {
         // For SELECT results: the schema version `resolved_table` belongs to.
         SchemaPin schema = {};
 
-        // For SELECT results: the read transaction `rows` iterate in; commit it once the rows are
-        // consumed (dropping it ends it too).
-        pager::Transaction deferred_tx = {};
+        // For SELECT results: the read transaction `rows` iterate in; end it once the rows are
+        // consumed.
+        pager::ReadTx read_tx = {};
     };
 
     // `current_keyspace` is the session keyspace: it resolves unqualified names, and USE replaces it.

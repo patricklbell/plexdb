@@ -20,18 +20,18 @@ export namespace plexdb::blob {
     // the transaction it was created with.
     // ========================================================================
     struct BlobCursor {
-        BlobDynamicPaged blob;
-        U64              offset = 0;
-
-        explicit operator bool() const {
-            return blob.tx.pager != nullptr;
-        }
-
-        // Advance offset without any I/O.
-        void skip(U64 size) {
-            offset += size;
-        }
+        BlobDynamicPaged<pager::ReadHandle> blob;
+        U64                                 offset = 0;
     };
+
+    // false until loaded by create_cursor
+    bool valid(const BlobCursor& cursor);
+    // advances the offset without any I/O
+    void skip(BlobCursor& cursor, U64 size);
+    // a cursor at the start of the blob at `page_idx`, reading through `tx`
+    coroutine::Task<BlobCursor> create_cursor(pager::ReadHandle tx, U64 page_idx);
+    // copies `size` bytes at the cursor's offset into `dst`, advancing the offset by `size`
+    coroutine::Task<void> read(BlobCursor& cursor, U8* dst, U64 size);
 
     // ========================================================================
     // untyped interface
@@ -47,7 +47,7 @@ export namespace plexdb::blob {
         }
     }
 
-    coroutine::Task<void> get(Blob auto& blob, U8* out_value, U64 size, U64 offset = 0) {
+    coroutine::Task<void> get(ReadableBlob auto& blob, U8* out_value, U64 size, U64 offset = 0) {
         assert_true(offset + size <= blob.size_bytes, "gets fits in blob");
 
         U64 value_offset = 0;
@@ -63,7 +63,7 @@ export namespace plexdb::blob {
     }
 
     coroutine::Task<void> resize(Blob auto& blob, U64 new_size) {
-        static_assert(!SameAs<Decay<decltype(blob)>, BlobStaticPaged>, "cannot resize static blob");
+        static_assert(!SameAs<Decay<decltype(blob)>, BlobStaticPaged<pager::WriteHandle>>, "cannot resize static blob");
         co_await resize_impl(blob, new_size);
     }
 
@@ -98,13 +98,13 @@ export namespace plexdb::blob {
 
     template<typename T>
         requires TriviallyCopyable<T>
-    coroutine::Task<void> tget(Blob auto& blob, T* out_value) {
+    coroutine::Task<void> tget(ReadableBlob auto& blob, T* out_value) {
         co_await get(blob, reinterpret_cast<U8*>(out_value), sizeof(T), 0);
     }
 
     template<typename T>
         requires TriviallyCopyable<T>
-    coroutine::Task<void> tget(Blob auto& blob, T* out_value, U64* inout_offset) {
+    coroutine::Task<void> tget(ReadableBlob auto& blob, T* out_value, U64* inout_offset) {
         co_await get(blob, reinterpret_cast<U8*>(out_value), sizeof(T), *inout_offset);
         *inout_offset += sizeof(T);
     }
@@ -113,22 +113,5 @@ export namespace plexdb::blob {
         requires TriviallyCopyable<T>
     coroutine::Task<void> tinsert(Blob auto& blob, const T* in_value) {
         co_await insert(blob, reinterpret_cast<const U8*>(in_value), sizeof(T));
-    }
-
-    // ========================================================================
-    // BlobCursor operations (defined after get so the template is visible)
-    // ========================================================================
-
-    // Load BlobCursor from a page through transaction `tx`; the cursor reads through it.
-    coroutine::Task<BlobCursor> create_cursor(pager::Tx tx, U64 page_idx) {
-        BlobCursor c;
-        co_await load(c.blob, tx, page_idx);
-        co_return c;
-    }
-
-    // Copy 'size' bytes at cursor.offset into 'dst'. Advances cursor.offset by 'size'.
-    coroutine::Task<void> read(BlobCursor& cursor, U8* dst, U64 size) {
-        co_await get(cursor.blob, dst, size, cursor.offset);
-        cursor.offset += size;
     }
 }

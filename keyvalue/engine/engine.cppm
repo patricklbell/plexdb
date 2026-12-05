@@ -129,8 +129,8 @@ export namespace keyvalue::engine {
     };
 
     struct PagedEngine {
-        btree::BTreePaged<IndexKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>> index;
-        Pager*                                                                  pager = nullptr;
+        btree::BTreePaged<IndexKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>, pager::WriteHandle> index;
+        Pager*                                                                                      pager = nullptr;
     };
 
     template<typename E>
@@ -150,59 +150,15 @@ export namespace keyvalue::engine {
 }
 
 namespace keyvalue::engine {
-    ExecutionResult create_not_found() {
-        ExecutionResult r;
-        r.status = ExecutionStatus::NotFound;
-        return r;
-    }
-    ExecutionResult create_close() {
-        ExecutionResult r;
-        r.status = ExecutionStatus::Close;
-        return r;
-    }
-    ExecutionResult create_error(AutoString8 msg) {
-        ExecutionResult r;
-        r.status        = ExecutionStatus::Error;
-        r.error_message = move(msg);
-        return r;
-    }
-    ExecutionResult create_simple(String8 s) {
-        ExecutionResult r;
-        r.kind = ResultKind::SimpleStr;
-        r.str  = s;
-        return r;
-    }
-    ExecutionResult create_bulk(AutoString8 s) {
-        ExecutionResult r;
-        r.kind = ResultKind::BulkStr;
-        r.str  = move(s);
-        return r;
-    }
-    ExecutionResult create_int(S64 n) {
-        ExecutionResult r;
-        r.kind    = ResultKind::Int;
-        r.integer = n;
-        return r;
-    }
-    ExecutionResult create_arr(DynamicArray<AutoString8> a) {
-        ExecutionResult r;
-        r.kind = ResultKind::Arr;
-        r.arr  = move(a);
-        return r;
-    }
-    ExecutionResult create_null_arr(DynamicArray<Optional<AutoString8>> a) {
-        ExecutionResult r;
-        r.kind     = ResultKind::NullArr;
-        r.null_arr = move(a);
-        return r;
-    }
-    ExecutionResult create_scan(AutoString8 cursor, DynamicArray<AutoString8> keys) {
-        ExecutionResult r;
-        r.kind   = ResultKind::Scan;
-        r.cursor = move(cursor);
-        r.arr    = move(keys);
-        return r;
-    }
+    ExecutionResult create_not_found();
+    ExecutionResult create_close();
+    ExecutionResult create_error(AutoString8 msg);
+    ExecutionResult create_simple(String8 s);
+    ExecutionResult create_bulk(AutoString8 s);
+    ExecutionResult create_int(S64 n);
+    ExecutionResult create_arr(DynamicArray<AutoString8> a);
+    ExecutionResult create_null_arr(DynamicArray<Optional<AutoString8>> a);
+    ExecutionResult create_scan(AutoString8 cursor, DynamicArray<AutoString8> keys);
 }
 
 // ============================================================================
@@ -213,8 +169,8 @@ export namespace keyvalue::engine {
         if constexpr (SameAs<Decay<decltype(engine)>, InMemoryEngine>) {
             co_return co_await blob_read_key(*find(engine.blobs, id));
         } else {
-            blob::BlobDynamicPaged b;
-            co_await blob::load(b, engine.pager, id);
+            blob::BlobDynamicPaged<pager::WriteHandle> b;
+            co_await blob::load(b, engine.index.tx, id);
             co_return co_await blob_read_key(b);
         }
     }
@@ -223,8 +179,8 @@ export namespace keyvalue::engine {
         if constexpr (SameAs<Decay<decltype(engine)>, InMemoryEngine>) {
             co_return co_await blob_read_value(*find(engine.blobs, id));
         } else {
-            blob::BlobDynamicPaged b;
-            co_await blob::load(b, engine.pager, id);
+            blob::BlobDynamicPaged<pager::WriteHandle> b;
+            co_await blob::load(b, engine.index.tx, id);
             co_return co_await blob_read_value(b);
         }
     }
@@ -233,8 +189,8 @@ export namespace keyvalue::engine {
         if constexpr (SameAs<Decay<decltype(engine)>, InMemoryEngine>) {
             co_await write_blob(*find(engine.blobs, id), key, value);
         } else {
-            blob::BlobDynamicPaged b;
-            co_await blob::load(b, engine.pager, id);
+            blob::BlobDynamicPaged<pager::WriteHandle> b;
+            co_await blob::load(b, engine.index.tx, id);
             co_await write_blob(b, key, value);
         }
     }
@@ -245,7 +201,7 @@ export namespace keyvalue::engine {
             insert(engine.blobs, id, blob::BlobInMemory{});
             co_return id;
         } else {
-            co_return co_await blob::create_paged_dynamic(*engine.pager);
+            co_return co_await blob::create_paged_dynamic(engine.index.tx);
         }
     }
 
@@ -254,8 +210,8 @@ export namespace keyvalue::engine {
             remove(engine.blobs, id);
             co_return;
         } else {
-            blob::BlobDynamicPaged b;
-            co_await blob::load(b, engine.pager, id);
+            blob::BlobDynamicPaged<pager::WriteHandle> b;
+            co_await blob::load(b, engine.index.tx, id);
             co_await blob::remove(b);
         }
     }
@@ -437,11 +393,10 @@ namespace keyvalue::engine {
     coroutine::Task<ExecutionResult> execute(E& engine, const Statement& statement) {
         ZoneScopedN("engine::execute");
         if constexpr (SameAs<E, PagedEngine>) {
-            pager::Transaction tx{&engine.pager};
-
-            co_await pager::begin(tx);
-            auto result = co_await execute_inside_transaction(engine, statement);
-            co_await pager::commit(tx);
+            pager::WriteTx tx = co_await pager::begin_write(*engine.pager);
+            engine.index.tx   = tx.handle;
+            auto result       = co_await execute_inside_transaction(engine, statement);
+            co_await pager::commit(move(tx));
 
             co_return result;
         } else {

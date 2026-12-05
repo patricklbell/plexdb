@@ -23,11 +23,11 @@ using namespace cql::column_types;
 // small blob helpers
 // ============================================================================
 namespace cql::schema {
-    static coroutine::Task<void> get_bytes(blob::BlobDynamicPaged& blob, AutoString8& dst, U64* offset) {
+    static coroutine::Task<void> get_bytes(blob::BlobDynamicPaged<pager::WriteHandle>& blob, AutoString8& dst, U64* offset) {
         co_await blob::get(blob, reinterpret_cast<U8*>(dst.c_str), dst.length, *offset);
         *offset += dst.length;
     }
-    static coroutine::Task<void> put_bytes(blob::BlobDynamicPaged& blob, String8 src, U64* offset) {
+    static coroutine::Task<void> put_bytes(blob::BlobDynamicPaged<pager::WriteHandle>& blob, String8 src, U64* offset) {
         co_await blob::update(blob, reinterpret_cast<const U8*>(src.data), src.length, *offset);
         *offset += src.length;
     }
@@ -106,18 +106,18 @@ namespace cql::schema {
         }
     }
 
-    coroutine::Task<> load(Schema& schema, Pager* in_pager, U64 page) {
-        co_await blob::load(schema.schema_blob, in_pager, page, sizeof(SchemaHeader));
+    coroutine::Task<> load(Schema& schema, pager::WriteHandle tx, U64 page) {
+        co_await blob::load(schema.schema_blob, tx, page, sizeof(SchemaHeader));
 
         SchemaHeader schema_header{};
         co_await blob::tget(schema.schema_blob, &schema_header);
         assert_true_always(schema_header.format_version == SCHEMA_FORMAT_VERSION, "database was written by a build with another storage format");
 
-        co_await blob::load(schema.keyspaces_blob, in_pager, schema_header.keyspaces_page);
-        co_await blob::load(schema.tables_blob, in_pager, schema_header.tables_page);
-        co_await blob::load(schema.columns_blob, in_pager, schema_header.columns_page);
-        co_await blob::load(schema.udts_blob, in_pager, schema_header.udts_page);
-        co_await blob::load(schema.indexes_blob, in_pager, schema_header.indexes_page);
+        co_await blob::load(schema.keyspaces_blob, tx, schema_header.keyspaces_page);
+        co_await blob::load(schema.tables_blob, tx, schema_header.tables_page);
+        co_await blob::load(schema.columns_blob, tx, schema_header.columns_page);
+        co_await blob::load(schema.udts_blob, tx, schema_header.udts_page);
+        co_await blob::load(schema.indexes_blob, tx, schema_header.indexes_page);
 
         //
         // keyspaces
@@ -340,16 +340,13 @@ namespace cql::schema {
             for (auto& tbl : ks.tbls) {
                 if (tbl.idx == idx_storage.header.table_idx) {
                     Index idx{};
-                    idx.idx       = idx_storage_i;
-                    idx.tombstone = idx_storage.header.tombstone != 0;
-                    idx.name      = String8{idx_storage.name.c_str, idx_storage.name.length};
-                    idx.col_idx   = idx_storage.header.col_idx;
-                    idx.kind      = idx_storage.header.kind;
-                    idx.key_specs = make_index_key_specs(tbl, idx.col_idx, idx.kind);
-                    idx.btree     = IndexBTree{
-                        in_pager, idx_storage.header.btree_page,
-                        make_index_key_policy(idx), btree::FixedValuePolicy<sizeof(IndexEntry)>{}
-                    };
+                    idx.idx        = idx_storage_i;
+                    idx.tombstone  = idx_storage.header.tombstone != 0;
+                    idx.name       = String8{idx_storage.name.c_str, idx_storage.name.length};
+                    idx.col_idx    = idx_storage.header.col_idx;
+                    idx.kind       = idx_storage.header.kind;
+                    idx.key_specs  = make_index_key_specs(tbl, idx.col_idx, idx.kind);
+                    idx.btree_page = idx_storage.header.btree_page;
                     if (!idx.tombstone) {
                         insert(tbl.indexes_by_name, idx.name, tbl.indexes.length);
                     }
@@ -361,20 +358,20 @@ namespace cql::schema {
         }
     }
 
-    coroutine::Task<U64> create_schema(Pager& pager) {
-        U64 schema_page = co_await blob::create_paged_static(pager, sizeof(SchemaHeader));
+    coroutine::Task<U64> create_schema(pager::WriteHandle tx) {
+        U64 schema_page = co_await blob::create_paged_static(tx, sizeof(SchemaHeader));
 
         SchemaHeader header{
-            .keyspaces_page = co_await blob::create_paged_dynamic(pager, 0),
-            .tables_page    = co_await blob::create_paged_dynamic(pager, 0),
-            .columns_page   = co_await blob::create_paged_dynamic(pager, 0),
-            .udts_page      = co_await blob::create_paged_dynamic(pager, 0),
-            .indexes_page   = co_await blob::create_paged_dynamic(pager, 0),
+            .keyspaces_page = co_await blob::create_paged_dynamic(tx, 0),
+            .tables_page    = co_await blob::create_paged_dynamic(tx, 0),
+            .columns_page   = co_await blob::create_paged_dynamic(tx, 0),
+            .udts_page      = co_await blob::create_paged_dynamic(tx, 0),
+            .indexes_page   = co_await blob::create_paged_dynamic(tx, 0),
             .format_version = SCHEMA_FORMAT_VERSION,
         };
 
-        blob::BlobStaticPaged schema_blob;
-        co_await blob::load(schema_blob, &pager, schema_page, sizeof(SchemaHeader));
+        blob::BlobStaticPaged<pager::WriteHandle> schema_blob;
+        co_await blob::load(schema_blob, tx, schema_page, sizeof(SchemaHeader));
         co_await blob::tupdate(schema_blob, &header);
 
         co_return schema_page;
@@ -385,14 +382,94 @@ namespace cql::schema {
 // partition BTree
 // ============================================================================
 namespace cql::schema {
-    PartitionBTree partition_btree(const Table& tbl, pager::Tx tx) {
+    bool has_clustering_keys(const Table& tbl) {
+        return tbl.clustering_key_col_indices.length > 0;
+    }
+
+    ClusteringKeyPolicy make_clustering_key_policy(const Table& tbl) {
+        return ClusteringKeyPolicy{
+            clustering_compare::ClusteringKeyComparator{
+                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.clustering_key_specs.ptr, tbl.clustering_key_specs.length)
+            }
+        };
+    }
+
+    DynamicArray<clustering_compare::ClusteringColumnSpec> make_index_key_specs(const Table& tbl, U64 col_idx, IndexKind kind) {
+        DynamicArray<clustering_compare::ClusteringColumnSpec> specs;
+        const type::Type&                                      col_type = tbl.cols[col_idx].type;
+        auto                                                   push     = [&](type::Basic b) {
+            push_back(specs, clustering_compare::ClusteringColumnSpec{b, Sort::ASC});
+        };
+
+        visit(col_type.value, [&](const auto& v) {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, type::Basic>) {
+                push(v);
+            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
+                push(get<type::Basic>(v.element.value));
+            } else if constexpr (SameAs<T, type::Set>) {
+                push(get<type::Basic>(v.key.value));
+            } else if constexpr (SameAs<T, type::Map>) {
+                switch (kind) {
+                    case IndexKind::Values:
+                        push(get<type::Basic>(v.value.value));
+                        break;
+                    case IndexKind::Keys:
+                        push(get<type::Basic>(v.key.value));
+                        break;
+                    case IndexKind::Entries:
+                        push(get<type::Basic>(v.key.value));
+                        push(get<type::Basic>(v.value.value));
+                        break;
+                    case IndexKind::Full:
+                        assert_not_implemented("Full map index lookup");
+                        break;
+                }
+            } else {
+                assert_not_implemented("index key spec for this column type");
+            }
+        });
+
+        for (const auto& s : tbl.partition_key_specs) {
+            push_back(specs, s);
+        }
+        for (const auto& s : tbl.clustering_key_specs) {
+            push_back(specs, s);
+        }
+        return specs;
+    }
+
+    ClusteringKeyPolicy make_index_key_policy(const Index& idx) {
+        return ClusteringKeyPolicy{
+            clustering_compare::ClusteringKeyComparator{
+                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(idx.key_specs.ptr, idx.key_specs.length)
+            }
+        };
+    }
+
+    void bump_version(Schema& schema) {
+        schema.version++;
+    }
+
+    template<pager::Handle H>
+    PartitionBTree<H> partition_btree(const Table& tbl, H tx) {
         ClusteringKeyPolicy policy{
             clustering_compare::ClusteringKeyComparator{
                 TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.partition_key_specs.ptr, tbl.partition_key_specs.length)
             }
         };
-        return PartitionBTree{tx, tbl.partition_page, policy, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}};
+        return PartitionBTree<H>{tx, tbl.partition_page, policy, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}};
     }
+
+    template<pager::Handle H>
+    IndexBTree<H> index_btree(const Index& idx, H tx) {
+        return IndexBTree<H>{tx, idx.btree_page, make_index_key_policy(idx), btree::FixedValuePolicy<sizeof(IndexEntry)>{}};
+    }
+
+    template PartitionBTree<pager::ReadHandle>  partition_btree(const Table&, pager::ReadHandle);
+    template PartitionBTree<pager::WriteHandle> partition_btree(const Table&, pager::WriteHandle);
+    template IndexBTree<pager::ReadHandle>      index_btree(const Index&, pager::ReadHandle);
+    template IndexBTree<pager::WriteHandle>     index_btree(const Index&, pager::WriteHandle);
 }
 
 // ============================================================================
@@ -1185,16 +1262,13 @@ namespace cql::schema {
         co_await put_bytes(schema.indexes_blob, String8{is_ref.name.c_str, is_ref.name.length}, &off);
 
         Index idx{};
-        idx.idx       = schema.storage.indexes.length - 1;
-        idx.tombstone = false;
-        idx.name      = String8{is_ref.name.c_str, is_ref.name.length};
-        idx.col_idx   = col_idx;
-        idx.kind      = kind;
-        idx.key_specs = move(key_specs);
-        idx.btree     = IndexBTree{
-            schema.indexes_blob.tx, btree_page,
-            make_index_key_policy(idx), btree::FixedValuePolicy<sizeof(IndexEntry)>{}
-        };
+        idx.idx        = schema.storage.indexes.length - 1;
+        idx.tombstone  = false;
+        idx.name       = String8{is_ref.name.c_str, is_ref.name.length};
+        idx.col_idx    = col_idx;
+        idx.kind       = kind;
+        idx.key_specs  = move(key_specs);
+        idx.btree_page = btree_page;
         Index& idx_ref = push_back(tbl.indexes, move(idx));
         insert(tbl.indexes_by_name, idx_ref.name, tbl.indexes.length - 1);
         co_return Result<Index*>{&idx_ref};

@@ -74,10 +74,13 @@ export namespace cql::schema {
 
     // Outer partition BTree: [bigint: Murmur3 token] ++ [partition-key columns] → PartitionEntry.
     // Ordered by token, then key, as Cassandra orders partitions; see key::encode_partition_key.
-    using PartitionBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(PartitionEntry)>>;
+    // Each tree is read or written through the handle type `H`.
+    template<pager::Handle H>
+    using PartitionBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(PartitionEntry)>, H>;
 
     // Inner clustering BTree: ck_bytes → row_page (U64)
-    using ClusteringBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>>;
+    template<pager::Handle H>
+    using ClusteringBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>, H>;
 
 #pragma pack(push, 1)
     // static_page/row_page of the indexed row, captured at index-entry-write time so a hit
@@ -94,7 +97,8 @@ export namespace cql::schema {
     // ClusteringBTree — an index key is a longer sequence of typed components (indexed
     // value, then partition token, then pk columns, then ck columns; see Index::key_specs)
     // using the identical wire encoding and comparator.
-    using IndexBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(IndexEntry)>>;
+    template<pager::Handle H>
+    using IndexBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(IndexEntry)>, H>;
 }
 
 export namespace cql::schema {
@@ -140,12 +144,12 @@ export namespace cql::schema {
     };
 
     struct Index {
-        U64        idx; // index into storage.indexes
-        bool       tombstone;
-        String8    name;
-        U64        col_idx; // which column in tbl.cols is indexed
-        IndexKind  kind;
-        IndexBTree btree;
+        U64       idx; // index into storage.indexes
+        bool      tombstone;
+        String8   name;
+        U64       col_idx; // which column in tbl.cols is indexed
+        IndexKind kind;
+        U64       btree_page = 0; // header page of the IndexBTree
         // Flat component spec for this index's BTree key, computed once (see
         // make_index_key_specs): [indexed value component(s) — 1, or 2 for Entries kind] ++
         // [bigint: the embedded partition token] ++ [table's partition-key columns, ASC] ++
@@ -190,77 +194,20 @@ export namespace cql::schema {
     };
 
     // the table's partition BTree accessed through `tx`
-    PartitionBTree partition_btree(const Table& tbl, pager::Tx tx);
+    template<pager::Handle H>
+    PartitionBTree<H> partition_btree(const Table& tbl, H tx);
+    template<pager::Handle H>
+    IndexBTree<H> index_btree(const Index& idx, H tx);
 
-    bool has_clustering_keys(const Table& tbl) {
-        return tbl.clustering_key_col_indices.length > 0;
-    }
-
-    ClusteringKeyPolicy make_clustering_key_policy(const Table& tbl) {
-        return ClusteringKeyPolicy{
-            clustering_compare::ClusteringKeyComparator{
-                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.clustering_key_specs.ptr, tbl.clustering_key_specs.length)
-            }
-        };
-    }
-
+    bool                has_clustering_keys(const Table& tbl);
+    ClusteringKeyPolicy make_clustering_key_policy(const Table& tbl);
     // Builds Index::key_specs: the flat component sequence an index-BTree key encodes.
     // [indexed value component(s) — 1, or 2 for IndexKind::Entries (map key then map value)]
     // ++ [the partition key, = tbl.partition_key_specs] ++ [table's clustering-key columns,
-    // verbatim]. Called once at index create/load time (schema.cpp),
-    // not per BTree construction — mirrors clustering_key_specs' lifetime.
-    DynamicArray<clustering_compare::ClusteringColumnSpec> make_index_key_specs(const Table& tbl, U64 col_idx, IndexKind kind) {
-        DynamicArray<clustering_compare::ClusteringColumnSpec> specs;
-        const type::Type&                                      col_type = tbl.cols[col_idx].type;
-        auto                                                   push     = [&](type::Basic b) {
-            push_back(specs, clustering_compare::ClusteringColumnSpec{b, Sort::ASC});
-        };
-
-        visit(col_type.value, [&](const auto& v) {
-            using T = RemoveCVRef<decltype(v)>;
-            if constexpr (SameAs<T, type::Basic>) {
-                push(v);
-            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
-                push(get<type::Basic>(v.element.value));
-            } else if constexpr (SameAs<T, type::Set>) {
-                push(get<type::Basic>(v.key.value));
-            } else if constexpr (SameAs<T, type::Map>) {
-                switch (kind) {
-                    case IndexKind::Values:
-                        push(get<type::Basic>(v.value.value));
-                        break;
-                    case IndexKind::Keys:
-                        push(get<type::Basic>(v.key.value));
-                        break;
-                    case IndexKind::Entries:
-                        push(get<type::Basic>(v.key.value));
-                        push(get<type::Basic>(v.value.value));
-                        break;
-                    case IndexKind::Full:
-                        assert_not_implemented("Full map index lookup");
-                        break;
-                }
-            } else {
-                assert_not_implemented("index key spec for this column type");
-            }
-        });
-
-        for (const auto& s : tbl.partition_key_specs) {
-            push_back(specs, s);
-        }
-        for (const auto& s : tbl.clustering_key_specs) {
-            push_back(specs, s);
-        }
-        return specs;
-    }
-
-    ClusteringKeyPolicy make_index_key_policy(const Index& idx) {
-        return ClusteringKeyPolicy{
-            clustering_compare::ClusteringKeyComparator{
-                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(idx.key_specs.ptr, idx.key_specs.length)
-            }
-        };
-    }
+    // verbatim]. Called once at index create/load time, not per BTree construction — mirrors
+    // clustering_key_specs' lifetime.
+    DynamicArray<clustering_compare::ClusteringColumnSpec> make_index_key_specs(const Table& tbl, U64 col_idx, IndexKind kind);
+    ClusteringKeyPolicy                                    make_index_key_policy(const Index& idx);
 
     struct Keyspace {
         U64                             idx;
@@ -404,12 +351,13 @@ export namespace cql::schema {
 
         Storage storage;
 
-        blob::BlobStaticPaged  schema_blob;
-        blob::BlobDynamicPaged keyspaces_blob;
-        blob::BlobDynamicPaged tables_blob;
-        blob::BlobDynamicPaged columns_blob;
-        blob::BlobDynamicPaged udts_blob;
-        blob::BlobDynamicPaged indexes_blob;
+        // @note written only by the DDL transaction that loaded this schema
+        blob::BlobStaticPaged<pager::WriteHandle>  schema_blob;
+        blob::BlobDynamicPaged<pager::WriteHandle> keyspaces_blob;
+        blob::BlobDynamicPaged<pager::WriteHandle> tables_blob;
+        blob::BlobDynamicPaged<pager::WriteHandle> columns_blob;
+        blob::BlobDynamicPaged<pager::WriteHandle> udts_blob;
+        blob::BlobDynamicPaged<pager::WriteHandle> indexes_blob;
 
         // @note in-memory schema epoch: monotonic counter bumped on every DDL mutation.
         U64 version = 0;
@@ -417,12 +365,10 @@ export namespace cql::schema {
         Schema() = default;
     };
 
-    inline void bump_version(Schema& schema) {
-        schema.version++;
-    }
+    void bump_version(Schema& schema);
 
-    coroutine::Task<>    load(Schema& schema, Pager* in_pager, U64 page);
-    coroutine::Task<U64> create_schema(Pager& pager);
+    coroutine::Task<>    load(Schema& schema, pager::WriteHandle tx, U64 page);
+    coroutine::Task<U64> create_schema(pager::WriteHandle tx);
 
     // ========================================================================
     // errors and result wrapper
