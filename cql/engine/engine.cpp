@@ -4280,48 +4280,92 @@ namespace cql::engine {
         });
     }
 
-    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, const Statement& statement, AutoString8& current_keyspace) {
-        bool is_select = visit(statement.value, []<typename T>(const T&) { return SameAs<T, Select>; });
-        bool is_ddl    = visit(statement.value, []<typename T>(const T&) {
-            return !(SameAs<T, Select> || SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete> || SameAs<T, Batch> || SameAs<T, UseKeyspace>);
-        });
-        // @note DDL keeps every other request out until its schema version is published, so each
-        // request pins the version its pager state was written with
-        if (is_select) {
-            pager::ReadTx tx     = co_await pager::begin_read(*shard.pager);
-            SchemaPin     schema = pin(catalog.schemas);
-            auto          result = co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
-            if (result.status == ExecutionStatus::Success && result.kind == ResultKind::Rows) {
-                result.read_tx = move(tx);
-                result.schema  = move(schema);
-            }
-            co_return result;
-        }
+    // ========================================================================
+    // statement access
+    //   Decides the transaction a statement runs in. Every statement type has an overload, so a new
+    //   statement type does not compile until it is classified.
+    // ========================================================================
+    enum class StatementAccess : U8 {
+        Session,   // no storage access
+        Read,      // read transaction
+        Write,     // shared write transaction
+        Exclusive, // exclusive write transaction; may publish a new schema version
+    };
 
-        pager::WriteTx tx = co_await pager::begin_write(*shard.pager, is_ddl ? pager::WriteKind::Exclusive : pager::WriteKind::Normal);
-        if (is_ddl) {
-            SchemaPin next   = co_await load_schema_version(tx.handle);
-            U64       loaded = next.version->schema.version;
-            auto      result = co_await execute_inside_transaction(shard, next.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
-            if (result.status != ExecutionStatus::Success) {
-                co_await pager::abort(tx);
+    using SessionStatements   = TypeList<UseKeyspace>;
+    using ReadStatements      = TypeList<Select>;
+    using WriteStatements     = TypeList<Insert, Update, Delete, Batch>;
+    using ExclusiveStatements = TypeList<
+        CreateKeyspace, AlterKeyspace, DropKeyspace,
+        CreateTable, AlterTable, DropTable, TruncateTable,
+        CreateIndex, DropIndex,
+        CreateType, AlterType, DropType>;
+
+    template<typename T>
+    static constexpr StatementAccess access_of() {
+        if constexpr (IsInTypeList<T, SessionStatements>) {
+            return StatementAccess::Session;
+        } else if constexpr (IsInTypeList<T, ReadStatements>) {
+            return StatementAccess::Read;
+        } else if constexpr (IsInTypeList<T, WriteStatements>) {
+            return StatementAccess::Write;
+        } else {
+            static_assert(IsInTypeList<T, ExclusiveStatements>, "statement type has no access class");
+            return StatementAccess::Exclusive;
+        }
+    }
+
+    static StatementAccess access_of(const Statement& statement) {
+        return visit(statement.value, []<typename T>(const T&) { return access_of<T>(); });
+    }
+
+    coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, const Statement& statement, AutoString8& current_keyspace) {
+        // @note an exclusive write keeps every other request out until its schema version is
+        // published, so each request pins the version its pager state was written with
+        switch (access_of(statement)) {
+            case StatementAccess::Session: {
+                SchemaPin schema = pin(catalog.schemas);
+                co_return co_await execute_inside_transaction(shard, schema.version->schema, pager::Tx{}, statement, EvalContext{}, current_keyspace);
+            }
+            case StatementAccess::Read: {
+                pager::ReadTx tx     = co_await pager::begin_read(*shard.pager);
+                SchemaPin     schema = pin(catalog.schemas);
+                auto          result = co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
+                if (result.status == ExecutionStatus::Success && result.kind == ResultKind::Rows) {
+                    result.read_tx = move(tx);
+                    result.schema  = move(schema);
+                }
                 co_return result;
             }
-            pager::Held held = co_await pager::commit_and_hold(tx);
-            if (next.version->schema.version != loaded) {
-                publish(catalog.schemas, move(next));
+            case StatementAccess::Write: {
+                pager::WriteTx tx     = co_await pager::begin_write(*shard.pager, pager::WriteKind::Normal);
+                SchemaPin      schema = pin(catalog.schemas);
+                auto           result = co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
+                if (result.status != ExecutionStatus::Success) {
+                    co_await pager::abort(tx);
+                } else {
+                    co_await pager::commit(tx);
+                }
+                co_return result;
             }
-            co_return result;
+            case StatementAccess::Exclusive: {
+                pager::WriteTx tx     = co_await pager::begin_write(*shard.pager, pager::WriteKind::Exclusive);
+                SchemaPin      next   = co_await load_schema_version(tx.handle);
+                U64            loaded = next.version->schema.version;
+                auto           result = co_await execute_inside_transaction(shard, next.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
+                if (result.status != ExecutionStatus::Success) {
+                    co_await pager::abort(tx);
+                    co_return result;
+                }
+                pager::Held held = co_await pager::commit_and_hold(tx);
+                if (next.version->schema.version != loaded) {
+                    publish(catalog.schemas, move(next));
+                }
+                co_return result;
+            }
         }
-
-        SchemaPin schema = pin(catalog.schemas);
-        auto      result = co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
-        if (result.status != ExecutionStatus::Success) {
-            co_await pager::abort(tx);
-        } else {
-            co_await pager::commit(tx);
-        }
-        co_return result;
+        assert_true_always(false, "unhandled statement access");
+        co_return create_server_error("unhandled statement access");
     }
 
     // ========================================================================
