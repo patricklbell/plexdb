@@ -244,31 +244,35 @@ namespace plexdb::pager {
     // internal helpers
     // ========================================================================
     static coroutine::Task<> read_header(Pager& pager) {
-        co_await aio::file_read(
-            *pager.file_io_ctx,
-            pager.file,
-            Rng1U64{
-                .start = pager.base_offset,
-                .end   = pager.base_offset + sizeof(pager.header),
-            },
-            &pager.header
-        );
-        pager.commits.durable_header = pager.header;
+        co_await aio::file_read(*pager.file_io_ctx, pager.file, Rng1U64{.start = pager.base_offset, .end = pager.base_offset + sizeof(pager.header)}, &pager.header);
+        assert_true_always(pager.header.magic == HEADER_MAGIC, "not a plexdb database file");
+        assert_true_always(pager.header.version == HEADER_CURRENT_VERSION, "database was written by a build with another file format");
+    }
+
+    // @note after recovery, so the db file holds the newest committed extent
+    static coroutine::Task<> load_extent(Pager& pager) {
+        U64 offset = pager.base_offset + EXTENT_PAGE * pager.header.page_size;
+        co_await aio::file_read(*pager.file_io_ctx, pager.file, Rng1U64{.start = offset, .end = offset + sizeof(U64)}, &pager.writer.page_count);
+        assert_true_always(pager.writer.page_count >= FIRST_BITSET_PAGE, "database extent is damaged");
+        os::file_resize_zero(pager.file, pager.base_offset + pager.writer.page_count * pager.header.page_size);
     }
 
     coroutine::Task<Header> create(aio::FileIOContext& file_io_ctx, os::Handle file, U64 page_size, U64 base_offset) {
         assert_true(sizeof(Header) <= page_size, "header does not fit in root page");
 
-        Header header{
-            .magic      = HEADER_MAGIC,
-            .version    = HEADER_CURRENT_VERSION,
-            .page_size  = page_size,
-            .page_count = 1, // header page
-            .root_page  = MAX_U64,
-        };
+        assert_true(sizeof(U64) <= page_size, "extent does not fit in a page");
 
-        os::file_resize_zero(file, base_offset + header.page_count * header.page_size);
+        Header header{
+            .magic     = HEADER_MAGIC,
+            .version   = HEADER_CURRENT_VERSION,
+            .page_size = page_size,
+        };
+        U64 extent = FIRST_BITSET_PAGE;
+
+        os::file_resize_zero(file, base_offset + extent * page_size);
         co_await aio::file_write(file_io_ctx, file, Rng1U64{.start = base_offset, .end = base_offset + sizeof(header)}, &header);
+        U64 extent_offset = base_offset + EXTENT_PAGE * page_size;
+        co_await aio::file_write(file_io_ctx, file, Rng1U64{.start = extent_offset, .end = extent_offset + sizeof(extent)}, &extent);
         // @note recovery reads this header before replaying the WAL
         co_await aio::file_sync(file_io_ctx, file);
 
@@ -364,7 +368,7 @@ namespace plexdb::pager {
 
     // a page the transaction wrote that still exists at commit (deleted trailing pages are not)
     static bool is_written(const Pager& pager, U64 idx, const PrivatePage& page) {
-        return page.dirty && idx < pager.header.page_count;
+        return page.dirty && idx < pager.writer.page_count;
     }
 
     // publishes the active writer's dirty pages as versions `seq`, adding them to `batch` if given
@@ -405,12 +409,8 @@ namespace plexdb::pager {
         UniquePtr<U8>       buf{os::allocate(page_size)};
         for (auto& pair : wal.wal_index) {
             co_await wal::read_frame(wal, ctx, pair.first, pair.second, buf.ptr);
-            if (pair.first == MAX_U64) {
-                co_await aio::file_write(ctx, pager.file, Rng1U64{.start = pager.base_offset, .end = pager.base_offset + sizeof(Header)}, buf.ptr);
-            } else {
-                U64 db_start = pager.base_offset + page_size * pair.first;
-                co_await aio::file_write(ctx, pager.file, Rng1U64{.start = db_start, .end = db_start + page_size}, buf.ptr);
-            }
+            U64 db_start = pager.base_offset + page_size * pair.first;
+            co_await aio::file_write(ctx, pager.file, Rng1U64{.start = db_start, .end = db_start + page_size}, buf.ptr);
         }
     }
 
@@ -462,12 +462,6 @@ namespace plexdb::pager {
             }
         }
         pager.wals.active = order[0];
-
-        if (replayed) {
-            co_await read_header(pager);
-            // truncate file to the page count recorded in the recovered header
-            os::file_resize_zero(pager.file, pager.base_offset + pager.header.page_count * pager.header.page_size);
-        }
     }
 
     static wal::Sizing wal_sizing(const Config& config) {
@@ -483,6 +477,7 @@ namespace plexdb::pager {
         p.wals.segments[1] = Wal{wal_files.secondary, wal_sizing(config)};
         co_await read_header(p);
         co_await recover_wal(p);
+        co_await load_extent(p);
     }
 
     coroutine::Task<> init(Pager& p, aio::FileIOContext* file_io_ctx, os::Handle file, WalFiles wal_files, const Header& header, Config config, U64 base_offset) {
@@ -493,13 +488,13 @@ namespace plexdb::pager {
         if (p.wals.segments[1]) {
             co_await wal::create(p.wals.segments[1], *file_io_ctx, header.page_size, 2);
         }
-        p.wals.active            = 0;
-        p.file_io_ctx            = file_io_ctx;
-        p.file                   = file;
-        p.base_offset            = base_offset;
-        p.config                 = config;
-        p.header                 = header;
-        p.commits.durable_header = header;
+        p.wals.active = 0;
+        p.file_io_ctx = file_io_ctx;
+        p.file        = file;
+        p.base_offset = base_offset;
+        p.config      = config;
+        p.header      = header;
+        co_await load_extent(p);
     }
 
     coroutine::Task<> destroy(Pager& p) {
@@ -538,8 +533,8 @@ namespace plexdb::pager {
             co_await coroutine::lock(pager.writer.lock);
         }
         pager.writer.generation++;
-        pager.writer.saved_header = pager.header;
-        pager.writer.base_seq     = pager.commits.visible_seq;
+        pager.writer.saved_page_count = pager.writer.page_count;
+        pager.writer.base_seq         = pager.commits.visible_seq;
     }
 
     static coroutine::Task<Tx> open_reader(Pager& pager) {
@@ -556,7 +551,6 @@ namespace plexdb::pager {
         state.active       = true;
         state.snap         = pager.commits.durable_seq;
         state.ticket       = ++pager.readers.ticket;
-        state.header       = pager.commits.durable_header;
         state.node.value   = &state;
         push_back(pager.readers.active, &state.node);
         co_return Tx{.pager = &pager, .slot = slot, .generation = state.generation};
@@ -615,9 +609,6 @@ namespace plexdb::pager {
             for (auto& pair : batch.pages) {
                 push_back(writes, wal::PageWrite{.page_idx = pair.first, .data = pair.second->value.data});
             }
-            if (batch.has_header) {
-                push_back(writes, wal::PageWrite{.page_idx = MAX_U64, .data = reinterpret_cast<const U8*>(&batch.header)});
-            }
 
             Wal& wal = pager.wals.segments[pager.wals.active];
             {
@@ -628,9 +619,6 @@ namespace plexdb::pager {
             plugin::stat(stat_wal_bytes, wal.capacity_blocks * wal.header.page_size);
 
             pager.commits.durable_seq = batch.max_seq;
-            if (batch.has_header) {
-                pager.commits.durable_header = batch.header;
-            }
             // versions this batch superseded are garbage once no reader snapshot predates it
             U64 min_snap = min_active_snap(pager.readers, pager.commits);
             for (auto& pair : batch.pages) {
@@ -676,9 +664,7 @@ namespace plexdb::pager {
         for (auto& pair : pager.writer.pages) {
             dirty_count += U64(is_written(pager, pair.first, pair.second));
         }
-        U64 write_count = dirty_count + U64(pager.writer.header_in_write_set);
-
-        if (write_count == 0) {
+        if (dirty_count == 0) {
             // a writer that wrote nothing may still have read commits that are not yet durable
             U64 base_seq = pager.writer.base_seq;
             release_private_pages(pager.writer, pager.cache);
@@ -693,11 +679,6 @@ namespace plexdb::pager {
 
         U64 seq = ++pager.commits.visible_seq;
         publish(pager, seq, &pager.commits.batch);
-        if (pager.writer.header_in_write_set) {
-            pager.commits.batch.header     = pager.header;
-            pager.commits.batch.has_header = true;
-        }
-        pager.writer.header_in_write_set = false;
         pager.commits.batch.tx_count++;
         pager.commits.batch.max_seq = seq;
 
@@ -713,8 +694,7 @@ namespace plexdb::pager {
     static void rollback_transaction(Pager& pager) {
         plugin::message(pager_producer, plugin::Level::Debug, "pager: transaction rolled back");
         plugin::stat(stat_tx_rolled_back, 1);
-        pager.header                     = pager.writer.saved_header;
-        pager.writer.header_in_write_set = false;
+        pager.writer.page_count = pager.writer.saved_page_count;
         // committed versions are never modified by a writer, so dropping its private copies is the whole rollback
         release_private_pages(pager.writer, pager.cache);
         finish_transaction(pager);
@@ -829,7 +809,7 @@ namespace plexdb::pager {
         versions += length(pager.writer.pages);
         assert_true_always(versions == pager.cache.version_count, "the cache's version count does not match its versions");
 
-        assert_true_always(pager.writer.lock.held || (length(pager.writer.pages) == 0 && !pager.writer.header_in_write_set), "private pages without a write transaction");
+        assert_true_always(pager.writer.lock.held || length(pager.writer.pages) == 0, "private pages without a write transaction");
     }
 
     coroutine::Task<ReadTx> begin_read(Pager& pager) {
@@ -946,7 +926,6 @@ namespace plexdb::pager {
         state.requested                = false;
         state.segment                  = segment;
         state.snap                     = pager.commits.durable_seq;
-        state.header                   = pager.commits.durable_header;
         pager.checkpoint.commits_since = 0;
         return segment;
     }
@@ -962,12 +941,7 @@ namespace plexdb::pager {
 
         // @note heap, not scratch: other transactions run while this suspends
         DynamicArray<CheckpointPage> pages;
-        bool                         has_header = false;
         for (auto& pair : wal.wal_index) {
-            if (pair.first == MAX_U64) {
-                has_header = true;
-                continue;
-            }
             const U8* data = nullptr;
             if (PageCacheEntry* entry = find(pager.cache.entries, pair.first)) {
                 if (VersionNode* v = version_at(*entry, state.snap)) {
@@ -990,10 +964,6 @@ namespace plexdb::pager {
             }
         }
 
-        if (has_header) {
-            co_await aio::file_write(ctx, pager.file, Rng1U64{.start = pager.base_offset, .end = pager.base_offset + sizeof(Header)}, &state.header);
-        }
-
         U64 worker_count = min(max(pager.config.checkpoint_max_writes_in_flight, 1_u64), runs.length);
         if (worker_count > 0) {
             UniquePtr<U8>     buffers{os::allocate(worker_count * max_run_pages * page_size)};
@@ -1005,7 +975,11 @@ namespace plexdb::pager {
             co_await coroutine::join_all(workers);
         }
 
-        os::file_resize_zero(pager.file, pager.base_offset + state.header.page_count * page_size);
+        // the db file now holds the extent as of the checkpoint's snapshot
+        U64 extent        = 0;
+        U64 extent_offset = pager.base_offset + EXTENT_PAGE * page_size;
+        co_await aio::file_read(ctx, pager.file, Rng1U64{.start = extent_offset, .end = extent_offset + sizeof(extent)}, &extent);
+        os::file_resize_zero(pager.file, pager.base_offset + extent * page_size);
         co_await aio::file_sync(ctx, pager.file);
         // later misses read the db file, which now holds every page of the segment; wait out reads
         // already in flight against it before its frames can be discarded
@@ -1045,13 +1019,6 @@ namespace plexdb::pager {
     // ========================================================================
     // page operations
     // ========================================================================
-    coroutine::Task<> set_root(Tx tx, U64 page) {
-        check_writer(tx);
-        tx.pager->header.root_page           = page;
-        tx.pager->writer.header_in_write_set = true;
-        co_return;
-    }
-
     coroutine::Task<const U8*> rpage(Tx tx, U64 idx) {
         Pager& pager = *tx.pager;
         assert_true(pager.file_io_ctx != nullptr, "rpage requires file_io_ctx");
@@ -1059,12 +1026,11 @@ namespace plexdb::pager {
 
         if (tx.slot == WRITER_TX_SLOT) {
             check_writer(tx);
-            assert_true(idx < pager.header.page_count, "page out of range");
+            assert_true(idx < pager.writer.page_count, "page out of range");
             co_return co_await writer_page(pager, idx, false);
         }
 
         U64 snap = reader_state(tx).snap;
-        assert_true(idx < reader_state(tx).header.page_count, "page out of range for reader snapshot");
         co_await ensure_cached(pager, idx);
         PageCacheEntry* entry = find(pager.cache.entries, idx);
         entry->referenced     = true;
@@ -1077,17 +1043,17 @@ namespace plexdb::pager {
         check_writer(tx);
         Pager& pager = *tx.pager;
         assert_true(idx > 0, "page index must be > 0");
-        assert_true(idx < pager.header.page_count, "page out of range");
+        assert_true(idx < pager.writer.page_count, "page out of range");
         assert_true(pager.file_io_ctx != nullptr, "rwpage requires file_io_ctx");
         co_return co_await writer_page(pager, idx, true);
     }
 
-    // bitset is stored as a page of U64s at the beginning of a block eg.
-    // +--------+----------+--------+--------+-----------+--------+----------+------------+
-    // | header | bitset 0 | page 2 | page 3 |    ...    | page x | bitset 1 |    ...     |
-    // +--------+----------+--------+--------+-----------+--------+----------+------------+
-    // if occupied pages are 0, 1, 8, and 68, relative to the bitset's page, then the
-    // bitset stored is represented as the following in little endian byte order
+    // Each free-map (bitset) page starts a block and records which of the block's pages are in use,
+    // one bit per page. Blocks follow the fixed pages:
+    // +--------+--------+------+----------+-----+-----+-----+----------+-----+
+    // | header | extent | root | bitset 0 | p 4 | ... | p x | bitset 1 | ... |
+    // +--------+--------+------+----------+-----+-----+-----+----------+-----+
+    // If pages 0, 1, 8 and 68 after a bitset page are in use, its U64s are, in little endian:
     // +----------------------------------------------------------------------------------+
     // | 00000011 00000001 00000000 00000000 00000000 00000000 00000000 00000000 00000000 |
     // +----------------------------------------------------------------------------------+
@@ -1095,7 +1061,6 @@ namespace plexdb::pager {
     // +----------------------------------------------------------------------------------+
     //                                         ....
     constexpr inline U64 get_bitset_entry_count(Pager& pager) {
-        static_assert(sizeof(pager.header) > sizeof(U64));
         return pager.header.page_size / sizeof(U64);
     }
     constexpr inline U64 get_pages_per_entry() {
@@ -1108,15 +1073,20 @@ namespace plexdb::pager {
         co_return reinterpret_cast<U64*>(co_await writer_page(pager, idx, true));
     }
 
+    static coroutine::Task<> set_page_count(Pager& pager, U64 page_count) {
+        pager.writer.page_count = page_count;
+        os::memory_copy(co_await writer_page(pager, EXTENT_PAGE, true), &page_count, sizeof(page_count));
+    }
+
     coroutine::Task<U64> new_page(Tx tx) {
         ZoneScopedN("pager::new_page");
         check_writer(tx);
         Pager&    pager              = *tx.pager;
         const U64 ENTRIES_PER_BITSET = get_bitset_entry_count(pager);
         const U64 BITSET_PAGE_STRIDE = ENTRIES_PER_BITSET * get_pages_per_entry() + 1;
-        auto&     h                  = pager.header;
+        U64       page_count         = pager.writer.page_count;
 
-        for (U64 bitset_page = 1; bitset_page < h.page_count; bitset_page += BITSET_PAGE_STRIDE) {
+        for (U64 bitset_page = FIRST_BITSET_PAGE; bitset_page < page_count; bitset_page += BITSET_PAGE_STRIDE) {
             U64* bitset = co_await rwbitset(pager, bitset_page);
 
             for (U64 entry_idx = 0; entry_idx < ENTRIES_PER_BITSET; entry_idx++) {
@@ -1125,9 +1095,8 @@ namespace plexdb::pager {
                     bitset[entry_idx] |= 1_u64 << bit_idx;
 
                     U64 free_page = bitset_page + 1 + get_pages_per_entry() * entry_idx + bit_idx;
-                    if (free_page >= h.page_count) {
-                        h.page_count                     = free_page + 1;
-                        pager.writer.header_in_write_set = true;
+                    if (free_page >= page_count) {
+                        co_await set_page_count(pager, free_page + 1);
                     }
                     private_page_zeroed(pager, free_page);
                     co_return free_page;
@@ -1135,11 +1104,11 @@ namespace plexdb::pager {
             }
         }
 
-        assert_true((h.page_count - 1) % BITSET_PAGE_STRIDE == 0, "bitset correctly aligned");
+        assert_true((page_count - FIRST_BITSET_PAGE) % BITSET_PAGE_STRIDE == 0, "bitset correctly aligned");
 
-        U64 bitset_page                  = h.page_count++;
-        U64 free_page                    = h.page_count++;
-        pager.writer.header_in_write_set = true;
+        U64 bitset_page = page_count;
+        U64 free_page   = page_count + 1;
+        co_await set_page_count(pager, page_count + 2);
 
         private_page_zeroed(pager, bitset_page);
         U64* bitset = co_await rwbitset(pager, bitset_page);
@@ -1153,11 +1122,10 @@ namespace plexdb::pager {
         ZoneScopedN("pager::delete_page");
         check_writer(tx);
         Pager& pager = *tx.pager;
-        assert_true(idx < pager.header.page_count && idx > 0, "page out of range");
+        assert_true(idx < pager.writer.page_count && idx > FIRST_BITSET_PAGE, "page out of range");
         const U64 PAGES_PER_BITSET = get_bitset_entry_count(pager) * get_pages_per_entry() + 1;
-        auto&     h                = pager.header;
 
-        U64 bitset_page = ((idx - 1) / PAGES_PER_BITSET) * PAGES_PER_BITSET + 1;
+        U64 bitset_page = ((idx - FIRST_BITSET_PAGE) / PAGES_PER_BITSET) * PAGES_PER_BITSET + FIRST_BITSET_PAGE;
         assert_true(idx != bitset_page, "invalid delete page");
         U64* bitset = co_await rwbitset(pager, bitset_page);
 
@@ -1174,34 +1142,34 @@ namespace plexdb::pager {
         // @note goes through writer_page so the pre-delete version stays cached for older snapshots
         os::memory_zero(co_await writer_page(pager, idx, true), pager.header.page_size);
 
-        if (idx != h.page_count - 1) {
+        if (idx != pager.writer.page_count - 1) {
             co_return;
         }
 
-        const U64* bitset_r = bitset;
-        PLEXDB_DEBUG_X(U64 old_page_count = h.page_count);
+        // trim the extent past the last page in use; the file shrinks at the next checkpoint
+        const U64* bitset_r   = bitset;
+        U64        page_count = pager.writer.page_count;
         while (true) {
             for (;; entry_idx--) {
                 if (bitset_r[entry_idx] != 0) {
                     U64 occupied_count = get_pages_per_entry() - bit_count_leading_zeros(bitset_r[entry_idx]);
-                    h.page_count       = bitset_page + 1 + entry_idx * get_pages_per_entry() + occupied_count;
+                    page_count         = bitset_page + 1 + entry_idx * get_pages_per_entry() + occupied_count;
                     break;
                 }
                 if (entry_idx == 0) {
-                    h.page_count = bitset_page;
+                    page_count = bitset_page;
                     break;
                 }
             }
 
-            if (h.page_count != bitset_page || h.page_count <= PAGES_PER_BITSET) {
+            if (page_count != bitset_page || bitset_page == FIRST_BITSET_PAGE) {
                 break;
             }
             bitset_page -= PAGES_PER_BITSET;
             bitset_r  = co_await rbitset(pager, bitset_page);
             entry_idx = get_bitset_entry_count(pager) - 1;
         }
-        PLEXDB_DEBUG_X(assert_true(h.page_count < old_page_count, "trimming actually trimmed"));
-        // @note file is actually truncated at checkpoint / commit
-        pager.writer.header_in_write_set = true;
+        assert_true(page_count < pager.writer.page_count, "trimming actually trimmed");
+        co_await set_page_count(pager, page_count);
     }
 }

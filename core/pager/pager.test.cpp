@@ -56,6 +56,41 @@ PAGER_TEST_CASE("write and check read back", "[plexdb.pager]") {
     }
 }
 
+PAGER_TEST_CASE("the root page and the extent are pages committed like any other", "[plexdb.pager]") {
+    os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
+    U64      page_size = 128;
+    U64      last      = 0;
+    {
+        Pager pager;
+        co_await create_test_pager(pager, f, f_wal, page_size);
+        REQUIRE(pager.writer.page_count == pager::FIRST_BITSET_PAGE);
+        pager::WriteTx tx = co_await pager::begin_write(pager);
+        REQUIRE((co_await rpage(tx.handle, pager::ROOT_PAGE))[0] == 0);
+        os::memory_set(co_await rwpage(tx.handle, pager::ROOT_PAGE), 0x5C, page_size);
+        for (int i = 0; i < 3; i++) {
+            last = co_await new_page(tx.handle);
+        }
+        co_await pager::commit(tx);
+        co_await destroy_test_pager(pager);
+    }
+    {
+        Pager pager;
+        co_await test_pager(pager, f, f_wal);
+        REQUIRE(pager.writer.page_count == last + 1);
+        pager::ReadTx reader = co_await pager::begin_read(pager);
+        REQUIRE((co_await rpage(reader.handle, pager::ROOT_PAGE))[page_size - 1] == 0x5C);
+        pager::end(reader);
+
+        pager::WriteTx tx = co_await pager::begin_write(pager);
+        co_await delete_page(tx.handle, last);
+        co_await pager::commit(tx);
+        REQUIRE(pager.writer.page_count == last);
+        co_await destroy_test_pager(pager);
+        REQUIRE(os::file_get_stats(f).byte_count == last * page_size);
+    }
+}
+
 PAGER_TEST_CASE("write many pages and check free reclaims space", "[plexdb.pager]") {
     os::File f{os::file_tmp()};
     os::File f_wal{os::file_tmp()};
@@ -65,7 +100,7 @@ PAGER_TEST_CASE("write many pages and check free reclaims space", "[plexdb.pager
     Pager pager;
     co_await create_test_pager(pager, f, f_wal, page_size);
     pager::WriteTx tx            = co_await pager::begin_write(pager);
-    U64            initial_pages = pager.header.page_count;
+    U64            initial_pages = pager.writer.page_count;
     U64            initial_bytes = os::file_get_stats(f).byte_count;
 
     std::vector<U64> pages{};
@@ -94,7 +129,7 @@ PAGER_TEST_CASE("write many pages and check free reclaims space", "[plexdb.pager
 
     co_await pager::commit(tx);
     co_await destroy_test_pager(pager);
-    REQUIRE(pager.header.page_count == initial_pages);
+    REQUIRE(pager.writer.page_count == initial_pages);
     REQUIRE(os::file_get_stats(f).byte_count == initial_bytes);
 }
 
@@ -116,7 +151,7 @@ PAGER_TEST_CASE("write many pages and check random free does not increase size",
             pages.push_back(co_await new_page(tx.handle));
         }
         co_await pager::commit(tx);
-        total_pages_after_write = pager.header.page_count;
+        total_pages_after_write = pager.writer.page_count;
         co_await destroy_test_pager(pager);
         total_bytes_after_write = os::file_get_stats(f).byte_count;
     }
@@ -134,7 +169,7 @@ PAGER_TEST_CASE("write many pages and check random free does not increase size",
         }
         co_await pager::commit(tx);
 
-        REQUIRE(pager.header.page_count <= total_pages_after_write);
+        REQUIRE(pager.writer.page_count <= total_pages_after_write);
         co_await destroy_test_pager(pager);
         REQUIRE(os::file_get_stats(f).byte_count <= total_bytes_after_write);
     }
@@ -223,7 +258,7 @@ PAGER_TEST_CASE("pager large-scale allocation", "[plexdb.pager]") {
     for (int i = 0; i < 600; ++i) {
         co_await new_page(tx.handle);
     }
-    REQUIRE(pager.header.page_count >= 600);
+    REQUIRE(pager.writer.page_count >= 600);
 
     co_await pager::commit(tx);
     co_await destroy_test_pager(pager);
@@ -1063,7 +1098,7 @@ PAGER_TEST_CASE("rollback discards private copies and leaves committed versions 
     Pager    p;
     co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
     U64 pidx              = co_await cache_test_write(p, 0, 0x11);
-    U64 page_count_before = p.header.page_count;
+    U64 page_count_before = p.writer.page_count;
 
     {
         pager::WriteTx tx = co_await pager::begin_write(p);
@@ -1074,7 +1109,7 @@ PAGER_TEST_CASE("rollback discards private copies and leaves committed versions 
     }
 
     REQUIRE(length(p.writer.pages) == 0);
-    REQUIRE(p.header.page_count == page_count_before);
+    REQUIRE(p.writer.page_count == page_count_before);
     REQUIRE(co_await cache_test_read(p, pidx, Via::ReadTx) == 0x11);
     REQUIRE(co_await cache_test_read(p, pidx, Via::WriteTx) == 0x11);
 
@@ -1585,7 +1620,7 @@ PAGER_TEST_CASE("rollback without WAL discards writes and restores page_count", 
     {
         Pager pager;
         co_await test_pager(pager, f, f_wal);
-        U64 count_before = pager.header.page_count;
+        U64 count_before = pager.writer.page_count;
 
         pager::WriteTx tx = co_await pager::begin_write(pager);
         co_await new_page(tx.handle);
@@ -1593,7 +1628,7 @@ PAGER_TEST_CASE("rollback without WAL discards writes and restores page_count", 
         os::memory_copy(co_await rwpage(tx.handle, pidx), modified, sizeof(modified));
         pager::rollback(tx);
 
-        REQUIRE(pager.header.page_count == count_before);
+        REQUIRE(pager.writer.page_count == count_before);
         co_await destroy_test_pager(pager);
     }
 
@@ -1883,27 +1918,19 @@ PAGER_TEST_CASE("wal::append_frames coalesces a multi-page batch and round-trips
     U8 page_b[64];
     U8 page_c[64];
     U8 page_d[64];
+    U8 page_e[64];
+    os::memory_set(page_e, 0xEE, page_size);
     os::memory_set(page_a, 0xAA, page_size);
     os::memory_set(page_b, 0xBB, page_size);
     os::memory_set(page_c, 0xCC, page_size);
     os::memory_set(page_d, 0xDD, page_size);
 
-    pager::Header header{
-        .magic      = pager::HEADER_MAGIC,
-        .version    = pager::HEADER_CURRENT_VERSION,
-        .page_size  = page_size,
-        .page_count = 5,
-        .root_page  = 3,
-    };
-
-    // Header-sentinel frame in the middle of the batch (not last): its
-    // shorter-than-stride payload lands inside a merged chunk, not at the end.
     wal::PageWrite writes[5] = {
-        {      .page_idx = 1,                               .data = page_a},
-        {      .page_idx = 2,                               .data = page_b},
-        {.page_idx = MAX_U64, .data = reinterpret_cast<const U8*>(&header)},
-        {      .page_idx = 3,                               .data = page_c},
-        {      .page_idx = 4,                               .data = page_d},
+        {.page_idx = 1, .data = page_a},
+        {.page_idx = 2, .data = page_b},
+        {.page_idx = 7, .data = page_e},
+        {.page_idx = 3, .data = page_c},
+        {.page_idx = 4, .data = page_d},
     };
 
     co_await wal::append_frames(wal, ctx, TArrayView<const wal::PageWrite>{writes, 5});
@@ -1915,8 +1942,7 @@ PAGER_TEST_CASE("wal::append_frames coalesces a multi-page batch and round-trips
         REQUIRE(ref != nullptr);
         U8 buf[64] = {};
         co_await wal::read_frame(wal, ctx, writes[write_idx].page_idx, *ref, buf);
-        U64 data_size = writes[write_idx].page_idx == MAX_U64 ? sizeof(pager::Header) : page_size;
-        REQUIRE(os::memory_compare(buf, writes[write_idx].data, data_size) == 0);
+        REQUIRE(os::memory_compare(buf, writes[write_idx].data, page_size) == 0);
     }
 }
 
@@ -1966,7 +1992,7 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
             Pager pager;
 
             run_test_task(create_test_pager(pager, db, wal_f, page_size));
-            pager.header.page_count = n + 1;
+            pager.writer.page_count = n + 1;
 
             std::vector<std::vector<U8>> page_storage(n, std::vector<U8>(page_size, 0xCD));
             std::vector<wal::PageWrite>  writes(n);
@@ -1989,7 +2015,7 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
                     U64 db_start = pager.base_offset + page_size * pair.first;
                     co_await aio::file_write(ctx, pager.file, Rng1U64{.start = db_start, .end = db_start + page_size}, writes[pair.first - 1].data);
                 }
-                os::file_resize_zero(pager.file, pager.base_offset + pager.header.page_count * page_size);
+                os::file_resize_zero(pager.file, pager.base_offset + pager.writer.page_count * page_size);
                 co_await aio::file_sync(ctx, pager.file);
                 co_await wal::reset(pager.wals.segments[pager.wals.active], ctx, pager.wals.segments[pager.wals.active].header.generation + 1);
                 clear(pager.wals.segments[pager.wals.active].wal_index);
@@ -2079,8 +2105,10 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
     U64   page_size = 64;
     Pager pager;
     co_await create_test_pager(pager, db, wal_f, page_size);
-    pager.header.page_count      = 4; // pages 1..3 valid; bypasses new_page's bitmap bookkeeping
-    pager.commits.durable_header = pager.header;
+    // pages 4..6 valid; bypasses new_page's bitmap bookkeeping
+    pager.writer.page_count = 7;
+    U8 extent[64]           = {};
+    os::memory_copy(extent, &pager.writer.page_count, sizeof(U64));
 
     U8 page1[64];
     U8 page2[64];
@@ -2089,13 +2117,14 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
     os::memory_set(page2, 0x22, page_size);
     os::memory_set(page3, 0x33, page_size);
 
-    wal::PageWrite writes[3] = {
-        {.page_idx = 1, .data = page1},
-        {.page_idx = 2, .data = page2},
-        {.page_idx = 3, .data = page3},
+    wal::PageWrite writes[4] = {
+        {                 .page_idx = 4,  .data = page1},
+        {                 .page_idx = 5,  .data = page2},
+        {                 .page_idx = 6,  .data = page3},
+        {.page_idx = pager::EXTENT_PAGE, .data = extent},
     };
-    co_await wal::commit(pager.wals.segments[pager.wals.active], g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes, 3});
-    // @note pager.cache.entries stays empty, so all three entries are uncached and
+    co_await wal::commit(pager.wals.segments[pager.wals.active], g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes, 4});
+    // @note pager.cache.entries stays empty, so every entry is uncached and
     // checkpoint must read them back from the WAL under concurrency.
 
     ManualIOState      io_state{};
@@ -2238,7 +2267,7 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
     aio::FileIOContext gated_ctx = make_gated_io_context(&io);
     p.file_io_ctx                = &gated_ctx;
 
-    // pages 1 (bitset) .. 9, all adjacent
+    // the extent (1), bitset (3) and pages 4 .. 11, all adjacent
     constexpr U64 PAGE_COUNT = 8;
     U64           pages[PAGE_COUNT];
     {
@@ -2250,8 +2279,8 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
         co_await pager::commit(tx);
     }
     co_await settle();
-    REQUIRE(pages[0] == 2);
-    REQUIRE(pages[PAGE_COUNT - 1] == 9);
+    REQUIRE(pages[0] == pager::FIRST_BITSET_PAGE + 1);
+    REQUIRE(pages[PAGE_COUNT - 1] == pager::FIRST_BITSET_PAGE + PAGE_COUNT);
     REQUIRE(p.checkpoint.in_progress);
     REQUIRE(p.wals.active == 1);
     REQUIRE(io.parked.size() > 0);

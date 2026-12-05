@@ -59,20 +59,17 @@ export namespace plexdb::pager {
 
     struct CommitBatch {
         DynamicMap<U64, VersionNode*> pages; // newest version of each page in the batch
-        Header                        header     = {};
-        bool                          has_header = false;
-        U64                           tx_count   = 0;
-        U64                           max_seq    = 0;
+        U64                           tx_count = 0;
+        U64                           max_seq  = 0;
     };
 
     struct CheckpointState {
-        bool   in_progress      = false;
-        bool   requested        = false; // by checkpoint(), for the flush loop to start after its current commit
-        U32    segment          = 0;     // being copied into the db file
-        U64    snap             = 0;     // versions visible at it are kept until the checkpoint ends
-        U64    checkpointed_seq = 0;     // every commit up to it is in the db file
-        Header header           = {};    // as of snap
-        U64    commits_since    = 0;     // write transactions committed since the last one
+        bool in_progress      = false;
+        bool requested        = false; // by checkpoint(), for the flush loop to start after its current commit
+        U32  segment          = 0;     // being copied into the db file
+        U64  snap             = 0;     // versions visible at it are kept until the checkpoint ends
+        U64  checkpointed_seq = 0;     // every commit up to it is in the db file
+        U64  commits_since    = 0;     // write transactions committed since the last one
 
         coroutine::Job       job; // when running in the background
         coroutine::WaitQueue done_waiters;
@@ -98,7 +95,6 @@ export namespace plexdb::pager {
         bool                      active     = false;
         U64                       snap       = 0;
         U64                       ticket     = 0; // begin order
-        Header                    header     = {};
         Deque<ReaderState*>::Node node{};
     };
 
@@ -110,11 +106,11 @@ export namespace plexdb::pager {
     // the write transaction in progress
     struct WriteState {
         coroutine::Mutex             lock; // held by the active write transaction
-        U32                          generation          = 0;
-        U64                          base_seq            = 0;  // the newest commit when it began
-        Header                       saved_header        = {}; // restored on rollback
-        bool                         header_in_write_set = false;
-        DynamicMap<U64, PrivatePage> pages; // its private page copies
+        U32                          generation       = 0;
+        U64                          base_seq         = 0; // the newest commit when it began
+        U64                          page_count       = 0; // the extent as it sees it
+        U64                          saved_page_count = 0; // restored on rollback
+        DynamicMap<U64, PrivatePage> pages;                // its private page copies
     };
 
     struct Readers {
@@ -135,9 +131,8 @@ export namespace plexdb::pager {
 
     // commits on their way into the WAL
     struct CommitQueue {
-        U64                  visible_seq    = 0; // the newest commit
-        U64                  durable_seq    = 0; // the newest commit in the WAL
-        Header               durable_header = {};
+        U64                  visible_seq = 0; // the newest commit
+        U64                  durable_seq = 0; // the newest commit in the WAL
         CommitBatch          batch;
         U64                  batch_first_seq = 1;
         coroutine::Job       flusher; // running while a batch is being written
@@ -160,7 +155,7 @@ export namespace plexdb::pager {
         U64                  base_offset = 0;
 
         Config config = {};
-        Header header = {}; // as the active writer sees it
+        Header header = {};
         Arena  arena{1_mb}; // version nodes and reader states
 
         WriteState      writer;
@@ -203,7 +198,6 @@ export namespace plexdb::pager {
     coroutine::Task<U8*>       rwpage(Tx tx, U64 idx);
     coroutine::Task<U64>       new_page(Tx tx);
     coroutine::Task<>          delete_page(Tx tx, U64 idx);
-    coroutine::Task<>          set_root(Tx tx, U64 page);
 
     // ========================================================================
     // Transactions

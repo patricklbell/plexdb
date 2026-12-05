@@ -8,6 +8,7 @@ module cql.engine;
 
 import plexdb.os;
 import plexdb.btree.types;
+import plexdb.pager.types;
 import plexdb.dynamic.tagged_union;
 import plexdb.support.sort;
 
@@ -82,8 +83,9 @@ namespace cql::engine {
     }
 
     static coroutine::Task<SchemaPin> load_schema_version(pager::Tx tx) {
-        U64 schema_page = tx.pager->header.root_page;
-        assert_true(schema_page != MAX_U64, "root page is empty, database is corrupted");
+        U64 schema_page = 0;
+        os::memory_copy(&schema_page, co_await pager::rpage(tx, pager::ROOT_PAGE), sizeof(schema_page));
+        assert_true_always(schema_page != 0, "the database has no schema: it is damaged, or was never created");
         SchemaPin next{new (os::allocate_zero(sizeof(SchemaVersion))) SchemaVersion{}};
         co_await schema::load(next.version->schema, tx, schema_page);
         co_return next;
@@ -106,7 +108,7 @@ namespace cql::engine {
     coroutine::Task<void> create_database(Pager& pager) {
         pager::WriteTx tx          = co_await pager::begin_write(pager);
         U64            schema_page = co_await schema::create_schema(tx.handle);
-        co_await pager::set_root(tx.handle, schema_page);
+        os::memory_copy(co_await pager::rwpage(tx.handle, pager::ROOT_PAGE), &schema_page, sizeof(schema_page));
         co_await pager::commit(tx);
     }
 
