@@ -170,12 +170,7 @@ int main(int argc, char* argv[]) {
                     co_await pager::init(pager, &file_io_ctx, db_file, wal_files(), header, pager_config);
                 }
 
-                {
-                    pager::Transaction tx{&pager};
-                    co_await pager::begin(tx);
-                    co_await engine::create_database(pager);
-                    co_await pager::commit(tx);
-                }
+                co_await engine::create_database(pager);
 
                 println("created new database \"", db_path, "\"");
             } else {

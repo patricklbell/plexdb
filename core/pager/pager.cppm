@@ -65,12 +65,11 @@ export namespace plexdb::pager {
         U64                           max_seq    = 0;
     };
 
-    enum class TxMode : U8 {
-        Write,
-        Read,
-        // a write that also keeps read transactions out from begin until its commit is durable,
-        // for writers whose effects also live outside the pager
-        ExclusiveWrite,
+    enum class WriteKind : U8 {
+        Normal,
+        // also keeps read transactions out from begin until the commit is released, for writers
+        // whose effects also live outside the pager
+        Exclusive,
     };
 
     struct CheckpointState {
@@ -91,16 +90,13 @@ export namespace plexdb::pager {
     inline constexpr U32 WRITER_TX_SLOT = MAX_U32 - 1;
 
     // Handle to a transaction, passed to every page access. A value type: safe to copy into
-    // cursors, iterators and results. Using it after its transaction ends asserts.
-    // @note the writer slot with generation 0 names whichever write transaction is active, for
-    // structures that outlive transactions (an engine's table trees); writers are exclusive
+    // cursors, iterators and results. Using it after its transaction ends asserts: `generation`
+    // changes every time `slot` is reused.
     struct Tx {
         Pager* pager      = nullptr;
         U32    slot       = NO_TX_SLOT;
         U32    generation = 0;
     };
-
-    Tx writer(Pager& pager);
 
     struct ReaderState {
         U32                       slot       = 0;
@@ -207,35 +203,69 @@ export namespace plexdb::pager {
     coroutine::Task<>          set_root(Tx tx, U64 page);
 
     // ========================================================================
-    // Transaction RAII
+    // Transactions
+    //   Owners are move-only and end their transaction when destroyed: a read ends, a write rolls
+    //   back, a held commit is released. Ending never does IO. Pass `handle` to page accesses.
     // ========================================================================
-    struct Transaction {
-        bool   started_transaction = false;
-        bool   holding             = false; // committed, writer lock kept until release()
-        Pager* p                   = nullptr;
-        TxMode mode                = TxMode::Write;
-        Tx     handle              = {};
 
-        Transaction();
-        explicit Transaction(Pager* in_pager, TxMode mode = TxMode::Write);
-        Transaction(Transaction&&);
-        Transaction& operator=(Transaction&&);
-        ~Transaction();
+    // sees the database as of the last durable commit when it began, and never waits for writers
+    struct ReadTx {
+        Tx handle = {};
 
-        Transaction(const Transaction&)            = delete;
-        Transaction& operator=(const Transaction&) = delete;
+        ReadTx() = default;
+        explicit ReadTx(Tx handle);
+        ReadTx(ReadTx&& other);
+        ReadTx& operator=(ReadTx&& other);
+        ~ReadTx();
+
+        ReadTx(const ReadTx&)            = delete;
+        ReadTx& operator=(const ReadTx&) = delete;
     };
 
-    coroutine::Task<> begin(Transaction& tx);
+    // write transactions run one at a time
+    struct WriteTx {
+        Tx handle = {};
+
+        WriteTx() = default;
+        explicit WriteTx(Tx handle);
+        WriteTx(WriteTx&& other);
+        WriteTx& operator=(WriteTx&& other);
+        ~WriteTx();
+
+        WriteTx(const WriteTx&)            = delete;
+        WriteTx& operator=(const WriteTx&) = delete;
+    };
+
+    // a durable commit that still holds the writer lock (and an exclusive writer's reader gate)
+    struct Held {
+        Pager* pager = nullptr;
+
+        Held() = default;
+        explicit Held(Pager* pager);
+        Held(Held&& other);
+        Held& operator=(Held&& other);
+        ~Held();
+
+        Held(const Held&)            = delete;
+        Held& operator=(const Held&) = delete;
+    };
+
+    coroutine::Task<ReadTx> begin_read(Pager& pager);
+    void                    end(ReadTx& tx); // no-op when already ended
+
+    coroutine::Task<WriteTx> begin_write(Pager& pager, WriteKind kind = WriteKind::Normal);
     // returns once the transaction is durable
-    coroutine::Task<> commit(Transaction& tx);
-    // commit, keeping the writer lock (and an ExclusiveWrite's reader gate) until release(), for
-    // writers that publish state outside the pager before others may observe the commit
-    coroutine::Task<> commit_and_hold(Transaction& tx);
-    void              release(Transaction& tx);
-    void              rollback(Transaction& tx);
+    coroutine::Task<> commit(WriteTx& tx);
+    // commit, keeping the writer lock until the result is released, for writers that publish state
+    // outside the pager before others may observe the commit
+    coroutine::Task<Held> commit_and_hold(WriteTx& tx);
+    void                  release(Held& held);   // no-op when already released
+    void                  rollback(WriteTx& tx); // no-op when already ended
     // rollback, returning once every commit the transaction may have read is durable
-    coroutine::Task<> abort(Transaction& tx);
+    coroutine::Task<> abort(WriteTx& tx);
+
+    bool active(const ReadTx& tx);
+    bool active(const WriteTx& tx);
 }
 
 export namespace plexdb {

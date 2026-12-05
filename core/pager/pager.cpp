@@ -584,7 +584,7 @@ namespace plexdb::pager {
         coroutine::unlock(pager.tx_lock);
     }
 
-    static coroutine::Task<> begin_write(Pager& pager, bool exclusive) {
+    static coroutine::Task<> lock_writer(Pager& pager, bool exclusive) {
         if (!coroutine::try_lock(pager.tx_lock)) {
             ZoneScopedNC("pager::tx_lock_wait", 0xC04040);
             TracyPlot("pager.tx_waiters", S64(coroutine::waiter_count(pager.tx_lock.waiters) + 1));
@@ -602,7 +602,7 @@ namespace plexdb::pager {
         pager.tx_base_seq  = pager.visible_seq;
     }
 
-    static coroutine::Task<Tx> begin_read(Pager& pager) {
+    static coroutine::Task<Tx> open_reader(Pager& pager) {
         while (pager.exclusive_writer) {
             co_await coroutine::wait(pager.reader_gate_waiters);
         }
@@ -647,15 +647,11 @@ namespace plexdb::pager {
         }
     }
 
-    Tx writer(Pager& pager) {
-        return Tx{.pager = &pager, .slot = WRITER_TX_SLOT, .generation = 0};
-    }
-
     static void check_writer(Tx tx) {
         Pager& pager = *tx.pager;
         assert_true(tx.slot == WRITER_TX_SLOT, "operation requires a write transaction");
         assert_true(pager.tx_lock.held, "no active write transaction");
-        assert_true(tx.generation == 0 || tx.generation == pager.writer_generation, "write transaction handle used after its transaction ended");
+        assert_true(tx.generation == pager.writer_generation, "write transaction handle used after its transaction ended");
     }
 
     static U32               begin_checkpoint(Pager& pager);
@@ -830,108 +826,137 @@ namespace plexdb::pager {
     }
 
     // ========================================================================
-    // RAII Transaction
+    // transactions
     // ========================================================================
-    Transaction::Transaction()
-        : p(nullptr) {
+    ReadTx::ReadTx(Tx handle)
+        : handle(handle) {
     }
 
-    Transaction::Transaction(Pager* in_pager, TxMode mode)
-        : p(in_pager)
-        , mode(mode) {
-        assert_true(in_pager != nullptr, "cannot create a Transaction from a nullptr");
+    ReadTx::ReadTx(ReadTx&& other)
+        : handle(other.handle) {
+        other.handle = {};
     }
 
-    Transaction::Transaction(Transaction&& other)
-        : started_transaction(other.started_transaction)
-        , holding(other.holding)
-        , p(other.p)
-        , mode(other.mode)
-        , handle(other.handle) {
-        other.started_transaction = false;
-        other.holding             = false;
-        other.p                   = nullptr;
-    }
-
-    Transaction& Transaction::operator=(Transaction&& other) {
-        this->started_transaction = other.started_transaction;
-        this->holding             = other.holding;
-        this->p                   = other.p;
-        this->mode                = other.mode;
-        this->handle              = other.handle;
-        other.started_transaction = false;
-        other.holding             = false;
-        other.p                   = nullptr;
+    ReadTx& ReadTx::operator=(ReadTx&& other) {
+        if (this != &other) {
+            end(*this);
+            handle       = other.handle;
+            other.handle = {};
+        }
         return *this;
     }
 
-    Transaction::~Transaction() {
-        if (started_transaction && p) {
-            if (mode != TxMode::Read) {
-                plugin::message(pager_producer, plugin::Level::Error, "pager: Transaction destroyed with active transaction — rolling back");
-            }
+    ReadTx::~ReadTx() {
+        end(*this);
+    }
+
+    WriteTx::WriteTx(Tx handle)
+        : handle(handle) {
+    }
+
+    WriteTx::WriteTx(WriteTx&& other)
+        : handle(other.handle) {
+        other.handle = {};
+    }
+
+    WriteTx& WriteTx::operator=(WriteTx&& other) {
+        if (this != &other) {
             rollback(*this);
+            handle       = other.handle;
+            other.handle = {};
         }
-        if (holding && p) {
+        return *this;
+    }
+
+    WriteTx::~WriteTx() {
+        rollback(*this);
+    }
+
+    Held::Held(Pager* pager)
+        : pager(pager) {
+    }
+
+    Held::Held(Held&& other)
+        : pager(other.pager) {
+        other.pager = nullptr;
+    }
+
+    Held& Held::operator=(Held&& other) {
+        if (this != &other) {
             release(*this);
+            pager       = other.pager;
+            other.pager = nullptr;
         }
+        return *this;
     }
 
-    coroutine::Task<> begin(Transaction& tx) {
-        assert_true(tx.p != nullptr, "transaction begun without a pager");
-        assert_true(!tx.started_transaction, "transaction begun twice");
-        if (tx.mode == TxMode::Read) {
-            tx.handle = co_await begin_read(*tx.p);
-        } else {
-            co_await begin_write(*tx.p, tx.mode == TxMode::ExclusiveWrite);
-            tx.handle = Tx{.pager = tx.p, .slot = WRITER_TX_SLOT, .generation = tx.p->writer_generation};
-        }
-        tx.started_transaction = true;
+    Held::~Held() {
+        release(*this);
     }
 
-    coroutine::Task<> commit(Transaction& tx) {
-        assert_true(tx.started_transaction, "transaction committed before begin");
-        tx.started_transaction = false;
-        if (tx.mode == TxMode::Read) {
+    bool active(const ReadTx& tx) {
+        return tx.handle.pager != nullptr;
+    }
+
+    bool active(const WriteTx& tx) {
+        return tx.handle.pager != nullptr;
+    }
+
+    coroutine::Task<ReadTx> begin_read(Pager& pager) {
+        co_return ReadTx{co_await open_reader(pager)};
+    }
+
+    void end(ReadTx& tx) {
+        if (active(tx)) {
             end_read(tx.handle);
-            co_return;
+            tx.handle = {};
         }
-        co_await commit_transaction(*tx.p, false);
     }
 
-    coroutine::Task<> commit_and_hold(Transaction& tx) {
-        assert_true(tx.started_transaction, "transaction committed before begin");
-        assert_true(tx.mode != TxMode::Read, "only a write transaction holds the writer lock");
-        tx.started_transaction = false;
-        tx.holding             = true;
-        co_await commit_transaction(*tx.p, true);
+    coroutine::Task<WriteTx> begin_write(Pager& pager, WriteKind kind) {
+        co_await lock_writer(pager, kind == WriteKind::Exclusive);
+        co_return WriteTx{
+            Tx{.pager = &pager, .slot = WRITER_TX_SLOT, .generation = pager.writer_generation}
+        };
     }
 
-    void release(Transaction& tx) {
-        assert_true(tx.holding, "transaction released without commit_and_hold");
-        tx.holding = false;
-        finish_transaction(*tx.p);
+    coroutine::Task<> commit(WriteTx& tx) {
+        assert_true(active(tx), "transaction committed after it ended");
+        Pager& pager = *tx.handle.pager;
+        tx.handle    = {};
+        co_await commit_transaction(pager, false);
     }
 
-    void rollback(Transaction& tx) {
-        tx.started_transaction = false;
-        if (tx.mode == TxMode::Read) {
-            end_read(tx.handle);
-            return;
+    coroutine::Task<Held> commit_and_hold(WriteTx& tx) {
+        assert_true(active(tx), "transaction committed after it ended");
+        Pager& pager = *tx.handle.pager;
+        tx.handle    = {};
+        co_await commit_transaction(pager, true);
+        co_return Held{&pager};
+    }
+
+    void release(Held& held) {
+        if (held.pager) {
+            finish_transaction(*held.pager);
+            held.pager = nullptr;
         }
-        rollback_transaction(*tx.p);
     }
 
-    coroutine::Task<> abort(Transaction& tx) {
-        assert_true(tx.started_transaction, "transaction aborted before begin");
-        if (tx.mode == TxMode::Read) {
-            rollback(tx);
-            co_return;
+    void rollback(WriteTx& tx) {
+        if (active(tx)) {
+            Pager& pager = *tx.handle.pager;
+            tx.handle    = {};
+            rollback_transaction(pager);
         }
+    }
+
+    coroutine::Task<> abort(WriteTx& tx) {
+        assert_true(active(tx), "transaction aborted after it ended");
         // a writer may have read commits that are not yet durable
-        U64 base_seq = tx.p->tx_base_seq;
+        Pager& pager    = *tx.handle.pager;
+        U64    base_seq = pager.tx_base_seq;
         rollback(tx);
-        co_await wait_durable(*tx.p, base_seq);
+        co_await wait_durable(pager, base_seq);
     }
 
     // ========================================================================

@@ -83,12 +83,7 @@ namespace cql::test {
         f.db_file = file_tmp();
         assert_true(!is_zero_handle(f.db_file), "open_server failed to create temp file");
         co_await create_test_pager(f.pager, f.db_file, f.page_size);
-        {
-            pager::Transaction tx{&f.pager};
-            co_await pager::begin(tx);
-            co_await engine::create_database(f.pager);
-            co_await pager::commit(tx);
-        }
+        co_await engine::create_database(f.pager);
         f.shard = engine::ShardStorage{.pager = &f.pager, .virtual_tables = {}};
         co_await engine::load_catalog(f.catalog, f.pager);
     }

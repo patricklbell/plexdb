@@ -47,13 +47,6 @@ namespace {
         co_await settle();
     }
 
-    coroutine::Task<> create_database(Pager* p) {
-        pager::Transaction tx{p};
-        co_await pager::begin(tx);
-        co_await engine::create_database(*p);
-        co_await pager::commit(tx);
-    }
-
     coroutine::Task<bool> execute(engine::ShardStorage* shard, engine::Catalog* catalog, String8 cql) {
         auto pr = parsers::parse(cql);
         if (!pr.statement) {
@@ -61,9 +54,7 @@ namespace {
         }
         AutoString8 keyspace{""};
         auto        result = co_await engine::execute(*shard, *catalog, *pr.statement, keyspace);
-        if (result.deferred_tx.started_transaction) {
-            co_await pager::commit(result.deferred_tx);
-        }
+        pager::end(result.read_tx);
         co_return result.status == engine::ExecutionStatus::Success;
     }
 
@@ -76,7 +67,7 @@ namespace {
 
         Database() {
             run_test_task(create_test_pager(pager, static_cast<os::Handle>(db), pager::WalFiles{static_cast<os::Handle>(wal)}, 4_kb, pager::Config{.checkpoint_interval = MAX_U64}));
-            run_test_task(create_database(&pager));
+            run_test_task(engine::create_database(pager));
             // @note heap: the prepared cache is large for a stack
             catalog = new (os::allocate_zero(sizeof(engine::Catalog))) engine::Catalog{};
             shard   = engine::ShardStorage{.pager = &pager, .virtual_tables = {}};

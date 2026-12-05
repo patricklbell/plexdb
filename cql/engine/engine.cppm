@@ -120,7 +120,8 @@ export namespace cql::engine {
     };
 
     // Publishes the schema stored in `pager` as the catalog's first version.
-    coroutine::Task<>     load_catalog(Catalog& catalog, Pager& pager);
+    coroutine::Task<> load_catalog(Catalog& catalog, Pager& pager);
+    // in its own write transaction
     coroutine::Task<void> create_database(Pager& pager);
 
     enum class ExecutionStatus : U16 {
@@ -211,9 +212,9 @@ export namespace cql::engine {
         // For SELECT results: the schema version `resolved_table` belongs to.
         SchemaPin schema = {};
 
-        // For SELECT results: the read transaction `rows` iterate in; commit it once the rows are
-        // consumed (dropping it ends it too).
-        pager::Transaction deferred_tx = {};
+        // For SELECT results: the read transaction `rows` iterate in; end it once the rows are
+        // consumed.
+        pager::ReadTx read_tx = {};
     };
 
     // `current_keyspace` is the session keyspace: it resolves unqualified names, and USE replaces it.

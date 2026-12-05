@@ -655,10 +655,7 @@ CQL_NATIVE_TEST_CASE("Static columns: rejected on table without clustering key",
 
 // Creates the system tables in a fresh pager.
 static coroutine::Task<> init_database(Pager& pager) {
-    pager::Transaction tx{&pager};
-    co_await pager::begin(tx);
     co_await engine::create_database(pager);
-    co_await pager::commit(tx);
 }
 
 TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {

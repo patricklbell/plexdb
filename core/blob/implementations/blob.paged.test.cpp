@@ -32,11 +32,10 @@ PAGER_TEST_CASE("static blob - update", "[plexdb.blob.paged]") {
     Pager pager;
 
     co_await create_test_pager(pager, pfile, page_size);
-    pager::Transaction tx{&pager};
-    co_await pager::begin(tx);
-    U64             root_page = co_await create_paged_static(pager, blob_size);
+    pager::WriteTx  tx        = co_await pager::begin_write(pager);
+    U64             root_page = co_await create_paged_static(tx.handle, blob_size);
     BlobStaticPaged b;
-    co_await blob::load(b, &pager, root_page, blob_size);
+    co_await blob::load(b, tx.handle, root_page, blob_size);
 
     SECTION("full update") {
         for (U64 i = 0; i < blob_size; i++) {
@@ -93,11 +92,10 @@ PAGER_TEST_CASE("static blob - get", "[plexdb.blob.paged]") {
     Pager pager;
 
     co_await create_test_pager(pager, pfile, page_size);
-    pager::Transaction tx{&pager};
-    co_await pager::begin(tx);
-    U64             root_page = co_await create_paged_static(pager, blob_size);
+    pager::WriteTx  tx        = co_await pager::begin_write(pager);
+    U64             root_page = co_await create_paged_static(tx.handle, blob_size);
     BlobStaticPaged b;
-    co_await blob::load(b, &pager, root_page, blob_size);
+    co_await blob::load(b, tx.handle, root_page, blob_size);
 
     co_await update(b, data, blob_size);
 
@@ -131,11 +129,10 @@ PAGER_TEST_CASE("static blob - remove", "[plexdb.blob.paged]") {
     co_await create_test_pager(pager, pfile, page_size);
     U64 initial_page_count = pager.header.page_count;
 
-    pager::Transaction tx{&pager};
-    co_await pager::begin(tx);
-    U64             root_page = co_await create_paged_static(pager, blob_size);
+    pager::WriteTx  tx        = co_await pager::begin_write(pager);
+    U64             root_page = co_await create_paged_static(tx.handle, blob_size);
     BlobStaticPaged b;
-    co_await blob::load(b, &pager, root_page, blob_size);
+    co_await blob::load(b, tx.handle, root_page, blob_size);
 
     U8 dummy_data[128] = {};
     co_await update(b, dummy_data, blob_size);
@@ -160,11 +157,10 @@ PAGER_TEST_CASE("dynamic blob - basic operations", "[plexdb.blob.paged]") {
     Pager pager;
 
     co_await create_test_pager(pager, pfile, page_size);
-    pager::Transaction tx{&pager};
-    co_await pager::begin(tx);
-    U64              root_page = co_await create_paged_dynamic(pager, initial_size);
+    pager::WriteTx   tx        = co_await pager::begin_write(pager);
+    U64              root_page = co_await create_paged_dynamic(tx.handle, initial_size);
     BlobDynamicPaged b;
-    co_await blob::load(b, &pager, root_page);
+    co_await blob::load(b, tx.handle, root_page);
 
     SECTION("update and get") {
         for (U64 i = 0; i < initial_size; i++) {
@@ -222,11 +218,10 @@ PAGER_TEST_CASE("dynamic blob - resize up", "[plexdb.blob.paged]") {
     Pager pager;
 
     co_await create_test_pager(pager, pfile, page_size);
-    pager::Transaction tx{&pager};
-    co_await pager::begin(tx);
-    U64              root_page = co_await create_paged_dynamic(pager, initial_size);
+    pager::WriteTx   tx        = co_await pager::begin_write(pager);
+    U64              root_page = co_await create_paged_dynamic(tx.handle, initial_size);
     BlobDynamicPaged b;
-    co_await blob::load(b, &pager, root_page);
+    co_await blob::load(b, tx.handle, root_page);
 
     for (U64 i = 0; i < initial_size; i++) {
         data[i] = i + 1;
@@ -326,11 +321,10 @@ PAGER_TEST_CASE("dynamic blob - resize down", "[plexdb.blob.paged]") {
     Pager pager;
 
     co_await create_test_pager(pager, pfile, page_size);
-    pager::Transaction tx{&pager};
-    co_await pager::begin(tx);
-    U64              root_page = co_await create_paged_dynamic(pager, initial_size);
+    pager::WriteTx   tx        = co_await pager::begin_write(pager);
+    U64              root_page = co_await create_paged_dynamic(tx.handle, initial_size);
     BlobDynamicPaged b;
-    co_await blob::load(b, &pager, root_page);
+    co_await blob::load(b, tx.handle, root_page);
 
     for (U64 i = 0; i < initial_size; i++) {
         data[i] = i + 1;
@@ -400,11 +394,10 @@ PAGER_TEST_CASE("dynamic blob - resize edge cases", "[plexdb.blob.paged]") {
     threads::Scope scratch = threads::scratch();
     Pager          pager;
     co_await create_test_pager(pager, pfile, page_size);
-    pager::Transaction tx{&pager};
-    co_await pager::begin(tx);
-    U64              root_page = co_await create_paged_dynamic(pager, initial_size);
+    pager::WriteTx   tx        = co_await pager::begin_write(pager);
+    U64              root_page = co_await create_paged_dynamic(tx.handle, initial_size);
     BlobDynamicPaged b;
-    co_await blob::load(b, &pager, root_page);
+    co_await blob::load(b, tx.handle, root_page);
 
     SECTION("resize to same size is no-op") {
         U64 old_page_count = pager.header.page_count;
@@ -459,11 +452,10 @@ PAGER_TEST_CASE("dynamic blob - remove", "[plexdb.blob.paged]") {
     co_await create_test_pager(pager, pfile, page_size);
     U64 initial_page_count = pager.header.page_count;
 
-    pager::Transaction tx{&pager};
-    co_await pager::begin(tx);
-    U64              root_page = co_await create_paged_dynamic(pager, blob_size);
+    pager::WriteTx   tx        = co_await pager::begin_write(pager);
+    U64              root_page = co_await create_paged_dynamic(tx.handle, blob_size);
     BlobDynamicPaged b;
-    co_await blob::load(b, &pager, root_page);
+    co_await blob::load(b, tx.handle, root_page);
 
     U8 dummy_data[500] = {};
     co_await update(b, dummy_data, blob_size);

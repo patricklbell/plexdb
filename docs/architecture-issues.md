@@ -21,25 +21,17 @@ without a batch) beside the group-commit path, and `wal_enabled` branches appear
 commit and checkpoint. Each pager feature is written and tested twice. Decide whether the no-WAL
 mode is still needed outside tests.
 
-### The writer escape hatch
-`pager::writer(pager)` (generation 0) names "whichever write transaction is active" and bypasses
-the stale-handle check. It remains in `btree.paged.cppm`, `blob.paged.cpp`, and eight times in
-`cql/engine/engine.cpp` (`rmw_row`, `backfill_index`, `compact_after_column_drop`,
-`read_old_row_for_reindex`, …) where the statement's `Tx` is in scope. Pass the request's `Tx`
-and delete `writer()`.
-
 ### Does an exclusive write still need to drain readers?
-`TxMode::ExclusiveWrite` (DDL) keeps the writer lock until its schema version is published
+`WriteKind::Exclusive` (DDL) keeps the writer lock until its schema version is published
 (`commit_and_hold`, then `release`), waits for every reader to finish, and holds new ones back.
 Readers stall on DDL, fsync included. The drain is what makes a reader's pinned schema match its
 snapshot: `SchemaVersions` holds only the current version. To let readers run through DDL, tag
 each published version with its commit seq and have a reader pin the newest version at or below
 its snapshot, as pages do (`version_at`); then the drain can go.
 
-### `Transaction` branches on mode everywhere
-`pager::Transaction` is one RAII type for reads and writes, with `mode` checked in `begin`,
-`commit`, `rollback` and the destructor. Separate read and write transaction types would remove
-the branches and make `rwpage` on a read transaction a type error instead of an assert.
+### Page accesses take an untyped handle
+`ReadTx` and `WriteTx` are separate types, but both hand page accesses the same `Tx`, so `rwpage`
+on a read transaction's handle is an assert rather than a type error.
 
 ## CQL engine
 

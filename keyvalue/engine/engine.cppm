@@ -214,7 +214,7 @@ export namespace keyvalue::engine {
             co_return co_await blob_read_key(*find(engine.blobs, id));
         } else {
             blob::BlobDynamicPaged b;
-            co_await blob::load(b, engine.pager, id);
+            co_await blob::load(b, engine.index.tx, id);
             co_return co_await blob_read_key(b);
         }
     }
@@ -224,7 +224,7 @@ export namespace keyvalue::engine {
             co_return co_await blob_read_value(*find(engine.blobs, id));
         } else {
             blob::BlobDynamicPaged b;
-            co_await blob::load(b, engine.pager, id);
+            co_await blob::load(b, engine.index.tx, id);
             co_return co_await blob_read_value(b);
         }
     }
@@ -234,7 +234,7 @@ export namespace keyvalue::engine {
             co_await write_blob(*find(engine.blobs, id), key, value);
         } else {
             blob::BlobDynamicPaged b;
-            co_await blob::load(b, engine.pager, id);
+            co_await blob::load(b, engine.index.tx, id);
             co_await write_blob(b, key, value);
         }
     }
@@ -245,7 +245,7 @@ export namespace keyvalue::engine {
             insert(engine.blobs, id, blob::BlobInMemory{});
             co_return id;
         } else {
-            co_return co_await blob::create_paged_dynamic(*engine.pager);
+            co_return co_await blob::create_paged_dynamic(engine.index.tx);
         }
     }
 
@@ -255,7 +255,7 @@ export namespace keyvalue::engine {
             co_return;
         } else {
             blob::BlobDynamicPaged b;
-            co_await blob::load(b, engine.pager, id);
+            co_await blob::load(b, engine.index.tx, id);
             co_await blob::remove(b);
         }
     }
@@ -437,10 +437,9 @@ namespace keyvalue::engine {
     coroutine::Task<ExecutionResult> execute(E& engine, const Statement& statement) {
         ZoneScopedN("engine::execute");
         if constexpr (SameAs<E, PagedEngine>) {
-            pager::Transaction tx{&engine.pager};
-
-            co_await pager::begin(tx);
-            auto result = co_await execute_inside_transaction(engine, statement);
+            pager::WriteTx tx = co_await pager::begin_write(*engine.pager);
+            engine.index.tx   = tx.handle;
+            auto result       = co_await execute_inside_transaction(engine, statement);
             co_await pager::commit(tx);
 
             co_return result;
