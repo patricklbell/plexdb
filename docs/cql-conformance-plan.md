@@ -26,8 +26,10 @@ whichever of R1/R5/R8/secondary-index work owns each shape (see
 | R8 | Frozen collections: real key-encodability instead of a crash | Not started | §H6, part of §H4, part of §H14 |
 | R9 | Cell-writetime and dropped-column tracking, range tombstones | Not started (row markers exist) | §H9 |
 
-Out-of-scope: standalone LWT and Conditional BATCH (multi-node), documented
-in `TODO.md`. Standalone LWT statements return a clean `Invalid`.
+LWT and conditional BATCH on one node are not a redesign: they are a CAS under the shard writer
+(T1 in the status doc). Paxos across replicas is distributed work. Gaps that need a new
+subsystem rather than a redesign (UDF/UDA, roles and permissions, vector ANN, materialized
+views) are tiered in [`cql-conformance-status.md`](cql-conformance-status.md).
 
 Open from the shared value codec:
 - No benchmark confirms that projecting unfiltered columns allocates no

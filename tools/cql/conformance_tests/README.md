@@ -66,13 +66,14 @@ tools/cql/conformance_tests/
   conftest.py     ← Pytest fixtures: server lifecycle, CQL session, keyspace
   util.py         ← Helper functions expected by upstream test porting layer
   nodetool.py     ← No-op shims for nodetool operations
+  test_materialized_view.py ← The one helper upstream porting.py imports from it
   pytest.ini      ← Minimal pytest config
   .gitignore      ← Ignores fetched tests, venv, pycache
 ```
 
 Tests are fetched from `scylladb/scylladb` and placed in `scylla_cql_tests/`.
-The `conftest.py`, `util.py`, and `nodetool.py` shims are copied into the test
-directory to provide the fixtures and helpers the upstream tests expect.
+The `conftest.py`, `util.py`, `nodetool.py` and `test_materialized_view.py` shims are copied
+into the test directory to provide the fixtures and helpers the upstream tests expect.
 
 ## Automated agent workflow
 
