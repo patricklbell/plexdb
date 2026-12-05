@@ -3,6 +3,7 @@
 import plexdb.base;
 import plexdb.btree;
 import plexdb.coroutine;
+import plexdb.dynamic.containers;
 
 import keyvalue.engine;
 
