@@ -11,12 +11,6 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 export namespace cql::engine {
-    // ========================================================================
-    // row sink
-    //   A SELECT delivers its result while the statement executes: `begin` once with the result's
-    //   columns, then `row` once per row with one value per column. Everything passed to the sink
-    //   is valid until `execute` returns.
-    // ========================================================================
     struct ResultColumn {
         AutoString8 name;
         type::Type  type;
@@ -28,6 +22,8 @@ export namespace cql::engine {
         TArrayView<const ResultColumn> columns;
     };
 
+    // `begin` once, then `row` once per row with one value per column.
+    // @note what the sink is given is valid only until `execute` returns
     struct RowSink {
         void* context                                                    = nullptr;
         void (*begin)(void* context, const ResultSpec& spec)             = nullptr;

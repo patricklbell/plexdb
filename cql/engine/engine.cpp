@@ -14,11 +14,7 @@ import cql.engine.execute.select;
 import cql.engine.schema.system_tables;
 
 namespace cql::engine {
-    // ========================================================================
-    // statement access
-    //   Every statement type is listed in exactly one class. The class decides the transaction a
-    //   statement runs in and the module that runs it; an unlisted type does not compile.
-    // ========================================================================
+    // @note every statement type is in exactly one list; an unlisted type does not compile
     enum class StatementAccess : U8 {
         Session,
         Read,

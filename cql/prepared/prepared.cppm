@@ -10,12 +10,6 @@ import cql.engine.language.types;
 
 using namespace plexdb;
 
-// ============================================================================
-// prepared
-//   Turns a request's query text into a statement the engine executes: parsed, its bind variables
-//   typed from the schema, its table names qualified with the request's keyspace, and its bound
-//   values substituted. PREPARE keeps the query text in a cache; EXECUTE parses it again.
-// ============================================================================
 export namespace cql::prepared {
     struct BindVariable {
         AutoString8 name;

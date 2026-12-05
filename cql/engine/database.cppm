@@ -15,10 +15,6 @@ using namespace plexdb;
 export namespace cql::engine {
     // ========================================================================
     // schema versions
-    //   A published version is never changed. A schema change loads the next version inside its
-    //   write transaction and publishes it, tagged with the seq its commit will take, before
-    //   committing. A read pins the newest version at or before its snapshot; a write pins the
-    //   newest. A version stays alive until its last pin goes.
     // ========================================================================
     struct SchemaVersion;
 
@@ -55,6 +51,7 @@ export namespace cql::engine {
     // Loads the schema stored in the transaction's pager as an unpublished version.
     coroutine::Task<SchemaPin> load_schema_version(pager::WriteHandle tx);
     // Makes `next` the version new requests pin.
+    // @note call before the commit, with the seq the commit takes; a published version is immutable
     void publish(SchemaVersions& versions, SchemaPin next, U64 commit_seq);
 
     // ========================================================================
