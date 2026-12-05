@@ -1210,8 +1210,8 @@ namespace {
         co_await settle();
     }
 
-    coroutine::Task<> gc_write(Pager* p, U64 pidx, U8 fill, bool exclusive) {
-        pager::WriteTx tx = co_await pager::begin_write(*p, exclusive ? pager::WriteKind::Exclusive : pager::WriteKind::Normal);
+    coroutine::Task<> gc_write(Pager* p, U64 pidx, U8 fill) {
+        pager::WriteTx tx = co_await pager::begin_write(*p);
         os::memory_set(co_await rwpage(tx.handle, pidx), fill, CACHE_TEST_PAGE_SIZE);
         co_await pager::commit(tx);
     }
@@ -1247,7 +1247,7 @@ PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are
     coroutine::JobSet writers;
     for (U64 i = 0; i < 8; i++) {
         U64 pidx = pages[min(i, U64(6))];
-        coroutine::spawn(writers, gc_write(&p, pidx, U8(0x10 + i), false));
+        coroutine::spawn(writers, gc_write(&p, pidx, U8(0x10 + i)));
         co_await settle();
     }
     REQUIRE(gate.syncs == 1);
@@ -1286,10 +1286,10 @@ PAGER_TEST_CASE("group commit: a writer returns once its batch is durable while 
     p.file_io_ctx            = &gated;
 
     coroutine::Job first;
-    coroutine::start(first, gc_write(&p, pages[0], 0x01, false));
+    coroutine::start(first, gc_write(&p, pages[0], 0x01));
     co_await settle();
     coroutine::Job second;
-    coroutine::start(second, gc_write(&p, pages[1], 0x02, false));
+    coroutine::start(second, gc_write(&p, pages[1], 0x02));
     co_await settle();
     REQUIRE(gate.pending.length == 1);
 
@@ -1322,7 +1322,7 @@ PAGER_TEST_CASE("group commit: a writer that writes nothing waits for the batch 
     p.file_io_ctx            = &gated;
 
     coroutine::Job writer;
-    coroutine::start(writer, gc_write(&p, pages[0], 0x42, false));
+    coroutine::start(writer, gc_write(&p, pages[0], 0x42));
     co_await settle();
     REQUIRE(!finished(writer));
 
@@ -1343,44 +1343,7 @@ PAGER_TEST_CASE("group commit: a writer that writes nothing waits for the batch 
     co_await destroy_test_pager(p);
 }
 
-PAGER_TEST_CASE("group commit: an exclusive write keeps readers out until durable", "[plexdb.pager.group_commit]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    Pager    p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
-    auto pages = co_await gc_setup(p, 1);
-
-    GatedSync          gate{};
-    aio::FileIOContext gated = make_gated_sync_context(&gate);
-    p.file_io_ctx            = &gated;
-
-    coroutine::Job writer;
-    coroutine::start(writer, gc_write(&p, pages[0], 0x55, true));
-    co_await settle();
-    REQUIRE(!finished(writer));
-    REQUIRE(p.tx_lock.held);
-
-    Started<U8> reader;
-    start_into(reader, gc_read(&p, pages[0], Via::ReadTx));
-    co_await settle();
-    REQUIRE(!finished(reader.job));
-
-    co_await open_gate(gate);
-    REQUIRE(finished(writer));
-    REQUIRE(finished(reader.job));
-    REQUIRE(reader.value == 0x55);
-
-    p.file_io_ctx = &g_test_sync_file_io_ctx;
-    co_await destroy_test_pager(p);
-}
-
 namespace {
-    coroutine::Task<> gc_write_and_hold(pager::Held* held, Pager* p, U64 pidx, U8 fill) {
-        pager::WriteTx tx = co_await pager::begin_write(*p, pager::WriteKind::Exclusive);
-        os::memory_set(co_await rwpage(tx.handle, pidx), fill, CACHE_TEST_PAGE_SIZE);
-        *held = co_await pager::commit_and_hold(tx);
-    }
-
     coroutine::Task<> gc_write_and_abort(Pager* p, U64 pidx, U8 fill) {
         pager::WriteTx tx = co_await pager::begin_write(*p);
         os::memory_set(co_await rwpage(tx.handle, pidx), fill, CACHE_TEST_PAGE_SIZE);
@@ -1388,42 +1351,28 @@ namespace {
     }
 }
 
-PAGER_TEST_CASE("group commit: a held exclusive write keeps writers and readers out until released", "[plexdb.pager.group_commit]") {
+PAGER_TEST_CASE("transactions: a commit becomes visible to new readers at its next_commit_seq", "[plexdb.pager.tx]") {
     os::File db{os::file_tmp()};
     os::File wal_f{os::file_tmp()};
     Pager    p;
     co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
-    auto pages = co_await gc_setup(p, 2);
+    auto pages = co_await gc_setup(p, 1);
 
-    GatedSync          gate{};
-    aio::FileIOContext gated = make_gated_sync_context(&gate);
-    p.file_io_ctx            = &gated;
+    pager::ReadTx  before = co_await pager::begin_read(p);
+    pager::WriteTx tx     = co_await pager::begin_write(p);
+    U64            seq    = pager::next_commit_seq(tx);
+    REQUIRE(pager::read_snapshot(before) < seq);
+    os::memory_set(co_await rwpage(tx.handle, pages[0]), 0x31, CACHE_TEST_PAGE_SIZE);
+    co_await pager::commit(tx);
+    REQUIRE(pager::oldest_snapshot(p) == pager::read_snapshot(before));
 
-    pager::Held    held;
-    coroutine::Job holder;
-    coroutine::start(holder, gc_write_and_hold(&held, &p, pages[0], 0x66));
-    co_await settle();
-    Started<U8> reader;
-    start_into(reader, gc_read(&p, pages[0], Via::ReadTx));
-    coroutine::Job writer;
-    coroutine::start(writer, gc_write(&p, pages[1], 0x77, false));
-    co_await settle();
-
-    co_await open_gate(gate);
-    REQUIRE(finished(holder));
-    REQUIRE(held.pager == &p);
-    REQUIRE(p.durable_seq == p.visible_seq);
-    REQUIRE(!finished(reader.job));
-    REQUIRE(!finished(writer));
-
-    pager::release(held);
-    co_await settle();
-    REQUIRE(finished(reader.job));
-    REQUIRE(reader.value == 0x66);
-    co_await open_gate(gate);
-    REQUIRE(finished(writer));
-
-    p.file_io_ctx = &g_test_sync_file_io_ctx;
+    pager::ReadTx after = co_await pager::begin_read(p);
+    REQUIRE(pager::read_snapshot(after) == seq);
+    REQUIRE((co_await rpage(before.handle, pages[0]))[0] == 0x00);
+    REQUIRE((co_await rpage(after.handle, pages[0]))[0] == 0x31);
+    pager::end(before);
+    REQUIRE(pager::oldest_snapshot(p) == seq);
+    pager::end(after);
     co_await destroy_test_pager(p);
 }
 
@@ -1463,33 +1412,6 @@ PAGER_TEST_CASE("transactions: dropping a read transaction frees its reader slot
     co_await destroy_test_pager(p);
 }
 
-PAGER_TEST_CASE("transactions: dropping a held commit releases the writer lock and reader gate", "[plexdb.pager.tx]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    Pager    p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
-    auto pages = co_await gc_setup(p, 1);
-
-    Started<U8> reader;
-    {
-        pager::Held    held;
-        coroutine::Job holder;
-        coroutine::start(holder, gc_write_and_hold(&held, &p, pages[0], 0x66));
-        co_await settle();
-        REQUIRE(finished(holder));
-        REQUIRE(held.pager == &p);
-        start_into(reader, gc_read(&p, pages[0], Via::ReadTx));
-        co_await settle();
-        REQUIRE(!finished(reader.job));
-    }
-    co_await settle();
-    REQUIRE(finished(reader.job));
-    REQUIRE(reader.value == 0x66);
-    REQUIRE(!p.tx_lock.held);
-
-    co_await destroy_test_pager(p);
-}
-
 PAGER_TEST_CASE("group commit: an aborted writer discards its writes and waits for the batch it read", "[plexdb.pager.group_commit]") {
     os::File db{os::file_tmp()};
     os::File wal_f{os::file_tmp()};
@@ -1502,7 +1424,7 @@ PAGER_TEST_CASE("group commit: an aborted writer discards its writes and waits f
     p.file_io_ctx            = &gated;
 
     coroutine::Job writer;
-    coroutine::start(writer, gc_write(&p, pages[0], 0x42, false));
+    coroutine::start(writer, gc_write(&p, pages[0], 0x42));
     co_await settle();
     coroutine::Job aborted;
     coroutine::start(aborted, gc_write_and_abort(&p, pages[1], 0x43));
@@ -1534,7 +1456,7 @@ PAGER_TEST_CASE("group commit: checkpoint during concurrent transactions keeps d
     for (U64 round = 0; round < 6; round++) {
         coroutine::JobSet writers;
         for (U64 i = 0; i < pages.length; i++) {
-            coroutine::spawn(writers, gc_write(&p, pages[i], U8(round * 16 + i), false));
+            coroutine::spawn(writers, gc_write(&p, pages[i], U8(round * 16 + i)));
             co_await settle();
         }
         REQUIRE(co_await gc_read(&p, pages[round], Via::ReadTx) == U8(round == 0 ? 0 : (round - 1) * 16 + round));
@@ -1603,39 +1525,11 @@ PAGER_TEST_CASE("read transactions keep their own snapshot while writers commit 
     co_await destroy_test_pager(p);
 }
 
-PAGER_TEST_CASE("a writer that holds the lock until durable waits for readers and holds back new ones", "[plexdb.pager.readers]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    Pager    p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
-    auto pages = co_await gc_setup(p, 1);
-
-    pager::ReadTx reader = co_await pager::begin_read(p);
-
-    coroutine::Job writer;
-    coroutine::start(writer, gc_write(&p, pages[0], 0x66, true));
-    co_await settle();
-    REQUIRE(!finished(writer));
-
-    Started<U8> later_reader;
-    start_into(later_reader, gc_read(&p, pages[0], Via::ReadTx));
-    co_await settle();
-    REQUIRE(!finished(later_reader.job));
-
-    // ending the active reader lets the writer through; the writer's commit then admits the reader
-    pager::end(reader);
-    co_await settle();
-    REQUIRE(finished(writer));
-    REQUIRE(finished(later_reader.job));
-    REQUIRE(later_reader.value == 0x66);
-    co_await destroy_test_pager(p);
-}
-
 // ============================================================================
 // Transactions
 // ============================================================================
 
-PAGER_TEST_CASE("begin and commit without WAL writes data to disk", "[plexdb.pager.transaction]") {
+PAGER_TEST_CASE("begin and commit writes data to disk", "[plexdb.pager.transaction]") {
     os::File f{os::file_tmp()};
     os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));

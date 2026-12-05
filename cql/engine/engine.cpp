@@ -62,6 +62,25 @@ namespace cql::engine {
         return SchemaPin{versions.current.version};
     }
 
+    SchemaPin pin_at(const SchemaVersions& versions, U64 snapshot) {
+        SchemaVersion* v = versions.current.version;
+        while (v != nullptr && v->commit_seq > snapshot) {
+            v = v->previous.version;
+        }
+        assert_true(v != nullptr, "no schema version at or before the snapshot");
+        return SchemaPin{v};
+    }
+
+    void prune(SchemaVersions& versions, U64 oldest_snapshot) {
+        SchemaVersion* v = versions.current.version;
+        while (v != nullptr && v->commit_seq > oldest_snapshot) {
+            v = v->previous.version;
+        }
+        if (v != nullptr) {
+            v->previous = {};
+        }
+    }
+
     static coroutine::Task<SchemaPin> load_schema_version(pager::Tx tx) {
         U64 schema_page = tx.pager->header.root_page;
         assert_true(schema_page != MAX_U64, "root page is empty, database is corrupted");
@@ -70,17 +89,18 @@ namespace cql::engine {
         co_return next;
     }
 
-    static void publish(SchemaVersions& versions, SchemaPin next) {
+    static void publish(SchemaVersions& versions, SchemaPin next, U64 commit_seq) {
         U64 previous                 = versions.current.version != nullptr ? versions.current.version->schema.version : 0;
         next.version->schema.version = previous + 1;
+        next.version->commit_seq     = commit_seq;
+        next.version->previous       = move(versions.current);
         versions.current             = move(next);
     }
 
     coroutine::Task<> load_catalog(Catalog& catalog, Pager& pager) {
         pager::ReadTx tx     = co_await pager::begin_read(pager);
         SchemaPin     loaded = co_await load_schema_version(tx.handle);
-        pager::end(tx);
-        publish(catalog.schemas, move(loaded));
+        publish(catalog.schemas, move(loaded), pager::read_snapshot(tx));
     }
 
     coroutine::Task<void> create_database(Pager& pager) {
@@ -4285,12 +4305,11 @@ namespace cql::engine {
         bool is_ddl    = visit(statement.value, []<typename T>(const T&) {
             return !(SameAs<T, Select> || SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete> || SameAs<T, Batch> || SameAs<T, UseKeyspace>);
         });
-        // @note DDL keeps every other request out until its schema version is published, so each
-        // request pins the version its pager state was written with
         if (is_select) {
-            pager::ReadTx tx     = co_await pager::begin_read(*shard.pager);
-            SchemaPin     schema = pin(catalog.schemas);
-            auto          result = co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
+            pager::ReadTx tx = co_await pager::begin_read(*shard.pager);
+            prune(catalog.schemas, pager::oldest_snapshot(*shard.pager));
+            SchemaPin schema = pin_at(catalog.schemas, pager::read_snapshot(tx));
+            auto      result = co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
             if (result.status == ExecutionStatus::Success && result.kind == ResultKind::Rows) {
                 result.read_tx = move(tx);
                 result.schema  = move(schema);
@@ -4298,7 +4317,8 @@ namespace cql::engine {
             co_return result;
         }
 
-        pager::WriteTx tx = co_await pager::begin_write(*shard.pager, is_ddl ? pager::WriteKind::Exclusive : pager::WriteKind::Normal);
+        // @note writers run one at a time and see every earlier commit, so they use the newest version
+        pager::WriteTx tx = co_await pager::begin_write(*shard.pager);
         if (is_ddl) {
             SchemaPin next   = co_await load_schema_version(tx.handle);
             U64       loaded = next.version->schema.version;
@@ -4307,10 +4327,13 @@ namespace cql::engine {
                 co_await pager::abort(tx);
                 co_return result;
             }
-            pager::Held held = co_await pager::commit_and_hold(tx);
+            // @note published before the commit: readers pin it only once its commit is durable, and
+            // the next writer begins after this commit. A changed schema always writes pages, so the
+            // commit takes next_commit_seq.
             if (next.version->schema.version != loaded) {
-                publish(catalog.schemas, move(next));
+                publish(catalog.schemas, move(next), pager::next_commit_seq(tx));
             }
+            co_await pager::commit(tx);
             co_return result;
         }
 

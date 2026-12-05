@@ -533,36 +533,21 @@ namespace plexdb::pager {
 
     static void finish_transaction(Pager& pager) {
         evict_if_needed(pager);
-        if (pager.tx_hold_lock_until_durable) {
-            pager.exclusive_writer = false;
-            coroutine::wake_all(pager.reader_gate_waiters);
-        }
-        pager.tx_hold_lock_until_durable = false;
         coroutine::unlock(pager.tx_lock);
     }
 
-    static coroutine::Task<> lock_writer(Pager& pager, bool exclusive) {
+    static coroutine::Task<> lock_writer(Pager& pager) {
         if (!coroutine::try_lock(pager.tx_lock)) {
             ZoneScopedNC("pager::tx_lock_wait", 0xC04040);
             TracyPlot("pager.tx_waiters", S64(coroutine::waiter_count(pager.tx_lock.waiters) + 1));
             co_await coroutine::lock(pager.tx_lock);
         }
         pager.writer_generation++;
-        pager.tx_hold_lock_until_durable = exclusive;
-        if (exclusive) {
-            pager.exclusive_writer = true;
-            while (pager.readers.length > 0) {
-                co_await coroutine::wait(pager.readers_drained_waiters);
-            }
-        }
         pager.saved_header = pager.header;
         pager.tx_base_seq  = pager.visible_seq;
     }
 
     static coroutine::Task<Tx> open_reader(Pager& pager) {
-        while (pager.exclusive_writer) {
-            co_await coroutine::wait(pager.reader_gate_waiters);
-        }
         if (pager.free_reader_slots.length == 0) {
             auto* fresh = arena::push_array_no_zero<ReaderState>(pager.arena, 1);
             *fresh      = ReaderState{.slot = U32(pager.reader_states.length)};
@@ -599,9 +584,6 @@ namespace plexdb::pager {
         push_back(pager.free_reader_slots, state.slot);
         release_retired(pager);
         evict_if_needed(pager);
-        if (pager.readers.length == 0) {
-            coroutine::wake_all(pager.readers_drained_waiters);
-        }
     }
 
     static void check_writer(Tx tx) {
@@ -691,9 +673,7 @@ namespace plexdb::pager {
         return pager.open_batch.tx_count >= pager.config.group_commit_max_batch_tx || bytes >= pager.config.group_commit_max_batch_bytes;
     }
 
-    // `hold` keeps the writer lock (and an exclusive writer's reader gate) after the commit is
-    // durable, until release()
-    static coroutine::Task<> commit_transaction(Pager& pager, bool hold) {
+    static coroutine::Task<> commit_transaction(Pager& pager) {
         assert_true(pager.tx_lock.held, "no active write transaction");
 
         // @note gathering does not suspend so page state cannot change
@@ -707,9 +687,7 @@ namespace plexdb::pager {
             // a writer that wrote nothing may still have read commits that are not yet durable
             U64 base_seq = pager.tx_base_seq;
             release_private_pages(pager);
-            if (!hold) {
-                finish_transaction(pager);
-            }
+            finish_transaction(pager);
             co_await wait_durable(pager, base_seq);
             co_return;
         }
@@ -728,17 +706,11 @@ namespace plexdb::pager {
         pager.open_batch.tx_count++;
         pager.open_batch.max_seq = seq;
 
-        bool release_early = !pager.tx_hold_lock_until_durable && !hold;
-        if (release_early) {
-            finish_transaction(pager);
-        }
+        finish_transaction(pager);
         if (!coroutine::running(pager.flusher)) {
             start_flush(pager);
         }
         co_await wait_durable(pager, seq);
-        if (!release_early && !hold) {
-            finish_transaction(pager);
-        }
 
         plugin::stat(stat_tx_committed, 1);
     }
@@ -800,34 +772,25 @@ namespace plexdb::pager {
         rollback(*this);
     }
 
-    Held::Held(Pager* pager)
-        : pager(pager) {
-    }
-
-    Held::Held(Held&& other)
-        : pager(other.pager) {
-        other.pager = nullptr;
-    }
-
-    Held& Held::operator=(Held&& other) {
-        if (this != &other) {
-            release(*this);
-            pager       = other.pager;
-            other.pager = nullptr;
-        }
-        return *this;
-    }
-
-    Held::~Held() {
-        release(*this);
-    }
-
     bool active(const ReadTx& tx) {
         return tx.handle.pager != nullptr;
     }
 
     bool active(const WriteTx& tx) {
         return tx.handle.pager != nullptr;
+    }
+
+    U64 read_snapshot(const ReadTx& tx) {
+        return reader_state(tx.handle).snap;
+    }
+
+    U64 next_commit_seq(const WriteTx& tx) {
+        check_writer(tx.handle);
+        return tx.handle.pager->visible_seq + 1;
+    }
+
+    U64 oldest_snapshot(const Pager& pager) {
+        return min_active_snap(pager);
     }
 
     coroutine::Task<ReadTx> begin_read(Pager& pager) {
@@ -841,8 +804,8 @@ namespace plexdb::pager {
         }
     }
 
-    coroutine::Task<WriteTx> begin_write(Pager& pager, WriteKind kind) {
-        co_await lock_writer(pager, kind == WriteKind::Exclusive);
+    coroutine::Task<WriteTx> begin_write(Pager& pager) {
+        co_await lock_writer(pager);
         co_return WriteTx{
             Tx{.pager = &pager, .slot = WRITER_TX_SLOT, .generation = pager.writer_generation}
         };
@@ -852,22 +815,7 @@ namespace plexdb::pager {
         assert_true(active(tx), "transaction committed after it ended");
         Pager& pager = *tx.handle.pager;
         tx.handle    = {};
-        co_await commit_transaction(pager, false);
-    }
-
-    coroutine::Task<Held> commit_and_hold(WriteTx& tx) {
-        assert_true(active(tx), "transaction committed after it ended");
-        Pager& pager = *tx.handle.pager;
-        tx.handle    = {};
-        co_await commit_transaction(pager, true);
-        co_return Held{&pager};
-    }
-
-    void release(Held& held) {
-        if (held.pager) {
-            finish_transaction(*held.pager);
-            held.pager = nullptr;
-        }
+        co_await commit_transaction(pager);
     }
 
     void rollback(WriteTx& tx) {

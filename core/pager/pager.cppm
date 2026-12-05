@@ -65,13 +65,6 @@ export namespace plexdb::pager {
         U64                           max_seq    = 0;
     };
 
-    enum class WriteKind : U8 {
-        Normal,
-        // also keeps read transactions out from begin until the commit is released, for writers
-        // whose effects also live outside the pager
-        Exclusive,
-    };
-
     struct CheckpointState {
         bool   in_progress      = false;
         bool   requested        = false; // by checkpoint(), for the flush loop to start after its current commit
@@ -129,19 +122,15 @@ export namespace plexdb::pager {
         U32              writer_generation   = 0;
         coroutine::Mutex tx_lock; // held by the active write transaction
 
-        bool tx_hold_lock_until_durable = false;
-        U64  tx_base_seq                = 0;
-        U64  visible_seq                = 0;
-        U64  durable_seq                = 0;
+        U64 tx_base_seq = 0;
+        U64 visible_seq = 0;
+        U64 durable_seq = 0;
 
         DynamicArray<ReaderState*>    reader_states; // by slot
         DynamicArray<U32>             free_reader_slots;
         Deque<ReaderState*>           readers; // active, oldest first
         U64                           reader_ticket = 0;
         DynamicArray<RetiredVersions> retired;
-        bool                          exclusive_writer = false;
-        coroutine::WaitQueue          reader_gate_waiters;
-        coroutine::WaitQueue          readers_drained_waiters;
 
         CommitBatch          open_batch;
         U64                  open_batch_first_seq = 1;
@@ -203,7 +192,7 @@ export namespace plexdb::pager {
     // ========================================================================
     // Transactions
     //   Owners are move-only and end their transaction when destroyed: a read ends, a write rolls
-    //   back, a held commit is released. Ending never does IO. Pass `handle` to page accesses.
+    //   back. Ending never does IO. Pass `handle` to page accesses.
     // ========================================================================
 
     // sees the database as of the last durable commit when it began, and never waits for writers
@@ -234,36 +223,26 @@ export namespace plexdb::pager {
         WriteTx& operator=(const WriteTx&) = delete;
     };
 
-    // a durable commit that still holds the writer lock (and an exclusive writer's reader gate)
-    struct Held {
-        Pager* pager = nullptr;
-
-        Held() = default;
-        explicit Held(Pager* pager);
-        Held(Held&& other);
-        Held& operator=(Held&& other);
-        ~Held();
-
-        Held(const Held&)            = delete;
-        Held& operator=(const Held&) = delete;
-    };
-
     coroutine::Task<ReadTx> begin_read(Pager& pager);
     void                    end(ReadTx& tx); // no-op when already ended
 
-    coroutine::Task<WriteTx> begin_write(Pager& pager, WriteKind kind = WriteKind::Normal);
+    coroutine::Task<WriteTx> begin_write(Pager& pager);
     // returns once the transaction is durable
     coroutine::Task<> commit(WriteTx& tx);
-    // commit, keeping the writer lock until the result is released, for writers that publish state
-    // outside the pager before others may observe the commit
-    coroutine::Task<Held> commit_and_hold(WriteTx& tx);
-    void                  release(Held& held);   // no-op when already released
-    void                  rollback(WriteTx& tx); // no-op when already ended
+    void              rollback(WriteTx& tx); // no-op when already ended
     // rollback, returning once every commit the transaction may have read is durable
     coroutine::Task<> abort(WriteTx& tx);
 
     bool active(const ReadTx& tx);
     bool active(const WriteTx& tx);
+
+    // A commit seq names the database state after that many commits. A read transaction sees
+    // every commit up to its snapshot; a commit becomes visible to new readers once durable.
+    U64 read_snapshot(const ReadTx& tx);
+    // the seq the transaction's commit takes if it writes anything
+    U64 next_commit_seq(const WriteTx& tx);
+    // no read transaction, current or future, has an older snapshot
+    U64 oldest_snapshot(const Pager& pager);
 }
 
 export namespace plexdb {

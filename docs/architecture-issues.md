@@ -9,19 +9,11 @@ wrong, where, and the direction of the fix. Delete an entry once it is fixed.
 ### `Pager` holds every pager concern
 `core/pager/pager.cppm` `struct Pager` has ~40 fields covering file I/O, the writer lock, the
 reader registry, version retention (retired versions, reader tickets), group-commit batching, the
-checkpoint, the page cache, the WAL segments and eight waiter queues. Every pager change edits
+checkpoint, the page cache, the WAL segments and their waiter queues. Every pager change edits
 this struct.
 
 Split into per-concern structs passed explicitly: page cache / version store, reader registry,
 writer lock, commit pipeline (open batch, flusher, durable waiters), checkpoint, WAL.
-
-### Does an exclusive write still need to drain readers?
-`WriteKind::Exclusive` (DDL) keeps the writer lock until its schema version is published
-(`commit_and_hold`, then `release`), waits for every reader to finish, and holds new ones back.
-Readers stall on DDL, fsync included. The drain is what makes a reader's pinned schema match its
-snapshot: `SchemaVersions` holds only the current version. To let readers run through DDL, tag
-each published version with its commit seq and have a reader pin the newest version at or below
-its snapshot, as pages do (`version_at`); then the drain can go.
 
 ### Page accesses take an untyped handle
 `ReadTx` and `WriteTx` are separate types, but both hand page accesses the same `Tx`, so `rwpage`
@@ -41,10 +33,16 @@ statement kind (DDL, DML, SELECT in separate units). The plan-tree redesign (R1 
 column indices, aliases, limit, context). Replacing `Engine&` with `Tx` touched ~100 call sites
 because of this. Bundle them into one `SelectRequest`.
 
+### PREPARE can see a schema that is not yet durable
+A DDL publishes its schema version before its commit is durable, tagged with the commit's seq so
+that requests reading a snapshot ignore it until then. `prepare` and bind-variable typing take the
+newest version instead, so they can see a DDL that a crash then loses. Pin the newest version at
+or below `durable_seq` there, once the catalog can reach a pager.
+
 ### DDL is classified by exclusion
 `execute` (`engine.cpp`) treats a statement as DDL when it is *not* one of
-Select/Insert/Update/Delete/Batch/UseKeyspace. A new DML statement silently takes the exclusive
-DDL path. Classify positively (a trait per statement type, or a compile error for unclassified
+Select/Insert/Update/Delete/Batch/UseKeyspace. A new DML statement silently takes the DDL
+path. Classify positively (a trait per statement type, or a compile error for unclassified
 types).
 
 ### `ExecutionResult` is every result kind at once

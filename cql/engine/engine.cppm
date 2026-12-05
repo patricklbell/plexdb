@@ -66,10 +66,7 @@ export namespace cql::engine {
     //   before any other request can begin.
     //   Requests pin the version they started with, which stays alive until its last pin goes.
     // ========================================================================
-    struct SchemaVersion {
-        schema::Schema   schema;
-        std::atomic<U64> pins{0};
-    };
+    struct SchemaVersion;
 
     struct SchemaPin {
         SchemaVersion* version = nullptr;
@@ -84,11 +81,22 @@ export namespace cql::engine {
         SchemaPin& operator=(SchemaPin&& o) noexcept;
     };
 
+    struct SchemaVersion {
+        schema::Schema   schema;
+        std::atomic<U64> pins{0};
+        U64              commit_seq = 0; // the commit that wrote it
+        SchemaPin        previous;       // kept while a read transaction may still see it
+    };
+
     struct SchemaVersions {
-        SchemaPin current;
+        SchemaPin current; // the newest, possibly of a commit that is not yet durable
     };
 
     SchemaPin pin(const SchemaVersions& versions);
+    // the version a read transaction with `snapshot` sees: the newest committed at or before it
+    SchemaPin pin_at(const SchemaVersions& versions, U64 snapshot);
+    // drops versions no read transaction can see
+    void prune(SchemaVersions& versions, U64 oldest_snapshot);
 
     // ========================================================================
     // catalog: node-wide, shared by every shard

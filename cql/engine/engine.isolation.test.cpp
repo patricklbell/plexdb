@@ -98,7 +98,7 @@ namespace {
         *out = co_await execute(shard, catalog, cql);
     }
 
-    // an INSERT and a SELECT queue behind a DROP TABLE whose commit is held at its fsync
+    // an INSERT and a SELECT arrive while a DROP TABLE's commit is held at its fsync
     coroutine::Task<> drop_while_others_wait(Database& d, SyncGate& gate, Outcomes& outcomes) {
         coroutine::Job drop;
         coroutine::start(drop, execute_into(&d.shard, d.catalog, "DROP TABLE ks.t;", &outcomes.drop));
@@ -110,7 +110,7 @@ namespace {
         coroutine::start(query, execute_into(&d.shard, d.catalog, "SELECT * FROM ks.t;", &outcomes.query));
         co_await settle();
         REQUIRE(coroutine::running(insert));
-        REQUIRE(coroutine::running(query));
+        REQUIRE(!coroutine::running(query));
 
         co_await open(gate);
         REQUIRE(!coroutine::running(drop));
@@ -133,7 +133,7 @@ TEST_CASE("a failed statement has no effect", "[cql.engine][isolation]") {
     CHECK(d.exec("CREATE TABLE ks.u (k int PRIMARY KEY);"));
 }
 
-TEST_CASE("requests waiting on DDL run against the schema it publishes", "[cql.engine][isolation]") {
+TEST_CASE("a write after DDL uses its schema; a read during it sees the state before it", "[cql.engine][isolation]") {
     Database d;
     REQUIRE(d.exec("CREATE KEYSPACE ks;"));
     REQUIRE(d.exec("CREATE TABLE ks.t (k int PRIMARY KEY, v int);"));
@@ -146,5 +146,39 @@ TEST_CASE("requests waiting on DDL run against the schema it publishes", "[cql.e
     run_test_task(drop_while_others_wait(d, gate, outcomes));
     CHECK(outcomes.drop);
     CHECK(!outcomes.insert);
-    CHECK(!outcomes.query);
+    CHECK(outcomes.query);
+}
+
+namespace {
+    bool has_table(engine::SchemaPin& pin, String8 table) {
+        schema::Keyspace* ks = schema::read_keyspace(pin.version->schema, "ks").value;
+        return ks != nullptr && schema::read_table(*ks, table).value != nullptr;
+    }
+
+    coroutine::Task<> read_across_ddl(Database& d) {
+        pager::ReadTx reader = co_await pager::begin_read(d.pager);
+        U64           snap   = pager::read_snapshot(reader);
+        REQUIRE(co_await execute(&d.shard, d.catalog, "CREATE TABLE ks.u (k int PRIMARY KEY);"));
+        REQUIRE(co_await execute(&d.shard, d.catalog, "CREATE TABLE ks.w (k int PRIMARY KEY);"));
+
+        engine::SchemaPin seen = engine::pin_at(d.catalog->schemas, snap);
+        CHECK(has_table(seen, "t"));
+        CHECK(!has_table(seen, "u"));
+        engine::SchemaPin newest = engine::pin(d.catalog->schemas);
+        CHECK(has_table(newest, "u"));
+        CHECK(has_table(newest, "w"));
+
+        engine::prune(d.catalog->schemas, pager::oldest_snapshot(d.pager));
+        CHECK(newest.version->previous.version != nullptr);
+        pager::end(reader);
+        engine::prune(d.catalog->schemas, pager::oldest_snapshot(d.pager));
+        CHECK(newest.version->previous.version == nullptr);
+    }
+}
+
+TEST_CASE("a read transaction keeps the schema of its snapshot across later DDL", "[cql.engine][isolation]") {
+    Database d;
+    REQUIRE(d.exec("CREATE KEYSPACE ks;"));
+    REQUIRE(d.exec("CREATE TABLE ks.t (k int PRIMARY KEY, v int);"));
+    run_test_task(read_across_ddl(d));
 }
