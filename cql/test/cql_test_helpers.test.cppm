@@ -55,7 +55,8 @@ export namespace cql::test {
     //   lives on the stack and is mutated by open/close.
     // ========================================================================
     struct ServerFixture {
-        Handle               db_file = zero_handle();
+        Handle               db_file  = zero_handle();
+        Handle               wal_file = zero_handle();
         Pager                pager;
         engine::ShardStorage shard;
         engine::Catalog      catalog;

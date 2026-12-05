@@ -14,7 +14,6 @@ import xxhash;
 import plexdb.pager.types;
 
 namespace plexdb::wal {
-    static constexpr U64 HEADER_PAGE_IDX    = MAX_U64;
     static constexpr U64 ZERO_FILL_BYTES    = 1_mb;
     static constexpr U64 PROBE_CHUNK_BLOCKS = 256;
 
@@ -347,11 +346,9 @@ namespace plexdb::wal {
         os::memory_zero(record.ptr, hb * page_size);
         auto* descriptors = reinterpret_cast<Descriptor*>(record.ptr + sizeof(RecordHeader));
         for (U64 i = 0; i < n; i++) {
-            U64 page_idx  = page_writes[i].page_idx;
-            U64 data_size = page_idx == HEADER_PAGE_IDX ? sizeof(pager::Header) : page_size;
-            U8* data      = record.ptr + (hb + i) * page_size;
-            os::memory_copy(data, page_writes[i].data, data_size);
-            os::memory_zero(data + data_size, page_size - data_size);
+            U64 page_idx = page_writes[i].page_idx;
+            U8* data     = record.ptr + (hb + i) * page_size;
+            os::memory_copy(data, page_writes[i].data, page_size);
             descriptors[i] = Descriptor{.page_idx = page_idx, .checksum = frame_checksum(wal.header.salt, block + hb + i, page_idx, data, page_size)};
         }
         RecordHeader rh{

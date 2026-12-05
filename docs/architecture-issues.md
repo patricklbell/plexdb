@@ -6,51 +6,15 @@ wrong, where, and the direction of the fix. Delete an entry once it is fixed.
 
 ## Pager
 
-### `Pager` holds every pager concern
-`core/pager/pager.cppm` `struct Pager` has ~40 fields covering file I/O, the writer lock, the
-reader registry, version retention (retired versions, reader tickets), group-commit batching, the
-checkpoint, the page cache, the WAL segments and eight waiter queues. Every pager change edits
-this struct.
+### Most pager functions still take the whole `Pager`
+`Pager` is grouped into `WriteState`, `Readers`, `PageCache`, `CommitQueue`, `WalSegments` and
+`CheckpointState`, and the version and retirement helpers take only the groups they use. The
+cache, commit, checkpoint and recovery paths still take `Pager&` and reach into several groups;
+narrow them as they are next changed.
 
-Split into per-concern structs passed explicitly: page cache / version store, reader registry,
-writer lock, commit pipeline (open batch, flusher, durable waiters), checkpoint, WAL.
-
-### Hand-written move constructor and assignment drift
-`Pager::Pager(Pager&&)` and `operator=` (`core/pager/pager.cpp`) list fields by hand and already
-skip about half of them: `tx_hold_lock_until_durable`, `tx_base_seq`, `exclusive_writer`,
-`reader_ticket`, `retired`, `checkpoint_state` (including `checkpointed_seq`),
-`wal_reads_in_flight`, the waiter queues, and more. Asserts cover only readers, flushes and a
-running checkpoint. A pager moved after use silently loses state.
-
-The moves exist only so `cql/entry/main.cpp` and `core/test/pager_test_helpers.test.cppm` can
-assign a constructed `Pager`. Construct in place and delete both, or make them fall out of the
-per-concern split above.
-
-### Two commit paths
-`commit_transaction` has a no-WAL path (`commit_no_wal`, synchronous write + fsync, publish
-without a batch) beside the group-commit path, and `wal_enabled` branches appear in recovery,
-commit and checkpoint. Each pager feature is written and tested twice. Decide whether the no-WAL
-mode is still needed outside tests.
-
-### The writer escape hatch
-`pager::writer(pager)` (generation 0) names "whichever write transaction is active" and bypasses
-the stale-handle check. It remains in `btree.paged.cppm`, `blob.paged.cpp`, and eight times in
-`cql/engine/engine.cpp` (`rmw_row`, `backfill_index`, `compact_after_column_drop`,
-`read_old_row_for_reindex`, …) where the statement's `Tx` is in scope. Pass the request's `Tx`
-and delete `writer()`.
-
-### Does an exclusive write still need to drain readers?
-`TxMode::ExclusiveWrite` (DDL) keeps the writer lock until its schema version is published
-(`commit_and_hold`, then `release`), waits for every reader to finish, and holds new ones back.
-Readers stall on DDL, fsync included. The drain is what makes a reader's pinned schema match its
-snapshot: `SchemaVersions` holds only the current version. To let readers run through DDL, tag
-each published version with its commit seq and have a reader pin the newest version at or below
-its snapshot, as pages do (`version_at`); then the drain can go.
-
-### `Transaction` branches on mode everywhere
-`pager::Transaction` is one RAII type for reads and writes, with `mode` checked in `begin`,
-`commit`, `rollback` and the destructor. Separate read and write transaction types would remove
-the branches and make `rwpage` on a read transaction a type error instead of an assert.
+### Page accesses take an untyped handle
+`ReadTx` and `WriteTx` are separate types, but both hand page accesses the same `Tx`, so `rwpage`
+on a read transaction's handle is an assert rather than a type error.
 
 ## CQL engine
 
@@ -66,10 +30,16 @@ statement kind (DDL, DML, SELECT in separate units). The plan-tree redesign (R1 
 column indices, aliases, limit, context). Replacing `Engine&` with `Tx` touched ~100 call sites
 because of this. Bundle them into one `SelectRequest`.
 
+### PREPARE can see a schema that is not yet durable
+A DDL publishes its schema version before its commit is durable, tagged with the commit's seq so
+that requests reading a snapshot ignore it until then. `prepare` and bind-variable typing take the
+newest version instead, so they can see a DDL that a crash then loses. Pin the newest version at
+or below `durable_seq` there, once the catalog can reach a pager.
+
 ### DDL is classified by exclusion
 `execute` (`engine.cpp`) treats a statement as DDL when it is *not* one of
-Select/Insert/Update/Delete/Batch/UseKeyspace. A new DML statement silently takes the exclusive
-DDL path. Classify positively (a trait per statement type, or a compile error for unclassified
+Select/Insert/Update/Delete/Batch/UseKeyspace. A new DML statement silently takes the DDL
+path. Classify positively (a trait per statement type, or a compile error for unclassified
 types).
 
 ### `ExecutionResult` is every result kind at once

@@ -29,26 +29,10 @@ export namespace plexdb::btree {
             , kp(kp)
             , vp(vp) {
         }
-
-        // accessed through whichever write transaction is active
-        BTreePaged(Pager* p, U64 hp, KP kp, VP vp)
-            : BTreePaged(pager::writer(*p), hp, kp, vp) {
-        }
     };
-
-    // the same tree accessed through `tx`, for trees that outlive transactions
-    template<KeyPolicy KP, ValuePolicy VP>
-    BTreePaged<KP, VP> bind(const BTreePaged<KP, VP>& tree, pager::Tx tx) {
-        return BTreePaged<KP, VP>{tx, tree.header_page, tree.kp, tree.vp};
-    }
 
     template<KeyPolicy KP, ValuePolicy VP>
     coroutine::Task<U64> create_paged(pager::Tx tx, KP, VP);
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    coroutine::Task<U64> create_paged(Pager& pager, KP kp, VP vp) {
-        co_return co_await create_paged(pager::writer(pager), kp, vp);
-    }
 
     template<KeyPolicy KP, ValuePolicy VP>
     coroutine::Task<U64> create_paged(pager::Tx tx, KP, VP) {

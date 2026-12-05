@@ -106,18 +106,18 @@ namespace cql::schema {
         }
     }
 
-    coroutine::Task<> load(Schema& schema, Pager* in_pager, U64 page) {
-        co_await blob::load(schema.schema_blob, in_pager, page, sizeof(SchemaHeader));
+    coroutine::Task<> load(Schema& schema, pager::Tx tx, U64 page) {
+        co_await blob::load(schema.schema_blob, tx, page, sizeof(SchemaHeader));
 
         SchemaHeader schema_header{};
         co_await blob::tget(schema.schema_blob, &schema_header);
         assert_true_always(schema_header.format_version == SCHEMA_FORMAT_VERSION, "database was written by a build with another storage format");
 
-        co_await blob::load(schema.keyspaces_blob, in_pager, schema_header.keyspaces_page);
-        co_await blob::load(schema.tables_blob, in_pager, schema_header.tables_page);
-        co_await blob::load(schema.columns_blob, in_pager, schema_header.columns_page);
-        co_await blob::load(schema.udts_blob, in_pager, schema_header.udts_page);
-        co_await blob::load(schema.indexes_blob, in_pager, schema_header.indexes_page);
+        co_await blob::load(schema.keyspaces_blob, tx, schema_header.keyspaces_page);
+        co_await blob::load(schema.tables_blob, tx, schema_header.tables_page);
+        co_await blob::load(schema.columns_blob, tx, schema_header.columns_page);
+        co_await blob::load(schema.udts_blob, tx, schema_header.udts_page);
+        co_await blob::load(schema.indexes_blob, tx, schema_header.indexes_page);
 
         //
         // keyspaces
@@ -340,16 +340,13 @@ namespace cql::schema {
             for (auto& tbl : ks.tbls) {
                 if (tbl.idx == idx_storage.header.table_idx) {
                     Index idx{};
-                    idx.idx       = idx_storage_i;
-                    idx.tombstone = idx_storage.header.tombstone != 0;
-                    idx.name      = String8{idx_storage.name.c_str, idx_storage.name.length};
-                    idx.col_idx   = idx_storage.header.col_idx;
-                    idx.kind      = idx_storage.header.kind;
-                    idx.key_specs = make_index_key_specs(tbl, idx.col_idx, idx.kind);
-                    idx.btree     = IndexBTree{
-                        in_pager, idx_storage.header.btree_page,
-                        make_index_key_policy(idx), btree::FixedValuePolicy<sizeof(IndexEntry)>{}
-                    };
+                    idx.idx        = idx_storage_i;
+                    idx.tombstone  = idx_storage.header.tombstone != 0;
+                    idx.name       = String8{idx_storage.name.c_str, idx_storage.name.length};
+                    idx.col_idx    = idx_storage.header.col_idx;
+                    idx.kind       = idx_storage.header.kind;
+                    idx.key_specs  = make_index_key_specs(tbl, idx.col_idx, idx.kind);
+                    idx.btree_page = idx_storage.header.btree_page;
                     if (!idx.tombstone) {
                         insert(tbl.indexes_by_name, idx.name, tbl.indexes.length);
                     }
@@ -361,20 +358,20 @@ namespace cql::schema {
         }
     }
 
-    coroutine::Task<U64> create_schema(Pager& pager) {
-        U64 schema_page = co_await blob::create_paged_static(pager, sizeof(SchemaHeader));
+    coroutine::Task<U64> create_schema(pager::Tx tx) {
+        U64 schema_page = co_await blob::create_paged_static(tx, sizeof(SchemaHeader));
 
         SchemaHeader header{
-            .keyspaces_page = co_await blob::create_paged_dynamic(pager, 0),
-            .tables_page    = co_await blob::create_paged_dynamic(pager, 0),
-            .columns_page   = co_await blob::create_paged_dynamic(pager, 0),
-            .udts_page      = co_await blob::create_paged_dynamic(pager, 0),
-            .indexes_page   = co_await blob::create_paged_dynamic(pager, 0),
+            .keyspaces_page = co_await blob::create_paged_dynamic(tx, 0),
+            .tables_page    = co_await blob::create_paged_dynamic(tx, 0),
+            .columns_page   = co_await blob::create_paged_dynamic(tx, 0),
+            .udts_page      = co_await blob::create_paged_dynamic(tx, 0),
+            .indexes_page   = co_await blob::create_paged_dynamic(tx, 0),
             .format_version = SCHEMA_FORMAT_VERSION,
         };
 
         blob::BlobStaticPaged schema_blob;
-        co_await blob::load(schema_blob, &pager, schema_page, sizeof(SchemaHeader));
+        co_await blob::load(schema_blob, tx, schema_page, sizeof(SchemaHeader));
         co_await blob::tupdate(schema_blob, &header);
 
         co_return schema_page;
@@ -392,6 +389,10 @@ namespace cql::schema {
             }
         };
         return PartitionBTree{tx, tbl.partition_page, policy, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}};
+    }
+
+    IndexBTree index_btree(const Index& idx, pager::Tx tx) {
+        return IndexBTree{tx, idx.btree_page, make_index_key_policy(idx), btree::FixedValuePolicy<sizeof(IndexEntry)>{}};
     }
 }
 
@@ -1185,16 +1186,13 @@ namespace cql::schema {
         co_await put_bytes(schema.indexes_blob, String8{is_ref.name.c_str, is_ref.name.length}, &off);
 
         Index idx{};
-        idx.idx       = schema.storage.indexes.length - 1;
-        idx.tombstone = false;
-        idx.name      = String8{is_ref.name.c_str, is_ref.name.length};
-        idx.col_idx   = col_idx;
-        idx.kind      = kind;
-        idx.key_specs = move(key_specs);
-        idx.btree     = IndexBTree{
-            schema.indexes_blob.tx, btree_page,
-            make_index_key_policy(idx), btree::FixedValuePolicy<sizeof(IndexEntry)>{}
-        };
+        idx.idx        = schema.storage.indexes.length - 1;
+        idx.tombstone  = false;
+        idx.name       = String8{is_ref.name.c_str, is_ref.name.length};
+        idx.col_idx    = col_idx;
+        idx.kind       = kind;
+        idx.key_specs  = move(key_specs);
+        idx.btree_page = btree_page;
         Index& idx_ref = push_back(tbl.indexes, move(idx));
         insert(tbl.indexes_by_name, idx_ref.name, tbl.indexes.length - 1);
         co_return Result<Index*>{&idx_ref};

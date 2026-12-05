@@ -44,9 +44,6 @@ export namespace plexdb::blob {
     };
     coroutine::Task<U64> create_paged_static(pager::Tx tx, U64 size);
     coroutine::Task<>    load(BlobStaticPaged& blob, pager::Tx tx, U64 in_page, U64 in_size);
-    // through whichever write transaction is active
-    coroutine::Task<U64> create_paged_static(Pager& pager, U64 size);
-    coroutine::Task<>    load(BlobStaticPaged& blob, Pager* pager, U64 in_page, U64 in_size);
 
     // A dynamic blob is divided into two parts, the header and body. The header
     // (if present) is a singly linked list, with header containing as entries
@@ -81,7 +78,4 @@ export namespace plexdb::blob {
     };
     coroutine::Task<U64> create_paged_dynamic(pager::Tx tx, U64 initial_size = 0);
     coroutine::Task<>    load(BlobDynamicPaged& blob, pager::Tx tx, U64 in_page);
-    // through whichever write transaction is active
-    coroutine::Task<U64> create_paged_dynamic(Pager& pager, U64 initial_size = 0);
-    coroutine::Task<>    load(BlobDynamicPaged& blob, Pager* pager, U64 in_page);
 }

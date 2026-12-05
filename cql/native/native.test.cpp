@@ -655,20 +655,19 @@ CQL_NATIVE_TEST_CASE("Static columns: rejected on table without clustering key",
 
 // Creates the system tables in a fresh pager.
 static coroutine::Task<> init_database(Pager& pager) {
-    pager::Transaction tx{&pager};
-    co_await pager::begin(tx);
     co_await engine::create_database(pager);
-    co_await pager::commit(tx);
 }
 
 TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
-    U16    port1   = next_test_port();
-    U16    port2   = next_test_port();
-    Handle db_file = file_tmp();
+    U16    port1       = next_test_port();
+    U16    port2       = next_test_port();
+    Handle db_file     = file_tmp();
+    Handle db_file_wal = file_tmp();
     REQUIRE(!is_zero_handle(db_file));
 
     {
-        Pager pager = run_test_task(create_test_pager(db_file, 4_kb));
+        Pager pager;
+        run_test_task(create_test_pager(pager, db_file, db_file_wal, 4_kb));
         run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
@@ -684,7 +683,8 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
     }
 
     {
-        Pager                pager = run_test_task(test_pager(db_file));
+        Pager pager;
+        run_test_task(test_pager(pager, db_file, db_file_wal));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
         run_test_task(engine::load_catalog(catalog, pager));
@@ -698,6 +698,7 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
         run_test_task(destroy_test_pager(pager));
     }
     file_close(db_file);
+    file_close(db_file_wal);
 }
 
 TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.native]") {
@@ -715,9 +716,10 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
     }
 
     {
-        Handle db    = file_open(db_path);
-        Handle wal   = file_open(wal_path);
-        Pager  pager = run_test_task(create_test_pager(db, wal, 4_kb));
+        Handle db  = file_open(db_path);
+        Handle wal = file_open(wal_path);
+        Pager  pager;
+        run_test_task(create_test_pager(pager, db, wal, 4_kb));
         run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
@@ -735,9 +737,10 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
     }
 
     {
-        Handle               db    = file_open(db_path);
-        Handle               wal   = file_open(wal_path);
-        Pager                pager = run_test_task(test_pager(db, wal));
+        Handle db  = file_open(db_path);
+        Handle wal = file_open(wal_path);
+        Pager  pager;
+        run_test_task(test_pager(pager, db, wal));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
         run_test_task(engine::load_catalog(catalog, pager));
@@ -777,7 +780,8 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
     REQUIRE(!is_zero_handle(wal_file));
 
     {
-        Pager pager = run_test_task(create_test_pager(db_file, wal_file, 4_kb));
+        Pager pager;
+        run_test_task(create_test_pager(pager, db_file, wal_file, 4_kb));
         run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
@@ -792,9 +796,10 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
         run_test_task(destroy_test_pager(pager));
     }
 
-    Handle               db2    = file_open(db_path);
-    Handle               wal2   = file_open(wal_path);
-    Pager                pager2 = run_test_task(test_pager(db2, wal2));
+    Handle db2  = file_open(db_path);
+    Handle wal2 = file_open(wal_path);
+    Pager  pager2;
+    run_test_task(test_pager(pager2, db2, wal2));
     engine::ShardStorage shard2{.pager = &pager2, .virtual_tables = {}};
     engine::Catalog      catalog2;
     run_test_task(engine::load_catalog(catalog2, pager2));
@@ -845,9 +850,10 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
     Handle child = *child_opt;
 
     if (is_zero_handle(child)) {
-        Handle db    = file_open(db_path);
-        Handle wal   = file_open(wal_path);
-        Pager  pager = run_test_task(create_test_pager(db, wal, 4_kb));
+        Handle db  = file_open(db_path);
+        Handle wal = file_open(wal_path);
+        Pager  pager;
+        run_test_task(create_test_pager(pager, db, wal, 4_kb));
         run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
@@ -885,9 +891,10 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
     signal_send_kill(child);
     process_wait(child);
 
-    Handle               db    = file_open(db_path);
-    Handle               wal   = file_open(wal_path);
-    Pager                pager = run_test_task(test_pager(db, wal));
+    Handle db  = file_open(db_path);
+    Handle wal = file_open(wal_path);
+    Pager  pager;
+    run_test_task(test_pager(pager, db, wal));
     engine::ShardStorage shard2{.pager = &pager, .virtual_tables = {}};
     engine::Catalog      catalog2;
     run_test_task(engine::load_catalog(catalog2, pager));

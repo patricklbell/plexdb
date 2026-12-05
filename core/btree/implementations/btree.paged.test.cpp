@@ -20,14 +20,15 @@ using namespace plexdb::btree;
 PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
     SECTION("(page_size=128) consecutive insertion") {
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
         U64      header_page;
 
         {
-            auto               pager = co_await create_test_pager(pfile, 128_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 128_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            header_page       = co_await btree::create_paged(tx.handle, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            BTreePaged t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 0; key < 32; key++) {
                 co_await tinsert(t, key, 10 * key);
@@ -41,10 +42,10 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         }
 
         {
-            auto               pager = co_await test_pager(pfile);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await test_pager(pager, pfile, pfile_wal);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            BTreePaged     t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 0; key < 32; key++) {
                 REQUIRE(*co_await tfind<int>(t, key) == 10 * key);
@@ -56,14 +57,15 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
 
     SECTION("(page_size=128) duplicate key insertion overwrites value") {
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
         U64      header_page;
 
         {
-            auto               pager = co_await create_test_pager(pfile, 128_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 128_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            header_page       = co_await btree::create_paged(tx.handle, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            BTreePaged t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 0; key < 5; key++) {
                 co_await tinsert(t, key, 10 * key);
@@ -76,10 +78,10 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         }
 
         {
-            auto               pager = co_await test_pager(pfile);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await test_pager(pager, pfile, pfile_wal);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            BTreePaged     t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 0; key < 5; key++) {
                 REQUIRE(*co_await tfind<int>(t, key) == 100 * key);
@@ -91,14 +93,15 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
 
     SECTION("(page_size=128) reverse insertion order") {
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
         U64      header_page;
 
         {
-            auto               pager = co_await create_test_pager(pfile, 128_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 128_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            header_page       = co_await btree::create_paged(tx.handle, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            BTreePaged t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 31; key >= 0; key--) {
                 co_await tinsert(t, key, 10 * key);
@@ -108,10 +111,10 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         }
 
         {
-            auto               pager = co_await test_pager(pfile);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await test_pager(pager, pfile, pfile_wal);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            BTreePaged     t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 0; key < 32; key++) {
                 REQUIRE(*co_await tfind<int>(t, key) == 10 * key);
@@ -123,6 +126,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
 
     SECTION("(page_size=128) different value sizes and inhomogeneous inserts") {
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
         U64      header_page;
 
         struct Entry {
@@ -139,11 +143,11 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         };
 
         {
-            auto               pager = co_await create_test_pager(pfile, 256_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<9>{});
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<9>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 256_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            header_page       = co_await btree::create_paged(tx.handle, FixedKeyPolicy<U64>{}, FixedValuePolicy<9>{});
+            BTreePaged t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<9>{});
 
             for (auto& e : entries) {
                 co_await insert(t, e.key, {e.value.data(), (U16)e.value.size()});
@@ -153,10 +157,10 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         }
 
         {
-            auto               pager = co_await test_pager(pfile);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<9>{});
+            Pager pager;
+            co_await test_pager(pager, pfile, pfile_wal);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            BTreePaged     t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<9>{});
 
             std::vector<U8> tmp(9);
             for (auto& e : entries) {
@@ -180,14 +184,15 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         //   root=[4], left=[0..3], right=[4..11]  (right is full)
         // Updating key=8 (right.keys[4]) triggers the split with sep=8.
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
 
         Optional<int> found_val;
         {
-            auto               pager = co_await create_test_pager(pfile, 128_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            U64        hp = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
-            BTreePaged t(&pager, hp, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 128_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            U64            hp = co_await btree::create_paged(tx.handle, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            BTreePaged     t(tx.handle, hp, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 0; key <= 11; key++) {
                 co_await tinsert(t, key, 10 * key);
@@ -205,6 +210,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
 
     SECTION("varlen key + fixed value (16B): 200 inserts in separate transactions, all values verified") {
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
         U64      header_page;
 
         using PartBTree = BTreePaged<VarlenKeyPolicy<>, FixedValuePolicy<16>>;
@@ -242,10 +248,10 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
 
         // create btree
         {
-            auto               pager = co_await create_test_pager(pfile, 4096_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            header_page = co_await btree::create_paged(pager, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 4096_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            header_page       = co_await btree::create_paged(tx.handle, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
             co_await pager::commit(tx);
             co_await destroy_test_pager(pager);
         }
@@ -254,10 +260,10 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         // also do a read-back after each insert to detect corruption early
         for (int i = 0; i < N; i++) {
             {
-                auto               pager = co_await test_pager(pfile);
-                pager::Transaction tx{&pager};
-                co_await pager::begin(tx);
-                PartBTree                 t(&pager, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+                Pager pager;
+                co_await test_pager(pager, pfile, pfile_wal);
+                pager::WriteTx            tx = co_await pager::begin_write(pager);
+                PartBTree                 t(tx.handle, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
                 TArrayView<const U8, U16> k{entries[i].key, 10};
                 TArrayView<const U8, U16> v{entries[i].val, 16};
                 co_await insert(t, k, v);
@@ -266,10 +272,10 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
             }
             // verify this entry is findable immediately after insert
             {
-                auto               pager = co_await test_pager(pfile);
-                pager::Transaction tx{&pager};
-                co_await pager::begin(tx);
-                PartBTree                 t(&pager, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+                Pager pager;
+                co_await test_pager(pager, pfile, pfile_wal);
+                pager::WriteTx            tx = co_await pager::begin_write(pager);
+                PartBTree                 t(tx.handle, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
                 TArrayView<const U8, U16> k{entries[i].key, 10};
                 uint8_t                   buf[16];
                 uint16_t                  sz       = 0;
@@ -284,11 +290,11 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
 
         // verify every entry
         {
-            auto               pager = co_await test_pager(pfile);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            PartBTree t(&pager, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
-            U64       total_size = co_await btree::size(t);
+            Pager pager;
+            co_await test_pager(pager, pfile, pfile_wal);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            PartBTree      t(tx.handle, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+            U64            total_size = co_await btree::size(t);
             REQUIRE(total_size == (U64)N);
             for (int i = 0; i < N; i++) {
                 TArrayView<const U8, U16> k{entries[i].key, 10};
@@ -308,6 +314,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
     SECTION("compact() regression: varlen leaf upward-move corruption") {
         // @note upward compact() aliases source data of a higher-addressed slot; trigger: insert [2,1,3,4,5,6,0,7,(1,128),(1,200)] page_size=256
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
         U64      header_page;
         using PartBTree = BTreePaged<VarlenKeyPolicy<>, FixedValuePolicy<16>>;
 
@@ -341,11 +348,11 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         constexpr int N = 10;
 
         {
-            auto               pager = co_await create_test_pager(pfile, 256_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            header_page = co_await btree::create_paged(pager, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
-            PartBTree t(&pager, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 256_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            header_page       = co_await btree::create_paged(tx.handle, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+            PartBTree t(tx.handle, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
 
             for (auto& [key, val] : entries) {
                 TArrayView<const U8, U16> kv{key.data(), 10};
@@ -357,10 +364,10 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         }
 
         {
-            auto               pager = co_await test_pager(pfile);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            PartBTree t(&pager, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+            Pager pager;
+            co_await test_pager(pager, pfile, pfile_wal);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            PartBTree      t(tx.handle, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
 
             REQUIRE(co_await btree::size(t) == (U64)N);
             for (auto& [key, val] : entries) {
@@ -380,14 +387,15 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
 
     SECTION("varlen key and value insert, persist, and reload") {
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
         U64      header_page;
 
         {
-            auto               pager = co_await create_test_pager(pfile, 256_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            header_page = co_await btree::create_paged(pager, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
-            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy<>> t(&pager, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 256_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            header_page       = co_await btree::create_paged(tx.handle, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
+            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy<>> t(tx.handle, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
 
             auto k = [](const char* s) {
                 return TArrayView<const U8, U16>{reinterpret_cast<const U8*>(s), static_cast<U16>(strlen(s))};
@@ -400,10 +408,10 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         }
 
         {
-            auto               pager = co_await test_pager(pfile);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy<>> t(&pager, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
+            Pager pager;
+            co_await test_pager(pager, pfile, pfile_wal);
+            pager::WriteTx                                     tx = co_await pager::begin_write(pager);
+            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy<>> t(tx.handle, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
 
             auto k = [](const char* s) {
                 return TArrayView<const U8, U16>{reinterpret_cast<const U8*>(s), static_cast<U16>(strlen(s))};
@@ -427,14 +435,15 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
 PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
     SECTION("(page_size=128) consecutive deletion in order") {
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
         U64      header_page;
 
         {
-            auto               pager = co_await create_test_pager(pfile, 128_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 128_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            header_page       = co_await btree::create_paged(tx.handle, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            BTreePaged t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 0; key < 32; key++) {
                 co_await tinsert(t, key, 10 * key);
@@ -447,10 +456,10 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
         }
 
         {
-            auto               pager = co_await test_pager(pfile);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await test_pager(pager, pfile, pfile_wal);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            BTreePaged     t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
             for (int key = 0; key < 32; key++) {
                 REQUIRE(co_await find(t, key, nullptr, 0) == false);
             }
@@ -461,14 +470,15 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
 
     SECTION("(page_size=128) reverse deletion order") {
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
         U64      header_page;
 
         {
-            auto               pager = co_await create_test_pager(pfile, 128_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 128_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            header_page       = co_await btree::create_paged(tx.handle, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            BTreePaged t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 0; key < 16; key++) {
                 co_await tinsert(t, key, 10 * key);
@@ -481,10 +491,10 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
         }
 
         {
-            auto               pager = co_await test_pager(pfile);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await test_pager(pager, pfile, pfile_wal);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            BTreePaged     t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
             for (int key = 0; key < 16; key++) {
                 REQUIRE(co_await find(t, key, nullptr, 0) == false);
             }
@@ -495,14 +505,15 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
 
     SECTION("(page_size=128) reinsertion after complete deletion") {
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
         U64      header_page;
 
         {
-            auto               pager = co_await create_test_pager(pfile, 128_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 128_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            header_page       = co_await btree::create_paged(tx.handle, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            BTreePaged t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 0; key < 8; key++) {
                 co_await tinsert(t, key, 10 * key);
@@ -518,10 +529,10 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
         }
 
         {
-            auto               pager = co_await test_pager(pfile);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await test_pager(pager, pfile, pfile_wal);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            BTreePaged     t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 0; key < 8; key++) {
                 REQUIRE(*co_await tfind<int>(t, key) == 100 * key);
@@ -535,14 +546,15 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
 PAGER_TEST_CASE("truncate", "[plexdb.btree.paged]") {
     SECTION("(page_size=128) insert then truncate and check pages are freed") {
         os::File pfile(os::file_tmp());
+        os::File pfile_wal{os::file_tmp()};
         U64      header_page;
 
         {
-            auto               pager = co_await create_test_pager(pfile, 128_u64);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await create_test_pager(pager, pfile, pfile_wal, 128_u64);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            header_page       = co_await btree::create_paged(tx.handle, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            BTreePaged t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             for (int key = 0; key < 1000; key++) {
                 co_await tinsert(t, key, 10 * key);
@@ -556,10 +568,10 @@ PAGER_TEST_CASE("truncate", "[plexdb.btree.paged]") {
         }
 
         {
-            auto               pager = co_await test_pager(pfile);
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+            Pager pager;
+            co_await test_pager(pager, pfile, pfile_wal);
+            pager::WriteTx tx = co_await pager::begin_write(pager);
+            BTreePaged     t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             REQUIRE(co_await size(t) == 0);
             co_await pager::commit(tx);

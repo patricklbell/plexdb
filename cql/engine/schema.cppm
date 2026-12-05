@@ -140,12 +140,12 @@ export namespace cql::schema {
     };
 
     struct Index {
-        U64        idx; // index into storage.indexes
-        bool       tombstone;
-        String8    name;
-        U64        col_idx; // which column in tbl.cols is indexed
-        IndexKind  kind;
-        IndexBTree btree;
+        U64       idx; // index into storage.indexes
+        bool      tombstone;
+        String8   name;
+        U64       col_idx; // which column in tbl.cols is indexed
+        IndexKind kind;
+        U64       btree_page = 0; // header page of the IndexBTree
         // Flat component spec for this index's BTree key, computed once (see
         // make_index_key_specs): [indexed value component(s) — 1, or 2 for Entries kind] ++
         // [bigint: the embedded partition token] ++ [table's partition-key columns, ASC] ++
@@ -191,6 +191,7 @@ export namespace cql::schema {
 
     // the table's partition BTree accessed through `tx`
     PartitionBTree partition_btree(const Table& tbl, pager::Tx tx);
+    IndexBTree     index_btree(const Index& idx, pager::Tx tx);
 
     bool has_clustering_keys(const Table& tbl) {
         return tbl.clustering_key_col_indices.length > 0;
@@ -421,8 +422,8 @@ export namespace cql::schema {
         schema.version++;
     }
 
-    coroutine::Task<>    load(Schema& schema, Pager* in_pager, U64 page);
-    coroutine::Task<U64> create_schema(Pager& pager);
+    coroutine::Task<>    load(Schema& schema, pager::Tx tx, U64 page);
+    coroutine::Task<U64> create_schema(pager::Tx tx);
 
     // ========================================================================
     // errors and result wrapper

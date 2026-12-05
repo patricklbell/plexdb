@@ -229,17 +229,4 @@ namespace plexdb::blob {
 
         co_return page;
     }
-
-    coroutine::Task<U64> create_paged_static(Pager& pager, U64 size) {
-        co_return co_await create_paged_static(pager::writer(pager), size);
-    }
-    coroutine::Task<> load(BlobStaticPaged& blob, Pager* pager, U64 in_page, U64 in_size) {
-        co_await load(blob, pager::writer(*pager), in_page, in_size);
-    }
-    coroutine::Task<U64> create_paged_dynamic(Pager& pager, U64 initial_size) {
-        co_return co_await create_paged_dynamic(pager::writer(pager), initial_size);
-    }
-    coroutine::Task<> load(BlobDynamicPaged& blob, Pager* pager, U64 in_page) {
-        co_await load(blob, pager::writer(*pager), in_page);
-    }
 }

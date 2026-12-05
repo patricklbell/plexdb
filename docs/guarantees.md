@@ -12,8 +12,7 @@ extra conditions, only the simpler, weaker statement is given.
 
 | Id      | Server                              | Storage                                    |
 |---------|-------------------------------------|--------------------------------------------|
-| `CQL`   | `plexdb_cql_server` (default)       | db file + WAL                              |
-| `CQL-W` | `plexdb_cql_server --no-wal`        | db file only                               |
+| `CQL`   | `plexdb_cql_server`                 | db file + WAL                              |
 | `KV`    | RESP server `--in-memory`           | process memory (the only implemented mode) |
 
 ## Assumptions
@@ -37,19 +36,19 @@ extra conditions, only the simpler, weaker statement is given.
 | Id | Guarantee | Holds in |
 |----|-----------|----------|
 | G1 | **Strict serializability.** There is a total order `<` over all requests, DDL included, in which each request takes effect atomically, and `resp(a) < inv(b) ⇒ a < b`. Every request reads one `S_n` across all tables, partitions and keys, and uses the schema of that `S_n`. | all |
-| G2 | **Durability.** If `ok(w)` and the crash comes after `resp(w)`, the recovered state includes `w`. | `CQL`, `CQL-W` |
+| G2 | **Durability.** If `ok(w)` and the crash comes after `resp(w)`, the recovered state includes `w`. | `CQL` |
 | G3 | **Crash atomicity.** Recovery produces some `S_n` (a prefix of the commit order), so no request survives a crash in part. | `CQL` |
 | G4 | **Failed requests.** If `¬ok(w)`, `w` has no effect. A request that gets no response (lost connection, crash) takes effect entirely or not at all. | all |
 | G5 | **Connection order.** A connection's requests take effect in the order they were sent, and are answered in that order, pipelined or not. | `KV` |
 | G6 | **WAL corruption detection.** If a WAL record that was already synced is damaged, the server refuses to start rather than drop committed requests. An unsynced torn tail is discarded. | `CQL` |
-| G7 | **Fail-stop on I/O errors.** A failed file read, write or sync aborts the process before any request that depends on it is answered. | `CQL`, `CQL-W` |
+| G7 | **Fail-stop on I/O errors.** A failed file read, write or sync aborts the process before any request that depends on it is answered. | `CQL` |
 
 ## Not guaranteed
 
 Each item is a property a client might assume that the code does not provide.
 
 - Liveness: there are no timeouts, and an I/O error ends the process (G7).
-- On `CQL` and `CQL-W`: order among requests in flight at the same time, including pipelined
+- On `CQL`: order among requests in flight at the same time, including pipelined
   requests on one connection. Only `resp < inv` orders them.
 - Time-consistent snapshots: TTL expiry and `WRITETIME` use the wall clock when the statement
   runs, so expiry can change what a SELECT returns from its `S_n`.

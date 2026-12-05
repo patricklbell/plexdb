@@ -49,7 +49,6 @@ int main(int argc, char* argv[]) {
     U64 page_cache_pages_arg    = argparse::add_option(arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536");
     U64 max_in_flight_arg       = argparse::add_option(arg_parser, "--max-in-flight-per-connection", "", "Maximum requests of one connection executing concurrently", "128");
     U64 no_uring_arg            = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
-    U64 no_wal_arg              = argparse::add_flag(arg_parser, "--no-wal", "-W", "Disable write-ahead-log (WAL)");
     U64 wal_initial_bytes_arg   = argparse::add_option(arg_parser, "--wal-initial-bytes", "", "WAL size preallocated on create; it doubles whenever a commit does not fit", "4194304");
     U64 auth_file_arg           = argparse::add_option(arg_parser, "--auth-file", "-a", "Enable PasswordAuthenticator with credentials read from a file of 'username:password' lines", "");
 
@@ -76,7 +75,6 @@ int main(int argc, char* argv[]) {
     U64     checkpoint_interval = u64_from_str(argparse::get_option(args, checkpoint_interval_arg));
     U64     page_cache_pages    = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
     bool    no_uring            = argparse::has_flag(args, no_uring_arg);
-    bool    no_wal              = argparse::has_flag(args, no_wal_arg);
     U64     wal_initial_bytes   = u64_from_str(argparse::get_option(args, wal_initial_bytes_arg));
     if (port == 0) {
         println("Invalid port");
@@ -163,28 +161,15 @@ int main(int argc, char* argv[]) {
             if (db_create) {
                 // @todo make pager creation safe?
                 auto header = co_await pager::create(file_io_ctx, db_file, page_size);
-                if (no_wal) {
-                    pager = Pager{&file_io_ctx, static_cast<os::Handle>(db_file), header, pager_config};
-                } else {
-                    open_wal_files();
-                    co_await pager::init(pager, &file_io_ctx, db_file, wal_files(), header, pager_config);
-                }
+                open_wal_files();
+                co_await pager::init(pager, &file_io_ctx, db_file, wal_files(), header, pager_config);
 
-                {
-                    pager::Transaction tx{&pager};
-                    co_await pager::begin(tx);
-                    co_await engine::create_database(pager);
-                    co_await pager::commit(tx);
-                }
+                co_await engine::create_database(pager);
 
                 println("created new database \"", db_path, "\"");
             } else {
-                if (no_wal) {
-                    co_await pager::init(pager, &file_io_ctx, db_file, pager_config);
-                } else {
-                    open_wal_files();
-                    co_await pager::init(pager, &file_io_ctx, db_file, wal_files(), pager_config);
-                }
+                open_wal_files();
+                co_await pager::init(pager, &file_io_ctx, db_file, wal_files(), pager_config);
             }
 
             co_await engine::load_catalog(catalog, pager);

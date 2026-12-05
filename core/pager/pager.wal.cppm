@@ -38,7 +38,7 @@ export namespace plexdb::wal {
     };
 
     struct Descriptor {
-        U64 page_idx; // MAX_U64 = pager header
+        U64 page_idx;
         U64 checksum; // xxh64(seed = salt) over its data block's index, page_idx and the whole block
     };
 
@@ -78,7 +78,7 @@ export namespace plexdb::wal {
         U64 group_seq       = 0;
         U64 frame_count     = 0; // frames written in this generation (committed or not)
 
-        DynamicMap<U64, FrameRef> wal_index; // page_idx → latest committed frame; MAX_U64 = pager header
+        DynamicMap<U64, FrameRef> wal_index; // page_idx → latest committed frame
         DynamicMap<U64, FrameRef> pending;   // written, not yet committed
 
         Wal() = default;
@@ -110,7 +110,6 @@ export namespace plexdb::wal {
 
     U64 record_blocks(U64 page_size, U64 frame_count);
 
-    // @note setting page_idx to MAX_U64 writes to the header frame
     struct PageWrite {
         U64       page_idx;
         const U8* data;
