@@ -23,7 +23,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         U64      header_page;
 
         {
-            auto               pager = create_test_pager(pfile, 128_u64);
+            auto               pager = co_await create_test_pager(pfile, 128_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -37,11 +37,11 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 }
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         {
-            auto               pager = test_pager(pfile);
+            auto               pager = co_await test_pager(pfile);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -50,7 +50,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 REQUIRE(*co_await tfind<int>(t, key) == 10 * key);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 
@@ -59,7 +59,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         U64      header_page;
 
         {
-            auto               pager = create_test_pager(pfile, 128_u64);
+            auto               pager = co_await create_test_pager(pfile, 128_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -72,11 +72,11 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 co_await tinsert(t, key, 100 * key);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         {
-            auto               pager = test_pager(pfile);
+            auto               pager = co_await test_pager(pfile);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -85,7 +85,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 REQUIRE(*co_await tfind<int>(t, key) == 100 * key);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 
@@ -94,7 +94,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         U64      header_page;
 
         {
-            auto               pager = create_test_pager(pfile, 128_u64);
+            auto               pager = co_await create_test_pager(pfile, 128_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -104,11 +104,11 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 co_await tinsert(t, key, 10 * key);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         {
-            auto               pager = test_pager(pfile);
+            auto               pager = co_await test_pager(pfile);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -117,7 +117,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 REQUIRE(*co_await tfind<int>(t, key) == 10 * key);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 
@@ -139,7 +139,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         };
 
         {
-            auto               pager = create_test_pager(pfile, 256_u64);
+            auto               pager = co_await create_test_pager(pfile, 256_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<9>{});
@@ -149,11 +149,11 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 co_await insert(t, e.key, {e.value.data(), (U16)e.value.size()});
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         {
-            auto               pager = test_pager(pfile);
+            auto               pager = co_await test_pager(pfile);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<9>{});
@@ -167,7 +167,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 REQUIRE(tmp == expected);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 
@@ -183,7 +183,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
 
         Optional<int> found_val;
         {
-            auto               pager = create_test_pager(pfile, 128_u64);
+            auto               pager = co_await create_test_pager(pfile, 128_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             U64        hp = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -196,7 +196,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
             co_await tinsert(t, 8, 999); // update key 8 (split median of full right leaf)
             found_val = co_await tfind<int>(t, 8);
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         REQUIRE(found_val.has_value());
@@ -242,19 +242,19 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
 
         // create btree
         {
-            auto               pager = create_test_pager(pfile, 4096_u64);
+            auto               pager = co_await create_test_pager(pfile, 4096_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             header_page = co_await btree::create_paged(pager, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         // insert each entry in its own transaction (matches engine behaviour)
         // also do a read-back after each insert to detect corruption early
         for (int i = 0; i < N; i++) {
             {
-                auto               pager = test_pager(pfile);
+                auto               pager = co_await test_pager(pfile);
                 pager::Transaction tx{&pager};
                 co_await pager::begin(tx);
                 PartBTree                 t(&pager, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
@@ -262,11 +262,11 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 TArrayView<const U8, U16> v{entries[i].val, 16};
                 co_await insert(t, k, v);
                 co_await pager::commit(tx);
-                destroy_test_pager(pager);
+                co_await destroy_test_pager(pager);
             }
             // verify this entry is findable immediately after insert
             {
-                auto               pager = test_pager(pfile);
+                auto               pager = co_await test_pager(pfile);
                 pager::Transaction tx{&pager};
                 co_await pager::begin(tx);
                 PartBTree                 t(&pager, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
@@ -278,13 +278,13 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 INFO("after insert " << i << " key[0]=" << (int)entries[i].key[0] << " size=" << cur_size);
                 REQUIRE(found);
                 co_await pager::commit(tx);
-                destroy_test_pager(pager);
+                co_await destroy_test_pager(pager);
             }
         }
 
         // verify every entry
         {
-            auto               pager = test_pager(pfile);
+            auto               pager = co_await test_pager(pfile);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             PartBTree t(&pager, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
@@ -301,7 +301,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 REQUIRE(std::equal(buf, buf + 16, entries[i].val));
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 
@@ -341,7 +341,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         constexpr int N = 10;
 
         {
-            auto               pager = create_test_pager(pfile, 256_u64);
+            auto               pager = co_await create_test_pager(pfile, 256_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             header_page = co_await btree::create_paged(pager, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
@@ -353,11 +353,11 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 co_await insert(t, kv, vv);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         {
-            auto               pager = test_pager(pfile);
+            auto               pager = co_await test_pager(pfile);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             PartBTree t(&pager, header_page, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
@@ -374,7 +374,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
                 REQUIRE(std::equal(buf, buf + 16, val.data()));
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 
@@ -383,7 +383,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         U64      header_page;
 
         {
-            auto               pager = create_test_pager(pfile, 256_u64);
+            auto               pager = co_await create_test_pager(pfile, 256_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             header_page = co_await btree::create_paged(pager, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
@@ -396,11 +396,11 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
             co_await insert(t, k("foo"), k("bar"));
             co_await insert(t, k("hello"), k("world"));
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         {
-            auto               pager = test_pager(pfile);
+            auto               pager = co_await test_pager(pfile);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy<>> t(&pager, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
@@ -419,7 +419,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
 
             REQUIRE(!co_await find(t, k("missing"), buf, sizeof(buf)));
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 }
@@ -430,7 +430,7 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
         U64      header_page;
 
         {
-            auto               pager = create_test_pager(pfile, 128_u64);
+            auto               pager = co_await create_test_pager(pfile, 128_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -443,11 +443,11 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
                 co_await remove(t, key);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         {
-            auto               pager = test_pager(pfile);
+            auto               pager = co_await test_pager(pfile);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -455,7 +455,7 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
                 REQUIRE(co_await find(t, key, nullptr, 0) == false);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 
@@ -464,7 +464,7 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
         U64      header_page;
 
         {
-            auto               pager = create_test_pager(pfile, 128_u64);
+            auto               pager = co_await create_test_pager(pfile, 128_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -477,11 +477,11 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
                 co_await remove(t, key);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         {
-            auto               pager = test_pager(pfile);
+            auto               pager = co_await test_pager(pfile);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -489,7 +489,7 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
                 REQUIRE(co_await find(t, key, nullptr, 0) == false);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 
@@ -498,7 +498,7 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
         U64      header_page;
 
         {
-            auto               pager = create_test_pager(pfile, 128_u64);
+            auto               pager = co_await create_test_pager(pfile, 128_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -514,11 +514,11 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
                 co_await tinsert(t, key, 100 * key);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         {
-            auto               pager = test_pager(pfile);
+            auto               pager = co_await test_pager(pfile);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -527,7 +527,7 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.paged]") {
                 REQUIRE(*co_await tfind<int>(t, key) == 100 * key);
             }
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 }
@@ -538,7 +538,7 @@ PAGER_TEST_CASE("truncate", "[plexdb.btree.paged]") {
         U64      header_page;
 
         {
-            auto               pager = create_test_pager(pfile, 128_u64);
+            auto               pager = co_await create_test_pager(pfile, 128_u64);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             header_page = co_await btree::create_paged(pager, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
@@ -552,18 +552,18 @@ PAGER_TEST_CASE("truncate", "[plexdb.btree.paged]") {
             co_await truncate(t);
             REQUIRE(co_await size(t) == 0);
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
 
         {
-            auto               pager = test_pager(pfile);
+            auto               pager = co_await test_pager(pfile);
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
             BTreePaged t(&pager, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
 
             REQUIRE(co_await size(t) == 0);
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 }

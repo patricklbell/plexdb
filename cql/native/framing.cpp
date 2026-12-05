@@ -148,9 +148,12 @@ namespace cql::native {
         }
         const DynamicArray<U8>& out = c.framed ? framed : env;
 
-        co_await lock(c.write_lock);
+        if (!coroutine::try_lock(c.write_lock)) {
+            ZoneScopedNC("conn::write_lock_wait", 0xC04040);
+            co_await coroutine::lock(c.write_lock);
+        }
+        coroutine::LockGuard guard{&c.write_lock};
         co_await send_bytes(c, out.ptr, out.length);
-        unlock(c.write_lock);
 
         f.body.length = 0;
     }

@@ -52,21 +52,6 @@ its snapshot, as pages do (`version_at`); then the drain can go.
 `commit`, `rollback` and the destructor. Separate read and write transaction types would remove
 the branches and make `rwpage` on a read transaction a type error instead of an assert.
 
-## Coroutines
-
-### No shared wait primitive
-`wait_on` / `wake_all` are copied verbatim in `core/pager/pager.cpp` and
-`cql/native/native.cpp`. `cql/native` also hand-rolls a FIFO mutex (`WriteLock`), and
-`core/aio/aio.cpp` builds eight waiter queues inline with `coroutine::Awaitable`. Add
-`coroutine::WaitQueue` (wait / wake one / wake all) and a `coroutine::Mutex` to
-`core/coroutine` and use them everywhere.
-
-### "At most one task" ownership
-Background tasks owned by a struct (`Pager::flusher`, `CheckpointState::task`) must be reaped
-from outside their own frame (`AGENTS.md`), so `destroy` polls `done()` and forces a completion
-with a dummy `file_sync`. A small owned-background-task type (start, `done`, wait-for-done) would
-replace the per-owner bookkeeping.
-
 ## CQL engine
 
 ### `engine.cpp` is ~5,000 lines; `execute_inside_transaction` is ~1,270

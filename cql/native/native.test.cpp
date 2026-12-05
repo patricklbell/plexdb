@@ -34,7 +34,6 @@ CQL_NATIVE_TEST_CASE("Native protocol STARTUP handshake", "[cql.native]") {
         CHECK(ready.body_len == 0);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol OPTIONS returns SUPPORTED", "[cql.native]") {
@@ -48,7 +47,6 @@ CQL_NATIVE_TEST_CASE("Native protocol OPTIONS returns SUPPORTED", "[cql.native]"
         CHECK(body_contains(supported, "COMPRESSION"));
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol CQL DDL and DML operations", "[cql.native]") {
@@ -73,7 +71,6 @@ CQL_NATIVE_TEST_CASE("Native protocol CQL DDL and DML operations", "[cql.native]
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol error responses", "[cql.native]") {
@@ -86,7 +83,6 @@ CQL_NATIVE_TEST_CASE("Native protocol error responses", "[cql.native]") {
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol inet/varint/decimal/duration columns round-trip", "[cql.native]") {
@@ -113,7 +109,6 @@ CQL_NATIVE_TEST_CASE("Native protocol inet/varint/decimal/duration columns round
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol duration rejected in PRIMARY KEY", "[cql.native]") {
@@ -122,7 +117,6 @@ CQL_NATIVE_TEST_CASE("Native protocol duration rejected in PRIMARY KEY", "[cql.n
         CHECK(send_query(client, "CREATE TABLE ks.t (id duration PRIMARY KEY);").opcode == op::ERROR);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol UPDATE modifies existing row", "[cql.native]") {
@@ -139,7 +133,6 @@ CQL_NATIVE_TEST_CASE("Native protocol UPDATE modifies existing row", "[cql.nativ
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol DELETE removes a row by primary key", "[cql.native]") {
@@ -157,7 +150,6 @@ CQL_NATIVE_TEST_CASE("Native protocol DELETE removes a row by primary key", "[cq
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol TRUNCATE clears all rows", "[cql.native]") {
@@ -175,7 +167,6 @@ CQL_NATIVE_TEST_CASE("Native protocol TRUNCATE clears all rows", "[cql.native]")
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol SELECT COUNT(*) aggregate", "[cql.native]") {
@@ -212,7 +203,6 @@ CQL_NATIVE_TEST_CASE("Native protocol SELECT COUNT(*) aggregate", "[cql.native]"
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol system.local virtual view", "[cql.native]") {
@@ -236,7 +226,6 @@ CQL_NATIVE_TEST_CASE("Native protocol system.local virtual view", "[cql.native]"
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 // Drivers that negotiate protocol v5 ignore a host reporting a release before
@@ -268,7 +257,6 @@ CQL_NATIVE_TEST_CASE("Native protocol release version is consistent with v5 and 
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol system_schema virtual views", "[cql.native]") {
@@ -302,7 +290,6 @@ CQL_NATIVE_TEST_CASE("Native protocol system_schema virtual views", "[cql.native
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol collection serialization", "[cql.native]") {
@@ -320,7 +307,6 @@ CQL_NATIVE_TEST_CASE("Native protocol collection serialization", "[cql.native]")
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol PREPARE and EXECUTE", "[cql.native]") {
@@ -461,7 +447,6 @@ CQL_NATIVE_TEST_CASE("Native protocol PREPARE and EXECUTE", "[cql.native]") {
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol QUERY with bind values", "[cql.native]") {
@@ -507,7 +492,6 @@ CQL_NATIVE_TEST_CASE("Native protocol QUERY with bind values", "[cql.native]") {
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol collection INSERT and SELECT", "[cql.native]") {
@@ -586,7 +570,6 @@ CQL_NATIVE_TEST_CASE("Native protocol collection INSERT and SELECT", "[cql.nativ
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Static columns: value shared across clustering rows", "[cql.native]") {
@@ -612,7 +595,6 @@ CQL_NATIVE_TEST_CASE("Static columns: value shared across clustering rows", "[cq
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Static columns: overwrite replaces value partition-wide", "[cql.native]") {
@@ -629,7 +611,6 @@ CQL_NATIVE_TEST_CASE("Static columns: overwrite replaces value partition-wide", 
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Static columns: static-only partition returns pk and static value", "[cql.native]") {
@@ -659,7 +640,6 @@ CQL_NATIVE_TEST_CASE("Static columns: static-only partition returns pk and stati
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 // DDL: static column on a table without clustering columns must be rejected.
@@ -671,26 +651,28 @@ CQL_NATIVE_TEST_CASE("Static columns: rejected on table without clustering key",
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
-PAGER_TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
+// Creates the system tables in a fresh pager.
+static coroutine::Task<> init_database(Pager& pager) {
+    pager::Transaction tx{&pager};
+    co_await pager::begin(tx);
+    co_await engine::create_database(pager);
+    co_await pager::commit(tx);
+}
+
+TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
     U16    port1   = next_test_port();
     U16    port2   = next_test_port();
     Handle db_file = file_tmp();
     REQUIRE(!is_zero_handle(db_file));
 
     {
-        Pager pager = create_test_pager(db_file, 4_kb);
-        {
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            co_await engine::create_database(pager);
-            co_await pager::commit(tx);
-        }
+        Pager pager = run_test_task(create_test_pager(db_file, 4_kb));
+        run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
         run_native_server_with_handshake(shard, catalog, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE pks;").opcode == op::RESULT);
@@ -698,14 +680,14 @@ PAGER_TEST_CASE("Native protocol data persists across restarts", "[cql.native]")
             CHECK(send_query(client, "INSERT INTO pks.data (id, val) VALUES (99, 'persisted');").opcode == op::RESULT);
             signal_notify_safe(interrupt);
         });
-        destroy_test_pager(pager);
+        run_test_task(destroy_test_pager(pager));
     }
 
     {
-        Pager                pager = test_pager(db_file);
+        Pager                pager = run_test_task(test_pager(db_file));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
         run_native_server_with_handshake(shard, catalog, port2, [&](Socket& client, Notifier& interrupt) {
             Frame sel = send_query(client, "SELECT * FROM pks.data;");
@@ -713,12 +695,12 @@ PAGER_TEST_CASE("Native protocol data persists across restarts", "[cql.native]")
             CHECK(body_contains(sel, "persisted"));
             signal_notify_safe(interrupt);
         });
-        destroy_test_pager(pager);
+        run_test_task(destroy_test_pager(pager));
     }
     file_close(db_file);
 }
 
-PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.native]") {
+TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.native]") {
     U16         port1    = next_test_port();
     U16         port2    = next_test_port();
     Handle      pid      = process_get_handle();
@@ -735,16 +717,11 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
     {
         Handle db    = file_open(db_path);
         Handle wal   = file_open(wal_path);
-        Pager  pager = create_test_pager(db, wal, 4_kb);
-        {
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            co_await engine::create_database(pager);
-            co_await pager::commit(tx);
-        }
+        Pager  pager = run_test_task(create_test_pager(db, wal, 4_kb));
+        run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
         run_native_server_with_handshake(shard, catalog, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE wks;").opcode == op::RESULT);
@@ -752,7 +729,7 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
             CHECK(send_query(client, "INSERT INTO wks.entries (id, msg) VALUES (1, 'durable');").opcode == op::RESULT);
             signal_notify_safe(interrupt);
         });
-        destroy_test_pager(pager);
+        run_test_task(destroy_test_pager(pager));
         file_close(db);
         file_close(wal);
     }
@@ -760,10 +737,10 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
     {
         Handle               db    = file_open(db_path);
         Handle               wal   = file_open(wal_path);
-        Pager                pager = test_pager(db, wal);
+        Pager                pager = run_test_task(test_pager(db, wal));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
         run_native_server_with_handshake(shard, catalog, port2, [&](Socket& client, Notifier& interrupt) {
             Frame sel = send_query(client, "SELECT * FROM wks.entries;");
@@ -771,7 +748,7 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
             CHECK(body_contains(sel, "durable"));
             signal_notify_safe(interrupt);
         });
-        destroy_test_pager(pager);
+        run_test_task(destroy_test_pager(pager));
         file_close(db);
         file_close(wal);
     }
@@ -780,7 +757,7 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
     file_delete(wal_path);
 }
 
-PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
+TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
     U16         port1    = next_test_port();
     U16         port2    = next_test_port();
     Handle      pid      = process_get_handle();
@@ -800,16 +777,11 @@ PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
     REQUIRE(!is_zero_handle(wal_file));
 
     {
-        Pager pager = create_test_pager(db_file, wal_file, 4_kb);
-        {
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            co_await engine::create_database(pager);
-            co_await pager::commit(tx);
-        }
+        Pager pager = run_test_task(create_test_pager(db_file, wal_file, 4_kb));
+        run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
         run_native_server_with_handshake(shard, catalog, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE ks;").opcode == op::RESULT);
@@ -817,15 +789,15 @@ PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
             CHECK(send_query(client, "INSERT INTO ks.t (pk, ck, info) VALUES (7, 1, 'persistent');").opcode == op::RESULT);
             signal_notify_safe(interrupt);
         });
-        destroy_test_pager(pager);
+        run_test_task(destroy_test_pager(pager));
     }
 
     Handle               db2    = file_open(db_path);
     Handle               wal2   = file_open(wal_path);
-    Pager                pager2 = test_pager(db2, wal2);
+    Pager                pager2 = run_test_task(test_pager(db2, wal2));
     engine::ShardStorage shard2{.pager = &pager2, .virtual_tables = {}};
     engine::Catalog      catalog2;
-    co_await engine::load_catalog(catalog2, pager2);
+    run_test_task(engine::load_catalog(catalog2, pager2));
 
     run_native_server_with_handshake(shard2, catalog2, port2, [&](Socket& client, Notifier& interrupt) {
         Frame sel = send_query(client, "SELECT * FROM ks.t WHERE pk = 7;");
@@ -833,7 +805,7 @@ PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
         CHECK(body_contains(sel, "persistent"));
         signal_notify_safe(interrupt);
     });
-    destroy_test_pager(pager2);
+    run_test_task(destroy_test_pager(pager2));
     file_close(db2);
     file_close(wal2);
     file_close(db_file);
@@ -850,7 +822,7 @@ PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
 //   if row content collides with frame metadata. A parse_rows helper would
 //   make assertions exact.
 // ============================================================================
-PAGER_TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
+TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
     Handle      pid      = process_get_handle();
     AutoString8 db_path  = fmt("/tmp/plexdb_cql::crash_%" PLEXDB_FMT_U64 "_db", pid.u64[0]);
     AutoString8 wal_path = fmt("/tmp/plexdb_cql::crash_%" PLEXDB_FMT_U64 "_wal", pid.u64[0]);
@@ -875,21 +847,16 @@ PAGER_TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]")
     if (is_zero_handle(child)) {
         Handle db    = file_open(db_path);
         Handle wal   = file_open(wal_path);
-        Pager  pager = create_test_pager(db, wal, 4_kb);
-        {
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            co_await engine::create_database(pager);
-            co_await pager::commit(tx);
-        }
+        Pager  pager = run_test_task(create_test_pager(db, wal, 4_kb));
+        run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
-        Poll     poll{};
-        Notifier interrupt{};
-        auto     signal_consumer = aio::create_notifier_consumer(interrupt, poll);
-        native::run(port1, shard, catalog, [&ready] { signal_notify_safe(ready); }, false, g_test_sync_consumer, signal_consumer, poll);
+        Poll           poll{};
+        Notifier       interrupt{};
+        aio::Interrupt server_interrupt{interrupt, poll};
+        native::run(port1, shard, catalog, [&ready] { signal_notify_safe(ready); }, false, g_test_sync_consumer, server_interrupt, poll);
         process_exit(0);
     }
 
@@ -920,10 +887,10 @@ PAGER_TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]")
 
     Handle               db    = file_open(db_path);
     Handle               wal   = file_open(wal_path);
-    Pager                pager = test_pager(db, wal);
+    Pager                pager = run_test_task(test_pager(db, wal));
     engine::ShardStorage shard2{.pager = &pager, .virtual_tables = {}};
     engine::Catalog      catalog2;
-    co_await engine::load_catalog(catalog2, pager);
+    run_test_task(engine::load_catalog(catalog2, pager));
 
     run_native_server_with_handshake(shard2, catalog2, port2, [&](Socket& client, Notifier& interrupt) {
         Frame sel = send_query(client, "SELECT * FROM ks.t;");
@@ -935,7 +902,7 @@ PAGER_TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]")
         signal_notify_safe(interrupt);
     });
 
-    destroy_test_pager(pager);
+    run_test_task(destroy_test_pager(pager));
     file_close(db);
     file_close(wal);
     file_delete(db_path);
@@ -958,7 +925,6 @@ CQL_NATIVE_TEST_CASE("CREATE TABLE WITH: unknown options are ignored", "[cql.nat
         CHECK(body_contains(sel, "a"));
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("ALTER TABLE WITH: unknown options are ignored", "[cql.native]") {
@@ -968,7 +934,6 @@ CQL_NATIVE_TEST_CASE("ALTER TABLE WITH: unknown options are ignored", "[cql.nati
         CHECK(send_query(client, "ALTER TABLE ks.t WITH gc_grace_seconds = 0 AND default_time_to_live = 0;").opcode == op::RESULT);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("ALTER KEYSPACE WITH: unknown options are ignored", "[cql.native]") {
@@ -981,7 +946,6 @@ CQL_NATIVE_TEST_CASE("ALTER KEYSPACE WITH: unknown options are ignored", "[cql.n
               == op::RESULT);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("INSERT: collection literal values (list, set, map)", "[cql.native]") {
@@ -1006,7 +970,6 @@ CQL_NATIVE_TEST_CASE("INSERT: collection literal values (list, set, map)", "[cql
         CHECK(body_contains(sel, "a"));
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("UPDATE: collection literal assignment", "[cql.native]") {
@@ -1027,7 +990,6 @@ CQL_NATIVE_TEST_CASE("UPDATE: collection literal assignment", "[cql.native]") {
         CHECK(body_contains(sel, "new"));
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("UPDATE: list append, prepend, subtract, subscript-set, subscript-delete", "[cql.native][collection]") {
@@ -1062,7 +1024,6 @@ CQL_NATIVE_TEST_CASE("UPDATE: list append, prepend, subtract, subscript-set, sub
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("UPDATE: set union, difference, subscript-delete", "[cql.native][collection]") {
@@ -1086,7 +1047,6 @@ CQL_NATIVE_TEST_CASE("UPDATE: set union, difference, subscript-delete", "[cql.na
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("UPDATE: map merge, subtract-keys, subscript-set, subscript-delete", "[cql.native][collection]") {
@@ -1114,7 +1074,6 @@ CQL_NATIVE_TEST_CASE("UPDATE: map merge, subtract-keys, subscript-set, subscript
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("CREATE INDEX: collection columns accept values/keys/entries selectors", "[cql.native][collection][index]") {
@@ -1137,7 +1096,6 @@ CQL_NATIVE_TEST_CASE("CREATE INDEX: collection columns accept values/keys/entrie
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("CREATE INDEX: index maintenance survives collection mutations", "[cql.native][collection][index]") {
@@ -1176,7 +1134,6 @@ CQL_NATIVE_TEST_CASE("CREATE INDEX: index maintenance survives collection mutati
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("SELECT: CONTAINS on indexed set returns matching row", "[cql.native][collection][index]") {
@@ -1197,7 +1154,6 @@ CQL_NATIVE_TEST_CASE("SELECT: CONTAINS on indexed set returns matching row", "[c
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("SELECT: CONTAINS on indexed list returns matching row", "[cql.native][collection][index]") {
@@ -1213,7 +1169,6 @@ CQL_NATIVE_TEST_CASE("SELECT: CONTAINS on indexed list returns matching row", "[
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("SELECT: CONTAINS KEY on indexed map returns matching row", "[cql.native][collection][index]") {
@@ -1228,7 +1183,6 @@ CQL_NATIVE_TEST_CASE("SELECT: CONTAINS KEY on indexed map returns matching row",
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("SELECT: m[k] = v on indexed map returns matching row", "[cql.native][collection][index]") {
@@ -1251,7 +1205,6 @@ CQL_NATIVE_TEST_CASE("SELECT: m[k] = v on indexed map returns matching row", "[c
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("SELECT: m[k] = v without Entries index requires ALLOW FILTERING", "[cql.native][collection]") {
@@ -1272,7 +1225,6 @@ CQL_NATIVE_TEST_CASE("SELECT: m[k] = v without Entries index requires ALLOW FILT
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("SELECT/UPDATE/DELETE: UNSET bound in WHERE returns Invalid", "[cql.native][unset]") {
@@ -1311,7 +1263,6 @@ CQL_NATIVE_TEST_CASE("SELECT/UPDATE/DELETE: UNSET bound in WHERE returns Invalid
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("UPDATE: collection compound assignment rejected on non-collection", "[cql.native][collection]") {
@@ -1328,7 +1279,6 @@ CQL_NATIVE_TEST_CASE("UPDATE: collection compound assignment rejected on non-col
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("CREATE TABLE: frozen collection column", "[cql.native]") {
@@ -1347,7 +1297,6 @@ CQL_NATIVE_TEST_CASE("CREATE TABLE: frozen collection column", "[cql.native]") {
         CHECK(result_kind(sel) == result::ROWS);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("CREATE TABLE: composite partition key", "[cql.native]") {
@@ -1368,7 +1317,6 @@ CQL_NATIVE_TEST_CASE("CREATE TABLE: composite partition key", "[cql.native]") {
         CHECK(result_kind(sel) == result::ROWS);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 // Regression: SELECT with CK equality/range on a deleted row must return empty, not crash.
@@ -1432,7 +1380,6 @@ CQL_NATIVE_TEST_CASE("Clustering key: SELECT returns empty after CK row deleted"
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Static columns: INSERT merges with existing static values", "[cql.native][static]") {
@@ -1447,7 +1394,6 @@ CQL_NATIVE_TEST_CASE("Static columns: INSERT merges with existing static values"
         CHECK(body_contains(sel, "bbb")); // s2 preserved
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("INSERT: preserves unspecified columns on existing PK (no clustering)", "[cql.native][insert]") {
@@ -1462,7 +1408,6 @@ CQL_NATIVE_TEST_CASE("INSERT: preserves unspecified columns on existing PK (no c
         CHECK(body_contains(sel, "bbb")); // b preserved
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("INSERT: UNSET bind preserves map after prepared first insert", "[cql.native][insert][unset]") {
@@ -1536,7 +1481,6 @@ CQL_NATIVE_TEST_CASE("INSERT: UNSET bind preserves map after prepared first inse
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("INSERT: UNSET bind preserves existing column value (no clustering)", "[cql.native][insert][unset]") {
@@ -1566,7 +1510,6 @@ CQL_NATIVE_TEST_CASE("INSERT: UNSET bind preserves existing column value (no clu
         CHECK(body_contains(sel, "\x00\x00\x00\x03")); // 3 elements
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Static columns: partition removed after all statics deleted", "[cql.native][static]") {
@@ -1583,7 +1526,6 @@ CQL_NATIVE_TEST_CASE("Static columns: partition removed after all statics delete
         CHECK(!body_contains(after, "hello"));
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Delete: range delete on specific column is invalid", "[cql.native][clustering]") {
@@ -1598,7 +1540,6 @@ CQL_NATIVE_TEST_CASE("Delete: range delete on specific column is invalid", "[cql
         CHECK(body_contains(sel, "xxx"));
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Secondary index: CREATE INDEX and SELECT via indexed column", "[cql.native][index]") {
@@ -1621,7 +1562,6 @@ CQL_NATIVE_TEST_CASE("Secondary index: CREATE INDEX and SELECT via indexed colum
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Secondary index: backfill on CREATE INDEX covers pre-existing rows", "[cql.native][index]") {
@@ -1641,7 +1581,6 @@ CQL_NATIVE_TEST_CASE("Secondary index: backfill on CREATE INDEX covers pre-exist
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Secondary index: UPDATE maintains index", "[cql.native][index]") {
@@ -1663,7 +1602,6 @@ CQL_NATIVE_TEST_CASE("Secondary index: UPDATE maintains index", "[cql.native][in
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Secondary index: DELETE removes row from index", "[cql.native][index]") {
@@ -1682,7 +1620,6 @@ CQL_NATIVE_TEST_CASE("Secondary index: DELETE removes row from index", "[cql.nat
         CHECK(!body_contains(sel, "Alice"));
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Secondary index: DROP INDEX removes index", "[cql.native][index]") {
@@ -1700,7 +1637,6 @@ CQL_NATIVE_TEST_CASE("Secondary index: DROP INDEX removes index", "[cql.native][
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Secondary index: CREATE INDEX IF NOT EXISTS is idempotent", "[cql.native][index]") {
@@ -1712,7 +1648,6 @@ CQL_NATIVE_TEST_CASE("Secondary index: CREATE INDEX IF NOT EXISTS is idempotent"
         CHECK(send_query(client, "CREATE INDEX IF NOT EXISTS idx ON ks.t (v);").opcode == op::RESULT);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Secondary index: clustering table index scan", "[cql.native][index]") {
@@ -1731,7 +1666,6 @@ CQL_NATIVE_TEST_CASE("Secondary index: clustering table index scan", "[cql.nativ
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Secondary index: system_schema.indexes lists created indexes", "[cql.native][index]") {
@@ -1747,7 +1681,6 @@ CQL_NATIVE_TEST_CASE("Secondary index: system_schema.indexes lists created index
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("ORDER BY DESC returns clustering rows in reverse", "[cql.native][order_by]") {
@@ -1770,7 +1703,6 @@ CQL_NATIVE_TEST_CASE("ORDER BY DESC returns clustering rows in reverse", "[cql.n
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("ORDER BY DESC honors clustering range bounds", "[cql.native][order_by]") {
@@ -1795,7 +1727,6 @@ CQL_NATIVE_TEST_CASE("ORDER BY DESC honors clustering range bounds", "[cql.nativ
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("ORDER BY on non-clustering column is rejected", "[cql.native][order_by]") {
@@ -1807,7 +1738,6 @@ CQL_NATIVE_TEST_CASE("ORDER BY on non-clustering column is rejected", "[cql.nati
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("ORDER BY without partition-key restriction is rejected", "[cql.native][order_by]") {
@@ -1819,7 +1749,6 @@ CQL_NATIVE_TEST_CASE("ORDER BY without partition-key restriction is rejected", "
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("ORDER BY can skip a CK column restricted by equality", "[cql.native][order_by]") {
@@ -1834,7 +1763,6 @@ CQL_NATIVE_TEST_CASE("ORDER BY can skip a CK column restricted by equality", "[c
         CHECK(result_kind(desc) == result::ROWS);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("CLUSTERING ORDER BY (col DESC) reverses default scan", "[cql.native][order_by]") {
@@ -1859,7 +1787,6 @@ CQL_NATIVE_TEST_CASE("CLUSTERING ORDER BY (col DESC) reverses default scan", "[c
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Tuple WHERE: single bind RHS parses without syntax error", "[cql.native][clustering]") {
@@ -1873,7 +1800,6 @@ CQL_NATIVE_TEST_CASE("Tuple WHERE: single bind RHS parses without syntax error",
         CHECK(result_kind(paren) == result::PREPARED);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Tuple WHERE: single-bind tuple RHS matches per-column equality", "[cql.native][clustering]") {
@@ -1913,7 +1839,6 @@ CQL_NATIVE_TEST_CASE("Tuple WHERE: single-bind tuple RHS matches per-column equa
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Tuple WHERE: lex inequality on clustering prefix narrows result", "[cql.native][clustering]") {
@@ -1948,7 +1873,6 @@ CQL_NATIVE_TEST_CASE("Tuple WHERE: lex inequality on clustering prefix narrows r
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Multi-direction CLUSTERING ORDER BY returns rows in mixed direction", "[cql.native][order_by]") {
@@ -1972,7 +1896,6 @@ CQL_NATIVE_TEST_CASE("Multi-direction CLUSTERING ORDER BY returns rows in mixed 
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("CLUSTERING ORDER BY must list a CK prefix in order", "[cql.native][order_by]") {
@@ -1993,7 +1916,6 @@ CQL_NATIVE_TEST_CASE("CLUSTERING ORDER BY must list a CK prefix in order", "[cql
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Range bounds on DESC clustering column return matching rows", "[cql.native][order_by]") {
@@ -2029,7 +1951,6 @@ CQL_NATIVE_TEST_CASE("Range bounds on DESC clustering column return matching row
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("ORDER BY merges across PK IN partitions", "[cql.native][order_by]") {
@@ -2047,7 +1968,6 @@ CQL_NATIVE_TEST_CASE("ORDER BY merges across PK IN partitions", "[cql.native][or
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("BATCH opcode with inline and prepared children", "[cql.native][batch]") {
@@ -2123,7 +2043,6 @@ CQL_NATIVE_TEST_CASE("BATCH opcode with inline and prepared children", "[cql.nat
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Native protocol nested collection, tuple and UDT serialization", "[cql.native][collection]") {
@@ -2156,7 +2075,6 @@ CQL_NATIVE_TEST_CASE("Native protocol nested collection, tuple and UDT serializa
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("SELECT DISTINCT on a table without clustering key", "[cql.native]") {
@@ -2176,7 +2094,6 @@ CQL_NATIVE_TEST_CASE("SELECT DISTINCT on a table without clustering key", "[cql.
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("CREATE INDEX: index on a clustering column is cleared by row and partition deletes", "[cql.native][index]") {
@@ -2200,7 +2117,6 @@ CQL_NATIVE_TEST_CASE("CREATE INDEX: index on a clustering column is cleared by r
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Filtering on a duration column allows equality and rejects slices", "[cql.native]") {
@@ -2223,7 +2139,6 @@ CQL_NATIVE_TEST_CASE("Filtering on a duration column allows equality and rejects
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("INSERT rejects a composite clustering key longer than 64 KiB", "[cql.native]") {
@@ -2254,5 +2169,4 @@ CQL_NATIVE_TEST_CASE("INSERT rejects a composite clustering key longer than 64 K
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }

@@ -18,8 +18,8 @@ using namespace cql;
 namespace {
     // syncs suspend until opened, so a commit can be held between publishing and durability
     struct SyncGate {
-        bool                                  closed = true;
-        DynamicArray<std::coroutine_handle<>> pending;
+        bool                 closed = true;
+        coroutine::WaitQueue pending;
     };
 
     aio::FileIOContext gated_context(SyncGate* gate) {
@@ -33,25 +33,18 @@ namespace {
                 co_return;
             }},
             aio::FileSyncFunctor{[gate](os::Handle f) -> coroutine::Task<> {
-                if (gate->closed) {
-                    co_await coroutine::Awaitable{
-                        [gate](std::coroutine_handle<> h) { push_back(gate->pending, h); },
-                        []() {
-                        }
-                    };
+                while (gate->closed) {
+                    co_await coroutine::wait(gate->pending);
                 }
                 os::file_sync(f);
             }},
         };
     }
 
-    void open(SyncGate& gate) {
+    coroutine::Task<> open(SyncGate& gate) {
         gate.closed = false;
-        while (gate.pending.length > 0) {
-            auto h = gate.pending[gate.pending.length - 1];
-            pop_back(gate.pending);
-            h.resume();
-        }
+        coroutine::wake_all(gate.pending);
+        co_await settle();
     }
 
     coroutine::Task<> create_database(Pager* p) {
@@ -61,7 +54,7 @@ namespace {
         co_await pager::commit(tx);
     }
 
-    coroutine::Task<bool> run(engine::ShardStorage* shard, engine::Catalog* catalog, String8 cql) {
+    coroutine::Task<bool> execute(engine::ShardStorage* shard, engine::Catalog* catalog, String8 cql) {
         auto pr = parsers::parse(cql);
         if (!pr.statement) {
             co_return false;
@@ -82,25 +75,57 @@ namespace {
         engine::ShardStorage shard{};
 
         Database() {
-            pager = create_test_pager(static_cast<os::Handle>(db), pager::WalFiles{static_cast<os::Handle>(wal)}, 4_kb, pager::Config{.checkpoint_interval = MAX_U64});
-            drive_test_pager(create_database(&pager));
+            pager = run_test_task(create_test_pager(static_cast<os::Handle>(db), pager::WalFiles{static_cast<os::Handle>(wal)}, 4_kb, pager::Config{.checkpoint_interval = MAX_U64}));
+            run_test_task(create_database(&pager));
             // @note heap: the prepared cache is large for a stack
             catalog = new (os::allocate_zero(sizeof(engine::Catalog))) engine::Catalog{};
             shard   = engine::ShardStorage{.pager = &pager, .virtual_tables = {}};
-            drive_test_pager(engine::load_catalog(*catalog, pager));
+            run_test_task(engine::load_catalog(*catalog, pager));
         }
 
         ~Database() {
             pager.file_io_ctx = &g_test_sync_file_io_ctx;
             catalog->~Catalog();
             os::deallocate(catalog);
-            destroy_test_pager(pager);
+            run_test_task(destroy_test_pager(pager));
         }
 
         bool exec(String8 cql) {
-            return drive_test_pager(run(&shard, catalog, cql));
+            return run_test_task(execute(&shard, catalog, cql));
         }
     };
+}
+
+namespace {
+    struct Outcomes {
+        bool drop   = false;
+        bool insert = true;
+        bool query  = true;
+    };
+
+    coroutine::Task<> execute_into(engine::ShardStorage* shard, engine::Catalog* catalog, String8 cql, bool* out) {
+        *out = co_await execute(shard, catalog, cql);
+    }
+
+    // an INSERT and a SELECT queue behind a DROP TABLE whose commit is held at its fsync
+    coroutine::Task<> drop_while_others_wait(Database& d, SyncGate& gate, Outcomes& outcomes) {
+        coroutine::Job drop;
+        coroutine::start(drop, execute_into(&d.shard, d.catalog, "DROP TABLE ks.t;", &outcomes.drop));
+        co_await settle();
+        REQUIRE(coroutine::running(drop));
+        coroutine::Job insert;
+        coroutine::start(insert, execute_into(&d.shard, d.catalog, "INSERT INTO ks.t (k, v) VALUES (1, 1);", &outcomes.insert));
+        coroutine::Job query;
+        coroutine::start(query, execute_into(&d.shard, d.catalog, "SELECT * FROM ks.t;", &outcomes.query));
+        co_await settle();
+        REQUIRE(coroutine::running(insert));
+        REQUIRE(coroutine::running(query));
+
+        co_await open(gate);
+        REQUIRE(!coroutine::running(drop));
+        REQUIRE(!coroutine::running(insert));
+        REQUIRE(!coroutine::running(query));
+    }
 }
 
 TEST_CASE("a failed statement has no effect", "[cql.engine][isolation]") {
@@ -126,21 +151,9 @@ TEST_CASE("requests waiting on DDL run against the schema it publishes", "[cql.e
     aio::FileIOContext gated = gated_context(&gate);
     d.pager.file_io_ctx      = &gated;
 
-    auto drop = run(&d.shard, d.catalog, "DROP TABLE ks.t;");
-    drop.resume();
-    REQUIRE(!drop.done());
-    auto insert = run(&d.shard, d.catalog, "INSERT INTO ks.t (k, v) VALUES (1, 1);");
-    insert.resume();
-    auto query = run(&d.shard, d.catalog, "SELECT * FROM ks.t;");
-    query.resume();
-    REQUIRE(!insert.done());
-    REQUIRE(!query.done());
-
-    open(gate);
-    REQUIRE(drop.done());
-    REQUIRE(insert.done());
-    REQUIRE(query.done());
-    CHECK(drop.value());
-    CHECK(!insert.value());
-    CHECK(!query.value());
+    Outcomes outcomes;
+    run_test_task(drop_while_others_wait(d, gate, outcomes));
+    CHECK(outcomes.drop);
+    CHECK(!outcomes.insert);
+    CHECK(!outcomes.query);
 }

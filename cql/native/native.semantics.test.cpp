@@ -42,7 +42,6 @@ CQL_NATIVE_TEST_CASE("Explicit write timestamps and non-positive limits are reje
         CHECK(send_query(s, "SELECT * FROM sem.t LIMIT -1;").opcode == op::ERROR);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Filtering compares collection, tuple and UDT columns by value", "[cql.native][semantics]") {
@@ -71,7 +70,6 @@ CQL_NATIVE_TEST_CASE("Filtering compares collection, tuple and UDT columns by va
         CHECK(send_query(s, "SELECT k FROM fc.t WHERE d > [1s] ALLOW FILTERING;").opcode == op::ERROR);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Sets and maps are returned in element order", "[cql.native][semantics]") {
@@ -87,7 +85,6 @@ CQL_NATIVE_TEST_CASE("Sets and maps are returned in element order", "[cql.native
         CHECK(body_index_of(f, "m7") < body_index_of(f, "m30"));
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Dropping a keyspace drops its user types and the schema still loads", "[cql.native][semantics]") {
@@ -111,5 +108,4 @@ CQL_NATIVE_TEST_CASE("Dropping a keyspace drops its user types and the schema st
         CHECK(result_kind(send_query(s, "SELECT * FROM ut.t2;")) == result::ROWS);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }

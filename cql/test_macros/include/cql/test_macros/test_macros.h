@@ -13,19 +13,18 @@ import cql.test_helpers;
 #define PLEXDB_CQL_CAT2(a, b) a##b
 #define PLEXDB_CQL_CAT(a, b)  PLEXDB_CQL_CAT2(a, b)
 
-// Wraps a Catch2 test as a coroutine that runs against a freshly-opened
-// ServerFixture (named `fixture`). open_server/close_server bracket the body;
-// drive_test_pager pumps both the setup and the user coroutine on the calling
-// thread, the same way PAGER_TEST_CASE drives pager I/O.
-#define CQL_NATIVE_TEST_CASE(name, tags)                                                                                 \
-    static plexdb::coroutine::Task<void> PLEXDB_CQL_CAT(cql_native_test_, __LINE__)(cql::test::ServerFixture & fixture); \
-    TEST_CASE(name, tags) {                                                                                              \
-        cql::test::ServerFixture fixture{};                                                                              \
-        drive_test_pager(cql::test::open_server(fixture));                                                               \
-        drive_test_pager(PLEXDB_CQL_CAT(cql_native_test_, __LINE__)(fixture));                                           \
-        cql::test::close_server(fixture);                                                                                \
-    }                                                                                                                    \
-    static plexdb::coroutine::Task<void> PLEXDB_CQL_CAT(cql_native_test_, __LINE__)(cql::test::ServerFixture & fixture)
+// Wraps a Catch2 test that runs against a freshly-opened ServerFixture (named `fixture`).
+// open_server/close_server bracket the body, which starts the server itself (and so runs
+// its own event loop) rather than being a coroutine.
+#define CQL_NATIVE_TEST_CASE(name, tags)                                                        \
+    static void PLEXDB_CQL_CAT(cql_native_test_, __LINE__)(cql::test::ServerFixture & fixture); \
+    TEST_CASE(name, tags) {                                                                     \
+        cql::test::ServerFixture fixture{};                                                     \
+        run_test_task(cql::test::open_server(fixture));                                         \
+        PLEXDB_CQL_CAT(cql_native_test_, __LINE__)(fixture);                                    \
+        cql::test::close_server(fixture);                                                       \
+    }                                                                                           \
+    static void PLEXDB_CQL_CAT(cql_native_test_, __LINE__)(cql::test::ServerFixture & fixture)
 
 namespace Catch {
     template<>

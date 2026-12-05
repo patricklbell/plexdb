@@ -174,14 +174,14 @@ export namespace cql::test {
     void run_native_server(ServerFixture& f, ClientFn&& client_fn) {
         run_server_test("cql-test-client", [&](Notifier& interrupt) {
                 Socket client = client_connect(f.port);
-                client_fn(client, interrupt); }, [&](auto on_ready, auto& signal_consumer, auto& poll) { native::run(f.port, f.shard, f.catalog, on_ready, false, g_test_sync_consumer, signal_consumer, poll); });
+                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(f.port, f.shard, f.catalog, on_ready, false, g_test_sync_consumer, server_interrupt, poll); });
     }
 
     // Fixture variant with a server configuration (e.g. authentication). The client lambda
     // receives the port so it can open extra connections.
     template<typename ClientFn>
     void run_native_server_with_config(ServerFixture& f, const native::ServerConfig& config, ClientFn&& client_fn) {
-        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& signal_consumer, auto& poll) { native::run(f.port, f.shard, f.catalog, on_ready, false, g_test_sync_consumer, signal_consumer, poll, {}, config); });
+        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(f.port, f.shard, f.catalog, on_ready, false, g_test_sync_consumer, server_interrupt, poll, {}, config); });
     }
 
     // Variant for multi-session / WAL / crash tests where the caller manages
@@ -190,7 +190,7 @@ export namespace cql::test {
     void run_native_server(engine::ShardStorage& shard, engine::Catalog& catalog, U16 port, ClientFn&& client_fn) {
         run_server_test("cql-test-client", [&](Notifier& interrupt) {
                 Socket client = client_connect(port);
-                client_fn(client, interrupt); }, [&](auto on_ready, auto& signal_consumer, auto& poll) { native::run(port, shard, catalog, on_ready, false, g_test_sync_consumer, signal_consumer, poll); });
+                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(port, shard, catalog, on_ready, false, g_test_sync_consumer, server_interrupt, poll); });
     }
 
     // Handshake variants (perform STARTUP before handing socket to client_fn).

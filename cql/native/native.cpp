@@ -702,25 +702,6 @@ namespace cql::native {
     //   for A's response. So once a connection is ready its requests run concurrently, except the
     //   ones that change connection state (handshake, REGISTER), which wait for the others.
     // ========================================================================
-    static coroutine::Task<> wait_on(Deque<std::coroutine_handle<>>& waiters) {
-        Deque<std::coroutine_handle<>>::Node node{};
-        co_await coroutine::Awaitable{
-            [w = &waiters, n = &node](std::coroutine_handle<> h) { n->value = h; push_back(*w, n); },
-            []() {},
-            [w = &waiters, n = &node]() {
-                remove(*w, n);
-            }
-        };
-    }
-
-    static void wake_all(Deque<std::coroutine_handle<>>& waiters) {
-        while (waiters.length > 0) {
-            auto h = *front(waiters);
-            pop_front(waiters);
-            h.resume();
-        }
-    }
-
     // One request's hold on its connection: keeps the state alive and counts it as in flight.
     struct RequestHold {
         ConnectionState* c;
@@ -738,36 +719,22 @@ namespace cql::native {
             release(c);
         }
 
-        // @note the last access to connection memory: waking may tear the connection down
         void finish() {
             finished = true;
             c->in_flight--;
             if (c->in_flight == 0) {
                 clear(c->retired_keyspaces);
             }
-            wake_all(c->request_waiters);
+            coroutine::wake_all(c->request_waiters);
         }
     };
 
     // @note the shared state is owned by native::run and outlives every request task
-    static coroutine::Task<void, coroutine::Start::Eager> run_request(ConnectionState* c, engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, DynamicArray<U8> envelope) {
+    static coroutine::Task<> run_request(ConnectionState* c, engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, DynamicArray<U8> envelope) {
         RequestHold hold{c};
         bool        keep = co_await handle_envelope(*c, shard, catalog, config, subscribers, envelope.ptr, envelope.ptr + V4_FRAME_HEADER_BYTE_COUNT, envelope.length - V4_FRAME_HEADER_BYTE_COUNT);
         c->closing |= !keep;
         hold.finish();
-    }
-
-    static void reap_requests(RequestTasks& requests) {
-        for (U64 i = 0; i < requests.length;) {
-            if (requests[i].done()) {
-                if (i + 1 < requests.length) {
-                    requests[i] = move(requests[requests.length - 1]);
-                }
-                pop_back(requests);
-            } else {
-                i++;
-            }
-        }
     }
 
     static bool runs_alone(const ConnectionState& c, U8 op) {
@@ -780,7 +747,7 @@ namespace cql::native {
     static coroutine::Task<bool> dispatch_envelope(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const U8* envelope, U64 size) {
         if (runs_alone(c, envelope[4])) {
             while (c.in_flight > 0) {
-                co_await wait_on(c.request_waiters);
+                co_await coroutine::wait(c.request_waiters);
             }
             if (c.closing) {
                 co_return false;
@@ -790,7 +757,7 @@ namespace cql::native {
 
         U64 limit = max(config.max_in_flight_per_connection, U64(1));
         while (c.in_flight >= limit) {
-            co_await wait_on(c.request_waiters);
+            co_await coroutine::wait(c.request_waiters);
         }
         if (c.closing || c.write_failed) {
             co_return false;
@@ -801,8 +768,7 @@ namespace cql::native {
         resize(copy, size);
         os::memory_copy(copy.ptr, envelope, size);
         c.in_flight++;
-        reap_requests(requests);
-        push_back(requests, run_request(&c, shard, catalog, config, subscribers, move(copy)));
+        coroutine::spawn(requests, run_request(&c, shard, catalog, config, subscribers, move(copy)));
         co_return !c.closing;
     }
 
@@ -923,12 +889,12 @@ namespace cql::native {
         co_await connection_loop(*c, shard, catalog, config, subscribers, requests);
         c->closing = true;
         while (c->in_flight > 0) {
-            co_await wait_on(c->request_waiters);
+            co_await coroutine::wait(c->request_waiters);
         }
 
         unsubscribe(subscribers, c);
         // @note waits out any event send another connection has in flight on this socket
-        co_await lock(c->write_lock);
-        unlock(c->write_lock);
+        co_await coroutine::lock(c->write_lock);
+        coroutine::unlock(c->write_lock);
     }
 }

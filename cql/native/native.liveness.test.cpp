@@ -110,7 +110,6 @@ CQL_NATIVE_TEST_CASE("Row liveness: rows written only by UPDATE live through the
         CHECK(count_rows(s, "SELECT k FROM l.t;") == 2);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Row liveness: marker and cell TTLs expire independently", "[cql.native][liveness][ttl]") {
@@ -146,7 +145,6 @@ CQL_NATIVE_TEST_CASE("Row liveness: marker and cell TTLs expire independently", 
         CHECK(count_rows(s, "SELECT k FROM lt.t WHERE k = 1;") == 0);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Row liveness: dropping a column removes rows it alone kept alive", "[cql.native][liveness]") {
@@ -183,7 +181,6 @@ CQL_NATIVE_TEST_CASE("Row liveness: dropping a column removes rows it alone kept
         CHECK(body_contains(indexed, "dependent secondary indexes"));
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Partition lookups, IN lists and token ranges find exactly their partitions", "[cql.native][partitions]") {
@@ -223,5 +220,4 @@ CQL_NATIVE_TEST_CASE("Partition lookups, IN lists and token ranges find exactly 
         CHECK(count_rows(s, "SELECT pk, ck FROM p.c;") == 57);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }

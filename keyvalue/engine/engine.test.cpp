@@ -10,16 +10,7 @@ using namespace plexdb;
 using namespace keyvalue;
 
 namespace {
-    template<typename T>
-    T run(coroutine::Task<T> task) {
-        task.resume();
-        REQUIRE(task.done());
-        return move(task.value());
-    }
-    void run(coroutine::Task<> task) {
-        task.resume();
-        REQUIRE(task.done());
-    }
+    using coroutine::run;
 
     engine::ExecutionResult exec(engine::InMemoryEngine& e, Statement stmt) {
         return run(engine::execute(e, stmt));

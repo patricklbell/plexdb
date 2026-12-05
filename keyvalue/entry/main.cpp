@@ -73,11 +73,11 @@ int main(int argc, char* argv[]) {
     auto     on_ready = [&port]() {
         println("listening on port ", to_str(port), " (RESP)");
     };
-    auto signal_consumer = aio::create_notifier_consumer(g_signal_notifier, io_poll);
+    aio::Interrupt interrupt{g_signal_notifier, io_poll};
 
     if (in_memory) {
         engine::InMemoryEngine engine{};
-        Optional<String8>      err = resp::run(port, engine, on_ready, !no_uring, signal_consumer, io_poll);
+        Optional<String8>      err = resp::run(port, engine, on_ready, !no_uring, interrupt, io_poll);
         if (err) {
             println(*err);
         }

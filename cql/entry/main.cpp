@@ -190,7 +190,7 @@ int main(int argc, char* argv[]) {
             co_await engine::load_catalog(catalog, pager);
         };
 
-        aio::drive(initialize_database(), file_io_consumer, io_poll);
+        aio::run(io_poll, initialize_database(), file_io_consumer);
         // the db and WAL files may have just been created; their entries must be durable before
         // any commit in them is acknowledged
         os::directory_sync_parent(db_path);
@@ -198,16 +198,16 @@ int main(int argc, char* argv[]) {
         auto on_ready = [&port]() {
             println("listening on port ", to_str(port));
         };
-        auto              signal_consumer = aio::create_notifier_consumer(g_signal_notifier, io_poll);
-        Optional<String8> err             = native::run(
+        aio::Interrupt    interrupt{g_signal_notifier, io_poll};
+        Optional<String8> err = native::run(
             port, shard, catalog, on_ready, !no_uring,
-            file_io_consumer, signal_consumer, io_poll, network_budget_override, server_config
+            file_io_consumer, interrupt, io_poll, network_budget_override, server_config
         );
         if (err) {
             println(*err);
         }
 
-        aio::drive(pager::destroy(pager), file_io_consumer, io_poll);
+        aio::run(io_poll, pager::destroy(pager), file_io_consumer);
     }
 
     println("shutting down");
@@ -272,8 +272,6 @@ static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(Tagge
 
     return {
         aio::create_sync_file_io_context(),
-        aio::EventConsumer{0, aio::OnUnblockFunctor{[](const TArrayView<os::PollEvent>&) -> bool {
-                               return true;
-                           }}}
+        aio::EventConsumer{}
     };
 }

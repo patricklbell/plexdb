@@ -47,7 +47,7 @@ TEST_CASE("uring file reads and writes larger than one ring buffer are split acr
         for (U64 i = 0; i < in.length; i++) {
             in[i] = U8(i * 31 + i / 4096);
         }
-        aio::drive(write_then_read(ctx, file, out, in), consumer, poll);
+        aio::run(poll, write_then_read(ctx, file, out, in), consumer);
         CHECK(os::memory_compare(in.ptr, out.ptr, in.length) == 0);
     }
     os::file_delete(path);
