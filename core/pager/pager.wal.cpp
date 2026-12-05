@@ -167,47 +167,8 @@ namespace plexdb::wal {
         co_return false;
     }
 
-    Wal::Wal(os::Handle file, Sizing sizing)
-        : file(file)
-        , sizing(sizing) {
-    }
-
-    Wal::Wal(Wal&& other) noexcept
-        : file(other.file)
-        , sizing(other.sizing)
-        , header(other.header)
-        , header_slot(other.header_slot)
-        , capacity_blocks(other.capacity_blocks)
-        , end_block(other.end_block)
-        , next_seq(other.next_seq)
-        , group_seq(other.group_seq)
-        , frame_count(other.frame_count)
-        , wal_index(move(other.wal_index))
-        , pending(move(other.pending)) {
-        other.file        = os::zero_handle();
-        other.frame_count = 0;
-    }
-
-    Wal& Wal::operator=(Wal&& other) noexcept {
-        if (this != &other) {
-            this->file            = other.file;
-            this->sizing          = other.sizing;
-            this->header          = other.header;
-            this->header_slot     = other.header_slot;
-            this->capacity_blocks = other.capacity_blocks;
-            this->end_block       = other.end_block;
-            this->next_seq        = other.next_seq;
-            this->group_seq       = other.group_seq;
-            this->frame_count     = other.frame_count;
-            this->wal_index       = move(other.wal_index);
-            this->pending         = move(other.pending);
-            other.file            = os::zero_handle();
-            other.frame_count     = 0;
-        }
-        return *this;
-    }
-
-    Wal::~Wal() {
+    bool has_file(const Wal& wal) {
+        return !os::is_zero_handle(wal.file);
     }
 
     coroutine::Task<> create(Wal& wal, aio::FileIOContext& ctx, U64 page_size, U64 generation) {

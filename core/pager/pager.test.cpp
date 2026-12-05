@@ -707,7 +707,7 @@ namespace {
     }
 
     coroutine::Task<wal::LoadResult> wal_test_load(os::Handle wal_f, Wal& w) {
-        w = Wal{wal_f, TEST_WAL_SIZING};
+        w = Wal{.file = wal_f, .sizing = TEST_WAL_SIZING};
         co_return co_await wal::load(w, g_test_sync_file_io_ctx, WAL_TEST_PAGE_SIZE);
     }
 }

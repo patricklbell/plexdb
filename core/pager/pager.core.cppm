@@ -7,12 +7,10 @@ import plexdb.os;
 import plexdb.aio;
 import plexdb.coroutine;
 import plexdb.arena;
-import plexdb.plugin;
 import plexdb.pager.wal;
 
 // Pager state, one plain struct per concern. Only `Config` and `Pager` are exported: callers
-// build a `Pager` in place but never touch its parts. Internal functions take only the parts they
-// use; those that order several concerns (commit, flush, checkpoint, open) take the `Pager`.
+// build a `Pager` in place but never touch its parts.
 //
 // Every committed write gets a sequence number; S(n) is the state after commits 1..n. Committed
 // page versions are never modified: a writer works on private copies that become new versions at
@@ -183,74 +181,4 @@ namespace plexdb::pager {
         Pager(Pager&&)                 = delete;
         Pager& operator=(Pager&&)      = delete;
     };
-
-    extern plugin::Producer pager_producer;
-
-    // ========================================================================
-    // pager.versions.cpp
-    // ========================================================================
-    VersionNode* alloc_version(PageVersions& versions, U64 seq, bool zero);
-    void         free_version(PageVersions& versions, VersionNode* node);
-    VersionNode* version_at(const CachedPage& page, U64 snap);
-    // drops versions older than the newest one visible at `horizon`
-    void trim(PageVersions& versions, CachedPage& page, U64 horizon);
-    // frees evicted versions no reader can still hold
-    void release_retired(PageVersions& versions, const Readers& readers);
-    void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const WriteState& writer, const CheckpointState& checkpoint);
-    // @note node memory is the arena's, released with the pager
-    void free_all(PageVersions& versions, WriteState& writer);
-    // ensures `idx` has a committed version, loading the durable copy on a miss
-    coroutine::Task<> ensure_cached(PageVersions& versions, Storage& storage, U64 idx);
-
-    // ========================================================================
-    // pager.readers.cpp
-    // ========================================================================
-    U32         open_reader(Readers& readers, U64 snap);
-    ReaderSlot& reader_at(Readers& readers, U32 slot, U32 generation);
-    void        end_reader(Readers& readers, U32 slot);
-    // the oldest snapshot any reader, current or future, can select a version for
-    U64 horizon(const Readers& readers, const Watermarks& marks);
-    // the oldest snapshot that can select a version of page `idx`
-    U64  page_horizon(const CheckpointState& checkpoint, U64 horizon, U64 idx);
-    bool checkpoint_holds(const CheckpointState& checkpoint, U64 idx);
-
-    // ========================================================================
-    // pager.write.cpp
-    // ========================================================================
-    coroutine::Task<> lock_writer(WriteState& writer, const Watermarks& marks);
-    // the writer's private copy of `idx`; every access in the transaction returns it
-    coroutine::Task<U8*> writer_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx, bool write);
-    // gives `idx` a zeroed, dirty private copy without reading it
-    void private_page_zeroed(WriteState& writer, PageVersions& versions, U64 idx);
-    U64  written_page_count(const WriteState& writer);
-    // publishes the writer's pages as versions `seq`, adding them to the open batch if given
-    void publish(WriteState& writer, PageVersions& versions, const CheckpointState& checkpoint, U64 horizon, U64 seq, CommitQueue* commits);
-    void release_private_pages(WriteState& writer, PageVersions& versions);
-    // ends the write transaction once its pages are published or released
-    void unlock_writer(WriteState& writer, PageVersions& versions, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint);
-    void rollback_transaction(Pager& pager);
-
-    // ========================================================================
-    // pager.freemap.cpp
-    // ========================================================================
-    coroutine::Task<U64> allocate_page(WriteState& writer, PageVersions& versions, Storage& storage);
-    coroutine::Task<>    free_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx);
-
-    // ========================================================================
-    // pager.commit.cpp
-    // ========================================================================
-    coroutine::Task<>    wait_durable(CommitQueue& commits, const Watermarks& marks, U64 seq);
-    coroutine::Task<U64> commit_transaction(Pager& pager);
-
-    // ========================================================================
-    // pager.checkpoint.cpp
-    // ========================================================================
-    U32               begin_checkpoint(Pager& pager);
-    coroutine::Task<> checkpoint_segment(Pager& pager, U32 segment);
-    void              start_background_checkpoint(Pager& pager);
-
-    // ========================================================================
-    // pager.open.cpp
-    // ========================================================================
-    coroutine::Task<> load_extent(Storage& storage, WriteState& writer);
 }

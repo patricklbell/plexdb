@@ -132,6 +132,24 @@ namespace cql {
         return cm;
     }
 
+    static bool current_is_static(const ColumnIterator& it) {
+        return blob::valid(it.static_cursor) && it.table->cols[it.current_column_idx].is_static;
+    }
+
+    static bool current_is_null(const ColumnIterator& it) {
+        U64                      word  = it.current_column_idx / io::MASK_BIT_COUNT;
+        U64                      bit   = it.current_column_idx % io::MASK_BIT_COUNT;
+        const DynamicArray<U64>& masks = current_is_static(it) ? it.static_masks : it.masks;
+        return word >= masks.length || !(masks[word] & (1_u64 << bit));
+    }
+
+    static bool current_has_cell_meta(const ColumnIterator& it) {
+        U64                      word  = it.current_column_idx / io::MASK_BIT_COUNT;
+        U64                      bit   = it.current_column_idx % io::MASK_BIT_COUNT;
+        const DynamicArray<U64>& masks = current_is_static(it) ? it.static_cell_meta_mask : it.cell_meta_mask;
+        return word < masks.length && (masks[word] & (1_u64 << bit));
+    }
+
     coroutine::Task<ColumnValue> ColumnIterator::deref() {
         ZoneScopedN("it::column_read");
         assert_true(this->table != nullptr, "cannot dereference an end iterator, this should never happen!");
@@ -141,7 +159,7 @@ namespace cql {
             co_return ColumnValue{Null{}};
         }
 
-        if (this->current_is_null()) {
+        if (current_is_null(*this)) {
             this->current_cell_metadata = {};
             const schema::Column& col   = this->table->cols[this->current_column_idx];
             if (col.key_kind == schema::KeyKind::PartitionKey && col.key_position < this->injected_pk_values.length) {
@@ -155,13 +173,13 @@ namespace cql {
             co_return ColumnValue{Null{}};
         }
 
-        bool              is_static = this->current_is_static();
+        bool              is_static = current_is_static(*this);
         blob::BlobCursor& cursor    = is_static ? this->static_cursor : this->row_cursor;
 
         auto r_fn = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
             co_await blob::read(cursor, dst, size);
         };
-        if (this->current_has_cell_meta()) {
+        if (current_has_cell_meta(*this)) {
             this->current_cell_metadata = co_await io::read_cell_metadata(io::to_reader(r_fn));
         } else {
             this->current_cell_metadata = derive_cell_meta_from_row(is_static ? this->static_metadata : this->metadata);
@@ -184,18 +202,18 @@ namespace cql {
             co_return;
         }
 
-        if (!this->current_is_null() && !this->current_value_consumed) {
-            blob::BlobCursor& cursor = this->current_is_static()
+        if (!current_is_null(*this) && !this->current_value_consumed) {
+            blob::BlobCursor& cursor = current_is_static(*this)
                                          ? this->static_cursor
                                          : this->row_cursor;
             auto              r_fn   = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
                 if (dst != nullptr) {
                     co_await blob::read(cursor, dst, size);
                 } else {
-                    cursor.skip(size);
+                    blob::skip(cursor, size);
                 }
             };
-            if (this->current_has_cell_meta()) {
+            if (current_has_cell_meta(*this)) {
                 U8 flags;
                 co_await r_fn(&flags, sizeof(flags));
                 co_await io::skip_cell_metadata(io::to_reader(r_fn), flags);
@@ -213,6 +231,50 @@ namespace cql {
     // ========================================================================
     // row iterator
     // ========================================================================
+
+    // iterators moved along with their trees must point at the destination's copies
+    static void fix_btree_ptrs(RowIterator& dst, const RowIterator& src) {
+        if (dst.partition_it.btree == &src.partition_btree) {
+            dst.partition_it.btree = &dst.partition_btree;
+        }
+        if (dst.clustering_it.btree == &src.clustering_btree) {
+            dst.clustering_it.btree = &dst.clustering_btree;
+        }
+        if (dst.clustering_end_it.btree == &src.clustering_btree) {
+            dst.clustering_end_it.btree = &dst.clustering_btree;
+        }
+    }
+
+    RowIterator::RowIterator(RowIterator&& other) noexcept
+        : tx(other.tx)
+        , table(other.table)
+        , partition_btree(other.partition_btree)
+        , partition_it(move(other.partition_it))
+        , clustering_btree(other.clustering_btree)
+        , clustering_it(move(other.clustering_it))
+        , clustering_end_it(move(other.clustering_end_it))
+        , static_only_row(other.static_only_row)
+        , ck(move(other.ck))
+        , reverse_clustering(other.reverse_clustering) {
+        fix_btree_ptrs(*this, other);
+    }
+
+    RowIterator& RowIterator::operator=(RowIterator&& other) noexcept {
+        if (this != &other) {
+            tx                 = other.tx;
+            table              = other.table;
+            partition_btree    = other.partition_btree;
+            partition_it       = move(other.partition_it);
+            clustering_btree   = other.clustering_btree;
+            clustering_it      = move(other.clustering_it);
+            clustering_end_it  = move(other.clustering_end_it);
+            static_only_row    = other.static_only_row;
+            ck                 = move(other.ck);
+            reverse_clustering = other.reverse_clustering;
+            fix_btree_ptrs(*this, other);
+        }
+        return *this;
+    }
 
     coroutine::Task<ColumnRange> RowIterator::deref() {
         auto           partition_entry = *partition_it;

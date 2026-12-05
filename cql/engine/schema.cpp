@@ -382,6 +382,75 @@ namespace cql::schema {
 // partition BTree
 // ============================================================================
 namespace cql::schema {
+    bool has_clustering_keys(const Table& tbl) {
+        return tbl.clustering_key_col_indices.length > 0;
+    }
+
+    ClusteringKeyPolicy make_clustering_key_policy(const Table& tbl) {
+        return ClusteringKeyPolicy{
+            clustering_compare::ClusteringKeyComparator{
+                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.clustering_key_specs.ptr, tbl.clustering_key_specs.length)
+            }
+        };
+    }
+
+    DynamicArray<clustering_compare::ClusteringColumnSpec> make_index_key_specs(const Table& tbl, U64 col_idx, IndexKind kind) {
+        DynamicArray<clustering_compare::ClusteringColumnSpec> specs;
+        const type::Type&                                      col_type = tbl.cols[col_idx].type;
+        auto                                                   push     = [&](type::Basic b) {
+            push_back(specs, clustering_compare::ClusteringColumnSpec{b, Sort::ASC});
+        };
+
+        visit(col_type.value, [&](const auto& v) {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, type::Basic>) {
+                push(v);
+            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
+                push(get<type::Basic>(v.element.value));
+            } else if constexpr (SameAs<T, type::Set>) {
+                push(get<type::Basic>(v.key.value));
+            } else if constexpr (SameAs<T, type::Map>) {
+                switch (kind) {
+                    case IndexKind::Values:
+                        push(get<type::Basic>(v.value.value));
+                        break;
+                    case IndexKind::Keys:
+                        push(get<type::Basic>(v.key.value));
+                        break;
+                    case IndexKind::Entries:
+                        push(get<type::Basic>(v.key.value));
+                        push(get<type::Basic>(v.value.value));
+                        break;
+                    case IndexKind::Full:
+                        assert_not_implemented("Full map index lookup");
+                        break;
+                }
+            } else {
+                assert_not_implemented("index key spec for this column type");
+            }
+        });
+
+        for (const auto& s : tbl.partition_key_specs) {
+            push_back(specs, s);
+        }
+        for (const auto& s : tbl.clustering_key_specs) {
+            push_back(specs, s);
+        }
+        return specs;
+    }
+
+    ClusteringKeyPolicy make_index_key_policy(const Index& idx) {
+        return ClusteringKeyPolicy{
+            clustering_compare::ClusteringKeyComparator{
+                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(idx.key_specs.ptr, idx.key_specs.length)
+            }
+        };
+    }
+
+    void bump_version(Schema& schema) {
+        schema.version++;
+    }
+
     template<pager::Handle H>
     PartitionBTree<H> partition_btree(const Table& tbl, H tx) {
         ClusteringKeyPolicy policy{

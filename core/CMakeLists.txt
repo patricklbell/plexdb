@@ -96,6 +96,7 @@ target_sources(plexdb_core
             os/uring.cppm
             pager/pager.cppm
             pager/pager.core.cppm
+            pager/pager.internal.cppm
             pager/pager.types.cppm
             pager/pager.wal.cppm
             plugin/plugin.cppm
@@ -118,6 +119,7 @@ target_sources(plexdb_core
         base/math.cpp
         base/string.cpp
         base/types.cpp
+        blob/blob.cpp
         blob/implementations/blob.paged.cpp
         blob/implementations/blob.paged.detail.cpp
         debug/debug.cpp

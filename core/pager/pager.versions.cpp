@@ -4,6 +4,8 @@ module;
 
 module plexdb.pager;
 
+import :internal;
+
 import plexdb.base;
 import plexdb.os;
 import plexdb.plugin;
@@ -196,7 +198,7 @@ namespace plexdb::pager {
         U32 order[2] = {storage.active, 1 - storage.active};
         for (U32 w : order) {
             Wal& wal = storage.wals[w];
-            if (!wal || loaded) {
+            if (!wal::has_file(wal) || loaded) {
                 continue;
             }
             if (wal::FrameRef* ref = find(wal.wal_index, idx)) {

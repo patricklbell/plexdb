@@ -6,6 +6,8 @@ static_assert(PLEXDB_ARCH_LITTLE_ENDIAN, "storage format assumes little-endian b
 
 module plexdb.pager;
 
+import :internal;
+
 import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
@@ -34,7 +36,7 @@ namespace plexdb::pager {
 
         // @note the inactive WAL's generation is always ahead of the active one's
         co_await wal::create(storage.wals[0], *storage.io, page_size, 1);
-        if (storage.wals[1]) {
+        if (wal::has_file(storage.wals[1])) {
             co_await wal::create(storage.wals[1], *storage.io, page_size, 2);
         }
         storage.active = 0;
@@ -59,7 +61,7 @@ namespace plexdb::pager {
 
     static coroutine::Task<> recover(Storage& storage) {
         aio::FileIOContext& io        = *storage.io;
-        U32                 wal_count = 1 + U32(static_cast<bool>(storage.wals[1]));
+        U32                 wal_count = 1 + U32(wal::has_file(storage.wals[1]));
         bool                loaded[2] = {};
         for (U32 w = 0; w < wal_count; w++) {
             wal::LoadResult res = co_await wal::load(storage.wals[w], io, storage.page_size);
@@ -119,8 +121,8 @@ namespace plexdb::pager {
         p.config           = config;
         p.storage.io       = &io;
         p.storage.db       = files.db;
-        p.storage.wals[0]  = Wal{files.wal[0], sizing};
-        p.storage.wals[1]  = Wal{files.wal[1], sizing};
+        p.storage.wals[0]  = Wal{.file = files.wal[0], .sizing = sizing};
+        p.storage.wals[1]  = Wal{.file = files.wal[1], .sizing = sizing};
 
         bool created = aio::file_size(io, files.db) == 0;
         if (created) {

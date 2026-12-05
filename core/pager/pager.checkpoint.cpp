@@ -4,6 +4,8 @@ module;
 
 module plexdb.pager;
 
+import :internal;
+
 import plexdb.base;
 import plexdb.os;
 import plexdb.plugin;
@@ -74,7 +76,7 @@ namespace plexdb::pager {
         Storage&         storage = pager.storage;
         assert_true(!state.in_progress, "checkpoint already running");
         U32 segment = storage.active;
-        if (storage.wals[1]) {
+        if (wal::has_file(storage.wals[1])) {
             storage.active = 1 - segment;
             assert_true(storage.wals[storage.active].frame_count == 0, "checkpoint: next WAL is not empty");
         }

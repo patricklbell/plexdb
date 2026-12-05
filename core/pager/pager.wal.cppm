@@ -78,22 +78,12 @@ export namespace plexdb::wal {
         U64 group_seq       = 0;
         U64 frame_count     = 0; // frames written in this generation (committed or not)
 
-        DynamicMap<U64, FrameRef> wal_index; // page_idx → latest committed frame
-        DynamicMap<U64, FrameRef> pending;   // written, not yet committed
-
-        Wal() = default;
-        explicit Wal(os::Handle file, Sizing sizing = {});
-        Wal(Wal&&) noexcept;
-        Wal& operator=(Wal&&) noexcept;
-        ~Wal();
-
-        Wal(const Wal&)            = delete;
-        Wal& operator=(const Wal&) = delete;
-
-        operator bool() const {
-            return !os::is_zero_handle(this->file);
-        }
+        DynamicMap<U64, FrameRef> wal_index = {}; // page_idx → latest committed frame
+        DynamicMap<U64, FrameRef> pending   = {}; // written, not yet committed
     };
+
+    // false for an unused WAL slot
+    bool has_file(const Wal& wal);
 
     enum class LoadResult : U8 {
         Loaded,

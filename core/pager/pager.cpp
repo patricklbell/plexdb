@@ -3,6 +3,8 @@ module;
 
 module plexdb.pager;
 
+import :internal;
+
 import plexdb.base;
 import plexdb.plugin;
 import plexdb.coroutine;

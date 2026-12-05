@@ -4,6 +4,8 @@ module;
 
 module plexdb.pager;
 
+import :internal;
+
 import plexdb.base;
 import plexdb.plugin;
 import plexdb.coroutine;
@@ -32,7 +34,7 @@ namespace plexdb::pager {
         Storage&         storage    = pager.storage;
         while (commits.open.tx_count > 0) {
             // a lone WAL is reset by its checkpoint, so nothing may be appended meanwhile
-            while (checkpoint.in_progress && !storage.wals[1]) {
+            while (checkpoint.in_progress && !wal::has_file(storage.wals[1])) {
                 co_await coroutine::wait(checkpoint.done_waiters);
             }
 
@@ -72,7 +74,7 @@ namespace plexdb::pager {
             // @note with two WALs a checkpoint still running defers the next one; the active WAL
             // keeps doubling until it ends
             if (checkpoint.commits_since >= pager.config.checkpoint_interval || checkpoint.requested) {
-                if (!storage.wals[1]) {
+                if (!wal::has_file(storage.wals[1])) {
                     co_await checkpoint_segment(pager, begin_checkpoint(pager));
                 } else if (!checkpoint.in_progress) {
                     start_background_checkpoint(pager);

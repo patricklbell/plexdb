@@ -39,10 +39,6 @@ export namespace plexdb::blob {
 
         BlobStaticPaged(const BlobStaticPaged& other)            = delete;
         BlobStaticPaged& operator=(const BlobStaticPaged& other) = delete;
-
-        explicit operator bool() const {
-            return tx.pager == nullptr;
-        }
     };
     coroutine::Task<U64> create_paged_static(pager::WriteHandle tx, U64 size);
     template<pager::Handle H>

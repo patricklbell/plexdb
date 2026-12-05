@@ -45,11 +45,10 @@ export namespace cql {
         // When the cell_meta_mask bit is unset, derived from the appropriate row metadata.
         io::CellMetadata current_cell_metadata{};
 
-    private:
         const schema::Table* table = nullptr;
 
         blob::BlobCursor row_cursor;
-        blob::BlobCursor static_cursor; // valid() == false when no static page
+        blob::BlobCursor static_cursor; // not valid when there is no static page
 
         U64 row_column_count   = 0;
         U64 current_column_idx = 0;
@@ -69,28 +68,6 @@ export namespace cql {
         // Set by deref() when it reads a non-null value, cleared by advance().
         // advance() skips bytes only when this is false (caller skipped deref).
         bool current_value_consumed = false;
-
-        bool current_is_null() const {
-            U64 word = current_column_idx / io::MASK_BIT_COUNT;
-            U64 bit  = current_column_idx % io::MASK_BIT_COUNT;
-            if (static_cast<bool>(static_cursor) && table->cols[current_column_idx].is_static) {
-                return word >= static_masks.length || !(static_masks[word] & (1_u64 << bit));
-            }
-            return word >= masks.length || !(masks[word] & (1_u64 << bit));
-        }
-
-        bool current_is_static() const {
-            return static_cast<bool>(static_cursor) && table->cols[current_column_idx].is_static;
-        }
-
-        bool current_has_cell_meta() const {
-            U64 word = current_column_idx / io::MASK_BIT_COUNT;
-            U64 bit  = current_column_idx % io::MASK_BIT_COUNT;
-            if (current_is_static()) {
-                return word < static_cell_meta_mask.length && (static_cell_meta_mask[word] & (1_u64 << bit));
-            }
-            return word < cell_meta_mask.length && (cell_meta_mask[word] & (1_u64 << bit));
-        }
     };
 
     // Owns all blob-reading work: row cursor, and (if static_page_idx != 0) the static
@@ -142,36 +119,9 @@ export namespace cql {
         RowIterator(const RowIterator&)            = delete;
         RowIterator& operator=(const RowIterator&) = delete;
 
-        RowIterator(RowIterator&& other) noexcept
-            : tx(other.tx)
-            , table(other.table)
-            , partition_btree(other.partition_btree)
-            , partition_it(move(other.partition_it))
-            , clustering_btree(other.clustering_btree)
-            , clustering_it(move(other.clustering_it))
-            , clustering_end_it(move(other.clustering_end_it))
-            , static_only_row(other.static_only_row)
-            , ck(move(other.ck))
-            , reverse_clustering(other.reverse_clustering) {
-            fix_btree_ptrs(other);
-        }
-
-        RowIterator& operator=(RowIterator&& other) noexcept {
-            if (this != &other) {
-                tx                 = other.tx;
-                table              = other.table;
-                partition_btree    = other.partition_btree;
-                partition_it       = move(other.partition_it);
-                clustering_btree   = other.clustering_btree;
-                clustering_it      = move(other.clustering_it);
-                clustering_end_it  = move(other.clustering_end_it);
-                static_only_row    = other.static_only_row;
-                ck                 = move(other.ck);
-                reverse_clustering = other.reverse_clustering;
-                fix_btree_ptrs(other);
-            }
-            return *this;
-        }
+        // @note re-points the iterators at this object's own trees
+        RowIterator(RowIterator&& other) noexcept;
+        RowIterator& operator=(RowIterator&& other) noexcept;
 
         coroutine::Task<ColumnRange> deref();
         coroutine::Task<void>        advance(const RowIterator& stop);
@@ -183,19 +133,6 @@ export namespace cql {
         }
         bool operator!=(const RowIterator& other) const {
             return !(*this == other);
-        }
-
-    private:
-        void fix_btree_ptrs(const RowIterator& src) {
-            if (partition_it.btree == &src.partition_btree) {
-                partition_it.btree = &partition_btree;
-            }
-            if (clustering_it.btree == &src.clustering_btree) {
-                clustering_it.btree = &clustering_btree;
-            }
-            if (clustering_end_it.btree == &src.clustering_btree) {
-                clustering_end_it.btree = &clustering_btree;
-            }
         }
     };
 

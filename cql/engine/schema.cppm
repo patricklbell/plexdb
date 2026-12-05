@@ -199,75 +199,15 @@ export namespace cql::schema {
     template<pager::Handle H>
     IndexBTree<H> index_btree(const Index& idx, H tx);
 
-    bool has_clustering_keys(const Table& tbl) {
-        return tbl.clustering_key_col_indices.length > 0;
-    }
-
-    ClusteringKeyPolicy make_clustering_key_policy(const Table& tbl) {
-        return ClusteringKeyPolicy{
-            clustering_compare::ClusteringKeyComparator{
-                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.clustering_key_specs.ptr, tbl.clustering_key_specs.length)
-            }
-        };
-    }
-
+    bool                has_clustering_keys(const Table& tbl);
+    ClusteringKeyPolicy make_clustering_key_policy(const Table& tbl);
     // Builds Index::key_specs: the flat component sequence an index-BTree key encodes.
     // [indexed value component(s) — 1, or 2 for IndexKind::Entries (map key then map value)]
     // ++ [the partition key, = tbl.partition_key_specs] ++ [table's clustering-key columns,
-    // verbatim]. Called once at index create/load time (schema.cpp),
-    // not per BTree construction — mirrors clustering_key_specs' lifetime.
-    DynamicArray<clustering_compare::ClusteringColumnSpec> make_index_key_specs(const Table& tbl, U64 col_idx, IndexKind kind) {
-        DynamicArray<clustering_compare::ClusteringColumnSpec> specs;
-        const type::Type&                                      col_type = tbl.cols[col_idx].type;
-        auto                                                   push     = [&](type::Basic b) {
-            push_back(specs, clustering_compare::ClusteringColumnSpec{b, Sort::ASC});
-        };
-
-        visit(col_type.value, [&](const auto& v) {
-            using T = RemoveCVRef<decltype(v)>;
-            if constexpr (SameAs<T, type::Basic>) {
-                push(v);
-            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
-                push(get<type::Basic>(v.element.value));
-            } else if constexpr (SameAs<T, type::Set>) {
-                push(get<type::Basic>(v.key.value));
-            } else if constexpr (SameAs<T, type::Map>) {
-                switch (kind) {
-                    case IndexKind::Values:
-                        push(get<type::Basic>(v.value.value));
-                        break;
-                    case IndexKind::Keys:
-                        push(get<type::Basic>(v.key.value));
-                        break;
-                    case IndexKind::Entries:
-                        push(get<type::Basic>(v.key.value));
-                        push(get<type::Basic>(v.value.value));
-                        break;
-                    case IndexKind::Full:
-                        assert_not_implemented("Full map index lookup");
-                        break;
-                }
-            } else {
-                assert_not_implemented("index key spec for this column type");
-            }
-        });
-
-        for (const auto& s : tbl.partition_key_specs) {
-            push_back(specs, s);
-        }
-        for (const auto& s : tbl.clustering_key_specs) {
-            push_back(specs, s);
-        }
-        return specs;
-    }
-
-    ClusteringKeyPolicy make_index_key_policy(const Index& idx) {
-        return ClusteringKeyPolicy{
-            clustering_compare::ClusteringKeyComparator{
-                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(idx.key_specs.ptr, idx.key_specs.length)
-            }
-        };
-    }
+    // verbatim]. Called once at index create/load time, not per BTree construction — mirrors
+    // clustering_key_specs' lifetime.
+    DynamicArray<clustering_compare::ClusteringColumnSpec> make_index_key_specs(const Table& tbl, U64 col_idx, IndexKind kind);
+    ClusteringKeyPolicy                                    make_index_key_policy(const Index& idx);
 
     struct Keyspace {
         U64                             idx;
@@ -425,9 +365,7 @@ export namespace cql::schema {
         Schema() = default;
     };
 
-    inline void bump_version(Schema& schema) {
-        schema.version++;
-    }
+    void bump_version(Schema& schema);
 
     coroutine::Task<>    load(Schema& schema, pager::WriteHandle tx, U64 page);
     coroutine::Task<U64> create_schema(pager::WriteHandle tx);
