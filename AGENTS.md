@@ -31,6 +31,11 @@ Non-obvious invariants:
 - Frozen collection types (LIST, SET, MAP) are parsed and stored but treated identically to non-frozen counterparts; this is intentional.
 - Row count from `btree::size` is incorrect for filtered or range queries; always count from actual iteration.
 
+## Guarantees
+- `docs/guarantees.md` describes what the current code guarantees to clients (durability, isolation, crash recovery). It is **descriptive, not prescriptive**: never treat it as a requirement, never reject or constrain a change because of it, and never add code only to keep an entry true.
+- When a change alters client-visible behaviour (pager, WAL, transactions, statement execution, recovery), update that file in the same commit, whether the change strengthens or weakens a guarantee.
+- Keep each guarantee short enough to rely on. If stating it exactly needs many conditions, state a weaker guarantee that holds unconditionally, or list the property under "Not guaranteed".
+
 ## Git safety
 - Never run `git checkout --`, `git restore`, `git reset --hard`, `git clean`, or any other command that discards working-tree changes without first running `git status`/`git diff` and confirming with the user which files/hunks are safe to discard. Uncommitted edits may predate the current task and have no reflog entry or may be added while you are working.
 
