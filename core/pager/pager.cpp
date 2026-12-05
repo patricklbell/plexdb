@@ -281,53 +281,15 @@ namespace plexdb::pager {
     // ========================================================================
     // waiting
     // ========================================================================
-    static coroutine::Task<> wait_on(Deque<std::coroutine_handle<>>& waiters) {
-        Deque<std::coroutine_handle<>>::Node node{};
-        co_await coroutine::Awaitable{
-            [w = &waiters, n = &node](std::coroutine_handle<> h) { n->value = h; push_back(*w, n); },
-            []() {},
-            [w = &waiters, n = &node]() {
-                remove(*w, n);
-            }
-        };
-    }
-
-    static void wake_all(Deque<std::coroutine_handle<>>& waiters) {
-        while (waiters.length > 0) {
-            auto h = *front(waiters);
-            pop_front(waiters);
-            h.resume();
-        }
-    }
-
+    // @note woken for every batch: waiters for a later one wait again
     static coroutine::Task<> wait_durable(Pager& pager, U64 seq) {
-        if (pager.durable_seq >= seq) {
-            co_return;
+        while (pager.durable_seq < seq) {
+            co_await coroutine::wait(pager.durable_waiters);
         }
-        Deque<DurableWaiter>::Node node{};
-        co_await coroutine::Awaitable{
-            [p = &pager, n = &node, seq](std::coroutine_handle<> h) { n->value = DurableWaiter{.handle = h, .seq = seq}; push_back(p->durable_waiters, n); },
-            []() {},
-            [p = &pager, n = &node]() {
-                remove(p->durable_waiters, n);
-            }
-        };
     }
 
     static void wake_durable(Pager& pager) {
-        DynamicArray<std::coroutine_handle<>> ready;
-        auto*                                 node = pager.durable_waiters.head;
-        while (node) {
-            auto* next = node->next;
-            if (node->value.seq <= pager.durable_seq) {
-                remove(pager.durable_waiters, node);
-                push_back(ready, node->value.handle);
-            }
-            node = next;
-        }
-        for (U64 i = 0; i < ready.length; i++) {
-            ready[i].resume();
-        }
+        coroutine::wake_all(pager.durable_waiters);
     }
 
     // ensures the cache holds a committed version of `idx`, loading the durable copy on a miss
@@ -358,7 +320,7 @@ namespace plexdb::pager {
                 co_await wal::read_frame(wal, *pager.file_io_ctx, idx, *ref, data);
                 pager.wal_reads_in_flight[segment]--;
                 if (pager.wal_reads_in_flight[segment] == 0) {
-                    wake_all(pager.wal_read_waiters);
+                    coroutine::wake_all(pager.wal_read_waiters);
                 }
                 loaded = true;
             }
@@ -588,23 +550,15 @@ namespace plexdb::pager {
     coroutine::Task<> destroy(Pager& p) {
         assert_true(p.file_io_ctx != nullptr, "destroy requires file_io_ctx");
         assert_true(p.readers.length == 0, "pager destroyed with read transactions active");
-        if (p.writer_active) {
+        if (p.tx_lock.held) {
             rollback_transaction(p);
         }
-        while (p.flush_in_progress || p.checkpoint_state.in_progress) {
-            co_await wait_on(p.flush_in_progress ? p.flush_idle_waiters : p.checkpoint_state.done_waiters);
+        // @note the flusher may start a background checkpoint, so it is joined first
+        co_await coroutine::join(p.flusher);
+        co_await coroutine::join(p.checkpoint_state.job);
+        while (p.checkpoint_state.in_progress) {
+            co_await coroutine::wait(p.checkpoint_state.done_waiters);
         }
-        // @note the flusher or checkpoint task may have resumed this from inside its own frame;
-        // resuming from an I/O completion instead lets it finish before it is freed here
-        auto tasks_done = [&p]() {
-            return (!p.flusher || p.flusher->done()) && (!p.checkpoint_state.task || p.checkpoint_state.task->done());
-        };
-        if (!tasks_done()) {
-            co_await aio::file_sync(*p.file_io_ctx, p.file);
-        }
-        assert_true(tasks_done(), "pager destroyed while its flush or checkpoint task is running");
-        p.flusher.reset();
-        p.checkpoint_state.task.reset();
         free_cache(p);
         p.file_io_ctx = nullptr;
     }
@@ -618,9 +572,8 @@ namespace plexdb::pager {
         , saved_header(other.saved_header)
         , durable_header(other.durable_header)
         , header_in_write_set(other.header_in_write_set)
-        , writer_active(other.writer_active)
         , writer_generation(other.writer_generation)
-        , tx_waiters(move(other.tx_waiters))
+        , tx_lock(move(other.tx_lock))
         , visible_seq(other.visible_seq)
         , durable_seq(other.durable_seq)
         , open_batch(move(other.open_batch))
@@ -633,14 +586,14 @@ namespace plexdb::pager {
         , spare_pages(other.spare_pages)
         , version_count(other.version_count)
         , active_wal(other.active_wal) {
-        assert_true(!other.flush_in_progress && other.durable_waiters.length == 0, "pager moved during a flush");
+        assert_true(!coroutine::running(other.flusher) && coroutine::empty(other.durable_waiters), "pager moved during a flush");
         assert_true(!other.checkpoint_state.in_progress, "pager moved during a checkpoint");
         wal[0] = move(other.wal[0]);
         wal[1] = move(other.wal[1]);
         assert_true(other.readers.length == 0 && other.reader_states.length == 0, "pager moved with read transactions");
         other.file          = os::zero_handle();
         other.file_io_ctx   = nullptr;
-        other.writer_active = false;
+        other.tx_lock.held  = false;
         other.version_count = 0;
     }
 
@@ -654,7 +607,7 @@ namespace plexdb::pager {
         }
 
         assert_true(file_io_ctx == nullptr, "pager overwritten without destroy()");
-        assert_true(!other.flush_in_progress && other.durable_waiters.length == 0, "pager moved during a flush");
+        assert_true(!coroutine::running(other.flusher) && coroutine::empty(other.durable_waiters), "pager moved during a flush");
         assert_true(!other.checkpoint_state.in_progress, "pager moved during a checkpoint");
 
         file                  = other.file;
@@ -665,9 +618,8 @@ namespace plexdb::pager {
         saved_header          = other.saved_header;
         durable_header        = other.durable_header;
         header_in_write_set   = other.header_in_write_set;
-        writer_active         = other.writer_active;
         writer_generation     = other.writer_generation;
-        tx_waiters            = move(other.tx_waiters);
+        tx_lock               = move(other.tx_lock);
         visible_seq           = other.visible_seq;
         durable_seq           = other.durable_seq;
         open_batch            = move(other.open_batch);
@@ -686,7 +638,7 @@ namespace plexdb::pager {
         assert_true(other.readers.length == 0 && other.reader_states.length == 0, "pager moved with read transactions");
         other.file          = os::zero_handle();
         other.file_io_ctx   = nullptr;
-        other.writer_active = false;
+        other.tx_lock.held  = false;
         other.version_count = 0;
 
         return *this;
@@ -700,30 +652,24 @@ namespace plexdb::pager {
         evict_if_needed(pager);
         if (pager.tx_hold_lock_until_durable) {
             pager.exclusive_writer = false;
-            wake_all(pager.reader_gate_waiters);
+            coroutine::wake_all(pager.reader_gate_waiters);
         }
-        pager.writer_active              = false;
         pager.tx_hold_lock_until_durable = false;
-        if (pager.tx_waiters.length > 0) {
-            auto h = *front(pager.tx_waiters);
-            pop_front(pager.tx_waiters);
-            h.resume();
-        }
+        coroutine::unlock(pager.tx_lock);
     }
 
     static coroutine::Task<> begin_write(Pager& pager, bool exclusive) {
-        if (pager.writer_active) {
+        if (!coroutine::try_lock(pager.tx_lock)) {
             ZoneScopedNC("pager::tx_lock_wait", 0xC04040);
-            TracyPlot("pager.tx_waiters", S64(pager.tx_waiters.length + 1));
-            co_await wait_on(pager.tx_waiters);
+            TracyPlot("pager.tx_waiters", S64(coroutine::waiter_count(pager.tx_lock.waiters) + 1));
+            co_await coroutine::lock(pager.tx_lock);
         }
-        pager.writer_active = true;
         pager.writer_generation++;
         pager.tx_hold_lock_until_durable = exclusive;
         if (exclusive) {
             pager.exclusive_writer = true;
             while (pager.readers.length > 0) {
-                co_await wait_on(pager.readers_drained_waiters);
+                co_await coroutine::wait(pager.readers_drained_waiters);
             }
         }
         pager.saved_header = pager.header;
@@ -732,7 +678,7 @@ namespace plexdb::pager {
 
     static coroutine::Task<Tx> begin_read(Pager& pager) {
         while (pager.exclusive_writer) {
-            co_await wait_on(pager.reader_gate_waiters);
+            co_await coroutine::wait(pager.reader_gate_waiters);
         }
         if (pager.free_reader_slots.length == 0) {
             auto* fresh = arena::push_array_no_zero<ReaderState>(pager.arena, 1);
@@ -771,7 +717,7 @@ namespace plexdb::pager {
         release_retired(pager);
         evict_if_needed(pager);
         if (pager.readers.length == 0) {
-            wake_all(pager.readers_drained_waiters);
+            coroutine::wake_all(pager.readers_drained_waiters);
         }
     }
 
@@ -782,7 +728,7 @@ namespace plexdb::pager {
     static void check_writer(Tx tx) {
         Pager& pager = *tx.pager;
         assert_true(tx.slot == WRITER_TX_SLOT, "operation requires a write transaction");
-        assert_true(pager.writer_active, "no active write transaction");
+        assert_true(pager.tx_lock.held, "no active write transaction");
         assert_true(tx.generation == 0 || tx.generation == pager.writer_generation, "write transaction handle used after its transaction ended");
     }
 
@@ -791,24 +737,22 @@ namespace plexdb::pager {
 
     // @note owned by the pager, so commits continue while it runs
     static void start_background_checkpoint(Pager& pager) {
-        pager.checkpoint_state.task.emplace(checkpoint_segment(pager, begin_checkpoint(pager)));
-        pager.checkpoint_state.task->resume();
+        coroutine::start(pager.checkpoint_state.job, checkpoint_segment(pager, begin_checkpoint(pager)));
     }
 
     // writes sealed batches until none is open: one WAL write and one fsync per batch
     static coroutine::Task<> flush_loop(Pager& pager) {
         ZoneScopedN("pager::flush");
-        pager.flush_in_progress = true;
         while (pager.open_batch.tx_count > 0) {
             // a lone segment is reset by its checkpoint, so nothing may be appended meanwhile
             while (pager.checkpoint_state.in_progress && !pager.wal[1]) {
-                co_await wait_on(pager.checkpoint_state.done_waiters);
+                co_await coroutine::wait(pager.checkpoint_state.done_waiters);
             }
 
             CommitBatch batch          = move(pager.open_batch);
             pager.open_batch           = CommitBatch{};
             pager.open_batch_first_seq = pager.visible_seq + 1;
-            wake_all(pager.batch_space_waiters);
+            coroutine::wake_all(pager.batch_space_waiters);
 
             // @note heap, not scratch: other transactions run while this suspends
             DynamicArray<wal::PageWrite> writes;
@@ -856,14 +800,11 @@ namespace plexdb::pager {
                 }
             }
         }
-        pager.flush_in_progress = false;
-        wake_all(pager.flush_idle_waiters);
     }
 
     // @note owned by the pager, so a writer's commit waits only for its own batch
     static void start_flush(Pager& pager) {
-        pager.flusher.emplace(flush_loop(pager));
-        pager.flusher->resume();
+        coroutine::start(pager.flusher, flush_loop(pager));
     }
 
     static bool open_batch_full(const Pager& pager) {
@@ -872,7 +813,7 @@ namespace plexdb::pager {
     }
 
     static coroutine::Task<> commit_transaction(Pager& pager) {
-        assert_true(pager.writer_active, "no active write transaction");
+        assert_true(pager.tx_lock.held, "no active write transaction");
 
         // @note gathering does not suspend so page state cannot change
         U64 dirty_count = 0;
@@ -918,7 +859,7 @@ namespace plexdb::pager {
         }
 
         while (open_batch_full(pager)) {
-            co_await wait_on(pager.batch_space_waiters);
+            co_await coroutine::wait(pager.batch_space_waiters);
         }
 
         U64 seq = ++pager.visible_seq;
@@ -935,7 +876,7 @@ namespace plexdb::pager {
         if (!hold_lock) {
             finish_transaction(pager);
         }
-        if (!pager.flush_in_progress) {
+        if (!coroutine::running(pager.flusher)) {
             start_flush(pager);
         }
         co_await wait_durable(pager, seq);
@@ -1150,17 +1091,13 @@ namespace plexdb::pager {
 
         U64 worker_count = min(max(pager.config.checkpoint_max_writes_in_flight, 1_u64), runs.length);
         if (worker_count > 0) {
-            UniquePtr<U8>                   buffers{os::allocate(worker_count * max_run_pages * page_size)};
-            UniquePtr<U8>                   runner_storage{os::allocate(worker_count * sizeof(coroutine::Runner))};
-            DynamicArray<coroutine::Task<>> workers;
-            U64                             next_run = 0;
+            UniquePtr<U8>     buffers{os::allocate(worker_count * max_run_pages * page_size)};
+            coroutine::JobSet workers;
+            U64               next_run = 0;
             for (U64 i = 0; i < worker_count; i++) {
-                push_back(workers, checkpoint_worker(&pager, &wal, TArrayView<const CheckpointPage>{pages.ptr, pages.length}, TArrayView<const CheckpointRun>{runs.ptr, runs.length}, &next_run, buffers.ptr + i * max_run_pages * page_size));
+                coroutine::spawn(workers, checkpoint_worker(&pager, &wal, TArrayView<const CheckpointPage>{pages.ptr, pages.length}, TArrayView<const CheckpointRun>{runs.ptr, runs.length}, &next_run, buffers.ptr + i * max_run_pages * page_size));
             }
-            co_await coroutine::when_all(
-                TArrayView<coroutine::Task<>>{workers.ptr, workers.length},
-                TArrayView<coroutine::Runner>{reinterpret_cast<coroutine::Runner*>(runner_storage.ptr), worker_count}
-            );
+            co_await coroutine::join_all(workers);
         }
 
         os::file_resize_zero(pager.file, pager.base_offset + state.header.page_count * page_size);
@@ -1169,7 +1106,7 @@ namespace plexdb::pager {
         // already in flight against it before its frames can be discarded
         clear(wal.wal_index);
         while (pager.wal_reads_in_flight[segment] > 0) {
-            co_await wait_on(pager.wal_read_waiters);
+            co_await coroutine::wait(pager.wal_read_waiters);
         }
         // @note ahead of the active segment, which replays after it; with one segment it is the active one
         co_await wal::reset(wal, ctx, pager.wal[pager.active_wal].header.generation + 1);
@@ -1177,7 +1114,7 @@ namespace plexdb::pager {
         state.in_progress      = false;
         state.checkpointed_seq = state.snap;
         plugin::stat(stat_checkpoint, 1);
-        wake_all(state.done_waiters);
+        coroutine::wake_all(state.done_waiters);
     }
 
     coroutine::Task<> checkpoint(Pager& pager) {
@@ -1188,15 +1125,15 @@ namespace plexdb::pager {
         bool started = false;
         while (!started || state.in_progress || state.checkpointed_seq < target) {
             if (state.in_progress) {
-                co_await wait_on(state.done_waiters);
-            } else if (!pager.flush_in_progress) {
+                co_await coroutine::wait(state.done_waiters);
+            } else if (!coroutine::running(pager.flusher)) {
                 started = true;
                 co_await checkpoint_segment(pager, begin_checkpoint(pager));
             } else {
                 // the flush loop starts it after its current commit, so this need not wait for it to go idle
                 started         = true;
                 state.requested = true;
-                co_await wait_on(state.done_waiters);
+                co_await coroutine::wait(state.done_waiters);
             }
         }
     }

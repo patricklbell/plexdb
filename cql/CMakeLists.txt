@@ -116,7 +116,6 @@ target_sources(plexdb_cql
         native/generated/native_wire.cpp
         native/native.cpp
         native/auth.cpp
-        native/connection.cpp
         native/decode.cpp
         native/framing.cpp
         native/encode.cpp

@@ -12,8 +12,10 @@
 - Never reference specific tasks, fixes, callers, or changes in comments. No "added for X", "changed to Y", "round-trip:", "old/new path:", or any annotation that will rot as the code evolves.
 
 ## Coroutines
-- Suspend through `coroutine::Awaitable` (or `Task`/`when_all`) rather than a hand-written awaiter. A hand-written awaiter must report each suspend and resume through the hooks in `core/coroutine/fiber.cppm`, otherwise Tracy captures break for every coroutine above it.
-- A `Task` that is already running (a resumed root or a `Start::Eager` task) must never be `co_await`ed; keep it alive until `done()` and reap it from outside its own frame.
+- Suspend through `coroutine::Awaitable`, the primitives in `core/coroutine/sync.cppm` (`WaitQueue`, `Event`, `Mutex`), or `Task`/`Job`/`JobSet`/`when_all`, rather than a hand-written awaiter. A hand-written awaiter must suspend and resume through `Suspension` (`suspend`/`resumed`), otherwise Tracy captures break for every coroutine above it.
+- Wakes are deferred: `wake`, `wake_one`, `wake_all`, `set` and `unlock` only queue the coroutine, which runs later from the scheduler, never on the waker's stack. Store an operation's result where the waiting coroutine can read it (its own frame) before waking it, and do not rely on shared state still being valid when it runs. Waiting is Mesa-style: re-check the condition in a loop (`while (!ready) co_await wait(q);` or `wait_until`).
+- `Task` is lazy and only ever `co_await`ed. To run work alongside the caller, start it in a `Job` (`start`/`join`/`cancel`) or spawn it into a `JobSet` (`spawn`/`join_all`); nothing runs inside `start`/`spawn`. Join or cancel a `Job` before it is destroyed, and never cancel a job from inside its own task.
+- `coroutine::run` (or `aio::run` with an event loop) is the only bridge from plain code into coroutines: call it from plain code, never from inside a coroutine (it asserts when nested). Tests that need `co_await` use `PAGER_TEST_CASE`/`IO_TEST_CASE`; inside a test coroutine, `co_await settle()` lets everything already woken run. A test that starts a server (which runs its own event loop) is a plain `TEST_CASE` that does its async setup and teardown through `run_test_task`.
 - Coroutine parameters: the C++20 coroutine frame copies reference parameters as references (not their referents). A `const T&` parameter whose referent is a temporary will dangle after the first suspension point. Pass by value for any parameter whose address is captured or reinterpreted inside the coroutine body (e.g. as a byte span), or whenever the coroutine may outlive the call site.
 
 ## Dev environment
@@ -42,6 +44,7 @@ Non-obvious invariants:
 - Tests use [Catch2](https://github.com/catchorg/Catch2/blob/devel/docs/). Create tests for your changes.
 - Additional test-file conventions (applied to `*.test.cpp`) are in `.github/instructions/tests.instructions.md`.
 - Test executables: `build/core/core_tests`, `build/cql/cql_tests`, `build/resp/resp_tests`. Use `--skip-benchmarks` for normal runs.
+- Configure test builds with `-DPLEXDB_DEBUG=ON`, as CI does: without it `assert_true` checks are compiled out and debug-only tests skip.
 - **Server/client thread roles in integration tests:** Always run the server on the main test thread and the client on a background thread (`threads::launch`). Catch2 is built with `CATCH_CONFIG_THREAD_SAFE_ASSERTIONS`, so `CHECK`/`FAIL_CHECK`/`INFO` work from any thread, but a failing `REQUIRE`/`FAIL`/`SKIP` terminates the process off the main thread — the client uses only the `CHECK` family. The main thread also already has the scratch arena context equipped by `main.test.cpp`. Pattern: launch client thread → client calls `os::signal_notify_safe(interrupt)` when done → call `server::run(...)` on main thread (blocks until interrupt). See `resp/server/server.test.cpp` and `cql/native/native.test.cpp`.
 
 ## Logging & debugging test failures

@@ -175,7 +175,6 @@ CQL_NATIVE_TEST_CASE("Authentication: PasswordAuthenticator SASL PLAIN handshake
             signal_notify_safe(interrupt);
         });
     }
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("REGISTER: SCHEMA_CHANGE events are pushed to registered connections", "[cql.native][events]") {
@@ -225,7 +224,6 @@ CQL_NATIVE_TEST_CASE("REGISTER: SCHEMA_CHANGE events are pushed to registered co
             signal_notify_safe(interrupt);
         });
     }
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Malformed requests return errors instead of crashing", "[cql.native][protocol]") {
@@ -333,7 +331,6 @@ CQL_NATIVE_TEST_CASE("Malformed requests return errors instead of crashing", "[c
         CHECK(send_query(fresh, "SELECT v FROM m.t WHERE k = 1;").opcode == op::RESULT);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Protocol version negotiation", "[cql.native][protocol]") {
@@ -370,7 +367,6 @@ CQL_NATIVE_TEST_CASE("Protocol version negotiation", "[cql.native][protocol]") {
         }
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("v4 LZ4 envelope compression", "[cql.native][protocol]") {
@@ -412,7 +408,6 @@ CQL_NATIVE_TEST_CASE("v4 LZ4 envelope compression", "[cql.native][protocol]") {
         CHECK(result_kind(f) == result::ROWS);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Prepared statements are scoped to their prepare-time keyspace", "[cql.native][prepare]") {
@@ -451,7 +446,6 @@ CQL_NATIVE_TEST_CASE("Prepared statements are scoped to their prepare-time keysp
         CHECK(error_code(stale) == 0x2500);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("v5 per-query keyspace and large envelopes", "[cql.native][protocol]") {
@@ -497,5 +491,4 @@ CQL_NATIVE_TEST_CASE("v5 per-query keyspace and large envelopes", "[cql.native][
         CHECK(send_query(s, "SELECT v FROM big.t WHERE k = 0;").opcode == op::RESULT);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }

@@ -15,9 +15,7 @@ using namespace plexdb;
 
 export {
     inline auto               g_test_sync_file_io_ctx = aio::create_sync_file_io_context();
-    inline aio::EventConsumer g_test_sync_consumer{0, aio::OnUnblockFunctor{[](const TArrayView<os::PollEvent>&) -> bool {
-                                                       return true;
-                                                   }}};
+    inline aio::EventConsumer g_test_sync_consumer{};
     inline os::Poll           g_test_poll{};
 
     // @note checkpoints after every commit, so tests observe the db file directly
@@ -28,57 +26,62 @@ export {
         .wal_initial_bytes   = TEST_WAL_SIZING.initial_bytes,
     };
 
-    inline Pager test_pager(os::Handle f) {
+    inline coroutine::Task<Pager> test_pager(os::Handle f) {
         Pager p;
-        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, TEST_PAGER_CONFIG), g_test_sync_consumer, g_test_poll);
-        return p;
+        co_await pager::init(p, &g_test_sync_file_io_ctx, f, TEST_PAGER_CONFIG);
+        co_return move(p);
     }
-    inline Pager test_pager(os::Handle f, os::Handle wal) {
+    inline coroutine::Task<Pager> test_pager(os::Handle f, os::Handle wal) {
         Pager p;
-        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, wal, TEST_PAGER_CONFIG), g_test_sync_consumer, g_test_poll);
-        return p;
+        co_await pager::init(p, &g_test_sync_file_io_ctx, f, wal, TEST_PAGER_CONFIG);
+        co_return move(p);
     }
 
-    inline Pager test_pager(os::Handle f, pager::WalFiles wal, pager::Config config) {
+    inline coroutine::Task<Pager> test_pager(os::Handle f, pager::WalFiles wal, pager::Config config) {
         Pager p;
-        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, wal, config), g_test_sync_consumer, g_test_poll);
-        return p;
+        co_await pager::init(p, &g_test_sync_file_io_ctx, f, wal, config);
+        co_return move(p);
     }
 
-    inline Pager create_test_pager(os::Handle f, U64 page_size) {
-        pager::Header header = aio::drive(pager::create(g_test_sync_file_io_ctx, f, page_size), g_test_sync_consumer, g_test_poll);
-        return Pager{&g_test_sync_file_io_ctx, f, header, TEST_PAGER_CONFIG};
+    inline coroutine::Task<Pager> create_test_pager(os::Handle f, U64 page_size) {
+        pager::Header header = co_await pager::create(g_test_sync_file_io_ctx, f, page_size);
+        co_return Pager{&g_test_sync_file_io_ctx, f, header, TEST_PAGER_CONFIG};
     }
-    inline Pager create_test_pager(os::Handle f, os::Handle wal, U64 page_size) {
+    inline coroutine::Task<Pager> create_test_pager(os::Handle f, os::Handle wal, U64 page_size) {
         Pager         p;
-        pager::Header header = aio::drive(pager::create(g_test_sync_file_io_ctx, f, page_size), g_test_sync_consumer, g_test_poll);
-        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, wal, header, TEST_PAGER_CONFIG), g_test_sync_consumer, g_test_poll);
-        return p;
+        pager::Header header = co_await pager::create(g_test_sync_file_io_ctx, f, page_size);
+        co_await pager::init(p, &g_test_sync_file_io_ctx, f, wal, header, TEST_PAGER_CONFIG);
+        co_return move(p);
     }
 
-    inline Pager create_test_pager(os::Handle f, pager::WalFiles wal, U64 page_size, pager::Config config) {
+    inline coroutine::Task<Pager> create_test_pager(os::Handle f, pager::WalFiles wal, U64 page_size, pager::Config config) {
         Pager         p;
-        pager::Header header = aio::drive(pager::create(g_test_sync_file_io_ctx, f, page_size), g_test_sync_consumer, g_test_poll);
-        aio::drive(pager::init(p, &g_test_sync_file_io_ctx, f, wal, header, config), g_test_sync_consumer, g_test_poll);
-        return p;
+        pager::Header header = co_await pager::create(g_test_sync_file_io_ctx, f, page_size);
+        co_await pager::init(p, &g_test_sync_file_io_ctx, f, wal, header, config);
+        co_return move(p);
     }
 
-    inline void destroy_test_pager(Pager & p) {
-        aio::drive(pager::destroy(p), g_test_sync_consumer, g_test_poll);
+    inline coroutine::Task<> destroy_test_pager(Pager & p) {
+        co_await pager::destroy(p);
     }
 
-    inline Wal create_test_wal(os::Handle f, U64 page_size) {
+    inline coroutine::Task<Wal> create_test_wal(os::Handle f, U64 page_size) {
         Wal w{f, TEST_WAL_SIZING};
-        aio::drive(wal::create(w, g_test_sync_file_io_ctx, page_size), g_test_sync_consumer, g_test_poll);
-        return w;
+        co_await wal::create(w, g_test_sync_file_io_ctx, page_size);
+        co_return move(w);
     }
 
+    // Runs a test coroutine to completion from a plain test body.
     template<typename T>
-    T drive_test_pager(coroutine::Task<T> task) {
-        pump_task(task, g_test_sync_consumer, g_test_poll);
-        return plexdb::move(task.value());
+    T run_test_task(coroutine::Task<T> task) {
+        return aio::run(g_test_poll, move(task), g_test_sync_consumer);
     }
-    inline void drive_test_pager(coroutine::Task<void> task) {
-        pump_task(task, g_test_sync_consumer, g_test_poll);
+
+    // Lets every coroutine woken so far run, and whatever they wake in turn, before the
+    // caller continues.
+    inline coroutine::Task<> settle() {
+        while (coroutine::has_ready()) {
+            co_await coroutine::yield();
+        }
     }
 }

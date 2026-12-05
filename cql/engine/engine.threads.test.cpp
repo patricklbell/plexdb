@@ -70,25 +70,23 @@ namespace {
         threads::equip(&context);
 
         auto               io = aio::create_sync_file_io_context();
-        aio::EventConsumer consumer{0, aio::OnUnblockFunctor{[](const TArrayView<os::PollEvent>&) -> bool {
-                                        return true;
-                                    }}};
+        aio::EventConsumer consumer{};
         os::Poll           poll{};
 
         os::Handle    file   = os::file_tmp();
-        pager::Header header = aio::drive(pager::create(io, file, 4_kb), consumer, poll);
+        pager::Header header = aio::run(poll, pager::create(io, file, 4_kb), consumer);
         Pager         p{&io, file, header, TEST_PAGER_CONFIG};
-        aio::drive(create_database(p), consumer, poll);
+        aio::run(poll, create_database(p), consumer);
 
         // @note heap: the prepared cache is large for a thread stack
         auto*                catalog = new (os::allocate_zero(sizeof(engine::Catalog))) engine::Catalog{};
         engine::ShardStorage shard{.pager = &p, .virtual_tables = {}};
-        aio::drive(engine::load_catalog(*catalog, p), consumer, poll);
-        aio::drive(workload(shard, *catalog, out), consumer, poll);
+        aio::run(poll, engine::load_catalog(*catalog, p), consumer);
+        aio::run(poll, workload(shard, *catalog, out), consumer);
 
         catalog->~Catalog();
         os::deallocate(catalog);
-        aio::drive(pager::destroy(p), consumer, poll);
+        aio::run(poll, pager::destroy(p), consumer);
         os::file_close(file);
     }
 }

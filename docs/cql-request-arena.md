@@ -242,8 +242,8 @@ struct on `Engine`:
    `Awaitable` save/restore. Two files, a handful of lines, mirroring code
    in the same file. Verify: two `Task`s each looping `co_await` on a
    dummy `Awaitable`, each with a distinct arena, asserting
-   `current_request_arena()` is always its own between awaits, driven
-   interleaved via manual `.resume()`.
+   `current_request_arena()` is always its own between awaits, run as two
+   jobs woken alternately.
 6. **Wire `RequestArena` into `cql/native`** and the accept-layer
    admission check (query `query_memory_status()`, decline when
    `available_bytes - margin` can't cover another `request_arena_cap`).

@@ -10,8 +10,8 @@ export {
     // Launch client_fn on a background thread and server_fn on the calling
     // (main) thread. client_fn receives the interrupt notifier and must call
     // os::signal_notify_safe(interrupt) when done. server_fn receives
-    // (on_ready, signal_consumer, poll) — it should call on_ready() once the
-    // server is accepting, and stop when signal_consumer fires.
+    // (on_ready, interrupt, poll) — it should call on_ready() once the
+    // server is accepting, and stop when interrupt fires.
     template<typename ClientFn, typename ServerFn>
     void run_server_test(const char* thread_name, ClientFn&& client_fn, ServerFn&& server_fn) {
         os::Notifier       interrupt{};
@@ -22,8 +22,8 @@ export {
             client_fn(interrupt);
         });
 
-        os::Poll poll{};
-        auto     signal_consumer = aio::create_notifier_consumer(interrupt, poll);
-        server_fn([&ready]() { ready.signal(); }, signal_consumer, poll);
+        os::Poll       poll{};
+        aio::Interrupt server_interrupt{interrupt, poll};
+        server_fn([&ready]() { ready.signal(); }, server_interrupt, poll);
     }
 }

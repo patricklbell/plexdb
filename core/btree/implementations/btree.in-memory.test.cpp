@@ -91,7 +91,7 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.in-memory]") {
             co_await tinsert(t, key, value);
         }
 
-        // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+        // INFO(co_await to_str(create_tag<int>(&t)));
 
         for (int key = 0; key < 32; key++) {
             REQUIRE(*co_await tfind<int>(t, key) == 10 * key);
@@ -189,12 +189,14 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.in-memory]") {
         REQUIRE(co_await find(t, k("short"), buf, sizeof(buf), &sz));
         REQUIRE(std::equal(buf, buf + sz, reinterpret_cast<const U8*>("val")));
     }
+}
 
+TEST_CASE("benchmark: insert", "[plexdb.btree.in-memory][!benchmark]") {
     BENCHMARK_ADVANCED("(internal=5,leaf=7) key with same value")(Catch::Benchmark::Chronometer meter) {
         BTreeInMemory t(FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{}, 112u);
 
         meter.measure([&t](int i) {
-            drive_test_pager(tinsert(t, i, i));
+            run_test_task(tinsert(t, i, i));
         });
     };
 }
@@ -206,12 +208,12 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.in-memory]") {
         for (int key = 0; key < 32; key++) {
             int value = 10 * key;
             co_await tinsert(t, key, value);
-            // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+            // INFO(co_await to_str(create_tag<int>(&t)));
         }
 
         for (int key = 0; key < 32; key++) {
             co_await remove(t, key);
-            // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+            // INFO(co_await to_str(create_tag<int>(&t)));
             for (int i = key + 1; i < 32; i++) {
                 REQUIRE(*co_await tfind<int>(t, i) == 10 * i);
             }
@@ -224,12 +226,12 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.in-memory]") {
         for (int key = 0; key < 16; key++) {
             int value = 10 * key;
             co_await tinsert(t, key, value);
-            // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+            // INFO(co_await to_str(create_tag<int>(&t)));
         }
 
         for (int key = 15; key >= 0; key--) {
             co_await remove(t, key);
-            // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+            // INFO(co_await to_str(create_tag<int>(&t)));
             for (int i = 0; i < key; i++) {
                 REQUIRE(*co_await tfind<int>(t, i) == 10 * i);
             }
@@ -248,12 +250,12 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.in-memory]") {
                 for (int key = 0; key < max_leaf * max_internal * max_internal; key++) {
                     int value = 10 * key;
                     co_await tinsert(t, key, value);
-                    // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+                    // INFO(co_await to_str(create_tag<int>(&t)));
                 }
 
                 for (int key = 0; key < max_leaf * max_internal * max_internal; key++) {
                     co_await remove(t, key);
-                    // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+                    // INFO(co_await to_str(create_tag<int>(&t)));
                     for (int i = key + 1; i < max_leaf * max_internal * max_internal; i++) {
                         REQUIRE(*co_await tfind<int>(t, i) == 10 * i);
                     }
@@ -269,7 +271,7 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.in-memory]") {
         for (int key = 0; key < kept; key++) {
             int value = 10 * key;
             co_await tinsert(t, key, value);
-            // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+            // INFO(co_await to_str(create_tag<int>(&t)));
         }
 
         for (int max_key = kept; max_key <= 9; max_key++) {
@@ -281,13 +283,13 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.in-memory]") {
                 for (int key = kept; key <= max_key; key++) {
                     int value = 10 * key;
                     co_await tinsert(t, key, value);
-                    // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+                    // INFO(co_await to_str(create_tag<int>(&t)));
                 }
 
                 // remove in permutation order
                 for (size_t i = 0; i < elements.size(); i++) {
                     co_await remove(t, elements[i]);
-                    // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+                    // INFO(co_await to_str(create_tag<int>(&t)));
                     for (size_t j = i + 1; j < elements.size(); j++) {
                         REQUIRE(*co_await tfind<int>(t, elements[j]) == 10 * elements[j]);
                     }
@@ -305,18 +307,18 @@ PAGER_TEST_CASE("remove", "[plexdb.btree.in-memory]") {
         for (int key = 0; key < 8; key++) {
             int value = 10 * key;
             co_await tinsert(t, key, value);
-            INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+            INFO(co_await to_str(create_tag<int>(&t)));
         }
 
         for (int key = 0; key < 8; key++) {
             co_await remove(t, key);
-            // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+            // INFO(co_await to_str(create_tag<int>(&t)));
         }
 
         for (int key = 0; key < 8; key++) {
             int value = 100 * key;
             co_await tinsert(t, key, value);
-            // INFO(drive_test_pager(to_str(create_tag<int>(&t))));
+            // INFO(co_await to_str(create_tag<int>(&t)));
         }
 
         for (int key = 0; key < 8; key++) {

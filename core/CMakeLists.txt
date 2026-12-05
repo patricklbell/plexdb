@@ -76,10 +76,11 @@ target_sources(plexdb_core
             btree/btree.slots.cppm
             btree/btree.types.cppm
             coroutine/base.cppm
-            coroutine/combinators.cppm
             coroutine/coroutine.cppm
             coroutine/debug.cppm
             coroutine/fiber.cppm
+            coroutine/job.cppm
+            coroutine/sync.cppm
             debug/debug.cppm
             dynamic/containers.cppm
             dynamic/function.cppm
@@ -108,6 +109,9 @@ target_sources(plexdb_core
             threads/threads.cppm
     PRIVATE
         aio/aio.cpp
+        coroutine/base.cpp
+        coroutine/job.cpp
+        coroutine/sync.cpp
         argparse/argparse.cpp
         arena/arena.cpp
         base/math.cpp
