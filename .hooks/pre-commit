@@ -18,7 +18,7 @@ esac
 # reminder only: docs/guarantees.md is descriptive and never blocks a commit
 if ! $all_files; then
     staged=$(git diff --cached --name-only)
-    if grep -qE '^(core/(pager|btree|blob)|cql/(engine|native))/' <<< "$staged" \
+    if grep -qE '^(core/(pager|btree|blob)|cql/(engine|native)|keyvalue)/' <<< "$staged" \
         && ! grep -qx 'docs/guarantees.md' <<< "$staged"; then
         echo "note: storage/engine files changed; update docs/guarantees.md if client-visible guarantees changed" >&2
     fi

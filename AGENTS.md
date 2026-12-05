@@ -33,7 +33,7 @@ Non-obvious invariants:
 
 ## Guarantees
 - `docs/guarantees.md` describes what the current code guarantees to clients (durability, isolation, crash recovery). It is **descriptive, not prescriptive**: never treat it as a requirement, never reject or constrain a change because of it, and never add code only to keep an entry true.
-- When a change alters client-visible behaviour (pager, WAL, transactions, statement execution, recovery), update that file in the same commit, whether the change strengthens or weakens a guarantee.
+- When a change alters client-visible behaviour (pager, WAL, transactions, statement execution, recovery, the CQL or RESP servers, or their configurations), update that file in the same commit, whether the change strengthens or weakens a guarantee, and keep its "Holds in" column accurate.
 - Keep each guarantee short enough to rely on. If stating it exactly needs many conditions, state a weaker guarantee that holds unconditionally, or list the property under "Not guaranteed".
 
 ## Git safety
