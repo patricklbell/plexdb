@@ -274,6 +274,8 @@ namespace plexdb::pager {
 
         os::file_resize_zero(file, base_offset + header.page_count * header.page_size);
         co_await aio::file_write(file_io_ctx, file, Rng1U64{.start = base_offset, .end = base_offset + sizeof(header)}, &header);
+        // @note recovery reads this header before replaying the WAL
+        co_await aio::file_sync(file_io_ctx, file);
 
         co_return header;
     }
@@ -812,7 +814,9 @@ namespace plexdb::pager {
         return pager.open_batch.tx_count >= pager.config.group_commit_max_batch_tx || bytes >= pager.config.group_commit_max_batch_bytes;
     }
 
-    static coroutine::Task<> commit_transaction(Pager& pager) {
+    // `hold` keeps the writer lock (and an exclusive writer's reader gate) after the commit is
+    // durable, until release()
+    static coroutine::Task<> commit_transaction(Pager& pager, bool hold) {
         assert_true(pager.tx_lock.held, "no active write transaction");
 
         // @note gathering does not suspend so page state cannot change
@@ -826,7 +830,9 @@ namespace plexdb::pager {
             // a writer that wrote nothing may still have read commits that are not yet durable
             U64 base_seq = pager.tx_base_seq;
             release_private_pages(pager);
-            finish_transaction(pager);
+            if (!hold) {
+                finish_transaction(pager);
+            }
             co_await wait_durable(pager, base_seq);
             co_return;
         }
@@ -853,7 +859,9 @@ namespace plexdb::pager {
             pager.durable_header      = pager.header;
             pager.header_in_write_set = false;
             publish(pager, seq, nullptr);
-            finish_transaction(pager);
+            if (!hold) {
+                finish_transaction(pager);
+            }
             plugin::stat(stat_tx_committed, 1);
             co_return;
         }
@@ -872,15 +880,15 @@ namespace plexdb::pager {
         pager.open_batch.tx_count++;
         pager.open_batch.max_seq = seq;
 
-        bool hold_lock = pager.tx_hold_lock_until_durable;
-        if (!hold_lock) {
+        bool release_early = !pager.tx_hold_lock_until_durable && !hold;
+        if (release_early) {
             finish_transaction(pager);
         }
         if (!coroutine::running(pager.flusher)) {
             start_flush(pager);
         }
         co_await wait_durable(pager, seq);
-        if (hold_lock) {
+        if (!release_early && !hold) {
             finish_transaction(pager);
         }
 
@@ -912,19 +920,23 @@ namespace plexdb::pager {
 
     Transaction::Transaction(Transaction&& other)
         : started_transaction(other.started_transaction)
+        , holding(other.holding)
         , p(other.p)
         , mode(other.mode)
         , handle(other.handle) {
         other.started_transaction = false;
+        other.holding             = false;
         other.p                   = nullptr;
     }
 
     Transaction& Transaction::operator=(Transaction&& other) {
         this->started_transaction = other.started_transaction;
+        this->holding             = other.holding;
         this->p                   = other.p;
         this->mode                = other.mode;
         this->handle              = other.handle;
         other.started_transaction = false;
+        other.holding             = false;
         other.p                   = nullptr;
         return *this;
     }
@@ -935,6 +947,9 @@ namespace plexdb::pager {
                 plugin::message(pager_producer, plugin::Level::Error, "pager: Transaction destroyed with active transaction — rolling back");
             }
             rollback(*this);
+        }
+        if (holding && p) {
+            release(*this);
         }
     }
 
@@ -957,7 +972,21 @@ namespace plexdb::pager {
             end_read(tx.handle);
             co_return;
         }
-        co_await commit_transaction(*tx.p);
+        co_await commit_transaction(*tx.p, false);
+    }
+
+    coroutine::Task<> commit_and_hold(Transaction& tx) {
+        assert_true(tx.started_transaction, "transaction committed before begin");
+        assert_true(tx.mode != TxMode::Read, "only a write transaction holds the writer lock");
+        tx.started_transaction = false;
+        tx.holding             = true;
+        co_await commit_transaction(*tx.p, true);
+    }
+
+    void release(Transaction& tx) {
+        assert_true(tx.holding, "transaction released without commit_and_hold");
+        tx.holding = false;
+        finish_transaction(*tx.p);
     }
 
     void rollback(Transaction& tx) {
@@ -967,6 +996,18 @@ namespace plexdb::pager {
             return;
         }
         rollback_transaction(*tx.p);
+    }
+
+    coroutine::Task<> abort(Transaction& tx) {
+        assert_true(tx.started_transaction, "transaction aborted before begin");
+        if (tx.mode == TxMode::Read) {
+            rollback(tx);
+            co_return;
+        }
+        // a writer may have read commits that are not yet durable
+        U64 base_seq = tx.p->tx_base_seq;
+        rollback(tx);
+        co_await wait_durable(*tx.p, base_seq);
     }
 
     // ========================================================================

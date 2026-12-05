@@ -29,9 +29,14 @@ Module layers: `cql.parsers` → `cql.engine` (types, schema, key, iterator, sta
 
 Non-obvious invariants:
 - Tables with clustering keys use a two-level BTree: the partition BTree value points to a per-partition clustering BTree root (plus an optional static row page). Tables without clustering keys store the row blob page directly in the partition BTree value.
-- Partition and clustering key bytes must be lexicographically comparable — any change to key serialization must preserve this.
+- Partition, clustering and index keys are compared per component (`clustering_compare::ClusteringKeyComparator`), not by `memcmp`. A partition key is its token followed by its columns. Any change to stored key or record layout must bump `schema::SCHEMA_FORMAT_VERSION`.
 - Frozen collection types (LIST, SET, MAP) are parsed and stored but treated identically to non-frozen counterparts; this is intentional.
 - Row count from `btree::size` is incorrect for filtered or range queries; always count from actual iteration.
+
+## Guarantees
+- `docs/guarantees.md` describes what the current code guarantees to clients (durability, isolation, crash recovery). It is **descriptive, not prescriptive**: never treat it as a requirement, never reject or constrain a change because of it, and never add code only to keep an entry true.
+- When a change alters client-visible behaviour (pager, WAL, transactions, statement execution, recovery, the CQL or RESP servers, or their configurations), update that file in the same commit, whether the change strengthens or weakens a guarantee, and keep its "Holds in" column accurate.
+- Keep each guarantee short enough to rely on. If stating it exactly needs many conditions, state a weaker guarantee that holds unconditionally, or list the property under "Not guaranteed".
 
 ## Git safety
 - Never run `git checkout --`, `git restore`, `git reset --hard`, `git clean`, or any other command that discards working-tree changes without first running `git status`/`git diff` and confirming with the user which files/hunks are safe to discard. Uncommitted edits may predate the current task and have no reflog entry or may be added while you are working.

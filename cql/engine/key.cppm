@@ -33,8 +33,14 @@ export namespace cql::key {
     // Prefix for `WHERE m[k] = v`: key component then value component.
     DynamicArray<U8> encode_index_prefix_entries(const Evaluated& key_val, type::Basic key_dtype, const Evaluated& val_val, type::Basic val_dtype);
 
-    // Token component followed by the partition-key columns (tiebreak on token collision).
-    DynamicArray<U8> encode_index_pk_component(const schema::Table& tbl, S64 pk_token, TArrayView<const ColumnValue, U64> row_values);
+    // Partition key: the token component, then the partition-key columns, so distinct keys
+    // sharing a token stay distinct. Also the partition component of every index key.
+    DynamicArray<U8> encode_partition_key(const schema::Table& tbl, TArrayView<const ColumnValue, U64> row_values);
+    // `evals` holds the partition-key columns in key order
+    DynamicArray<U8> encode_partition_key_from_evals(const schema::Table& tbl, TArrayView<const Evaluated, U64> evals);
+    // compares equal to every partition key with this token, so a first-greater-equal seek on
+    // it finds the first of them
+    DynamicArray<U8> encode_token_prefix(S64 token);
 
     // @note layout: indexed-value component(s) ++ pk component ++ ck_bytes.
     DynamicArray<U8> make_full_index_key(const DynamicArray<U8>& prefix, TArrayView<const U8, U16> pk_bytes, TArrayView<const U8, U16> ck_bytes);

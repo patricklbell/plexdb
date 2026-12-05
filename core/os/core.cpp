@@ -15,6 +15,7 @@ module;
 #include <sys/random.h>
 #include <sys/ioctl.h>
 #include <linux/fs.h>
+#include <sys/file.h>
 #endif
 
 module plexdb.os.core;
@@ -152,9 +153,9 @@ namespace plexdb::os {
 
         int   fd      = handle_to_fd(file);
         off_t res_off = lseek(fd, off_t{(S64)rng.start}, SEEK_SET);
-        assert_true(res_off == (S64)rng.start, "file seek error");
+        assert_true_always(res_off == (S64)rng.start, "file seek error");
         ssize_t bytes_read = read(fd, out, rng.end - rng.start);
-        assert_true(static_cast<U64>(bytes_read) == rng.end - rng.start, "file read error");
+        assert_true_always(static_cast<U64>(bytes_read) == rng.end - rng.start, "file read error");
     }
     void file_write(Handle file, Rng1U64 rng, const void* in) {
         assert_true(rng.end > rng.start, "non-positive range");
@@ -162,14 +163,32 @@ namespace plexdb::os {
 
         int   fd      = handle_to_fd(file);
         off_t res_off = lseek(fd, off_t{(S64)rng.start}, SEEK_SET);
-        assert_true(res_off == (S64)rng.start, "file seek error");
+        assert_true_always(res_off == (S64)rng.start, "file seek error");
         ssize_t bytes_written = write(fd, in, rng.end - rng.start);
-        assert_true(static_cast<U64>(bytes_written) == rng.end - rng.start, "file write error");
+        assert_true_always(static_cast<U64>(bytes_written) == rng.end - rng.start, "file write error");
     }
     void file_sync(Handle file) {
         int fd  = handle_to_fd(file);
         int err = fsync(fd);
-        assert_true(err == 0, "file sync error");
+        assert_true_always(err == 0, "file sync error");
+    }
+    bool file_try_lock(Handle file) {
+        return ::flock(handle_to_fd(file), LOCK_EX | LOCK_NB) == 0;
+    }
+    void directory_sync_parent(String8 path) {
+        U64 end = path.length;
+        while (end > 0 && path.data[end - 1] != '/') {
+            end--;
+        }
+        // "a/b" → "a", "/b" → "/", "b" → "."
+        AutoString8 dir{"."};
+        if (end > 0) {
+            dir = AutoString8(String8{path.data, max(end - 1, U64(1))});
+        }
+        int fd = open(dir.c_str, O_RDONLY | O_DIRECTORY);
+        assert_true_always(fd != -1, "directory open error");
+        assert_true_always(fsync(fd) == 0, "directory sync error");
+        close(fd);
     }
     bool file_exists(String8 path) {
         struct stat st;

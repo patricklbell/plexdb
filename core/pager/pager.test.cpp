@@ -1343,6 +1343,88 @@ PAGER_TEST_CASE("group commit: an exclusive write keeps readers out until durabl
     co_await destroy_test_pager(p);
 }
 
+namespace {
+    coroutine::Task<> gc_write_and_hold(pager::Transaction* tx, U64 pidx, U8 fill) {
+        co_await pager::begin(*tx);
+        os::memory_set(co_await rwpage(tx->handle, pidx), fill, CACHE_TEST_PAGE_SIZE);
+        co_await pager::commit_and_hold(*tx);
+    }
+
+    coroutine::Task<> gc_write_and_abort(Pager* p, U64 pidx, U8 fill) {
+        pager::Transaction tx{p};
+        co_await pager::begin(tx);
+        os::memory_set(co_await rwpage(tx.handle, pidx), fill, CACHE_TEST_PAGE_SIZE);
+        co_await pager::abort(tx);
+    }
+}
+
+PAGER_TEST_CASE("group commit: a held exclusive write keeps writers and readers out until released", "[plexdb.pager.group_commit]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     p     = co_await cache_test_pager(db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
+    auto     pages = co_await gc_setup(p, 2);
+
+    GatedSync          gate{};
+    aio::FileIOContext gated = make_gated_sync_context(&gate);
+    p.file_io_ctx            = &gated;
+
+    pager::Transaction held{&p, pager::TxMode::ExclusiveWrite};
+    coroutine::Job     holder;
+    coroutine::start(holder, gc_write_and_hold(&held, pages[0], 0x66));
+    co_await settle();
+    Started<U8> reader;
+    start_into(reader, gc_read(&p, pages[0], pager::TxMode::Read));
+    coroutine::Job writer;
+    coroutine::start(writer, gc_write(&p, pages[1], 0x77, false));
+    co_await settle();
+
+    co_await open_gate(gate);
+    REQUIRE(finished(holder));
+    REQUIRE(held.holding);
+    REQUIRE(p.durable_seq == p.visible_seq);
+    REQUIRE(!finished(reader.job));
+    REQUIRE(!finished(writer));
+
+    pager::release(held);
+    co_await settle();
+    REQUIRE(finished(reader.job));
+    REQUIRE(reader.value == 0x66);
+    co_await open_gate(gate);
+    REQUIRE(finished(writer));
+
+    p.file_io_ctx = &g_test_sync_file_io_ctx;
+    co_await destroy_test_pager(p);
+}
+
+PAGER_TEST_CASE("group commit: an aborted writer discards its writes and waits for the batch it read", "[plexdb.pager.group_commit]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    auto     p     = co_await cache_test_pager(db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
+    auto     pages = co_await gc_setup(p, 2);
+
+    GatedSync          gate{};
+    aio::FileIOContext gated = make_gated_sync_context(&gate);
+    p.file_io_ctx            = &gated;
+
+    coroutine::Job writer;
+    coroutine::start(writer, gc_write(&p, pages[0], 0x42, false));
+    co_await settle();
+    coroutine::Job aborted;
+    coroutine::start(aborted, gc_write_and_abort(&p, pages[1], 0x43));
+    co_await settle();
+    REQUIRE(!finished(aborted));
+    REQUIRE(!p.tx_lock.held);
+
+    co_await open_gate(gate);
+    REQUIRE(finished(writer));
+    REQUIRE(finished(aborted));
+    REQUIRE(gate.syncs == 1);
+
+    p.file_io_ctx = &g_test_sync_file_io_ctx;
+    REQUIRE(co_await cache_test_read(p, pages[1], pager::TxMode::Read) == 0x00);
+    co_await destroy_test_pager(p);
+}
+
 PAGER_TEST_CASE("group commit: checkpoint during concurrent transactions keeps data correct", "[plexdb.pager.group_commit]") {
     os::File db{os::file_tmp()};
     os::File wal_f{os::file_tmp()};
