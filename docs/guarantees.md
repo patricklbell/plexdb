@@ -10,17 +10,20 @@ extra conditions, only the simpler, weaker statement is given.
 
 ## Configurations
 
-| Id      | Server                              | Storage                                   |
-|---------|-------------------------------------|-------------------------------------------|
-| `CQL`   | `plexdb_cql_server` (default)       | db file + WAL                             |
-| `CQL-W` | `plexdb_cql_server --no-wal`        | db file only                              |
+| Id      | Server                              | Storage                                    |
+|---------|-------------------------------------|--------------------------------------------|
+| `CQL`   | `plexdb_cql_server` (default)       | db file + WAL                              |
+| `CQL-W` | `plexdb_cql_server --no-wal`        | db file only                               |
 | `KV`    | RESP server `--in-memory`           | process memory (the only implemented mode) |
 
 ## Assumptions
 
-- A1. One server process owns its files (`<db>`, `<db>.wal`, `<db>.wal2`).
+- A1. One server process owns its files (`<db>`, `<db>.wal`, `<db>.wal2`). Nothing enforces
+  this: the files are not locked.
 - A2. A completed `fdatasync` means the written data survives power loss, and synced data is
-  never altered afterwards except as covered by G7.
+  never altered afterwards except as covered by G6.
+- A3. The files' directory entries are durable. The server does not sync the directory after
+  creating them.
 
 ## Model
 
@@ -33,19 +36,19 @@ extra conditions, only the simpler, weaker statement is given.
 
 | Id | Guarantee | Holds in |
 |----|-----------|----------|
-| G1 | **Strict serializability.** There is a total order `<` over all requests in which each request takes effect atomically, and `resp(a) < inv(b) ⇒ a < b`. Every read sees one `S_n` across all tables, partitions and keys. On `CQL` and `CQL-W`, requests concurrent with a DDL statement are excluded (see G5). | all |
+| G1 | **Strict serializability.** There is a total order `<` over all requests, DDL included, in which each request takes effect atomically, and `resp(a) < inv(b) ⇒ a < b`. Every request reads one `S_n` across all tables, partitions and keys, and uses the schema of that `S_n`. | all |
 | G2 | **Durability.** If `ok(w)` and the crash comes after `resp(w)`, the recovered state includes `w`. | `CQL`, `CQL-W` |
 | G3 | **Crash atomicity.** Recovery produces some `S_n` (a prefix of the commit order), so no request survives a crash in part. | `CQL` |
-| G4 | **Failed requests.** If `¬ok(w)`, which of `w`'s mutations take effect is unspecified. For example, the children of a BATCH before the failing child may be applied. Whatever does take effect is still one step under G1–G3. | all |
-| G5 | **Schema.** If `ok(d)` for a DDL statement `d` and `resp(d) < inv(s)`, then `s` runs against a schema that includes `d`. | `CQL`, `CQL-W` |
-| G6 | **Connection order.** A connection's requests take effect in the order they were sent, and are answered in that order, pipelined or not. | `KV` |
-| G7 | **WAL corruption detection.** If a WAL record that was already synced is damaged, the server refuses to start rather than drop committed requests. An unsynced torn tail is discarded. | `CQL` |
+| G4 | **Failed requests.** If `¬ok(w)`, `w` has no effect. A request that gets no response (lost connection, crash) takes effect entirely or not at all. | all |
+| G5 | **Connection order.** A connection's requests take effect in the order they were sent, and are answered in that order, pipelined or not. | `KV` |
+| G6 | **WAL corruption detection.** If a WAL record that was already synced is damaged, the server refuses to start rather than drop committed requests. An unsynced torn tail is discarded. | `CQL` |
+| G7 | **Fail-stop on I/O errors.** A failed file read, write or sync aborts the process before any request that depends on it is answered. | `CQL`, `CQL-W` |
 
 ## Not guaranteed
 
 Each item is a property a client might assume that the code does not provide.
 
-- Liveness: there are no timeouts, and behaviour on I/O errors is unspecified.
+- Liveness: there are no timeouts, and an I/O error ends the process (G7).
 - On `CQL` and `CQL-W`: order among requests in flight at the same time, including pipelined
   requests on one connection. Only `resp < inv` orders them.
 - Distinct keys stay separate. On `CQL`, partition keys with the same Murmur3 token share one

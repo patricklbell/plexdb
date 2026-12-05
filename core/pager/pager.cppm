@@ -219,6 +219,7 @@ export namespace plexdb::pager {
     // ========================================================================
     struct Transaction {
         bool   started_transaction = false;
+        bool   holding             = false; // committed, writer lock kept until release()
         Pager* p                   = nullptr;
         TxMode mode                = TxMode::Write;
         Tx     handle              = {};
@@ -234,8 +235,15 @@ export namespace plexdb::pager {
     };
 
     coroutine::Task<> begin(Transaction& tx);
+    // returns once the transaction is durable
     coroutine::Task<> commit(Transaction& tx);
+    // commit, keeping the writer lock (and an ExclusiveWrite's reader gate) until release(), for
+    // writers that publish state outside the pager before others may observe the commit
+    coroutine::Task<> commit_and_hold(Transaction& tx);
+    void              release(Transaction& tx);
     void              rollback(Transaction& tx);
+    // rollback, returning once every commit the transaction may have read is durable
+    coroutine::Task<> abort(Transaction& tx);
 }
 
 export namespace plexdb {

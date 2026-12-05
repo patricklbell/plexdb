@@ -4271,8 +4271,8 @@ namespace cql::engine {
         bool is_ddl    = visit(statement.value, []<typename T>(const T&) {
             return !(SameAs<T, Select> || SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete> || SameAs<T, Batch> || SameAs<T, UseKeyspace>);
         });
-        // @note DDL holds the lock until durable so the next version is published only once its
-        // storage is, and no other DDL can load a version that misses this one
+        // @note DDL keeps every other request out until its schema version is published, so each
+        // request pins the version its pager state was written with
         pager::TxMode      mode = is_select ? pager::TxMode::Read : (is_ddl ? pager::TxMode::ExclusiveWrite : pager::TxMode::Write);
         pager::Transaction tx{shard.pager, mode};
         co_await pager::begin(tx);
@@ -4281,16 +4281,23 @@ namespace cql::engine {
             SchemaPin next   = co_await load_schema_version(*shard.pager);
             U64       loaded = next.version->schema.version;
             auto      result = co_await execute_inside_transaction(shard, next.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
-            co_await pager::commit(tx);
+            if (result.status != ExecutionStatus::Success) {
+                co_await pager::abort(tx);
+                co_return result;
+            }
+            co_await pager::commit_and_hold(tx);
             if (next.version->schema.version != loaded) {
                 publish(catalog.schemas, move(next));
             }
+            pager::release(tx);
             co_return result;
         }
 
         SchemaPin schema = pin(catalog.schemas);
         auto      result = co_await execute_inside_transaction(shard, schema.version->schema, tx.handle, statement, EvalContext{}, current_keyspace);
-        if (result.kind == ResultKind::Rows && result.status == ExecutionStatus::Success) {
+        if (result.status != ExecutionStatus::Success) {
+            co_await pager::abort(tx);
+        } else if (result.kind == ResultKind::Rows) {
             result.deferred_tx = move(tx);
             result.schema      = move(schema);
         } else {

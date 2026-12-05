@@ -253,6 +253,7 @@ namespace plexdb::aio {
                     s->ops[buf_idx].handle = {};
                 }
             };
+            assert_true_always(op.bytes == count, "short file write");
 
             state->release_buf(buf_idx);
         };
@@ -323,6 +324,7 @@ namespace plexdb::aio {
                     visit(cqe, [state](const auto& ev) {
                         using T = RemoveCVRef<decltype(ev)>;
                         if constexpr (SameAs<T, uring::FileReadEvent>) {
+                            assert_true_always(ev.error == uring::Error::None, "file read failed");
                             auto& op  = state->ops[ev.buffer_idx];
                             op.bytes  = ev.bytes_read;
                             auto h    = op.handle;
@@ -334,6 +336,7 @@ namespace plexdb::aio {
                                 state->release_buf(ev.buffer_idx);
                             }
                         } else if constexpr (SameAs<T, uring::FileWriteEvent>) {
+                            assert_true_always(ev.error == uring::Error::None, "file write failed");
                             auto& op  = state->ops[ev.buffer_idx];
                             op.bytes  = ev.bytes_written;
                             auto h    = op.handle;
@@ -344,6 +347,9 @@ namespace plexdb::aio {
                                 state->release_buf(ev.buffer_idx);
                             }
                         } else if constexpr (SameAs<T, uring::FileSyncEvent>) {
+                            // @note after a failed fsync the kernel may have dropped the dirty pages,
+                            // so neither retrying nor reporting the data durable is safe
+                            assert_true_always(ev.error == uring::Error::None, "file sync failed");
                             U32  idx                 = U32(ev.token) % MAX_SYNC_SLOTS;
                             auto h                   = state->sync_handles[idx];
                             state->sync_handles[idx] = {};

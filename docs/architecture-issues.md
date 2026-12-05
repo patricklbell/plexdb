@@ -40,10 +40,12 @@ the stale-handle check. It remains in `btree.paged.cppm`, `blob.paged.cpp`, and 
 and delete `writer()`.
 
 ### Does an exclusive write still need to drain readers?
-`TxMode::ExclusiveWrite` (DDL) keeps the writer lock until durable *and* waits for every reader
-to finish and holds new ones back. Requests now pin an immutable schema version, so readers no
-longer see the schema change in memory. If only DDL-vs-DDL ordering is needed, holding the
-writer lock until durable is enough and readers need not stall on DDL. Verify, then simplify.
+`TxMode::ExclusiveWrite` (DDL) keeps the writer lock until its schema version is published
+(`commit_and_hold`, then `release`), waits for every reader to finish, and holds new ones back.
+Readers stall on DDL, fsync included. The drain is what makes a reader's pinned schema match its
+snapshot: `SchemaVersions` holds only the current version. To let readers run through DDL, tag
+each published version with its commit seq and have a reader pin the newest version at or below
+its snapshot, as pages do (`version_at`); then the drain can go.
 
 ### `Transaction` branches on mode everywhere
 `pager::Transaction` is one RAII type for reads and writes, with `mode` checked in `begin`,

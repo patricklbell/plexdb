@@ -62,7 +62,8 @@ export namespace cql::engine {
     // ========================================================================
     // schema versions
     //   A published version is never changed. DDL loads the next version from storage inside its
-    //   write transaction, changes that, and publishes it once the transaction is durable.
+    //   write transaction, changes that, and publishes it once the transaction is durable and
+    //   before any other request can begin.
     //   Requests pin the version they started with, which stays alive until its last pin goes.
     // ========================================================================
     struct SchemaVersion {
