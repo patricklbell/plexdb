@@ -1,0 +1,22 @@
+module;
+#include <coroutine>
+
+export module cql.engine.select;
+
+import plexdb.base;
+import plexdb.coroutine;
+import plexdb.dynamic.containers;
+import plexdb.pager;
+
+import cql.engine.catalog;
+import cql.engine.evaluator;
+import cql.engine.result;
+import cql.engine.schema;
+import cql.engine.statements;
+
+using namespace plexdb;
+
+export namespace cql::engine {
+    // Runs a SELECT, delivering its rows to `sink` within the read transaction `tx`.
+    coroutine::Task<ExecutionResult> execute_select(ShardStorage& shard, schema::Schema& schema, pager::Tx tx, const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink);
+}

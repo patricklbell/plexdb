@@ -55,6 +55,15 @@ target_sources(plexdb_cql
             column_types/vint.cppm
             crc/crc.cppm
             engine/engine.cppm
+            engine/catalog.cppm
+            engine/ddl.cppm
+            engine/indexes.cppm
+            engine/lookup.cppm
+            engine/mutation.cppm
+            engine/prepared.cppm
+            engine/result.cppm
+            engine/rows.cppm
+            engine/select.cppm
             engine/clustering_compare.cppm
             engine/column_value.cppm
             engine/evaluator.cppm
@@ -93,6 +102,15 @@ target_sources(plexdb_cql
         column_types/twos_complement.cpp
         column_types/vint.cpp
         engine/engine.cpp
+        engine/catalog.cpp
+        engine/ddl.cpp
+        engine/indexes.cpp
+        engine/lookup.cpp
+        engine/mutation.cpp
+        engine/prepared.cpp
+        engine/result.cpp
+        engine/rows.cpp
+        engine/select.cpp
         engine/clustering_compare.cpp
         engine/column_value.cpp
         engine/evaluator.cpp

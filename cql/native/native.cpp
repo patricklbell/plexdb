@@ -147,13 +147,12 @@ namespace cql::native {
     // Executes with `keyspace` as the statement's current keyspace and sends the result; a
     // successful USE updates the connection's keyspace.
     static coroutine::Task<> execute_and_respond(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Statement& stmt, DynamicArray<Term>&& values, String8 keyspace) {
-        Frame       rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
-        RowsFrame   rows{.frame = &rows_frame};
-        AutoString8 ks{keyspace};
+        Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+        RowsFrame rows{.frame = &rows_frame};
         ZoneScopedN("engine::execute");
-        auto result = co_await engine::execute(shard, catalog, stmt, move(values), ks, rows_sink(rows));
+        auto result = co_await engine::execute(shard, catalog, stmt, move(values), keyspace, rows_sink(rows));
         if (type_matches_tag<engine::KeyspaceSet>(result)) {
-            set_keyspace(c, move(ks));
+            set_keyspace(c, get<engine::KeyspaceSet>(result).keyspace);
         }
         co_await send_execution_result(c, subscribers, stream, result, rows);
     }
@@ -411,13 +410,12 @@ namespace cql::native {
             co_await send_reader_error(c, stream, r);
             co_return;
         }
-        Frame       rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
-        RowsFrame   rows{.frame = &rows_frame};
-        AutoString8 keyspace{String8(c.keyspace)};
+        Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+        RowsFrame rows{.frame = &rows_frame};
         ZoneScopedN("engine::execute(prepared)");
-        auto result = co_await engine::execute(shard, catalog, prepared_id, move(values), keyspace, rows_sink(rows));
+        auto result = co_await engine::execute(shard, catalog, prepared_id, move(values), rows_sink(rows));
         if (type_matches_tag<engine::KeyspaceSet>(result)) {
-            set_keyspace(c, move(keyspace));
+            set_keyspace(c, get<engine::KeyspaceSet>(result).keyspace);
         }
         co_await send_execution_result(c, subscribers, stream, result, rows);
     }

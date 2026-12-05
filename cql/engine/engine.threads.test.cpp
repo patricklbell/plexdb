@@ -28,8 +28,7 @@ namespace {
         if (!pr.statement) {
             co_return false;
         }
-        AutoString8 keyspace{""};
-        auto        result = co_await engine::execute(shard, catalog, *pr.statement, keyspace, test::discard_rows());
+        auto result = co_await engine::execute(shard, catalog, *pr.statement, "", test::discard_rows());
         co_return !type_matches_tag<engine::Failure>(result);
     }
 
