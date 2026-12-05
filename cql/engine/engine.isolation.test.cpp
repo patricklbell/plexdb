@@ -124,12 +124,12 @@ TEST_CASE("a failed statement has no effect", "[cql.engine][isolation]") {
     REQUIRE(d.exec("CREATE KEYSPACE ks;"));
     REQUIRE(d.exec("CREATE TABLE ks.t (k int PRIMARY KEY, v int);"));
 
-    U64 before = d.pager.visible_seq;
+    U64 before = d.pager.commits.visible_seq;
     CHECK(!d.exec("BEGIN BATCH INSERT INTO ks.t (k, v) VALUES (1, 1); INSERT INTO ks.missing (k) VALUES (2); APPLY BATCH;"));
-    CHECK(d.pager.visible_seq == before);
+    CHECK(d.pager.commits.visible_seq == before);
 
     CHECK(!d.exec("CREATE TABLE ks.u (k int PRIMARY KEY, v int, v text);"));
-    CHECK(d.pager.visible_seq == before);
+    CHECK(d.pager.commits.visible_seq == before);
     CHECK(d.exec("CREATE TABLE ks.u (k int PRIMARY KEY);"));
 }
 

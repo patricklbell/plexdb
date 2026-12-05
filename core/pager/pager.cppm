@@ -72,6 +72,7 @@ export namespace plexdb::pager {
         U64    snap             = 0;     // versions visible at it are kept until the checkpoint ends
         U64    checkpointed_seq = 0;     // every commit up to it is in the db file
         Header header           = {};    // as of snap
+        U64    commits_since    = 0;     // write transactions committed since the last one
 
         coroutine::Job       job; // when running in the background
         coroutine::WaitQueue done_waiters;
@@ -106,6 +107,51 @@ export namespace plexdb::pager {
         U64          ticket; // last reader ticket issued when retired
     };
 
+    // the write transaction in progress
+    struct WriteState {
+        coroutine::Mutex             lock; // held by the active write transaction
+        U32                          generation          = 0;
+        U64                          base_seq            = 0;  // the newest commit when it began
+        Header                       saved_header        = {}; // restored on rollback
+        bool                         header_in_write_set = false;
+        DynamicMap<U64, PrivatePage> pages; // its private page copies
+    };
+
+    struct Readers {
+        DynamicArray<ReaderState*> slots; // by slot
+        DynamicArray<U32>          free_slots;
+        Deque<ReaderState*>        active; // oldest first
+        U64                        ticket = 0;
+    };
+
+    // committed page versions
+    struct PageCache {
+        DynamicMap<U64, PageCacheEntry> entries;
+        PageVersions                    free_versions;
+        U64                             spare_pages   = 0; // free nodes still holding a page buffer
+        U64                             version_count = 0;
+        DynamicArray<RetiredVersions>   retired;
+    };
+
+    // commits on their way into the WAL
+    struct CommitQueue {
+        U64                  visible_seq    = 0; // the newest commit
+        U64                  durable_seq    = 0; // the newest commit in the WAL
+        Header               durable_header = {};
+        CommitBatch          batch;
+        U64                  batch_first_seq = 1;
+        coroutine::Job       flusher; // running while a batch is being written
+        coroutine::WaitQueue durable_waiters;
+        coroutine::WaitQueue batch_space_waiters;
+    };
+
+    struct WalSegments {
+        Array<Wal, 2>        segments; // segment 1 only with two WAL files
+        U32                  active = 0;
+        Array<U64, 2>        reads_in_flight; // by segment
+        coroutine::WaitQueue read_waiters;
+    };
+
     struct Pager {
         aio::FileIOContext* file_io_ctx = nullptr;
 
@@ -114,45 +160,15 @@ export namespace plexdb::pager {
         U64                  base_offset = 0;
 
         Config config = {};
+        Header header = {}; // as the active writer sees it
+        Arena  arena{1_mb}; // version nodes and reader states
 
-        Header           header              = {}; // as the active writer sees it
-        Header           saved_header        = {};
-        Header           durable_header      = {};
-        bool             header_in_write_set = false;
-        U32              writer_generation   = 0;
-        coroutine::Mutex tx_lock; // held by the active write transaction
-
-        U64 tx_base_seq = 0;
-        U64 visible_seq = 0;
-        U64 durable_seq = 0;
-
-        DynamicArray<ReaderState*>    reader_states; // by slot
-        DynamicArray<U32>             free_reader_slots;
-        Deque<ReaderState*>           readers; // active, oldest first
-        U64                           reader_ticket = 0;
-        DynamicArray<RetiredVersions> retired;
-
-        CommitBatch          open_batch;
-        U64                  open_batch_first_seq = 1;
-        coroutine::Job       flusher; // running while a batch is being written
-        CheckpointState      checkpoint_state;
-        Array<U64, 2>        wal_reads_in_flight; // by segment
-        coroutine::WaitQueue durable_waiters;
-        coroutine::WaitQueue batch_space_waiters;
-        coroutine::WaitQueue wal_read_waiters;
-
-        U64 wal_transaction_count = 0;
-
-        DynamicMap<U64, PageCacheEntry> page_cache;
-        DynamicMap<U64, PrivatePage>    tx_pages;
-        Arena                           arena{1_mb}; // version nodes and reader states
-        PageVersions                    free_versions;
-        U64                             spare_pages   = 0; // free nodes still holding a page buffer
-        U64                             version_count = 0;
-
-        // @note optional; segment 1 only with two WAL files
-        Array<Wal, 2> wal;
-        U32           active_wal = 0;
+        WriteState      writer;
+        Readers         readers;
+        PageCache       cache;
+        CommitQueue     commits;
+        WalSegments     wals;
+        CheckpointState checkpoint;
 
         // @note built in place and never moved: waiters and background jobs point back at it
         Pager() = default;
@@ -243,6 +259,9 @@ export namespace plexdb::pager {
     U64 next_commit_seq(const WriteTx& tx);
     // no read transaction, current or future, has an older snapshot
     U64 oldest_snapshot(const Pager& pager);
+
+    // asserts the invariants that hold between operations
+    void validate(const Pager& pager);
 }
 
 export namespace plexdb {

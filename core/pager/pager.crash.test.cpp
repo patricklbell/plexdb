@@ -55,6 +55,7 @@ namespace {
         push_back(w->order, id);
         co_await pager::commit(tx);
         w->acked_ops[id] = w->disk->ops;
+        pager::validate(*w->pager);
     }
 
     struct CrashFiles {
@@ -110,6 +111,7 @@ namespace {
             }
         }
         co_await coroutine::join_all(set);
+        pager::validate(p);
         co_await pager::destroy(p);
         finish(disk);
     }
@@ -123,6 +125,7 @@ namespace {
         };
         Pager p;
         co_await test_pager(p, files.db, wal_files(files, two_segments), CRASH_CONFIG);
+        pager::validate(p);
         DynamicArray<U8> state;
         {
             pager::ReadTx tx = co_await pager::begin_read(p);

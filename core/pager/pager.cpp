@@ -51,9 +51,9 @@ namespace plexdb::pager {
     static constexpr U64 MAX_SPARE_PAGES = 1024;
 
     static VersionNode* alloc_version(Pager& pager, U64 seq, bool zero) {
-        VersionNode* node = pager.free_versions.top;
+        VersionNode* node = pager.cache.free_versions.top;
         if (node) {
-            pop_front(pager.free_versions);
+            pop_front(pager.cache.free_versions);
         } else {
             node             = arena::push_array_no_zero<VersionNode>(pager.arena, 1);
             node->value.data = nullptr;
@@ -61,26 +61,26 @@ namespace plexdb::pager {
         if (node->value.data == nullptr) {
             node->value.data = zero ? os::allocate_zero(pager.header.page_size) : os::allocate(pager.header.page_size);
         } else {
-            pager.spare_pages--;
+            pager.cache.spare_pages--;
             if (zero) {
                 os::memory_zero(node->value.data, pager.header.page_size);
             }
         }
         node->value.seq = seq;
         node->next      = nullptr;
-        pager.version_count++;
+        pager.cache.version_count++;
         return node;
     }
 
-    static void free_version(Pager& pager, VersionNode* node) {
-        if (pager.spare_pages < MAX_SPARE_PAGES) {
-            pager.spare_pages++;
+    static void free_version(PageCache& cache, VersionNode* node) {
+        if (cache.spare_pages < MAX_SPARE_PAGES) {
+            cache.spare_pages++;
         } else {
             os::deallocate(node->value.data);
             node->value.data = nullptr;
         }
-        push_front(pager.free_versions, node);
-        pager.version_count--;
+        push_front(cache.free_versions, node);
+        cache.version_count--;
     }
 
     static void deallocate_pages(PageVersions& versions) {
@@ -90,10 +90,10 @@ namespace plexdb::pager {
         }
     }
 
-    static void free_versions(Pager& pager, PageVersions& versions) {
+    static void free_versions(PageCache& cache, PageVersions& versions) {
         while (VersionNode* node = versions.top) {
             pop_front(versions);
-            free_version(pager, node);
+            free_version(cache, node);
         }
     }
 
@@ -102,39 +102,38 @@ namespace plexdb::pager {
     }
 
     // the oldest snapshot any reader can select a version for
-    static U64 min_active_snap(const Pager& pager) {
-        return pager.readers.length > 0 ? pager.readers.head->value->snap : pager.durable_seq;
+    static U64 min_active_snap(const Readers& readers, const CommitQueue& commits) {
+        return readers.active.length > 0 ? readers.active.head->value->snap : commits.durable_seq;
     }
 
     // the running checkpoint copies a page of its segment from the version visible at its snapshot
-    static bool checkpoint_holds(Pager& pager, U64 page_idx) {
-        CheckpointState& state = pager.checkpoint_state;
-        return state.in_progress && find(pager.wal[state.segment].wal_index, page_idx) != nullptr;
+    static bool checkpoint_holds(const CheckpointState& checkpoint, const WalSegments& wals, U64 page_idx) {
+        return checkpoint.in_progress && find(wals.segments[checkpoint.segment].wal_index, page_idx) != nullptr;
     }
 
     // the oldest snapshot that can select a version of `page_idx`
-    static U64 min_snap_for(Pager& pager, U64 min_snap, U64 page_idx) {
-        return checkpoint_holds(pager, page_idx) ? min(min_snap, pager.checkpoint_state.snap) : min_snap;
+    static U64 min_snap_for(const CheckpointState& checkpoint, const WalSegments& wals, U64 min_snap, U64 page_idx) {
+        return checkpoint_holds(checkpoint, wals, page_idx) ? min(min_snap, checkpoint.snap) : min_snap;
     }
 
     // An evicted entry's versions may still be pointed at by readers that began before the
     // eviction, so they are freed once every such reader has ended.
-    static void retire_versions(Pager& pager, PageVersions& versions) {
-        if (pager.readers.length == 0) {
-            free_versions(pager, versions);
+    static void retire_versions(PageCache& cache, const Readers& readers, PageVersions& versions) {
+        if (readers.active.length == 0) {
+            free_versions(cache, versions);
             return;
         }
-        push_back(pager.retired, RetiredVersions{.versions = versions, .ticket = pager.reader_ticket});
+        push_back(cache.retired, RetiredVersions{.versions = versions, .ticket = readers.ticket});
         versions = {};
     }
 
-    static void release_retired(Pager& pager) {
-        U64 oldest = pager.readers.length > 0 ? pager.readers.head->value->ticket : MAX_U64;
-        for (U64 i = 0; i < pager.retired.length;) {
-            if (pager.retired[i].ticket < oldest) {
-                free_versions(pager, pager.retired[i].versions);
-                pager.retired[i] = pager.retired[pager.retired.length - 1];
-                pop_back(pager.retired);
+    static void release_retired(PageCache& cache, const Readers& readers) {
+        U64 oldest = readers.active.length > 0 ? readers.active.head->value->ticket : MAX_U64;
+        for (U64 i = 0; i < cache.retired.length;) {
+            if (cache.retired[i].ticket < oldest) {
+                free_versions(cache, cache.retired[i].versions);
+                cache.retired[i] = cache.retired[cache.retired.length - 1];
+                pop_back(cache.retired);
             } else {
                 i++;
             }
@@ -160,67 +159,67 @@ namespace plexdb::pager {
         while (node) {
             VersionNode* next = node->next;
             entry.versions.length--;
-            free_version(pager, node);
+            free_version(pager.cache, node);
             node = next;
         }
     }
 
-    static void release_private_pages(Pager& pager) {
-        for (auto& pair : pager.tx_pages) {
-            free_version(pager, pair.second.node);
+    static void release_private_pages(WriteState& writer, PageCache& cache) {
+        for (auto& pair : writer.pages) {
+            free_version(cache, pair.second.node);
         }
-        clear(pager.tx_pages);
+        clear(writer.pages);
     }
 
     // @note nodes and reader states are the arena's, released with the pager
     static void free_cache(Pager& pager) {
-        for (auto& pair : pager.tx_pages) {
+        for (auto& pair : pager.writer.pages) {
             os::deallocate(pair.second.node->value.data);
         }
-        for (U64 i = 0; i < pager.retired.length; i++) {
-            deallocate_pages(pager.retired[i].versions);
+        for (U64 i = 0; i < pager.cache.retired.length; i++) {
+            deallocate_pages(pager.cache.retired[i].versions);
         }
-        for (auto& pair : pager.page_cache) {
+        for (auto& pair : pager.cache.entries) {
             deallocate_pages(pair.second.versions);
         }
-        deallocate_pages(pager.free_versions);
-        pager.spare_pages = 0;
-        clear(pager.tx_pages);
-        clear(pager.retired);
-        clear(pager.reader_states);
-        clear(pager.free_reader_slots);
-        clear(pager.page_cache);
-        pager.free_versions = {};
-        pager.version_count = 0;
+        deallocate_pages(pager.cache.free_versions);
+        pager.cache.spare_pages = 0;
+        clear(pager.writer.pages);
+        clear(pager.cache.retired);
+        clear(pager.readers.slots);
+        clear(pager.readers.free_slots);
+        clear(pager.cache.entries);
+        pager.cache.free_versions = {};
+        pager.cache.version_count = 0;
     }
 
     // sweeps the cache down to 7/8 of its limit; a referenced entry gets a second chance
     static void evict_if_needed(Pager& pager) {
         U64 limit = pager.config.page_cache_pages;
-        if (length(pager.page_cache) <= limit) {
+        if (length(pager.cache.entries) <= limit) {
             return;
         }
         ZoneScopedN("pager::evict");
         U64 target   = limit - limit / 8;
-        U64 min_snap = min_active_snap(pager);
+        U64 min_snap = min_active_snap(pager.readers, pager.commits);
 
         threads::Scope sc        = threads::scratch();
-        U64            max_evict = length(pager.page_cache);
+        U64            max_evict = length(pager.cache.entries);
         U64*           evict     = arena::push_array_no_zero<U64>(*sc.arena, max_evict);
 
-        for (U64 pass = 0; pass < 2 && length(pager.page_cache) > target; pass++) {
+        for (U64 pass = 0; pass < 2 && length(pager.cache.entries) > target; pass++) {
             U64 evict_count = 0;
-            U64 remaining   = length(pager.page_cache);
-            for (auto& pair : pager.page_cache) {
+            U64 remaining   = length(pager.cache.entries);
+            for (auto& pair : pager.cache.entries) {
                 if (remaining - evict_count <= target) {
                     break;
                 }
                 PageCacheEntry& entry = pair.second;
-                trim_versions(pager, entry, min_snap_for(pager, min_snap, pair.first));
+                trim_versions(pager, entry, min_snap_for(pager.checkpoint, pager.wals, min_snap, pair.first));
                 // @note a checkpoint holds pointers into the cached versions of its segment's pages
                 // across suspensions, until it clears that segment's index
-                bool pinned = entry.versions.length > 1 || newest(entry)->value.seq > min_snap || find(pager.tx_pages, pair.first) != nullptr
-                           || checkpoint_holds(pager, pair.first);
+                bool pinned = entry.versions.length > 1 || newest(entry)->value.seq > min_snap || find(pager.writer.pages, pair.first) != nullptr
+                           || checkpoint_holds(pager.checkpoint, pager.wals, pair.first);
                 if (pinned) {
                     continue;
                 }
@@ -231,14 +230,14 @@ namespace plexdb::pager {
                 evict[evict_count++] = pair.first;
             }
             for (U64 i = 0; i < evict_count; i++) {
-                PageCacheEntry* entry = find(pager.page_cache, evict[i]);
-                retire_versions(pager, entry->versions);
-                remove(pager.page_cache, evict[i]);
+                PageCacheEntry* entry = find(pager.cache.entries, evict[i]);
+                retire_versions(pager.cache, pager.readers, entry->versions);
+                remove(pager.cache.entries, evict[i]);
             }
             plugin::stat(stat_cache_evicted, evict_count);
         }
-        plugin::stat(stat_cache_pages, length(pager.page_cache));
-        plugin::stat(stat_cache_versions, pager.version_count);
+        plugin::stat(stat_cache_pages, length(pager.cache.entries));
+        plugin::stat(stat_cache_versions, pager.cache.version_count);
     }
 
     // ========================================================================
@@ -254,7 +253,7 @@ namespace plexdb::pager {
             },
             &pager.header
         );
-        pager.durable_header = pager.header;
+        pager.commits.durable_header = pager.header;
     }
 
     coroutine::Task<Header> create(aio::FileIOContext& file_io_ctx, os::Handle file, U64 page_size, U64 base_offset) {
@@ -280,21 +279,17 @@ namespace plexdb::pager {
     // waiting
     // ========================================================================
     // @note woken for every batch: waiters for a later one wait again
-    static coroutine::Task<> wait_durable(Pager& pager, U64 seq) {
-        while (pager.durable_seq < seq) {
-            co_await coroutine::wait(pager.durable_waiters);
+    static coroutine::Task<> wait_durable(CommitQueue& commits, U64 seq) {
+        while (commits.durable_seq < seq) {
+            co_await coroutine::wait(commits.durable_waiters);
         }
-    }
-
-    static void wake_durable(Pager& pager) {
-        coroutine::wake_all(pager.durable_waiters);
     }
 
     // ensures the cache holds a committed version of `idx`, loading the durable copy on a miss
     // @note the durable copy is correct for every active snapshot: an entry is only evicted once
     // nothing newer than the oldest snapshot exists, and wal_index only holds durable frames
     static coroutine::Task<> ensure_cached(Pager& pager, U64 idx) {
-        if (find(pager.page_cache, idx)) {
+        if (find(pager.cache.entries, idx)) {
             plugin::stat(stat_cache_hit, 1);
             co_return;
         }
@@ -306,19 +301,19 @@ namespace plexdb::pager {
         U8*          data   = node->value.data;
         bool         loaded = false;
         // the active segment holds newer frames than one being checkpointed
-        U32 segments[2] = {pager.active_wal, 1 - pager.active_wal};
+        U32 segments[2] = {pager.wals.active, 1 - pager.wals.active};
         for (U32 segment : segments) {
-            Wal& wal = pager.wal[segment];
+            Wal& wal = pager.wals.segments[segment];
             if (!wal || loaded) {
                 continue;
             }
             if (wal::FrameRef* ref = find(wal.wal_index, idx)) {
                 // @note counted so a checkpoint does not reset the segment under an in-flight read
-                pager.wal_reads_in_flight[segment]++;
+                pager.wals.reads_in_flight[segment]++;
                 co_await wal::read_frame(wal, *pager.file_io_ctx, idx, *ref, data);
-                pager.wal_reads_in_flight[segment]--;
-                if (pager.wal_reads_in_flight[segment] == 0) {
-                    coroutine::wake_all(pager.wal_read_waiters);
+                pager.wals.reads_in_flight[segment]--;
+                if (pager.wals.reads_in_flight[segment] == 0) {
+                    coroutine::wake_all(pager.wals.read_waiters);
                 }
                 loaded = true;
             }
@@ -329,42 +324,42 @@ namespace plexdb::pager {
         }
 
         // @note a concurrent load of the same page may have finished first
-        if (find(pager.page_cache, idx)) {
-            free_version(pager, node);
+        if (find(pager.cache.entries, idx)) {
+            free_version(pager.cache, node);
             co_return;
         }
-        PageCacheEntry& entry = insert(pager.page_cache, idx, PageCacheEntry{});
+        PageCacheEntry& entry = insert(pager.cache.entries, idx, PageCacheEntry{});
         push_front(entry.versions, node);
     }
 
     // a write transaction's private copy of `idx`; every access in the transaction returns it
     static coroutine::Task<U8*> writer_page(Pager& pager, U64 idx, bool write) {
-        if (PrivatePage* page = find(pager.tx_pages, idx)) {
+        if (PrivatePage* page = find(pager.writer.pages, idx)) {
             page->dirty |= write;
             co_return page->node->value.data;
         }
         co_await ensure_cached(pager, idx);
-        if (PrivatePage* page = find(pager.tx_pages, idx)) {
+        if (PrivatePage* page = find(pager.writer.pages, idx)) {
             page->dirty |= write;
             co_return page->node->value.data;
         }
 
-        PageCacheEntry* entry = find(pager.page_cache, idx);
+        PageCacheEntry* entry = find(pager.cache.entries, idx);
         entry->referenced     = true;
         VersionNode* node     = alloc_version(pager, 0, false);
         os::memory_copy(node->value.data, newest(*entry)->value.data, pager.header.page_size);
-        insert(pager.tx_pages, idx, PrivatePage{.node = node, .dirty = write});
+        insert(pager.writer.pages, idx, PrivatePage{.node = node, .dirty = write});
         co_return node->value.data;
     }
 
     // gives `idx` a zeroed, dirty private copy without reading it
     static void private_page_zeroed(Pager& pager, U64 idx) {
-        if (PrivatePage* page = find(pager.tx_pages, idx)) {
+        if (PrivatePage* page = find(pager.writer.pages, idx)) {
             os::memory_zero(page->node->value.data, pager.header.page_size);
             page->dirty = true;
             return;
         }
-        insert(pager.tx_pages, idx, PrivatePage{.node = alloc_version(pager, 0, true), .dirty = true});
+        insert(pager.writer.pages, idx, PrivatePage{.node = alloc_version(pager, 0, true), .dirty = true});
     }
 
     // a page the transaction wrote that still exists at commit (deleted trailing pages are not)
@@ -376,32 +371,32 @@ namespace plexdb::pager {
     // @note a version from the still-open batch is replaced in place: no snapshot can see it
     // (seq > durable_seq) and no writer holds it, so the batch writes one frame per page
     static void publish(Pager& pager, U64 seq, CommitBatch* batch) {
-        U64 min_snap = min_active_snap(pager);
-        for (auto& pair : pager.tx_pages) {
+        U64 min_snap = min_active_snap(pager.readers, pager.commits);
+        for (auto& pair : pager.writer.pages) {
             if (!is_written(pager, pair.first, pair.second)) {
-                free_version(pager, pair.second.node);
+                free_version(pager.cache, pair.second.node);
                 continue;
             }
-            PageCacheEntry* entry = find(pager.page_cache, pair.first);
+            PageCacheEntry* entry = find(pager.cache.entries, pair.first);
             if (!entry) {
-                entry = &insert(pager.page_cache, pair.first, PageCacheEntry{});
+                entry = &insert(pager.cache.entries, pair.first, PageCacheEntry{});
             }
             VersionNode* replaced = newest(*entry);
-            if (batch && replaced && replaced->value.seq >= pager.open_batch_first_seq) {
+            if (batch && replaced && replaced->value.seq >= pager.commits.batch_first_seq) {
                 pop_front(entry->versions);
-                free_version(pager, replaced);
+                free_version(pager.cache, replaced);
                 plugin::stat(stat_commit_coalesced, 1);
             }
             VersionNode* node = pair.second.node;
             node->value.seq   = seq;
             push_front(entry->versions, node);
             entry->referenced = true;
-            trim_versions(pager, *entry, min_snap_for(pager, min_snap, pair.first));
+            trim_versions(pager, *entry, min_snap_for(pager.checkpoint, pager.wals, min_snap, pair.first));
             if (batch) {
                 insert(batch->pages, pair.first, node);
             }
         }
-        clear(pager.tx_pages);
+        clear(pager.writer.pages);
     }
 
     static coroutine::Task<> replay_segment(Pager& pager, Wal& wal) {
@@ -421,27 +416,27 @@ namespace plexdb::pager {
 
     static coroutine::Task<> recover_wal(Pager& pager) {
         aio::FileIOContext& ctx           = *pager.file_io_ctx;
-        U32                 segment_count = 1 + U32(static_cast<bool>(pager.wal[1]));
+        U32                 segment_count = 1 + U32(static_cast<bool>(pager.wals.segments[1]));
         bool                loaded[2]     = {};
         for (U32 segment = 0; segment < segment_count; segment++) {
-            wal::LoadResult res = co_await wal::load(pager.wal[segment], ctx, pager.header.page_size);
+            wal::LoadResult res = co_await wal::load(pager.wals.segments[segment], ctx, pager.header.page_size);
             assert_true_always(res != wal::LoadResult::Unsupported, "WAL was written by another format version: checkpoint it with the build that wrote it, or delete it if the database was shut down cleanly");
             assert_true_always(res != wal::LoadResult::Corrupt, "WAL is corrupt: committed records or its current header were damaged after they were written");
             loaded[segment] = res == wal::LoadResult::Loaded;
         }
         // @note each reset moves a file past both files' generations, so two never share one
-        assert_true_always(!(loaded[0] && loaded[1] && pager.wal[0].header.generation == pager.wal[1].header.generation), "WAL is corrupt: both WAL files have the same generation");
+        assert_true_always(!(loaded[0] && loaded[1] && pager.wals.segments[0].header.generation == pager.wals.segments[1].header.generation), "WAL is corrupt: both WAL files have the same generation");
 
         // lower generation first: the newer file's frames overwrite it; a file still to create is last
         auto replays_before = [&](U32 a, U32 b) {
-            return loaded[a] && (!loaded[b] || pager.wal[a].header.generation < pager.wal[b].header.generation);
+            return loaded[a] && (!loaded[b] || pager.wals.segments[a].header.generation < pager.wals.segments[b].header.generation);
         };
         U32  first    = U32(segment_count == 2 && replays_before(1, 0));
         U32  order[2] = {first, 1 - first};
         bool replayed = false;
         U64  newest   = 0;
         for (U32 i = 0; i < segment_count; i++) {
-            Wal& wal = pager.wal[order[i]];
+            Wal& wal = pager.wals.segments[order[i]];
             if (!loaded[order[i]]) {
                 continue;
             }
@@ -459,14 +454,14 @@ namespace plexdb::pager {
         // records; older first, so a crash in between cannot leave it to replay over the newer one
         U64 generation = newest;
         for (U32 i = 0; i < segment_count; i++) {
-            Wal& wal = pager.wal[order[i]];
+            Wal& wal = pager.wals.segments[order[i]];
             if (loaded[order[i]]) {
                 co_await wal::reset(wal, ctx, ++generation);
             } else {
                 co_await wal::create(wal, ctx, pager.header.page_size, ++generation);
             }
         }
-        pager.active_wal = order[0];
+        pager.wals.active = order[0];
 
         if (replayed) {
             co_await read_header(pager);
@@ -480,44 +475,44 @@ namespace plexdb::pager {
     }
 
     coroutine::Task<> init(Pager& p, aio::FileIOContext* file_io_ctx, os::Handle file, WalFiles wal_files, Config config, U64 base_offset) {
-        p.file_io_ctx = file_io_ctx;
-        p.file        = file;
-        p.base_offset = base_offset;
-        p.config      = config;
-        p.wal[0]      = Wal{wal_files.primary, wal_sizing(config)};
-        p.wal[1]      = Wal{wal_files.secondary, wal_sizing(config)};
+        p.file_io_ctx      = file_io_ctx;
+        p.file             = file;
+        p.base_offset      = base_offset;
+        p.config           = config;
+        p.wals.segments[0] = Wal{wal_files.primary, wal_sizing(config)};
+        p.wals.segments[1] = Wal{wal_files.secondary, wal_sizing(config)};
         co_await read_header(p);
         co_await recover_wal(p);
     }
 
     coroutine::Task<> init(Pager& p, aio::FileIOContext* file_io_ctx, os::Handle file, WalFiles wal_files, const Header& header, Config config, U64 base_offset) {
         // @note the inactive segment's generation is always ahead of the active one's
-        p.wal[0] = Wal{wal_files.primary, wal_sizing(config)};
-        p.wal[1] = Wal{wal_files.secondary, wal_sizing(config)};
-        co_await wal::create(p.wal[0], *file_io_ctx, header.page_size, 1);
-        if (p.wal[1]) {
-            co_await wal::create(p.wal[1], *file_io_ctx, header.page_size, 2);
+        p.wals.segments[0] = Wal{wal_files.primary, wal_sizing(config)};
+        p.wals.segments[1] = Wal{wal_files.secondary, wal_sizing(config)};
+        co_await wal::create(p.wals.segments[0], *file_io_ctx, header.page_size, 1);
+        if (p.wals.segments[1]) {
+            co_await wal::create(p.wals.segments[1], *file_io_ctx, header.page_size, 2);
         }
-        p.active_wal     = 0;
-        p.file_io_ctx    = file_io_ctx;
-        p.file           = file;
-        p.base_offset    = base_offset;
-        p.config         = config;
-        p.header         = header;
-        p.durable_header = header;
+        p.wals.active            = 0;
+        p.file_io_ctx            = file_io_ctx;
+        p.file                   = file;
+        p.base_offset            = base_offset;
+        p.config                 = config;
+        p.header                 = header;
+        p.commits.durable_header = header;
     }
 
     coroutine::Task<> destroy(Pager& p) {
         assert_true(p.file_io_ctx != nullptr, "destroy requires file_io_ctx");
-        assert_true(p.readers.length == 0, "pager destroyed with read transactions active");
-        if (p.tx_lock.held) {
+        assert_true(p.readers.active.length == 0, "pager destroyed with read transactions active");
+        if (p.writer.lock.held) {
             rollback_transaction(p);
         }
         // @note the flusher may start a background checkpoint, so it is joined first
-        co_await coroutine::join(p.flusher);
-        co_await coroutine::join(p.checkpoint_state.job);
-        while (p.checkpoint_state.in_progress) {
-            co_await coroutine::wait(p.checkpoint_state.done_waiters);
+        co_await coroutine::join(p.commits.flusher);
+        co_await coroutine::join(p.checkpoint.job);
+        while (p.checkpoint.in_progress) {
+            co_await coroutine::wait(p.checkpoint.done_waiters);
         }
         free_cache(p);
         p.file_io_ctx = nullptr;
@@ -533,44 +528,44 @@ namespace plexdb::pager {
 
     static void finish_transaction(Pager& pager) {
         evict_if_needed(pager);
-        coroutine::unlock(pager.tx_lock);
+        coroutine::unlock(pager.writer.lock);
     }
 
     static coroutine::Task<> lock_writer(Pager& pager) {
-        if (!coroutine::try_lock(pager.tx_lock)) {
+        if (!coroutine::try_lock(pager.writer.lock)) {
             ZoneScopedNC("pager::tx_lock_wait", 0xC04040);
-            TracyPlot("pager.tx_waiters", S64(coroutine::waiter_count(pager.tx_lock.waiters) + 1));
-            co_await coroutine::lock(pager.tx_lock);
+            TracyPlot("pager.tx_waiters", S64(coroutine::waiter_count(pager.writer.lock.waiters) + 1));
+            co_await coroutine::lock(pager.writer.lock);
         }
-        pager.writer_generation++;
-        pager.saved_header = pager.header;
-        pager.tx_base_seq  = pager.visible_seq;
+        pager.writer.generation++;
+        pager.writer.saved_header = pager.header;
+        pager.writer.base_seq     = pager.commits.visible_seq;
     }
 
     static coroutine::Task<Tx> open_reader(Pager& pager) {
-        if (pager.free_reader_slots.length == 0) {
+        if (pager.readers.free_slots.length == 0) {
             auto* fresh = arena::push_array_no_zero<ReaderState>(pager.arena, 1);
-            *fresh      = ReaderState{.slot = U32(pager.reader_states.length)};
-            push_back(pager.reader_states, fresh);
-            push_back(pager.free_reader_slots, fresh->slot);
+            *fresh      = ReaderState{.slot = U32(pager.readers.slots.length)};
+            push_back(pager.readers.slots, fresh);
+            push_back(pager.readers.free_slots, fresh->slot);
         }
-        U32 slot = pager.free_reader_slots[pager.free_reader_slots.length - 1];
-        pop_back(pager.free_reader_slots);
+        U32 slot = pager.readers.free_slots[pager.readers.free_slots.length - 1];
+        pop_back(pager.readers.free_slots);
 
-        ReaderState& state = *pager.reader_states[slot];
+        ReaderState& state = *pager.readers.slots[slot];
         state.active       = true;
-        state.snap         = pager.durable_seq;
-        state.ticket       = ++pager.reader_ticket;
-        state.header       = pager.durable_header;
+        state.snap         = pager.commits.durable_seq;
+        state.ticket       = ++pager.readers.ticket;
+        state.header       = pager.commits.durable_header;
         state.node.value   = &state;
-        push_back(pager.readers, &state.node);
+        push_back(pager.readers.active, &state.node);
         co_return Tx{.pager = &pager, .slot = slot, .generation = state.generation};
     }
 
     static ReaderState& reader_state(Tx tx) {
         Pager& pager = *tx.pager;
-        assert_true(tx.slot < pager.reader_states.length, "invalid transaction handle");
-        ReaderState& state = *pager.reader_states[tx.slot];
+        assert_true(tx.slot < pager.readers.slots.length, "invalid transaction handle");
+        ReaderState& state = *pager.readers.slots[tx.slot];
         assert_true(state.active && state.generation == tx.generation, "transaction handle used after its transaction ended");
         return state;
     }
@@ -578,19 +573,19 @@ namespace plexdb::pager {
     static void end_read(Tx tx) {
         Pager&       pager = *tx.pager;
         ReaderState& state = reader_state(tx);
-        remove(pager.readers, &state.node);
+        remove(pager.readers.active, &state.node);
         state.active = false;
         state.generation++;
-        push_back(pager.free_reader_slots, state.slot);
-        release_retired(pager);
+        push_back(pager.readers.free_slots, state.slot);
+        release_retired(pager.cache, pager.readers);
         evict_if_needed(pager);
     }
 
     static void check_writer(Tx tx) {
         Pager& pager = *tx.pager;
         assert_true(tx.slot == WRITER_TX_SLOT, "operation requires a write transaction");
-        assert_true(pager.tx_lock.held, "no active write transaction");
-        assert_true(tx.generation == pager.writer_generation, "write transaction handle used after its transaction ended");
+        assert_true(pager.writer.lock.held, "no active write transaction");
+        assert_true(tx.generation == pager.writer.generation, "write transaction handle used after its transaction ended");
     }
 
     static U32               begin_checkpoint(Pager& pager);
@@ -598,22 +593,22 @@ namespace plexdb::pager {
 
     // @note owned by the pager, so commits continue while it runs
     static void start_background_checkpoint(Pager& pager) {
-        coroutine::start(pager.checkpoint_state.job, checkpoint_segment(pager, begin_checkpoint(pager)));
+        coroutine::start(pager.checkpoint.job, checkpoint_segment(pager, begin_checkpoint(pager)));
     }
 
     // writes sealed batches until none is open: one WAL write and one fsync per batch
     static coroutine::Task<> flush_loop(Pager& pager) {
         ZoneScopedN("pager::flush");
-        while (pager.open_batch.tx_count > 0) {
+        while (pager.commits.batch.tx_count > 0) {
             // a lone segment is reset by its checkpoint, so nothing may be appended meanwhile
-            while (pager.checkpoint_state.in_progress && !pager.wal[1]) {
-                co_await coroutine::wait(pager.checkpoint_state.done_waiters);
+            while (pager.checkpoint.in_progress && !pager.wals.segments[1]) {
+                co_await coroutine::wait(pager.checkpoint.done_waiters);
             }
 
-            CommitBatch batch          = move(pager.open_batch);
-            pager.open_batch           = CommitBatch{};
-            pager.open_batch_first_seq = pager.visible_seq + 1;
-            coroutine::wake_all(pager.batch_space_waiters);
+            CommitBatch batch             = move(pager.commits.batch);
+            pager.commits.batch           = CommitBatch{};
+            pager.commits.batch_first_seq = pager.commits.visible_seq + 1;
+            coroutine::wake_all(pager.commits.batch_space_waiters);
 
             // @note heap, not scratch: other transactions run while this suspends
             DynamicArray<wal::PageWrite> writes;
@@ -624,7 +619,7 @@ namespace plexdb::pager {
                 push_back(writes, wal::PageWrite{.page_idx = MAX_U64, .data = reinterpret_cast<const U8*>(&batch.header)});
             }
 
-            Wal& wal = pager.wal[pager.active_wal];
+            Wal& wal = pager.wals.segments[pager.wals.active];
             {
                 ZoneScopedNC("wal::commit (write,fsync)", 0x4040C0);
                 ZoneValue(writes.length);
@@ -632,29 +627,29 @@ namespace plexdb::pager {
             }
             plugin::stat(stat_wal_bytes, wal.capacity_blocks * wal.header.page_size);
 
-            pager.durable_seq = batch.max_seq;
+            pager.commits.durable_seq = batch.max_seq;
             if (batch.has_header) {
-                pager.durable_header = batch.header;
+                pager.commits.durable_header = batch.header;
             }
             // versions this batch superseded are garbage once no reader snapshot predates it
-            U64 min_snap = min_active_snap(pager);
+            U64 min_snap = min_active_snap(pager.readers, pager.commits);
             for (auto& pair : batch.pages) {
-                if (PageCacheEntry* entry = find(pager.page_cache, pair.first)) {
-                    trim_versions(pager, *entry, min_snap_for(pager, min_snap, pair.first));
+                if (PageCacheEntry* entry = find(pager.cache.entries, pair.first)) {
+                    trim_versions(pager, *entry, min_snap_for(pager.checkpoint, pager.wals, min_snap, pair.first));
                 }
             }
             plugin::stat(stat_commit_batch_tx, batch.tx_count);
             plugin::stat(stat_commit_batch_pages, length(batch.pages));
-            wake_durable(pager);
+            coroutine::wake_all(pager.commits.durable_waiters);
 
-            pager.wal_transaction_count += batch.tx_count;
-            plugin::stat(stat_checkpoint_lag, pager.durable_seq - pager.checkpoint_state.checkpointed_seq);
+            pager.checkpoint.commits_since += batch.tx_count;
+            plugin::stat(stat_checkpoint_lag, pager.commits.durable_seq - pager.checkpoint.checkpointed_seq);
             // @note with two segments a checkpoint still running defers the next one; the active
             // segment keeps doubling until it ends
-            if (pager.wal_transaction_count >= pager.config.checkpoint_interval || pager.checkpoint_state.requested) {
-                if (!pager.wal[1]) {
+            if (pager.checkpoint.commits_since >= pager.config.checkpoint_interval || pager.checkpoint.requested) {
+                if (!pager.wals.segments[1]) {
                     co_await checkpoint_segment(pager, begin_checkpoint(pager));
-                } else if (!pager.checkpoint_state.in_progress) {
+                } else if (!pager.checkpoint.in_progress) {
                     start_background_checkpoint(pager);
                 } else {
                     plugin::stat(stat_checkpoint_deferred, 1);
@@ -665,52 +660,52 @@ namespace plexdb::pager {
 
     // @note owned by the pager, so a writer's commit waits only for its own batch
     static void start_flush(Pager& pager) {
-        coroutine::start(pager.flusher, flush_loop(pager));
+        coroutine::start(pager.commits.flusher, flush_loop(pager));
     }
 
     static bool open_batch_full(const Pager& pager) {
-        U64 bytes = length(pager.open_batch.pages) * pager.header.page_size;
-        return pager.open_batch.tx_count >= pager.config.group_commit_max_batch_tx || bytes >= pager.config.group_commit_max_batch_bytes;
+        U64 bytes = length(pager.commits.batch.pages) * pager.header.page_size;
+        return pager.commits.batch.tx_count >= pager.config.group_commit_max_batch_tx || bytes >= pager.config.group_commit_max_batch_bytes;
     }
 
     static coroutine::Task<> commit_transaction(Pager& pager) {
-        assert_true(pager.tx_lock.held, "no active write transaction");
+        assert_true(pager.writer.lock.held, "no active write transaction");
 
         // @note gathering does not suspend so page state cannot change
         U64 dirty_count = 0;
-        for (auto& pair : pager.tx_pages) {
+        for (auto& pair : pager.writer.pages) {
             dirty_count += U64(is_written(pager, pair.first, pair.second));
         }
-        U64 write_count = dirty_count + U64(pager.header_in_write_set);
+        U64 write_count = dirty_count + U64(pager.writer.header_in_write_set);
 
         if (write_count == 0) {
             // a writer that wrote nothing may still have read commits that are not yet durable
-            U64 base_seq = pager.tx_base_seq;
-            release_private_pages(pager);
+            U64 base_seq = pager.writer.base_seq;
+            release_private_pages(pager.writer, pager.cache);
             finish_transaction(pager);
-            co_await wait_durable(pager, base_seq);
+            co_await wait_durable(pager.commits, base_seq);
             co_return;
         }
 
         while (open_batch_full(pager)) {
-            co_await coroutine::wait(pager.batch_space_waiters);
+            co_await coroutine::wait(pager.commits.batch_space_waiters);
         }
 
-        U64 seq = ++pager.visible_seq;
-        publish(pager, seq, &pager.open_batch);
-        if (pager.header_in_write_set) {
-            pager.open_batch.header     = pager.header;
-            pager.open_batch.has_header = true;
+        U64 seq = ++pager.commits.visible_seq;
+        publish(pager, seq, &pager.commits.batch);
+        if (pager.writer.header_in_write_set) {
+            pager.commits.batch.header     = pager.header;
+            pager.commits.batch.has_header = true;
         }
-        pager.header_in_write_set = false;
-        pager.open_batch.tx_count++;
-        pager.open_batch.max_seq = seq;
+        pager.writer.header_in_write_set = false;
+        pager.commits.batch.tx_count++;
+        pager.commits.batch.max_seq = seq;
 
         finish_transaction(pager);
-        if (!coroutine::running(pager.flusher)) {
+        if (!coroutine::running(pager.commits.flusher)) {
             start_flush(pager);
         }
-        co_await wait_durable(pager, seq);
+        co_await wait_durable(pager.commits, seq);
 
         plugin::stat(stat_tx_committed, 1);
     }
@@ -718,10 +713,10 @@ namespace plexdb::pager {
     static void rollback_transaction(Pager& pager) {
         plugin::message(pager_producer, plugin::Level::Debug, "pager: transaction rolled back");
         plugin::stat(stat_tx_rolled_back, 1);
-        pager.header              = pager.saved_header;
-        pager.header_in_write_set = false;
+        pager.header                     = pager.writer.saved_header;
+        pager.writer.header_in_write_set = false;
         // committed versions are never modified by a writer, so dropping its private copies is the whole rollback
-        release_private_pages(pager);
+        release_private_pages(pager.writer, pager.cache);
         finish_transaction(pager);
     }
 
@@ -786,11 +781,55 @@ namespace plexdb::pager {
 
     U64 next_commit_seq(const WriteTx& tx) {
         check_writer(tx.handle);
-        return tx.handle.pager->visible_seq + 1;
+        return tx.handle.pager->commits.visible_seq + 1;
     }
 
     U64 oldest_snapshot(const Pager& pager) {
-        return min_active_snap(pager);
+        return min_active_snap(pager.readers, pager.commits);
+    }
+
+    static U64 version_count(const PageVersions& versions, U64 newest_seq) {
+        U64 count = 0;
+        U64 above = MAX_U64;
+        for (const VersionNode* node = versions.top; node; node = node->next) {
+            assert_true_always(node->value.seq < above && node->value.seq <= newest_seq, "page versions are not newest first, or newer than the newest commit");
+            above = node->value.seq;
+            count++;
+        }
+        return count;
+    }
+
+    void validate(const Pager& pager) {
+        const CommitQueue& commits = pager.commits;
+        assert_true_always(commits.durable_seq <= commits.visible_seq, "a commit is durable before it is visible");
+        assert_true_always(pager.checkpoint.checkpointed_seq <= commits.durable_seq, "a commit is checkpointed before it is durable");
+
+        const Readers& readers = pager.readers;
+        U64            active  = 0;
+        U64            snap    = 0;
+        U64            ticket  = 0;
+        for (const Deque<ReaderState*>::Node* node = readers.active.head; node; node = node->next) {
+            const ReaderState& state = *node->value;
+            assert_true_always(state.active && readers.slots[state.slot] == &state, "an active reader is not in its slot");
+            assert_true_always(state.snap >= snap && state.ticket > ticket, "readers are not oldest first");
+            assert_true_always(state.snap <= commits.durable_seq, "a reader sees a commit that is not durable");
+            snap   = state.snap;
+            ticket = state.ticket;
+            active++;
+        }
+        assert_true_always(active + readers.free_slots.length == readers.slots.length, "a reader slot is neither active nor free");
+
+        U64 versions = 0;
+        for (const auto& pair : pager.cache.entries) {
+            versions += version_count(pair.second.versions, commits.visible_seq);
+        }
+        for (const RetiredVersions& retired : pager.cache.retired) {
+            versions += version_count(retired.versions, commits.visible_seq);
+        }
+        versions += length(pager.writer.pages);
+        assert_true_always(versions == pager.cache.version_count, "the cache's version count does not match its versions");
+
+        assert_true_always(pager.writer.lock.held || (length(pager.writer.pages) == 0 && !pager.writer.header_in_write_set), "private pages without a write transaction");
     }
 
     coroutine::Task<ReadTx> begin_read(Pager& pager) {
@@ -807,7 +846,7 @@ namespace plexdb::pager {
     coroutine::Task<WriteTx> begin_write(Pager& pager) {
         co_await lock_writer(pager);
         co_return WriteTx{
-            Tx{.pager = &pager, .slot = WRITER_TX_SLOT, .generation = pager.writer_generation}
+            Tx{.pager = &pager, .slot = WRITER_TX_SLOT, .generation = pager.writer.generation}
         };
     }
 
@@ -830,9 +869,9 @@ namespace plexdb::pager {
         assert_true(active(tx), "transaction aborted after it ended");
         // a writer may have read commits that are not yet durable
         Pager& pager    = *tx.handle.pager;
-        U64    base_seq = pager.tx_base_seq;
+        U64    base_seq = pager.writer.base_seq;
         rollback(tx);
-        co_await wait_durable(pager, base_seq);
+        co_await wait_durable(pager.commits, base_seq);
     }
 
     // ========================================================================
@@ -896,19 +935,19 @@ namespace plexdb::pager {
     }
 
     static U32 begin_checkpoint(Pager& pager) {
-        CheckpointState& state = pager.checkpoint_state;
+        CheckpointState& state = pager.checkpoint;
         assert_true(!state.in_progress, "checkpoint already running");
-        U32 segment = pager.active_wal;
-        if (pager.wal[1]) {
-            pager.active_wal = 1 - segment;
-            assert_true(pager.wal[pager.active_wal].frame_count == 0, "checkpoint: next WAL segment is not empty");
+        U32 segment = pager.wals.active;
+        if (pager.wals.segments[1]) {
+            pager.wals.active = 1 - segment;
+            assert_true(pager.wals.segments[pager.wals.active].frame_count == 0, "checkpoint: next WAL segment is not empty");
         }
-        state.in_progress           = true;
-        state.requested             = false;
-        state.segment               = segment;
-        state.snap                  = pager.durable_seq;
-        state.header                = pager.durable_header;
-        pager.wal_transaction_count = 0;
+        state.in_progress              = true;
+        state.requested                = false;
+        state.segment                  = segment;
+        state.snap                     = pager.commits.durable_seq;
+        state.header                   = pager.commits.durable_header;
+        pager.checkpoint.commits_since = 0;
         return segment;
     }
 
@@ -917,8 +956,8 @@ namespace plexdb::pager {
         assert_true(pager.file_io_ctx != nullptr, "checkpoint requires file_io_ctx");
 
         aio::FileIOContext& ctx       = *pager.file_io_ctx;
-        CheckpointState&    state     = pager.checkpoint_state;
-        Wal&                wal       = pager.wal[segment];
+        CheckpointState&    state     = pager.checkpoint;
+        Wal&                wal       = pager.wals.segments[segment];
         U64                 page_size = wal.header.page_size;
 
         // @note heap, not scratch: other transactions run while this suspends
@@ -930,7 +969,7 @@ namespace plexdb::pager {
                 continue;
             }
             const U8* data = nullptr;
-            if (PageCacheEntry* entry = find(pager.page_cache, pair.first)) {
+            if (PageCacheEntry* entry = find(pager.cache.entries, pair.first)) {
                 if (VersionNode* v = version_at(*entry, state.snap)) {
                     data = v->value.data;
                 }
@@ -971,11 +1010,11 @@ namespace plexdb::pager {
         // later misses read the db file, which now holds every page of the segment; wait out reads
         // already in flight against it before its frames can be discarded
         clear(wal.wal_index);
-        while (pager.wal_reads_in_flight[segment] > 0) {
-            co_await coroutine::wait(pager.wal_read_waiters);
+        while (pager.wals.reads_in_flight[segment] > 0) {
+            co_await coroutine::wait(pager.wals.read_waiters);
         }
         // @note ahead of the active segment, which replays after it; with one segment it is the active one
-        co_await wal::reset(wal, ctx, pager.wal[pager.active_wal].header.generation + 1);
+        co_await wal::reset(wal, ctx, pager.wals.segments[pager.wals.active].header.generation + 1);
 
         state.in_progress      = false;
         state.checkpointed_seq = state.snap;
@@ -984,14 +1023,14 @@ namespace plexdb::pager {
     }
 
     coroutine::Task<> checkpoint(Pager& pager) {
-        CheckpointState& state  = pager.checkpoint_state;
-        U64              target = pager.durable_seq;
+        CheckpointState& state  = pager.checkpoint;
+        U64              target = pager.commits.durable_seq;
         // @note always starts one, so the WAL is empty afterwards when nothing commits meanwhile
         bool started = false;
         while (!started || state.in_progress || state.checkpointed_seq < target) {
             if (state.in_progress) {
                 co_await coroutine::wait(state.done_waiters);
-            } else if (!coroutine::running(pager.flusher)) {
+            } else if (!coroutine::running(pager.commits.flusher)) {
                 started = true;
                 co_await checkpoint_segment(pager, begin_checkpoint(pager));
             } else {
@@ -1008,8 +1047,8 @@ namespace plexdb::pager {
     // ========================================================================
     coroutine::Task<> set_root(Tx tx, U64 page) {
         check_writer(tx);
-        tx.pager->header.root_page    = page;
-        tx.pager->header_in_write_set = true;
+        tx.pager->header.root_page           = page;
+        tx.pager->writer.header_in_write_set = true;
         co_return;
     }
 
@@ -1027,7 +1066,7 @@ namespace plexdb::pager {
         U64 snap = reader_state(tx).snap;
         assert_true(idx < reader_state(tx).header.page_count, "page out of range for reader snapshot");
         co_await ensure_cached(pager, idx);
-        PageCacheEntry* entry = find(pager.page_cache, idx);
+        PageCacheEntry* entry = find(pager.cache.entries, idx);
         entry->referenced     = true;
         VersionNode* v        = version_at(*entry, snap);
         assert_true(v != nullptr, "no page version visible to reader snapshot");
@@ -1087,8 +1126,8 @@ namespace plexdb::pager {
 
                     U64 free_page = bitset_page + 1 + get_pages_per_entry() * entry_idx + bit_idx;
                     if (free_page >= h.page_count) {
-                        h.page_count              = free_page + 1;
-                        pager.header_in_write_set = true;
+                        h.page_count                     = free_page + 1;
+                        pager.writer.header_in_write_set = true;
                     }
                     private_page_zeroed(pager, free_page);
                     co_return free_page;
@@ -1098,9 +1137,9 @@ namespace plexdb::pager {
 
         assert_true((h.page_count - 1) % BITSET_PAGE_STRIDE == 0, "bitset correctly aligned");
 
-        U64 bitset_page           = h.page_count++;
-        U64 free_page             = h.page_count++;
-        pager.header_in_write_set = true;
+        U64 bitset_page                  = h.page_count++;
+        U64 free_page                    = h.page_count++;
+        pager.writer.header_in_write_set = true;
 
         private_page_zeroed(pager, bitset_page);
         U64* bitset = co_await rwbitset(pager, bitset_page);
@@ -1163,6 +1202,6 @@ namespace plexdb::pager {
         }
         PLEXDB_DEBUG_X(assert_true(h.page_count < old_page_count, "trimming actually trimmed"));
         // @note file is actually truncated at checkpoint / commit
-        pager.header_in_write_set = true;
+        pager.writer.header_in_write_set = true;
     }
 }

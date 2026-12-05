@@ -6,14 +6,11 @@ wrong, where, and the direction of the fix. Delete an entry once it is fixed.
 
 ## Pager
 
-### `Pager` holds every pager concern
-`core/pager/pager.cppm` `struct Pager` has ~40 fields covering file I/O, the writer lock, the
-reader registry, version retention (retired versions, reader tickets), group-commit batching, the
-checkpoint, the page cache, the WAL segments and their waiter queues. Every pager change edits
-this struct.
-
-Split into per-concern structs passed explicitly: page cache / version store, reader registry,
-writer lock, commit pipeline (open batch, flusher, durable waiters), checkpoint, WAL.
+### Most pager functions still take the whole `Pager`
+`Pager` is grouped into `WriteState`, `Readers`, `PageCache`, `CommitQueue`, `WalSegments` and
+`CheckpointState`, and the version and retirement helpers take only the groups they use. The
+cache, commit, checkpoint and recovery paths still take `Pager&` and reach into several groups;
+narrow them as they are next changed.
 
 ### Page accesses take an untyped handle
 `ReadTx` and `WriteTx` are separate types, but both hand page accesses the same `Tx`, so `rwpage`
