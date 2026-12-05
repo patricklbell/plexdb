@@ -307,7 +307,7 @@ namespace cql::engine {
             }
             VirtualRow row;
             emplace_back(row.values, AutoString8(ks.name));
-            emplace_back(row.values, U8(1));
+            emplace_back(row.values, U8(ks.do_durable_writes));
             {
                 DynamicMap<NestedColumnValue, NestedColumnValue> rep{};
                 AutoString8                                      factor = to_str(max(ks.replication_factor, U64(1)));

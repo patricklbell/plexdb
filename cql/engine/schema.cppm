@@ -406,7 +406,8 @@ export namespace cql::schema {
         U64              replication_factor = 1;
         bool             do_durable_writes  = true;
     };
-    Result<KeyspaceOptionsParsed> parse_keyspace_options(const Options& opts);
+    // Options the statement does not set keep their value in `base`.
+    Result<KeyspaceOptionsParsed> parse_keyspace_options(const Options& opts, KeyspaceOptionsParsed base = {});
 
     struct TableOptionsParsed {
         TableOptions options;

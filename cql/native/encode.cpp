@@ -234,7 +234,7 @@ namespace cql::native {
         append_cql_string(f, String8(cls));
     }
 
-    void append_type_codes_option(Frame& f, type::Type cdtype) {
+    void append_type_codes_option(Frame& f, const type::Type& cdtype) {
         const U8 version = f.conn->version;
         visit(cdtype.value, [&](const auto& v) {
             using T = RemoveCVRef<decltype(v)>;
@@ -290,7 +290,7 @@ namespace cql::native {
 
     // [bytes]: [int] n + n bytes, or [int] -1 for null. The length is back-patched once the
     // body is written so nested values need no separate sizing pass.
-    void append_cql_value(Frame& f, const ColumnValue& value, type::Type cdtype) {
+    void append_cql_value(Frame& f, const ColumnValue& value, const type::Type& cdtype) {
         if (type_matches_tag<Null>(value)) {
             append_be_s32(f, -1);
             return;
@@ -407,130 +407,50 @@ namespace cql::native {
         append_cql_string(f, keyspace);
     }
 
-    void append_schema_change_body(Frame& f, const engine::ExecutionResult& result) {
-        String8 change = result.message.length ? result.message : String8("UPDATED");
-        append_cql_string(f, change);
-        append_cql_string(f, engine::to_str(result.schema_target));
-        append_cql_string(f, String8(result.keyspace));
-        if (result.schema_target != engine::SchemaChangeTarget::Keyspace) {
-            append_cql_string(f, String8(result.table));
+    void append_schema_change_body(Frame& f, const engine::SchemaChanged& change) {
+        append_cql_string(f, engine::to_str(change.change));
+        append_cql_string(f, engine::to_str(change.target));
+        append_cql_string(f, String8(change.keyspace));
+        if (change.target != engine::SchemaChangeTarget::Keyspace) {
+            append_cql_string(f, String8(change.name));
         }
     }
 
-    coroutine::Task<S32> append_result_rows(Frame& f, engine::ExecutionResult& result, schema::Table* tbl) {
+    // ========================================================================
+    // rows
+    // ========================================================================
+    static void begin_rows(void* context, const engine::ResultSpec& spec) {
+        RowsFrame& rows = *static_cast<RowsFrame*>(context);
+        Frame&     f    = *rows.frame;
+        rows.columns    = spec.columns;
+
         append_be_s32(f, result_codes::ROWS);
-
-        bool              has_select = result.select_col_indices.length > 0;
-        DynamicArray<U64> effective_cols;
-        if (has_select) {
-            for (U64 ci : result.select_col_indices) {
-                push_back(effective_cols, ci);
-            }
-        } else {
-            for (U64 ci : tbl->select_star_col_indices) {
-                push_back(effective_cols, ci);
-            }
-        }
-        U64 col_count = effective_cols.length;
-
         append_be_s32(f, 0x0001); // Global_tables_spec flag
-        append_be_s32(f, S32(col_count));
-        append_cql_string(f, result.keyspace);
-        append_cql_string(f, result.table);
-
-        for (U64 i = 0; i < col_count; i++) {
-            U64     ci    = effective_cols[i];
-            String8 label = tbl->cols[ci].name;
-            if (has_select && i < result.select_col_aliases.length && result.select_col_aliases[i].has_value()) {
-                const auto& alias = *result.select_col_aliases[i];
-                label             = String8(alias.c_str, alias.length);
-            }
-            append_cql_string(f, label);
-            append_type_codes_option(f, tbl->cols[ci].type);
+        append_be_s32(f, S32(spec.columns.length));
+        append_cql_string(f, spec.keyspace);
+        append_cql_string(f, spec.table);
+        for (const auto& column : spec.columns) {
+            append_cql_string(f, String8(column.name));
+            append_type_codes_option(f, column.type);
         }
-
-        U64 count_pos = f.body.length;
+        rows.count_pos = f.body.length;
         append_be_s32(f, 0);
-
-        S32 row_count = 0;
-        if (result.rows.has_value()) {
-            auto&        rows       = *result.rows;
-            U64          row_limit  = result.row_limit_count;
-            RowIterator& row_it     = rows.start;
-            RowIterator& row_end    = rows.stop;
-            const bool   has_filter = result.filter_predicates.length > 0;
-
-            S64 now_unix_ms = S64(os::unix_ms_now());
-            while (row_it != row_end && U64(row_count) < row_limit) {
-                ColumnRange col_range = co_await row_it.deref();
-
-                if (io::row_is_expired(col_range.start.metadata, now_unix_ms)) {
-                    if (result.is_distinct) {
-                        co_await row_it.advance_partition();
-                    } else {
-                        co_await row_it.advance(row_end);
-                    }
-                    continue;
-                }
-
-                // Materialize all columns to support arbitrary output ordering and filter evaluation.
-                DynamicArray<ColumnValue> row_values;
-                while (col_range.start != col_range.stop && row_values.length < tbl->cols.length) {
-                    push_back(row_values, co_await col_range.start.deref());
-                    co_await col_range.start.advance();
-                }
-                while (row_values.length < tbl->cols.length) {
-                    push_back(row_values, ColumnValue{Null{}});
-                }
-
-                bool pass = true;
-                if (has_filter) {
-                    EvalContext row_ctx = result.filter_ctx;
-                    row_ctx.table       = result.resolved_table;
-                    row_ctx.row_values  = row_values.ptr;
-                    pass                = evaluate_where(result.filter_predicates, row_ctx);
-                }
-
-                if (pass) {
-                    for (U64 i = 0; i < col_count; i++) {
-                        U64 ci2 = effective_cols[i];
-                        append_cql_value(f, row_values.ptr[ci2], tbl->cols[ci2].type);
-                    }
-                    row_count++;
-                }
-
-                if (result.is_distinct) {
-                    co_await row_it.advance_partition();
-                } else {
-                    co_await row_it.advance(row_end);
-                }
-            }
-        }
-
-        patch_be_s32(f, count_pos, row_count);
-        co_return row_count;
     }
 
-    void append_result_virtual_rows(Frame& f, engine::VirtualRows& vr) {
-        append_be_s32(f, result_codes::ROWS);
-
-        append_be_s32(f, 0x0001); // Global_tables_spec flag
-        append_be_s32(f, S32(vr.columns.length));
-        append_cql_string(f, vr.keyspace);
-        append_cql_string(f, vr.table);
-
-        for (U64 ci = 0; ci < vr.columns.length; ci++) {
-            append_cql_string(f, vr.columns[ci].name);
-            append_type_codes_option(f, vr.columns[ci].type);
+    static void append_row(void* context, TArrayView<const ColumnValue> values) {
+        RowsFrame& rows = *static_cast<RowsFrame*>(context);
+        for (U64 i = 0; i < values.length; i++) {
+            append_cql_value(*rows.frame, values[i], rows.columns[i].type);
         }
+        rows.count++;
+    }
 
-        append_be_s32(f, S32(vr.rows.length));
+    engine::RowSink rows_sink(RowsFrame& rows) {
+        return {.context = &rows, .begin = begin_rows, .row = append_row};
+    }
 
-        for (U64 ri = 0; ri < vr.rows.length; ri++) {
-            for (U64 ci = 0; ci < vr.columns.length; ci++) {
-                append_cql_value(f, vr.rows[ri].values[ci], vr.columns[ci].type);
-            }
-        }
+    void finish_rows(RowsFrame& rows) {
+        patch_be_s32(*rows.frame, rows.count_pos, rows.count);
     }
 
     static void append_id_bytes(Frame& f, U64 id) {

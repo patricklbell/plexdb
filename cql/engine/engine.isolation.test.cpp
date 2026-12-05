@@ -11,6 +11,7 @@ import plexdb.test.pager_helpers;
 
 import cql.engine;
 import cql.parsers;
+import cql.test.engine_helpers;
 
 using namespace plexdb;
 using namespace cql;
@@ -52,10 +53,8 @@ namespace {
         if (!pr.statement) {
             co_return false;
         }
-        AutoString8 keyspace{""};
-        auto        result = co_await engine::execute(*shard, *catalog, *pr.statement, keyspace);
-        pager::end(result.read_tx);
-        co_return result.status == engine::ExecutionStatus::Success;
+        auto result = co_await engine::execute(*shard, *catalog, *pr.statement, "", test::discard_rows());
+        co_return !type_matches_tag<engine::Failure>(result);
     }
 
     struct Database {

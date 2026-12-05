@@ -616,8 +616,8 @@ namespace cql::schema {
         return {};
     }
 
-    Result<KeyspaceOptionsParsed> parse_keyspace_options(const Options& opts) {
-        KeyspaceOptionsParsed out{};
+    Result<KeyspaceOptionsParsed> parse_keyspace_options(const Options& opts, KeyspaceOptionsParsed base) {
+        KeyspaceOptionsParsed out = base;
         for (const auto& [key, value] : opts.identifier_values) {
             if (key == "replication") {
                 if (auto r = parse_replication_option(out, value); r.error != Error::None) {
@@ -772,11 +772,16 @@ namespace cql::schema {
     }
 
     coroutine::Task<Result<void>> alter_keyspace(Schema& schema, Keyspace& ks, const Options& opts) {
-        bump_version(schema);
-        auto popts = parse_keyspace_options(opts);
+        KeyspaceOptionsParsed current{
+            .replication_class  = ks.replication_class,
+            .replication_factor = ks.replication_factor,
+            .do_durable_writes  = ks.do_durable_writes,
+        };
+        auto popts = parse_keyspace_options(opts, current);
         if (popts.error != Error::None) {
             co_return Result<void>{popts.error, popts.message};
         }
+        bump_version(schema);
         KeyspaceStorage& ks_storage          = schema.storage.keyspaces[ks.idx];
         ks_storage.header.replication_class  = popts.value.replication_class;
         ks_storage.header.replication_factor = popts.value.replication_factor;
