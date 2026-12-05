@@ -114,6 +114,17 @@ namespace cql::engine {
         }
     }
 
+    static Failure keyspace_options_failure(schema::Error error, String8 message) {
+        switch (error) {
+            case schema::Error::SyntaxOptions:
+                return Failure{.status = ExecutionStatus::SyntaxError, .message = AutoString8(message)};
+            case schema::Error::InvalidOptions:
+                return Failure{.status = ExecutionStatus::ConfigError, .message = AutoString8(message)};
+            default:
+                return create_server_error(message);
+        }
+    }
+
     // ========================================================================
     // keyspaces
     // ========================================================================
@@ -142,19 +153,7 @@ namespace cql::engine {
 
         auto ks_res = co_await schema::create_keyspace(schema, stmt);
         if (ks_res.value == nullptr) {
-            if (ks_res.error == schema::Error::SyntaxOptions) {
-                co_return Failure{
-                    .status  = ExecutionStatus::SyntaxError,
-                    .message = AutoString8(ks_res.message),
-                };
-            }
-            if (ks_res.error == schema::Error::InvalidOptions) {
-                co_return Failure{
-                    .status  = ExecutionStatus::ConfigError,
-                    .message = AutoString8(ks_res.message),
-                };
-            }
-            co_return create_server_error("Failed to create keyspace");
+            co_return keyspace_options_failure(ks_res.error, ks_res.message);
         }
 
         co_return schema_changed(SchemaChangeType::Created, SchemaChangeTarget::Keyspace, stmt.name);
@@ -171,13 +170,6 @@ namespace cql::engine {
                 co_return Done{};
             }
             co_return create_keyspace_not_found(stmt.keyspace);
-        }
-
-        if (auto vr = schema::parse_keyspace_options(stmt.options); vr.error != schema::Error::None) {
-            co_return Failure{
-                .status  = (vr.error == schema::Error::SyntaxOptions) ? ExecutionStatus::SyntaxError : ExecutionStatus::ConfigError,
-                .message = AutoString8(vr.message),
-            };
         }
 
         // ALTER KEYSPACE must specify at least one replication option when changing
@@ -212,16 +204,9 @@ namespace cql::engine {
             }
         }
 
-        for (const auto& opt : stmt.options.identifier_values) {
-            String8 key = opt.first;
-            if (key == "replication" || key == "durable_writes") {
-                // multi-node: replication strategy/factor and commit-log durability
-                log::native_info("ignoring keyspace option (single-node no-op)");
-            } else {
-                log::native_info("warning: unknown keyspace option, ignoring");
-            }
+        if (auto altered = co_await schema::alter_keyspace(schema, *ks, stmt.options); altered.error != schema::Error::None) {
+            co_return keyspace_options_failure(altered.error, altered.message);
         }
-
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Keyspace, stmt.keyspace);
     }
 

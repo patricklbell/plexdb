@@ -2,71 +2,16 @@
 #include <coroutine>
 
 import plexdb.base;
-import plexdb.os;
-import plexdb.pager;
-import plexdb.pager.types;
-import plexdb.coroutine;
 import plexdb.dynamic.containers;
-import plexdb.test.pager_helpers;
 
 import cql.engine;
-import cql.parsers;
 import cql.test.engine_helpers;
 
 using namespace plexdb;
 using namespace cql;
+using namespace cql::test;
 
 namespace {
-    coroutine::Task<engine::ExecutionResult> execute(engine::ShardStorage* shard, engine::Catalog* catalog, String8 cql, engine::RowSink sink) {
-        auto pr = parsers::parse(cql);
-        if (!pr.statement) {
-            co_return engine::create_invalid(AutoString8("parse failed"));
-        }
-        co_return co_await engine::execute(*shard, *catalog, *pr.statement, "", sink);
-    }
-
-    struct Database {
-        os::File             db{os::file_tmp()};
-        os::File             wal{os::file_tmp()};
-        Pager                pager;
-        engine::Catalog*     catalog = nullptr;
-        engine::ShardStorage shard{};
-
-        Database() {
-            run_test_task(create_test_pager(pager, static_cast<os::Handle>(db), static_cast<os::Handle>(wal), 4_kb));
-            run_test_task(engine::create_database(pager));
-            // @note heap: the prepared cache is large for a stack
-            catalog = new (os::allocate_zero(sizeof(engine::Catalog))) engine::Catalog{};
-            shard   = engine::ShardStorage{.pager = &pager, .virtual_tables = {}};
-            run_test_task(engine::load_catalog(*catalog, pager));
-        }
-
-        ~Database() {
-            catalog->~Catalog();
-            os::deallocate(catalog);
-            run_test_task(destroy_test_pager(pager));
-        }
-    };
-
-    void exec(Database& d, String8 cql) {
-        INFO(cql);
-        auto result = run_test_task(execute(&d.shard, d.catalog, cql, test::discard_rows()));
-        REQUIRE(!type_matches_tag<engine::Failure>(result));
-    }
-
-    test::CollectedRows select(Database& d, String8 cql) {
-        INFO(cql);
-        test::CollectedRows rows;
-        auto                result = run_test_task(execute(&d.shard, d.catalog, cql, test::collect_rows(rows)));
-        if (type_matches_tag<engine::Failure>(result)) {
-            FAIL(get<engine::Failure>(result).message);
-        }
-        REQUIRE(type_matches_tag<engine::Rows>(result));
-        CHECK(rows.begins == 1);
-        CHECK(get<engine::Rows>(result).count == rows.rows.length);
-        return rows;
-    }
-
     AutoString8 joined(const DynamicArray<AutoString8>& texts) {
         AutoString8 out{""};
         String8     separator = "";
@@ -77,7 +22,7 @@ namespace {
         return out;
     }
 
-    AutoString8 column_names(const test::CollectedRows& rows) {
+    AutoString8 column_names(const CollectedRows& rows) {
         DynamicArray<AutoString8> names;
         for (const auto& column : rows.columns) {
             push_back(names, column.name);
@@ -95,7 +40,7 @@ namespace {
     }
 
     // Rows whose order the query does not define.
-    AutoString8 unordered(const test::CollectedRows& rows) {
+    AutoString8 unordered(const CollectedRows& rows) {
         DynamicArray<String8> texts;
         for (const auto& row : rows.rows) {
             push_back(texts, String8(row));

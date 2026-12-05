@@ -41,10 +41,6 @@ resumes once per column. Decode a whole row from its pinned pages.
 `apply_collection_patch` and `apply_merged_{map,set}_patches` do not touch storage but sit in the
 ~1,600-line `mutation.cpp`. Move them to their own unit with direct tests.
 
-### ALTER KEYSPACE does not persist
-`execute_ddl(…, const AlterKeyspace&)` (`ddl.cpp`) validates the options and returns success
-without changing anything. `schema::alter_keyspace` (`schema.cpp`) has no caller.
-
 ### No direct tests for the planner or mutations
 `planner.cpp` and INSERT/UPDATE/DELETE are tested only through the native protocol
 (`cql/native/*.test.cpp`).
