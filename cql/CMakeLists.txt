@@ -55,13 +55,14 @@ target_sources(plexdb_cql
             column_types/vint.cppm
             crc/crc.cppm
             engine/engine.cppm
-            engine/catalog.cppm
+            engine/database.cppm
             engine/ddl.cppm
             engine/indexes.cppm
-            engine/lookup.cppm
+            engine/name_resolution.cppm
             engine/mutation.cppm
-            engine/prepared.cppm
+            prepared/prepared.cppm
             engine/result.cppm
+            engine/row_sink.cppm
             engine/rows.cppm
             engine/select.cppm
             engine/clustering_compare.cppm
@@ -79,11 +80,10 @@ target_sources(plexdb_cql
             engine/planner.cppm
             engine/schema.cppm
             engine/schema.types.cppm
-            engine/system_schema.cppm
+            engine/system_tables.cppm
             engine/statements.cppm
             engine/token.cppm
             engine/types.cppm
-            engine/virtual_table.cppm
             log/log.cppm
             parsers/parsers.cppm
             native/native.cppm
@@ -102,12 +102,12 @@ target_sources(plexdb_cql
         column_types/twos_complement.cpp
         column_types/vint.cpp
         engine/engine.cpp
-        engine/catalog.cpp
+        engine/database.cpp
         engine/ddl.cpp
         engine/indexes.cpp
-        engine/lookup.cpp
+        engine/name_resolution.cpp
         engine/mutation.cpp
-        engine/prepared.cpp
+        prepared/prepared.cpp
         engine/result.cpp
         engine/rows.cpp
         engine/select.cpp
@@ -126,7 +126,7 @@ target_sources(plexdb_cql
         engine/schema.cpp
         engine/schema.types.cpp
         engine/statements.cpp
-        engine/system_schema.cpp
+        engine/system_tables.cpp
         engine/token.cpp
         engine/types.cpp
         log/log.cpp

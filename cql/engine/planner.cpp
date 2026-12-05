@@ -1915,4 +1915,104 @@ namespace cql::planner {
         return plan;
     }
 
+    Optional<engine::Failure> plan_failure(const PlanResult& result) {
+        switch (result.error) {
+            case PlanError::None:
+                return {};
+            case PlanError::RequiresAllowFiltering:
+                return engine::Failure{
+                    .kind    = engine::FailureKind::Invalid,
+                    .message = AutoString8("Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to execute this query despite the performance unpredictability, use ALLOW FILTERING"),
+                };
+            case PlanError::ClusteringRestrictedAfterNonEq:
+            case PlanError::ClusteringRestrictedWithoutPrefix: {
+                return engine::invalid(AutoString8(result.context));
+            }
+            case PlanError::MissingPartitionKey: {
+                return engine::invalid("Some partition key parts are missing: " + result.context);
+            }
+            case PlanError::MissingClusteringKey: {
+                return engine::invalid("Some clustering keys are missing: " + result.context);
+            }
+            case PlanError::StaticOnlyUpdateWithCK:
+                return engine::Failure{
+                    .kind    = engine::FailureKind::Invalid,
+                    .message = AutoString8("Invalid restrictions on clustering columns since the UPDATE statement modifies only static columns"),
+                };
+            case PlanError::StaticOnlyDeleteWithCK:
+                return engine::Failure{
+                    .kind    = engine::FailureKind::Invalid,
+                    .message = AutoString8("Invalid restrictions on clustering columns since the DELETE statement modifies only static columns"),
+                };
+            case PlanError::RangeDeletionOnSpecificColumns:
+                return engine::Failure{
+                    .kind    = engine::FailureKind::Invalid,
+                    .message = AutoString8("Range deletions are not supported for specific columns"),
+                };
+            case PlanError::OrderByOnNonClusteringColumn: {
+                return engine::invalid("Order by is currently only supported on the clustered columns of the PRIMARY KEY, got " + result.context);
+            }
+            case PlanError::ColumnNotFound: {
+                return engine::invalid("Undefined column name " + result.context);
+            }
+            case PlanError::TypeMismatch: {
+                return engine::invalid(result.context.length > 0 ? AutoString8(result.context) : AutoString8("Type mismatch for key column"));
+            }
+            case PlanError::TokenFunctionInMutation:
+                return engine::Failure{
+                    .kind    = engine::FailureKind::Invalid,
+                    .message = AutoString8("The token function cannot be used in WHERE clauses for UPDATE"),
+                };
+            case PlanError::DuplicateColumnInMutation: {
+                return engine::invalid("Column " + result.context + " is assigned twice in UPDATE");
+            }
+            case PlanError::NonKeyColumnInMutationWhere: {
+                return engine::invalid("Non PRIMARY KEY columns found in where clause: " + result.context);
+            }
+            case PlanError::NonEqInOnPartitionKeyMutation: {
+                AutoString8 message{"Only EQ and IN relation are supported on the partition key (unless you use the token() function)"};
+                if (result.context.length > 0) {
+                    message = message + " — " + result.context + " is not supported";
+                }
+                return engine::invalid(move(message));
+            }
+            case PlanError::CounterOperationOnNonCounter: {
+                return engine::invalid("Cannot apply counter operations on non-counter column " + result.context);
+            }
+            case PlanError::CounterAssignmentNotIncrement: {
+                return engine::invalid("Invalid operation for counter column " + result.context);
+            }
+            case PlanError::NullValueForCounter:
+                return engine::Failure{
+                    .kind    = engine::FailureKind::Invalid,
+                    .message = AutoString8("Invalid null value for counter increment/decrement"),
+                };
+            case PlanError::SliceOnDuration:
+                return engine::invalid(AutoString8("Slice restrictions are not supported on duration columns"));
+            case PlanError::DistinctRestrictionInvalid:
+                return engine::Failure{
+                    .kind    = engine::FailureKind::Invalid,
+                    .message = AutoString8("SELECT DISTINCT with WHERE clause only supports restriction by partition key and/or static columns."),
+                };
+            case PlanError::InvalidCollectionMutation: {
+                return engine::invalid(result.context);
+            }
+            case PlanError::InvalidSubscriptTarget: {
+                return engine::invalid(result.context);
+            }
+            case PlanError::UnsetSubscriptValue: {
+                return engine::invalid(AutoString8("Invalid unset value for argument in call to subscript on ") + result.context);
+            }
+            case PlanError::UnsetValueInWhere:
+                return engine::Failure{
+                    .kind    = engine::FailureKind::Invalid,
+                    .message = AutoString8("Invalid unset value in where clause"),
+                };
+            case PlanError::InvalidTtlArgument:
+            case PlanError::InvalidWritetimeArgument: {
+                return engine::invalid(result.context);
+            }
+        }
+        return {};
+    }
 }

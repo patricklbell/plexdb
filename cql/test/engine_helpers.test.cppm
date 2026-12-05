@@ -25,11 +25,10 @@ export namespace cql::test {
 
     // A database on temporary files, with its catalog loaded.
     struct Database {
-        os::File             db{os::file_tmp()};
-        os::File             wal{os::file_tmp()};
-        Pager                pager;
-        engine::Catalog*     catalog = nullptr;
-        engine::ShardStorage shard   = {};
+        os::File         db{os::file_tmp()};
+        os::File         wal{os::file_tmp()};
+        Pager            pager;
+        engine::Database database = {};
 
         Database();
         ~Database();

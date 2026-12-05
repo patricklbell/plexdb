@@ -194,7 +194,7 @@ the one crash the conformance suite currently hits
 
 ### §H11 — `system_schema` stubs
 
-`system_schema.cpp` marks these as `@todo`: materialized views (`:432`),
+`system_tables.cpp` marks these as `@todo`: materialized views (`:432`),
 triggers (`:481`), tracking dropped columns (`:493`, feeds §H9), UDFs
 (`:544`), UDAs (`:556`). `CREATE MATERIALIZED VIEW`/`CREATE TRIGGER`/`CREATE
 FUNCTION`/`CREATE AGGREGATE` don't have grammar rules at all, so they fail

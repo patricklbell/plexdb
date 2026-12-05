@@ -3,12 +3,13 @@ module;
 #include <cstring>
 #include <plexdb/support/tracy/tracy.hpp>
 
-module cql.engine.prepared;
+module cql.prepared;
 
 import plexdb.os;
 
 import cql.column_types;
-import cql.engine.lookup;
+import cql.engine.name_resolution;
+import cql.engine.schema;
 import cql.engine.planner;
 import cql.engine.schema.types;
 import cql.engine.types;
@@ -18,7 +19,9 @@ import xxhash;
 
 using namespace cql::column_types;
 
-namespace cql::engine {
+namespace cql::prepared {
+    using namespace engine;
+
     // ========================================================================
     // bind variables
     //   A single walker visits every bind marker of a statement in query-text
@@ -415,7 +418,7 @@ namespace cql::engine {
             if (!resolving()) {
                 return;
             }
-            String8 ks_name = resolve_ks_name(name.keyspace_name, keyspace);
+            String8 ks_name = statement_keyspace(name.keyspace_name, keyspace);
             auto    ks      = schema::read_keyspace(*schema, ks_name).value;
             tbl             = ks != nullptr ? schema::read_table(*ks, name.table_name).value : nullptr;
             if (tbl == nullptr && missing_table.length == 0) {
@@ -520,12 +523,17 @@ namespace cql::engine {
         }
     };
 
-    BindCollection collect_bind_variables(schema::Schema& schema, const Statement& statement, String8 current_keyspace) {
+    struct BindCollection {
+        DynamicArray<BindVariable> variables;
+        AutoString8                error{""}; // set when a marker cannot be typed (unknown column, uninferable position)
+    };
+
+    static BindCollection collect_bind_variables(schema::Schema& schema, const Statement& statement, String8 current_keyspace) {
         BindCollection out{};
         U64            marker_count = 0;
         auto           emit         = [&](BindSlot, const type::Type& t, String8 name) {
             marker_count++;
-            emplace_back(out.specs, BindVariableSpec{.name = AutoString8(name), .type = t});
+            emplace_back(out.variables, BindVariable{.name = AutoString8(name), .type = t});
         };
         // @note the walker only reads the statement when collecting
         BindWalker<decltype(emit)> walker{.schema = &schema, .keyspace = current_keyspace, .emit = emit};
@@ -557,7 +565,7 @@ namespace cql::engine {
         return AutoString8("");
     }
 
-    AutoString8 bind_values_to_statement(Statement& stmt, DynamicArray<Term>& bound_values) {
+    static AutoString8 bind_values_to_statement(Statement& stmt, DynamicArray<Term>& bound_values) {
         U64         idx = 0;
         AutoString8 error{""};
         auto        emit = [&](BindSlot slot, const type::Type&, String8 name) {
@@ -614,7 +622,7 @@ namespace cql::engine {
         }
     }
 
-    void qualify_statement(Statement& statement, String8 keyspace) {
+    static void qualify_statement(Statement& statement, String8 keyspace) {
         visit(statement.value, [&](auto& stmt) {
             using T = RemoveCVRef<decltype(stmt)>;
             if constexpr (SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete>) {
@@ -627,6 +635,13 @@ namespace cql::engine {
                 }
             }
         });
+    }
+
+    static engine::Failure syntax_failure(AutoString8& parse_error) {
+        return engine::Failure{
+            .kind    = engine::FailureKind::SyntaxError,
+            .message = parse_error.length > 0 ? move(parse_error) : AutoString8("Failed to parse CQL"),
+        };
     }
 
     static U64 prepared_id_for(String8 query, String8 keyspace) {
@@ -647,7 +662,7 @@ namespace cql::engine {
         }
     }
 
-    static DynamicArray<U16> partition_key_bind_indices(const schema::Table& tbl, const DynamicArray<BindVariableSpec>& binds) {
+    static DynamicArray<U16> partition_key_bind_indices(const schema::Table& tbl, const DynamicArray<BindVariable>& binds) {
         DynamicArray<U16> out;
         for (U64 pk : tbl.partition_key_col_indices) {
             String8 pk_name = tbl.cols[pk].name;
@@ -668,29 +683,28 @@ namespace cql::engine {
         return out;
     }
 
-    PrepareResult prepare(Catalog& catalog, String8 query, String8 current_keyspace) {
-        ZoneScopedN("engine::prepare");
-        U64             id     = prepared_id_for(query, current_keyspace);
-        SchemaPin       pinned = pin(catalog.schemas);
+    PrepareResult prepare(PreparedCache& cache, engine::Database& database, String8 query, String8 keyspace) {
+        ZoneScopedN("prepared::prepare");
+        U64             id     = prepared_id_for(query, keyspace);
+        SchemaPin       pinned = pin_durable(database);
         schema::Schema& schema = pinned.version->schema;
-        PreparedCache&  cache  = catalog.prepared;
 
         auto* existing = find(cache.entries, id);
-        if (existing != nullptr && (existing->query_string != query || existing->prepare_keyspace != current_keyspace)) {
-            return create_server_error("Prepared statement id collision");
+        if (existing != nullptr && (existing->query != query || existing->keyspace != keyspace)) {
+            return server_error("Prepared statement id collision");
         }
         if (existing != nullptr && existing->schema_version == schema.version) {
-            return Prepared{.id = id, .entry = existing};
+            return Prepared{.id = id, .statement = existing};
         }
 
         auto pr = parsers::parse(query);
         if (!pr.statement) {
-            return Failure{.status = ExecutionStatus::SyntaxError, .message = pr.err.length > 0 ? move(pr.err) : AutoString8("Failed to parse CQL")};
+            return syntax_failure(pr.err);
         }
 
-        BindCollection binds = collect_bind_variables(schema, *pr.statement, current_keyspace);
+        BindCollection binds = collect_bind_variables(schema, *pr.statement, keyspace);
         if (binds.error.length > 0) {
-            return create_invalid(move(binds.error));
+            return invalid(move(binds.error));
         }
 
         if (existing == nullptr && cache.count >= MAX_LIVE_PREPARED_STATEMENTS) {
@@ -701,16 +715,18 @@ namespace cql::engine {
         }
 
         // Fresh entry, or a stale one (schema changed since it was derived) refreshed in place.
-        auto& entry            = (existing != nullptr) ? *existing : insert(cache.entries, id);
-        entry.query_string     = AutoString8(query);
-        entry.prepare_keyspace = AutoString8(current_keyspace);
-        entry.keyspace         = AutoString8("");
-        entry.table            = AutoString8("");
-        entry.bind_variables   = move(binds.specs);
-        entry.pk_indices       = {};
-        entry.schema_version   = schema.version;
+        auto& entry = (existing != nullptr) ? *existing : insert(cache.entries, id);
+        entry       = PreparedStatement{
+                  .query          = AutoString8(query),
+                  .keyspace       = AutoString8(keyspace),
+                  .table_keyspace = AutoString8(""),
+                  .table          = AutoString8(""),
+                  .bind_variables = move(binds.variables),
+                  .pk_indices     = {},
+                  .schema_version = schema.version,
+        };
 
-        visit(pr.statement->value, [&, current_keyspace](const auto& stmt) {
+        visit(pr.statement->value, [&](const auto& stmt) {
             using T               = RemoveCVRef<decltype(stmt)>;
             const TableName* name = nullptr;
             if constexpr (SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete>) {
@@ -721,9 +737,9 @@ namespace cql::engine {
             if (name == nullptr) {
                 return;
             }
-            String8 ks_name = resolve_ks_name(name->keyspace_name, current_keyspace);
-            entry.keyspace  = AutoString8(ks_name);
-            entry.table     = AutoString8(name->table_name);
+            String8 ks_name      = statement_keyspace(name->keyspace_name, keyspace);
+            entry.table_keyspace = AutoString8(ks_name);
+            entry.table          = AutoString8(name->table_name);
 
             auto ks = schema::read_keyspace(schema, ks_name).value;
             if (ks == nullptr) {
@@ -736,17 +752,68 @@ namespace cql::engine {
             entry.pk_indices = partition_key_bind_indices(*tbl, entry.bind_variables);
         });
 
-        return Prepared{.id = id, .entry = &entry};
+        return Prepared{.id = id, .statement = &entry};
     }
 
-    PreparedEntry* try_get_prepared(Catalog& catalog, U64 prepared_id) {
-        if (prepared_id == 0) {
+    PreparedStatement* find(PreparedCache& cache, engine::Database& database, U64 id) {
+        if (id == 0) {
             return nullptr;
         }
-        PreparedEntry* entry = find(catalog.prepared.entries, prepared_id);
-        if (entry == nullptr || entry->schema_version != catalog.schemas.current.version->schema.version) {
+        PreparedStatement* statement = plexdb::find(cache.entries, id);
+        if (statement == nullptr || statement->schema_version != pin_durable(database).version->schema.version) {
             return nullptr;
         }
-        return entry;
+        return statement;
+    }
+
+    // ========================================================================
+    // statements of a request
+    // ========================================================================
+    ParseResult parse(engine::Database& database, String8 query, String8 keyspace) {
+        auto parsed = parsers::parse(query);
+        if (!parsed.statement) {
+            return syntax_failure(parsed.err);
+        }
+        SchemaPin      schema = pin_durable(database);
+        BindCollection binds  = collect_bind_variables(schema.version->schema, *parsed.statement, keyspace);
+        if (binds.error.length > 0) {
+            return invalid(move(binds.error));
+        }
+        qualify_statement(*parsed.statement, keyspace);
+        return ParsedStatement{.statement = move(*parsed.statement), .bind_variables = move(binds.variables)};
+    }
+
+    ParseResult reparse(const PreparedStatement& prepared) {
+        auto parsed = parsers::parse(String8(prepared.query));
+        if (!parsed.statement) {
+            return server_error("Failed to re-parse a prepared statement");
+        }
+        qualify_statement(*parsed.statement, String8(prepared.keyspace));
+        return ParsedStatement{.statement = move(*parsed.statement), .bind_variables = prepared.bind_variables};
+    }
+
+    Optional<engine::Failure> bind(Statement& statement, DynamicArray<Term>& values) {
+        AutoString8 error = bind_values_to_statement(statement, values);
+        if (error.length > 0) {
+            return invalid(move(error));
+        }
+        return {};
+    }
+
+    Optional<engine::Failure> add_to_batch(Batch& batch, Statement statement) {
+        Batch::ModificationStatement child;
+        bool                         is_modification = visit(statement.value, [&child]<typename T>(T& stmt) {
+            if constexpr (SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete>) {
+                child.value = move(stmt);
+                return true;
+            } else {
+                return false;
+            }
+        });
+        if (!is_modification) {
+            return invalid(AutoString8("BATCH children must be INSERT, UPDATE, or DELETE"));
+        }
+        push_back(batch.statements, move(child));
+        return {};
     }
 }

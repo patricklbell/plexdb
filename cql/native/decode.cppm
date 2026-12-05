@@ -19,6 +19,7 @@ import cql.crc;
 import cql.parsers;
 import cql.column_types;
 import cql.engine;
+import cql.prepared;
 import cql.engine.types;
 import cql.engine.column_value;
 import cql.engine.statements;
@@ -106,5 +107,5 @@ export namespace cql::native {
     // <query_parameters> with the bound values left undecoded
     RawQueryParameters read_raw_query_parameters(Reader& r, U8 version);
     // decodes raw bound values against `specs`, failing `err` on a mismatch
-    DynamicArray<Term> decode_bound_values(Reader& err, const RawQueryParameters& raw, const DynamicArray<engine::BindVariableSpec>& specs, U8 version);
+    DynamicArray<Term> decode_bound_values(Reader& err, const RawQueryParameters& raw, const DynamicArray<prepared::BindVariable>& specs, U8 version);
 }

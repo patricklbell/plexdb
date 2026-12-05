@@ -13,7 +13,8 @@ import plexdb.os;
 import cql.column_types;
 import cql.engine.indexes;
 import cql.engine.io;
-import cql.engine.lookup;
+import cql.engine.name_resolution;
+import cql.engine.system_tables;
 import cql.engine.rows;
 import cql.engine.schema.types;
 import cql.engine.types;
@@ -117,11 +118,11 @@ namespace cql::engine {
     static Failure keyspace_options_failure(schema::Error error, String8 message) {
         switch (error) {
             case schema::Error::SyntaxOptions:
-                return Failure{.status = ExecutionStatus::SyntaxError, .message = AutoString8(message)};
+                return Failure{.kind = FailureKind::SyntaxError, .message = AutoString8(message)};
             case schema::Error::InvalidOptions:
-                return Failure{.status = ExecutionStatus::ConfigError, .message = AutoString8(message)};
+                return Failure{.kind = FailureKind::ConfigError, .message = AutoString8(message)};
             default:
-                return create_server_error(message);
+                return server_error(message);
         }
     }
 
@@ -133,13 +134,13 @@ namespace cql::engine {
             if (stmt.if_not_exists) {
                 co_return Done{};
             }
-            co_return create_keyspace_already_exists(stmt.name);
+            co_return keyspace_already_exists(stmt.name);
         }
 
         // @note Cassandra/Scylla allow keyspace names up to 192 chars.
         if (stmt.name.length > 192) {
             co_return Failure{
-                .status  = ExecutionStatus::Invalid,
+                .kind    = FailureKind::Invalid,
                 .message = AutoString8("Keyspace name exceeds 192 characters"),
             };
         }
@@ -148,7 +149,7 @@ namespace cql::engine {
             if (stmt.if_not_exists) {
                 co_return Done{};
             }
-            co_return create_keyspace_already_exists(stmt.name);
+            co_return keyspace_already_exists(stmt.name);
         }
 
         auto ks_res = co_await schema::create_keyspace(schema, stmt);
@@ -161,7 +162,7 @@ namespace cql::engine {
 
     coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8, const AlterKeyspace& stmt) {
         if (is_system_keyspace(stmt.keyspace)) {
-            co_return create_system_keyspace_invalid();
+            co_return system_keyspace_invalid();
         }
 
         auto ks = schema::read_keyspace(schema, stmt.keyspace).value;
@@ -169,7 +170,7 @@ namespace cql::engine {
             if (stmt.if_exists) {
                 co_return Done{};
             }
-            co_return create_keyspace_not_found(stmt.keyspace);
+            co_return keyspace_not_found(stmt.keyspace);
         }
 
         // ALTER KEYSPACE must specify at least one replication option when changing
@@ -198,7 +199,7 @@ namespace cql::engine {
             }
             if (non_class_count == 0) {
                 co_return Failure{
-                    .status  = ExecutionStatus::ConfigError,
+                    .kind    = FailureKind::ConfigError,
                     .message = AutoString8("ALTER KEYSPACE requires at least one replication option"),
                 };
             }
@@ -212,7 +213,7 @@ namespace cql::engine {
 
     coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8, const DropKeyspace& stmt) {
         if (is_system_keyspace(stmt.keyspace)) {
-            co_return create_system_keyspace_invalid();
+            co_return system_keyspace_invalid();
         }
 
         auto ks = schema::read_keyspace(schema, stmt.keyspace).value;
@@ -220,7 +221,7 @@ namespace cql::engine {
             if (stmt.if_exists) {
                 co_return Done{};
             }
-            co_return create_keyspace_not_found(stmt.keyspace);
+            co_return keyspace_not_found(stmt.keyspace);
         }
 
         co_await schema::delete_keyspace(schema, stmt.keyspace);
@@ -232,25 +233,25 @@ namespace cql::engine {
     // tables
     // ========================================================================
     coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const CreateTable& stmt) {
-        String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            co_return move(*ksr.error);
+        String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
+        ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
+        if (resolved.failure) {
+            co_return move(*resolved.failure);
         }
-        auto ks = ksr.ks;
+        schema::Keyspace* ks = resolved.keyspace;
 
         if (auto existing = schema::read_table(*ks, stmt.name.table_name); existing.value != nullptr) {
             if (stmt.if_not_exists) {
                 co_return Done{};
             }
-            co_return create_table_already_exists(ks_name, stmt.name.table_name);
+            co_return table_already_exists(ks_name, stmt.name.table_name);
         }
 
         for (U64 i = 0; i < stmt.column_definitions.length; i++) {
             for (U64 j = i + 1; j < stmt.column_definitions.length; j++) {
                 if (stmt.column_definitions[i].name.identifier == stmt.column_definitions[j].name.identifier) {
                     co_return Failure{
-                        .status  = ExecutionStatus::Invalid,
+                        .kind    = FailureKind::Invalid,
                         .message = AutoString8("Multiple definition of identifier ") + AutoString8(stmt.column_definitions[i].name.identifier),
                     };
                 }
@@ -261,46 +262,38 @@ namespace cql::engine {
         if (tbl_res.value == nullptr) {
             if (tbl_res.error == schema::Error::SyntaxOptions) {
                 co_return Failure{
-                    .status  = ExecutionStatus::SyntaxError,
+                    .kind    = FailureKind::SyntaxError,
                     .message = AutoString8(tbl_res.message),
                 };
             }
             if (tbl_res.error == schema::Error::InvalidOptions) {
                 co_return Failure{
-                    .status  = ExecutionStatus::Invalid,
+                    .kind    = FailureKind::Invalid,
                     .message = AutoString8(tbl_res.message),
                 };
             }
             if (tbl_res.error == schema::Error::MissingPrimaryKey) {
                 co_return Failure{
-                    .status  = ExecutionStatus::Invalid,
+                    .kind    = FailureKind::Invalid,
                     .message = AutoString8("No PRIMARY KEY specified (exactly one required)"),
                 };
             }
-            co_return create_server_error("Failed to create table");
+            co_return server_error("Failed to create table");
         }
 
         co_return schema_changed(SchemaChangeType::Created, SchemaChangeTarget::Table, ks_name, stmt.name.table_name);
     }
 
     coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const AlterTable& stmt) {
-        String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            if (stmt.if_exists && ksr.not_found) {
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
+        if (resolved.failure) {
+            if (stmt.if_exists && resolved.not_found) {
                 co_return Done{};
             }
-            co_return move(*ksr.error);
+            co_return move(*resolved.failure);
         }
-        auto ks = ksr.ks;
-
-        auto tbl = schema::read_table(*ks, stmt.table.table_name).value;
-        if (tbl == nullptr) {
-            if (stmt.if_exists) {
-                co_return Done{};
-            }
-            co_return create_table_not_found(ks_name, stmt.table.table_name);
-        }
+        String8        ks_name = resolved.keyspace_name;
+        schema::Table* tbl     = resolved.table;
 
         co_return co_await visit(stmt.alter_table_instruction, [tx, &schema, tbl, &ks_name, &stmt](const auto& instr) -> coroutine::Task<ExecutionResult> {
             using I = RemoveCVRef<decltype(instr)>;
@@ -309,7 +302,7 @@ namespace cql::engine {
                     auto resolved = schema::resolve_type_ast(schema, ks_name, col_def.type);
                     if (resolved.error != schema::Error::None) {
                         co_return Failure{
-                            .status   = ExecutionStatus::Invalid,
+                            .kind     = FailureKind::Invalid,
                             .message  = AutoString8(resolved.message),
                             .keyspace = AutoString8(ks_name),
                         };
@@ -319,7 +312,7 @@ namespace cql::engine {
                         if (instr.if_not_exists) {
                             continue;
                         }
-                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Column already exists")};
+                        co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Column already exists")};
                     }
                     bool found_tombstoned = false;
                     for (const auto& col : tbl->cols) {
@@ -331,7 +324,7 @@ namespace cql::engine {
                                 if (instr.if_not_exists) {
                                     goto next_col;
                                 }
-                                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Cannot re-add previously dropped column")};
+                                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot re-add previously dropped column")};
                             }
                             break;
                         }
@@ -340,7 +333,7 @@ namespace cql::engine {
                         goto next_col;
                     }
                     if (auto res = co_await schema::create_column(schema, *tbl, String8{col_def.name.identifier.c_str, col_def.name.identifier.length}, move(resolved.value), col_def._static); res.error != schema::Error::None) {
-                        co_return create_server_error("Failed to add column");
+                        co_return server_error("Failed to add column");
                     }
                 next_col:;
                 }
@@ -353,9 +346,9 @@ namespace cql::engine {
                         if (instr.if_exists) {
                             continue;
                         }
-                        co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Column does not exist")};
+                        co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Column does not exist")};
                     }
-                    Failure rejected{.status = ExecutionStatus::Invalid};
+                    Failure rejected{.kind = FailureKind::Invalid};
                     if (col_res.value->key_kind != schema::KeyKind::None) {
                         rejected.message = AutoString8("Cannot drop PRIMARY KEY part ") + String8(col_name.identifier);
                     }
@@ -382,9 +375,9 @@ namespace cql::engine {
                 }
                 co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
             } else if constexpr (SameAs<I, AlterTable::RenameColumnInstruction>) {
-                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("ALTER TABLE ... RENAME is not supported")};
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("ALTER TABLE ... RENAME is not supported")};
             } else if constexpr (SameAs<I, AlterTable::AlterColumnInstruction>) {
-                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("ALTER TABLE ... ALTER is not supported")};
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("ALTER TABLE ... ALTER is not supported")};
             } else if constexpr (SameAs<I, Options>) {
                 // Wrap loose Options in a TableOptions AST node so we can reuse schema::parse_table_options
                 CreateTable::TableOptions wrapped{};
@@ -394,7 +387,7 @@ namespace cql::engine {
                 auto popts = schema::parse_table_options(wrapped);
                 if (popts.error != schema::Error::None) {
                     co_return Failure{
-                        .status  = ExecutionStatus::SyntaxError,
+                        .kind    = FailureKind::SyntaxError,
                         .message = AutoString8(popts.message),
                     };
                 }
@@ -424,38 +417,32 @@ namespace cql::engine {
     }
 
     coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const DropTable& stmt) {
-        String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            if (stmt.if_exists && ksr.not_found) {
+        String8          ks_name  = statement_keyspace(stmt.table.keyspace_name, current_keyspace);
+        ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
+        if (resolved.failure) {
+            if (stmt.if_exists && resolved.not_found) {
                 co_return Done{};
             }
-            co_return move(*ksr.error);
+            co_return move(*resolved.failure);
         }
-        auto ks = ksr.ks;
+        schema::Keyspace* ks = resolved.keyspace;
 
         if ((co_await schema::delete_table(schema, *ks, stmt.table.table_name)).error != schema::Error::None) {
             if (stmt.if_exists) {
                 co_return Done{};
             }
-            co_return create_table_not_found(ks_name, stmt.table.table_name);
+            co_return table_not_found(ks_name, stmt.table.table_name);
         }
 
         co_return schema_changed(SchemaChangeType::Dropped, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
     }
 
     coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const TruncateTable& stmt) {
-        String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            co_return move(*ksr.error);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
+        if (resolved.failure) {
+            co_return move(*resolved.failure);
         }
-        auto ks = ksr.ks;
-
-        auto tbl = schema::read_table(*ks, stmt.table.table_name).value;
-        if (tbl == nullptr) {
-            co_return create_table_not_found(ks_name, stmt.table.table_name);
-        }
+        schema::Table* tbl = resolved.table;
 
         auto partitions = schema::partition_btree(*tbl, tx);
         co_await btree::truncate(partitions);
@@ -467,20 +454,16 @@ namespace cql::engine {
     // secondary indexes
     // ========================================================================
     coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const CreateIndex& stmt) {
-        String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            co_return move(*ksr.error);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
+        if (resolved.failure) {
+            co_return move(*resolved.failure);
         }
-        auto ks  = ksr.ks;
-        auto tbl = schema::read_table(*ks, stmt.table.table_name).value;
-        if (tbl == nullptr) {
-            co_return create_table_not_found(ks_name, stmt.table.table_name);
-        }
+        String8        ks_name = resolved.keyspace_name;
+        schema::Table* tbl     = resolved.table;
 
         Optional<U64> col_idx = schema::find_column(*tbl, stmt.column_name);
         if (!col_idx) {
-            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("column not found")};
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("column not found")};
         }
         const auto& col_type = tbl->cols[*col_idx].type.value;
 
@@ -496,35 +479,35 @@ namespace cql::engine {
             } else if (sel == "full") {
                 kind = schema::IndexKind::Full;
             } else {
-                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Unsupported index selector function")};
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Unsupported index selector function")};
             }
         }
 
         if (type_matches_tag<type::Basic>(col_type)) {
             if (stmt.selector) {
-                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Selector function on non-collection column")};
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Selector function on non-collection column")};
             }
         } else if (type_matches_tag<type::List>(col_type) || type_matches_tag<type::Set>(col_type)) {
             if (kind == schema::IndexKind::Keys || kind == schema::IndexKind::Entries) {
-                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Cannot create keys() or entries() index on a list/set column")};
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot create keys() or entries() index on a list/set column")};
             }
             const auto& el = type_matches_tag<type::List>(col_type)
                                ? get<type::List>(col_type).element
                                : get<type::Set>(col_type).key;
             if (!type_matches_tag<type::Basic>(el.value)) {
-                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Cannot index collection of complex element type")};
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot index collection of complex element type")};
             }
         } else if (type_matches_tag<type::Map>(col_type)) {
             // @note Cassandra/Scylla default plain `CREATE INDEX ON map_col` to values(map_col).
             const auto& m = get<type::Map>(col_type);
             if (!type_matches_tag<type::Basic>(m.key.value) || !type_matches_tag<type::Basic>(m.value.value)) {
-                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Cannot index map with complex key or value type")};
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot index map with complex key or value type")};
             }
         } else {
-            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("Cannot create index on column of this type")};
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot create index on column of this type")};
         }
         if (tbl->cols[*col_idx].key_kind == schema::KeyKind::PartitionKey && tbl->partition_key_col_indices.length == 1) {
-            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("cannot create secondary index on the only partition key column")};
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("cannot create secondary index on the only partition key column")};
         }
 
         AutoString8 index_name;
@@ -541,18 +524,18 @@ namespace cql::engine {
             if (stmt.if_not_exists) {
                 co_return Done{};
             }
-            co_return Failure{.status = ExecutionStatus::AlreadyExists, .message = AutoString8("index already exists")};
+            co_return Failure{.kind = FailureKind::AlreadyExists, .message = AutoString8("index already exists")};
         }
 
         auto res = co_await schema::create_index(schema, *tbl, *col_idx, index_name, kind);
         if (res.error == schema::Error::InvalidOptions) {
             co_return Failure{
-                .status  = ExecutionStatus::Invalid,
+                .kind    = FailureKind::Invalid,
                 .message = AutoString8(res.message),
             };
         }
         if (res.error != schema::Error::None) {
-            co_return create_server_error("failed to create index");
+            co_return server_error("failed to create index");
         }
         co_await backfill_index(tx, tbl, *res.value);
 
@@ -560,15 +543,15 @@ namespace cql::engine {
     }
 
     coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const DropIndex& stmt) {
-        String8 ks_name = resolve_ks_name(stmt.index_name.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            if (stmt.if_exists && ksr.not_found) {
+        String8          ks_name  = statement_keyspace(stmt.index_name.keyspace_name, current_keyspace);
+        ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
+        if (resolved.failure) {
+            if (stmt.if_exists && resolved.not_found) {
                 co_return Done{};
             }
-            co_return move(*ksr.error);
+            co_return move(*resolved.failure);
         }
-        auto ks = ksr.ks;
+        schema::Keyspace* ks = resolved.keyspace;
 
         // @note DROP INDEX <name> doesn't say which table; scan every table in the keyspace.
         String8        idx_name_str(stmt.index_name.table_name.c_str, stmt.index_name.table_name.length);
@@ -585,7 +568,7 @@ namespace cql::engine {
             if (stmt.if_exists) {
                 co_return Done{};
             }
-            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("index not found")};
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("index not found")};
         }
         co_await schema::delete_index(schema, *found_tbl, idx_name_str);
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, found_tbl->name);
@@ -595,18 +578,18 @@ namespace cql::engine {
     // user-defined types
     // ========================================================================
     coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const CreateType& stmt) {
-        String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            co_return move(*ksr.error);
+        String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
+        ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
+        if (resolved.failure) {
+            co_return move(*resolved.failure);
         }
-        auto ks = ksr.ks;
+        schema::Keyspace* ks = resolved.keyspace;
         if (schema::read_udt(*ks, stmt.name.table_name).value != nullptr) {
             if (stmt.if_not_exists) {
                 co_return Done{};
             }
             co_return Failure{
-                .status   = ExecutionStatus::AlreadyExists,
+                .kind     = FailureKind::AlreadyExists,
                 .message  = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " already exists",
                 .keyspace = AutoString8(ks_name),
             };
@@ -618,7 +601,7 @@ namespace cql::engine {
             auto resolved = schema::resolve_type_ast(schema, ks_name, fd.type);
             if (resolved.error != schema::Error::None) {
                 co_return Failure{
-                    .status   = ExecutionStatus::Invalid,
+                    .kind     = FailureKind::Invalid,
                     .message  = AutoString8(resolved.message),
                     .keyspace = AutoString8(ks_name),
                 };
@@ -629,7 +612,7 @@ namespace cql::engine {
         auto res = co_await schema::create_udt(schema, *ks, stmt.name.table_name, move(field_names), move(field_types));
         if (res.error != schema::Error::None) {
             co_return Failure{
-                .status   = ExecutionStatus::Invalid,
+                .kind     = FailureKind::Invalid,
                 .message  = AutoString8(res.message),
                 .keyspace = AutoString8(ks_name),
             };
@@ -638,15 +621,15 @@ namespace cql::engine {
     }
 
     coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const AlterType& stmt) {
-        String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            co_return move(*ksr.error);
+        String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
+        ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
+        if (resolved.failure) {
+            co_return move(*resolved.failure);
         }
-        auto ks = ksr.ks;
+        schema::Keyspace* ks = resolved.keyspace;
         if (schema::read_udt(*ks, stmt.name.table_name).value == nullptr) {
             co_return Failure{
-                .status   = ExecutionStatus::Invalid,
+                .kind     = FailureKind::Invalid,
                 .message  = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " does not exist",
                 .keyspace = AutoString8(ks_name),
             };
@@ -657,7 +640,7 @@ namespace cql::engine {
                 auto resolved = schema::resolve_type_ast(schema, ks_name, fd.type);
                 if (resolved.error != schema::Error::None) {
                     co_return Failure{
-                        .status   = ExecutionStatus::Invalid,
+                        .kind     = FailureKind::Invalid,
                         .message  = AutoString8(resolved.message),
                         .keyspace = AutoString8(ks_name),
                     };
@@ -665,7 +648,7 @@ namespace cql::engine {
                 auto res = co_await schema::alter_udt_add_field(schema, *ks, stmt.name.table_name, AutoString8(fd.name.identifier), move(resolved.value));
                 if (res.error != schema::Error::None) {
                     co_return Failure{
-                        .status   = ExecutionStatus::Invalid,
+                        .kind     = FailureKind::Invalid,
                         .message  = AutoString8(res.message),
                         .keyspace = AutoString8(ks_name),
                     };
@@ -676,7 +659,7 @@ namespace cql::engine {
             auto        res = co_await schema::alter_udt_rename_fields(schema, *ks, stmt.name.table_name, ins.old_to_new_fields);
             if (res.error != schema::Error::None) {
                 co_return Failure{
-                    .status   = ExecutionStatus::Invalid,
+                    .kind     = FailureKind::Invalid,
                     .message  = AutoString8(res.message),
                     .keyspace = AutoString8(ks_name),
                 };
@@ -686,21 +669,21 @@ namespace cql::engine {
     }
 
     coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const DropType& stmt) {
-        String8 ks_name = resolve_ks_name(stmt.name.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            if (stmt.if_exists && ksr.not_found) {
+        String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
+        ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
+        if (resolved.failure) {
+            if (stmt.if_exists && resolved.not_found) {
                 co_return Done{};
             }
-            co_return move(*ksr.error);
+            co_return move(*resolved.failure);
         }
-        auto ks = ksr.ks;
+        schema::Keyspace* ks = resolved.keyspace;
         if (schema::read_udt(*ks, stmt.name.table_name).value == nullptr) {
             if (stmt.if_exists) {
                 co_return Done{};
             }
             co_return Failure{
-                .status   = ExecutionStatus::Invalid,
+                .kind     = FailureKind::Invalid,
                 .message  = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " does not exist",
                 .keyspace = AutoString8(ks_name),
             };
@@ -708,7 +691,7 @@ namespace cql::engine {
         auto res = co_await schema::delete_udt(schema, *ks, stmt.name.table_name);
         if (res.error != schema::Error::None) {
             co_return Failure{
-                .status   = ExecutionStatus::Invalid,
+                .kind     = FailureKind::Invalid,
                 .message  = AutoString8(res.message),
                 .keyspace = AutoString8(ks_name),
             };

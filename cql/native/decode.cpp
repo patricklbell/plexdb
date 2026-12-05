@@ -616,7 +616,7 @@ namespace cql::native {
         return out;
     }
 
-    DynamicArray<Term> decode_bound_values(Reader& err, const RawQueryParameters& raw, const DynamicArray<engine::BindVariableSpec>& specs, U8 version) {
+    DynamicArray<Term> decode_bound_values(Reader& err, const RawQueryParameters& raw, const DynamicArray<prepared::BindVariable>& specs, U8 version) {
         DynamicArray<Term> values;
         if (!raw.named) {
             if (raw.raw_values.length != specs.length) {

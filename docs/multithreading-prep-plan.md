@@ -13,8 +13,8 @@ few of that plan's choices (§2).
 **Already shard-shaped**
 - **Engine per shard:** one writer at a time, readers that never block it (`Tx` handles), and
   group commit.
-- **Per-concern state:** node-wide `engine::Catalog` (immutable schema versions that requests
-  pin, prepared cache) and per-shard `engine::ShardStorage` (pager, virtual tables).
+- **Per-concern state:** `engine::Database` (a pager and the schema versions committed in it,
+  which requests pin) and `prepared::PreparedCache`, owned by the protocol layer.
 - **Request concurrency:** a connection runs many requests at once, and responses go back out
   of order by stream id.
 - **Token order:** the partition B-tree is ordered by the Cassandra Murmur3 token

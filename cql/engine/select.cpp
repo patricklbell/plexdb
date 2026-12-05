@@ -14,12 +14,11 @@ import cql.column_types;
 import cql.engine.io;
 import cql.engine.it;
 import cql.engine.key;
-import cql.engine.lookup;
+import cql.engine.name_resolution;
 import cql.engine.planner;
 import cql.engine.rows;
-import cql.engine.system_schema;
+import cql.engine.system_tables;
 import cql.engine.types;
-import cql.engine.virtual_table;
 
 using namespace cql::column_types;
 
@@ -27,79 +26,9 @@ namespace cql::engine {
     // ========================================================================
     // system tables
     // ========================================================================
-    // Rebuilds slot `idx` from build_fn only when the schema has changed since it was last
-    // cached. Returns a copy, which may be filtered and projected in place.
-    static VirtualRows cached_virtual_rows(VirtualTables& vt, const schema::Schema& schema, U64 idx, auto&& build_fn) {
-        VirtualTableCacheEntry& entry = vt.cache[idx];
-        if (entry.schema_version != schema.version) {
-            entry.rows           = build_fn();
-            entry.schema_version = schema.version;
-        }
-        return entry.rows;
-    }
-
-    // @todo in cassandra the schema is stored in the database directly, this is probably a good idea in future
-    static Optional<VirtualRows> try_system_select(VirtualTables& vt, schema::Schema& schema, String8 keyspace, String8 table) {
-        if (keyspace == "system") {
-            if (table == "local") {
-                return cached_virtual_rows(vt, schema, 0, [&] { return create_system_local(vt.native_port, schema); });
-            }
-            if (table == "peers") {
-                return cached_virtual_rows(vt, schema, 1, [&] { return create_system_peers(); });
-            }
-            if (table == "peers_v2") {
-                return cached_virtual_rows(vt, schema, 2, [&] { return create_system_peers_v2(); });
-            }
-        }
-        if (keyspace == "system_schema") {
-            if (table == "keyspaces") {
-                return cached_virtual_rows(vt, schema, 3, [&] { return create_schema_keyspaces(schema); });
-            }
-            if (table == "tables") {
-                return cached_virtual_rows(vt, schema, 4, [&] { return create_schema_tables(schema); });
-            }
-            if (table == "columns") {
-                return cached_virtual_rows(vt, schema, 5, [&] { return create_schema_columns(schema); });
-            }
-            if (table == "views") {
-                return cached_virtual_rows(vt, schema, 6, [&] { return create_schema_views(schema); });
-            }
-            if (table == "indexes") {
-                return cached_virtual_rows(vt, schema, 7, [&] { return create_schema_indexes(schema); });
-            }
-            if (table == "triggers") {
-                return cached_virtual_rows(vt, schema, 8, [&] { return create_schema_triggers(schema); });
-            }
-            if (table == "dropped_columns") {
-                return cached_virtual_rows(vt, schema, 9, [&] { return create_schema_dropped_columns(schema); });
-            }
-            if (table == "types") {
-                return cached_virtual_rows(vt, schema, 10, [&] { return create_schema_types(schema); });
-            }
-            if (table == "functions") {
-                return cached_virtual_rows(vt, schema, 11, [&] { return create_schema_functions(schema); });
-            }
-            if (table == "aggregates") {
-                return cached_virtual_rows(vt, schema, 12, [&] { return create_schema_aggregates(schema); });
-            }
-        }
-        if (keyspace == "system_virtual_schema") {
-            if (table == "keyspaces") {
-                return cached_virtual_rows(vt, schema, 13, [&] { return create_virtual_schema_keyspaces(); });
-            }
-            if (table == "tables") {
-                return cached_virtual_rows(vt, schema, 14, [&] { return create_virtual_schema_tables(); });
-            }
-            if (table == "columns") {
-                return cached_virtual_rows(vt, schema, 15, [&] { return create_virtual_schema_columns(); });
-            }
-        }
-        return {};
-    }
-
     // @note only text-column equality is applied; other predicate shapes pass through.
-    static void apply_virtual_where(VirtualRows& vr, const WhereClause& where, const EvalContext& ctx) {
-        auto matches_row = [&](const VirtualRow& row) -> bool {
+    static void apply_system_where(SystemRows& vr, const WhereClause& where, const EvalContext& ctx) {
+        auto matches_row = [&](const SystemRow& row) -> bool {
             for (const auto& rel : where.relations) {
                 bool ok = visit(rel.value, [&](const auto& r) -> bool {
                     using RT = RemoveCVRef<decltype(r)>;
@@ -140,7 +69,7 @@ namespace cql::engine {
             }
             return true;
         };
-        DynamicArray<VirtualRow> kept;
+        DynamicArray<SystemRow> kept;
         for (auto& row : vr.rows) {
             if (matches_row(row)) {
                 push_back(kept, move(row));
@@ -641,9 +570,9 @@ namespace cql::engine {
     // ── system tables ────────────────────────────────────────────────────────
     // @note a projection applies only when every clause names a column; otherwise the full row is
     // returned
-    static ExecutionResult select_virtual_rows(VirtualRows rows, const Select& stmt, const EvalContext& ctx, String8 keyspace, RowSink sink) {
+    static ExecutionResult select_system_rows(SystemRows rows, const Select& stmt, const EvalContext& ctx, String8 keyspace, RowSink sink) {
         if (stmt.where) {
-            apply_virtual_where(rows, *stmt.where, ctx);
+            apply_system_where(rows, *stmt.where, ctx);
         }
 
         DynamicArray<U64> kept;
@@ -696,47 +625,47 @@ namespace cql::engine {
         return nullptr;
     }
 
-    coroutine::Task<ExecutionResult> execute_select(ShardStorage& shard, schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink) {
+    coroutine::Task<ExecutionResult> execute_select(const LocalNode& node, schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink) {
         ZoneScopedN("engine::select");
-        String8 ks_name = resolve_ks_name(stmt.from.keyspace_name, current_keyspace);
+        String8 ks_name = statement_keyspace(stmt.from.keyspace_name, current_keyspace);
         if (ks_name.length == 0) {
-            co_return create_no_keyspace_specified();
+            co_return no_keyspace_specified();
         }
-        if (auto system_rows = try_system_select(shard.virtual_tables, schema, ks_name, stmt.from.table_name)) {
-            co_return select_virtual_rows(move(*system_rows), stmt, ctx, ks_name, sink);
+        if (auto system_rows = read_system_table(node, schema, ks_name, stmt.from.table_name)) {
+            co_return select_system_rows(move(*system_rows), stmt, ctx, ks_name, sink);
         }
         // reading a system table that isn't implemented is a missing table, not a modification
         if (is_system_keyspace(ks_name)) {
-            co_return create_table_not_found(ks_name, stmt.from.table_name);
+            co_return table_not_found(ks_name, stmt.from.table_name);
         }
         auto ks = schema::read_keyspace(schema, ks_name).value;
         if (ks == nullptr) {
-            co_return create_keyspace_not_found(ks_name);
+            co_return keyspace_not_found(ks_name);
         }
         auto tbl = schema::read_table(*ks, stmt.from.table_name).value;
         if (tbl == nullptr) {
-            co_return create_table_not_found(ks_name, stmt.from.table_name);
+            co_return table_not_found(ks_name, stmt.from.table_name);
         }
 
         if (stmt.transform && *stmt.transform == Select::Transform::JSON) {
-            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("SELECT JSON is not supported")};
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("SELECT JSON is not supported")};
         }
         if (stmt.group_by) {
-            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("GROUP BY is not supported")};
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("GROUP BY is not supported")};
         }
         if (stmt.per_partition_limit.value) {
-            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("PER PARTITION LIMIT is not supported")};
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("PER PARTITION LIMIT is not supported")};
         }
         U64 limit = MAX_U64;
         if (type_matches_tag<S64>(stmt.limit.value)) {
             if (get<S64>(stmt.limit.value) <= 0) {
-                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("LIMIT must be strictly positive")};
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("LIMIT must be strictly positive")};
             }
             limit = U64(get<S64>(stmt.limit.value));
         }
 
         planner::SelectPlan plan = planner::plan_select(stmt, *tbl, ctx);
-        if (auto err = create_error_if_plan_invalid(plan.result)) {
+        if (auto err = planner::plan_failure(plan.result)) {
             co_return move(*err);
         }
         if (plan.projection.ops.length == 0) {
@@ -748,7 +677,7 @@ namespace cql::engine {
         if (plan.locator.index_col_idx) {
             index = find_live_index(*tbl, *plan.locator.index_col_idx);
             if (index == nullptr) {
-                co_return create_server_error("secondary index not found");
+                co_return server_error("secondary index not found");
             }
         }
         bool by_partition = plan.locator.pk.has_in || plan.locator.pk.in_values.length > 0;

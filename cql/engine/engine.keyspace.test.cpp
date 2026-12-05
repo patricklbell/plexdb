@@ -18,11 +18,11 @@ namespace {
         return rows.rows[0];
     }
 
-    engine::ExecutionStatus failure_status(Database& d, String8 cql) {
+    engine::FailureKind failure_kind(Database& d, String8 cql) {
         INFO(cql);
         auto result = run(d, cql, discard_rows());
         REQUIRE(type_matches_tag<engine::Failure>(result));
-        return get<engine::Failure>(result).status;
+        return get<engine::Failure>(result).kind;
     }
 }
 
@@ -59,11 +59,11 @@ TEST_CASE("A rejected ALTER KEYSPACE changes nothing", "[cql][engine][keyspace]"
     exec(d, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2};");
     AutoString8 before = keyspace_options(d);
 
-    CHECK(failure_status(d, "ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 0};") == engine::ExecutionStatus::ConfigError);
-    CHECK(failure_status(d, "ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy'};") == engine::ExecutionStatus::ConfigError);
-    CHECK(failure_status(d, "ALTER KEYSPACE ks WITH durable_writes = false AND speed = 'fast';") == engine::ExecutionStatus::ConfigError);
-    CHECK(failure_status(d, "ALTER KEYSPACE system WITH durable_writes = false;") == engine::ExecutionStatus::Invalid);
-    CHECK(failure_status(d, "ALTER KEYSPACE missing WITH durable_writes = false;") == engine::ExecutionStatus::Invalid);
+    CHECK(failure_kind(d, "ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 0};") == engine::FailureKind::ConfigError);
+    CHECK(failure_kind(d, "ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy'};") == engine::FailureKind::ConfigError);
+    CHECK(failure_kind(d, "ALTER KEYSPACE ks WITH durable_writes = false AND speed = 'fast';") == engine::FailureKind::ConfigError);
+    CHECK(failure_kind(d, "ALTER KEYSPACE system WITH durable_writes = false;") == engine::FailureKind::Invalid);
+    CHECK(failure_kind(d, "ALTER KEYSPACE missing WITH durable_writes = false;") == engine::FailureKind::Invalid);
     CHECK(keyspace_options(d) == before);
 
     reopen(d);

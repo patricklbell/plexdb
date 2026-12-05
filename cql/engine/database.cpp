@@ -3,13 +3,11 @@ module;
 #include <cstring>
 #include <plexdb/support/tracy/tracy.hpp>
 
-module cql.engine.catalog;
+module cql.engine.database;
 
 import plexdb.btree.types;
 import plexdb.os;
 import plexdb.pager.types;
-
-using namespace cql::column_types;
 
 namespace cql::engine {
     // ========================================================================
@@ -60,6 +58,10 @@ namespace cql::engine {
         return SchemaPin{v};
     }
 
+    SchemaPin pin_durable(const Database& database) {
+        return pin_at(database.schemas, pager::durable_snapshot(*database.pager));
+    }
+
     void prune(SchemaVersions& versions, U64 oldest_snapshot) {
         SchemaVersion* v = versions.current.version;
         while (v != nullptr && v->commit_seq > oldest_snapshot) {
@@ -88,12 +90,12 @@ namespace cql::engine {
         versions.current             = move(next);
     }
 
-    coroutine::Task<> load_catalog(Catalog& catalog, Pager& pager) {
+    coroutine::Task<void> load_schema(Database& database) {
         // @note writes nothing, so its commit returns the seq of the state it read
-        pager::WriteTx tx     = co_await pager::begin_write(pager);
+        pager::WriteTx tx     = co_await pager::begin_write(*database.pager);
         SchemaPin      loaded = co_await load_schema_version(tx.handle);
         U64            seq    = co_await pager::commit(move(tx));
-        publish(catalog.schemas, move(loaded), seq);
+        publish(database.schemas, move(loaded), seq);
     }
 
     coroutine::Task<void> create_database(Pager& pager) {

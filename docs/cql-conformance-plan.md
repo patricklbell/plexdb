@@ -324,7 +324,7 @@ visible(cell, column) =
 ```
 
 Called by the projection path and the mutation-apply path. Populate
-`system_schema.dropped_columns` (currently a `@todo` at `system_schema.cpp:493`,
+`system_schema.dropped_columns` (currently a `@todo` in `system_tables.cpp`,
 part of §H11) from the same field.
 
 **2. Range-tombstone timestamp reconciliation across flush boundaries.**

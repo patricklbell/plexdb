@@ -85,8 +85,8 @@ namespace cql::test {
         assert_true(!is_zero_handle(f.db_file) && !is_zero_handle(f.wal_file), "open_server failed to create temp files");
         co_await create_test_pager(f.pager, f.db_file, f.wal_file, f.page_size);
         co_await engine::create_database(f.pager);
-        f.shard = engine::ShardStorage{.pager = &f.pager, .virtual_tables = {}};
-        co_await engine::load_catalog(f.catalog, f.pager);
+        f.database = engine::Database{.pager = &f.pager, .schemas = {}, .node = {}};
+        co_await engine::load_schema(f.database);
     }
 
     void close_server(ServerFixture& f) {

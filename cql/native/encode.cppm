@@ -19,6 +19,7 @@ import cql.crc;
 import cql.parsers;
 import cql.column_types;
 import cql.engine;
+import cql.prepared;
 import cql.engine.types;
 import cql.engine.column_value;
 import cql.engine.statements;
@@ -50,7 +51,7 @@ export namespace cql::native {
     void append_cql_value(Frame& f, const ColumnValue& value, const type::Type& cdtype);
 
     void append_type_codes_option(Frame& f, const type::Type& cdtype);
-    void append_error_body(Frame& f, engine::ExecutionStatus status, String8 message, String8 keyspace = "", String8 table = "");
+    void append_failure(Frame& f, const engine::Failure& failure);
     void append_unprepared_error(Frame& f, const U8* id, U16 id_len);
     void append_result_void(Frame& f);
     void append_result_set_keyspace(Frame& f, String8 keyspace);
@@ -68,10 +69,10 @@ export namespace cql::native {
     void            finish_rows(RowsFrame& rows);
 
     void append_string_list(Frame& f, const String8* items, U16 n);
-    void append_result_prepared(Frame& f, U64 id, const engine::PreparedEntry& entry);
+    void append_result_prepared(Frame& f, U64 id, const prepared::PreparedStatement& statement);
 
     coroutine::Task<> send_error(ConnectionState& c, S16 stream, S32 code, String8 message);
-    coroutine::Task<> send_status_error(ConnectionState& c, S16 stream, engine::ExecutionStatus status, String8 message);
+    coroutine::Task<> send_failure(ConnectionState& c, S16 stream, const engine::Failure& failure);
     // a Reader failure: framing problems as PROTOCOL_ERROR, bad values as INVALID
     coroutine::Task<> send_reader_error(ConnectionState& c, S16 stream, const Reader& r);
 }

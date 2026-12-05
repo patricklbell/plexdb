@@ -49,16 +49,12 @@ namespace cql::test {
     }
 
     static void load(Database& d) {
-        // @note heap: the prepared cache is large for a stack
-        d.catalog = new (os::allocate_zero(sizeof(engine::Catalog))) engine::Catalog{};
-        d.shard   = engine::ShardStorage{.pager = &d.pager, .virtual_tables = {}};
-        run_test_task(engine::load_catalog(*d.catalog, d.pager));
+        d.database = engine::Database{.pager = &d.pager, .schemas = {}, .node = {}};
+        run_test_task(engine::load_schema(d.database));
     }
 
     static void unload(Database& d) {
-        d.catalog->~Catalog();
-        os::deallocate(d.catalog);
-        d.catalog = nullptr;
+        d.database = engine::Database{};
     }
 
     Database::Database() {
@@ -84,9 +80,9 @@ namespace cql::test {
     static coroutine::Task<engine::ExecutionResult> execute(Database* d, String8 cql, engine::RowSink sink) {
         auto pr = parsers::parse(cql);
         if (!pr.statement) {
-            co_return engine::Failure{.status = engine::ExecutionStatus::SyntaxError, .message = AutoString8(cql)};
+            co_return engine::Failure{.kind = engine::FailureKind::SyntaxError, .message = AutoString8(cql)};
         }
-        co_return co_await engine::execute(d->shard, *d->catalog, *pr.statement, "", sink);
+        co_return co_await engine::execute(d->database, *pr.statement, "", sink);
     }
 
     engine::ExecutionResult run(Database& d, String8 cql, engine::RowSink sink) {

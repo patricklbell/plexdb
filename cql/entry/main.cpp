@@ -16,6 +16,7 @@ import plexdb.arena;
 import plexdb.aio;
 
 import cql.engine;
+import cql.prepared;
 import cql.native;
 
 using namespace cql;
@@ -29,7 +30,7 @@ static void                                         assert_handler(const char* m
 static void                                         crash_handler(int signal_number);
 static void                                         signal_handler(int);
 static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override = {});
-static coroutine::Task<bool>                        open_database(Pager& pager, aio::FileIOContext& io, pager::PagerFiles files, pager::Config config, engine::Catalog& catalog);
+static coroutine::Task<bool>                        open_database(engine::Database& database, aio::FileIOContext& io, pager::PagerFiles files, pager::Config config);
 
 int main(int argc, char* argv[]) {
     plexdb::threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
@@ -143,15 +144,13 @@ int main(int argc, char* argv[]) {
             .page_cache_pages    = page_cache_pages,
             .wal_initial_bytes   = wal_initial_bytes,
         };
-        engine::ShardStorage shard{
-            .pager = &pager, .virtual_tables = {.native_port = port, .cache = {}}
-        };
-        engine::Catalog catalog;
+        engine::Database        database{.pager = &pager, .schemas = {}, .node = {.native_port = port}};
+        prepared::PreparedCache prepared_statements;
 
         pager::PagerFiles files{
             .db = db_file, .wal = {os::Handle(wal_file), os::Handle(wal2_file)}
         };
-        if (aio::run(io_poll, open_database(pager, file_io_ctx, files, pager_config, catalog), file_io_consumer)) {
+        if (aio::run(io_poll, open_database(database, file_io_ctx, files, pager_config), file_io_consumer)) {
             println("created new database \"", db_path, "\"");
         }
         // the db and WAL files may have just been created; their entries must be durable before
@@ -163,7 +162,7 @@ int main(int argc, char* argv[]) {
         };
         aio::Interrupt    interrupt{g_signal_notifier, io_poll};
         Optional<String8> err = native::run(
-            port, shard, catalog, on_ready, !no_uring,
+            port, database, prepared_statements, on_ready, !no_uring,
             file_io_consumer, interrupt, io_poll, network_budget_override, server_config
         );
         if (err) {
@@ -240,11 +239,11 @@ static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(Tagge
 }
 
 // opens the database, creating it when its file is empty; true when it created one
-static coroutine::Task<bool> open_database(Pager& pager, aio::FileIOContext& io, pager::PagerFiles files, pager::Config config, engine::Catalog& catalog) {
-    bool created = co_await pager::open(pager, io, files, config);
+static coroutine::Task<bool> open_database(engine::Database& database, aio::FileIOContext& io, pager::PagerFiles files, pager::Config config) {
+    bool created = co_await pager::open(*database.pager, io, files, config);
     if (created) {
-        co_await engine::create_database(pager);
+        co_await engine::create_database(*database.pager);
     }
-    co_await engine::load_catalog(catalog, pager);
+    co_await engine::load_schema(database);
     co_return created;
 }

@@ -81,6 +81,11 @@ export namespace cql::native {
         constexpr S32 SERVER_ERROR    = 0x0000;
         constexpr S32 PROTOCOL_ERROR  = 0x000A;
         constexpr S32 BAD_CREDENTIALS = 0x0100;
+        constexpr S32 SYNTAX_ERROR    = 0x2000;
+        constexpr S32 INVALID         = 0x2200;
+        constexpr S32 CONFIG_ERROR    = 0x2300;
+        constexpr S32 ALREADY_EXISTS  = 0x2400;
+        constexpr S32 UNPREPARED      = 0x2500;
     }
 
     namespace event_types {

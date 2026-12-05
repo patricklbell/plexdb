@@ -21,6 +21,7 @@ import cql.crc;
 import cql.parsers;
 import cql.column_types;
 import cql.engine;
+import cql.prepared;
 import cql.engine.types;
 import cql.engine.column_value;
 import cql.engine.statements;
@@ -102,11 +103,7 @@ namespace cql::native {
     // A SELECT has already written its rows into `rows` while it executed.
     static coroutine::Task<> send_execution_result(ConnectionState& c, const SchemaChangeSubscribers& subscribers, S16 stream, const engine::ExecutionResult& result, RowsFrame& rows) {
         if (type_matches_tag<engine::Failure>(result)) {
-            const auto& failure = get<engine::Failure>(result);
-            Frame       frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
-            String8     msg = failure.message.length ? String8(failure.message) : engine::to_str(failure.status);
-            append_error_body(frame, failure.status, msg, String8(failure.keyspace), String8(failure.table));
-            co_await send_frame(frame);
+            co_await send_failure(c, stream, get<engine::Failure>(result));
             co_return;
         }
         if (type_matches_tag<engine::Rows>(result)) {
@@ -144,17 +141,32 @@ namespace cql::native {
         c.keyspace = move(keyspace);
     }
 
-    // Executes with `keyspace` as the statement's current keyspace and sends the result; a
+    // Runs a bound statement with `keyspace` as its session keyspace and sends the result; a
     // successful USE updates the connection's keyspace.
-    static coroutine::Task<> execute_and_respond(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Statement& stmt, DynamicArray<Term>&& values, String8 keyspace) {
+    static coroutine::Task<> execute_and_respond(ConnectionState& c, engine::Database& database, const SchemaChangeSubscribers& subscribers, S16 stream, const Statement& stmt, String8 keyspace) {
         Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
         RowsFrame rows{.frame = &rows_frame};
         ZoneScopedN("engine::execute");
-        auto result = co_await engine::execute(shard, catalog, stmt, move(values), keyspace, rows_sink(rows));
+        auto result = co_await engine::execute(database, stmt, keyspace, rows_sink(rows));
         if (type_matches_tag<engine::KeyspaceSet>(result)) {
             set_keyspace(c, get<engine::KeyspaceSet>(result).keyspace);
         }
         co_await send_execution_result(c, subscribers, stream, result, rows);
+    }
+
+    // Decodes the request's values for `parsed` and binds them. Returns false once a response has
+    // been sent.
+    static coroutine::Task<bool> decode_and_bind(ConnectionState& c, S16 stream, Reader& r, const RawQueryParameters& raw, prepared::ParsedStatement& parsed) {
+        DynamicArray<Term> values = decode_bound_values(r, raw, parsed.bind_variables, c.version);
+        if (!reader_ok(r)) {
+            co_await send_reader_error(c, stream, r);
+            co_return false;
+        }
+        if (auto failure = prepared::bind(parsed.statement, values)) {
+            co_await send_failure(c, stream, *failure);
+            co_return false;
+        }
+        co_return true;
     }
 
     static U64 prepared_id_from_bytes(TArrayView<const U8> id) {
@@ -306,50 +318,45 @@ namespace cql::native {
         return *timestamp_us >= now - CLIENT_TIMESTAMP_TOLERANCE_US && *timestamp_us <= now + CLIENT_TIMESTAMP_TOLERANCE_US;
     }
 
-    // Executes a statement whose bind values are still raw; the bind specs depend on the keyspace.
-    static coroutine::Task<> run_statement(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Statement& stmt, Reader& r, const RawQueryParameters& raw, String8 keyspace, const DynamicArray<engine::BindVariableSpec>& specs) {
-        DynamicArray<Term> values = decode_bound_values(r, raw, specs, c.version);
-        if (!reader_ok(r)) {
-            co_await send_reader_error(c, stream, r);
-            co_return;
+    // Rejects query parameters this server cannot honour. Returns false once a response has been
+    // sent.
+    static coroutine::Task<bool> check_query_parameters(ConnectionState& c, S16 stream, const QueryParameters& params) {
+        if (params.has_paging) {
+            co_await send_error(c, stream, error_codes::INVALID, "Paging state is not supported: this server never returns one");
+            co_return false;
         }
-        co_await execute_and_respond(c, shard, catalog, subscribers, stream, stmt, move(values), keyspace);
+        if (!client_timestamp_acceptable(params.timestamp)) {
+            co_await send_error(c, stream, error_codes::INVALID, CLIENT_TIMESTAMP_ERROR);
+            co_return false;
+        }
+        co_return true;
     }
 
-    static coroutine::Task<> handle_query(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
+    static coroutine::Task<> handle_query(ConnectionState& c, engine::Database& database, const SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
         String8 query = read_long_string(r);
         auto    raw   = read_raw_query_parameters(r, c.version);
         if (!reader_ok(r)) {
             co_await send_reader_error(c, stream, r);
             co_return;
         }
-        if (raw.params.has_paging) {
-            co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, "Paging state is not supported: this server never returns one");
-            co_return;
-        }
-        if (!client_timestamp_acceptable(raw.params.timestamp)) {
-            co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, CLIENT_TIMESTAMP_ERROR);
+        if (!co_await check_query_parameters(c, stream, raw.params)) {
             co_return;
         }
 
-        auto pr = parsers::parse(query);
-        if (!pr.statement) {
-            String8 msg = pr.err.length ? String8(pr.err) : String8("Failed to parse CQL");
-            co_await send_status_error(c, stream, engine::ExecutionStatus::SyntaxError, msg);
+        String8               keyspace = raw.params.keyspace ? *raw.params.keyspace : String8(c.keyspace);
+        prepared::ParseResult parsed   = prepared::parse(database, query, keyspace);
+        if (type_matches_tag<engine::Failure>(parsed)) {
+            co_await send_failure(c, stream, get<engine::Failure>(parsed));
             co_return;
         }
-
-        String8           keyspace = raw.params.keyspace ? *raw.params.keyspace : String8(c.keyspace);
-        engine::SchemaPin schema   = engine::pin(catalog.schemas);
-        auto              binds    = engine::collect_bind_variables(schema.version->schema, *pr.statement, keyspace);
-        if (binds.error.length > 0) {
-            co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, String8(binds.error));
+        auto& statement = get<prepared::ParsedStatement>(parsed);
+        if (!co_await decode_and_bind(c, stream, r, raw, statement)) {
             co_return;
         }
-        co_await run_statement(c, shard, catalog, subscribers, stream, *pr.statement, r, raw, keyspace, binds.specs);
+        co_await execute_and_respond(c, database, subscribers, stream, statement.statement, keyspace);
     }
 
-    static coroutine::Task<> handle_prepare(ConnectionState& c, engine::Catalog& catalog, S16 stream, Reader& r) {
+    static coroutine::Task<> handle_prepare(ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, S16 stream, Reader& r) {
         String8 query    = read_long_string(r);
         String8 keyspace = String8(c.keyspace);
         if (c.version >= 5) {
@@ -363,21 +370,24 @@ namespace cql::native {
             co_return;
         }
 
-        auto result = engine::prepare(catalog, query, keyspace);
+        auto result = prepared::prepare(cache, database, query, keyspace);
         if (type_matches_tag<engine::Failure>(result)) {
-            const auto& failure = get<engine::Failure>(result);
-            String8     msg     = failure.message.length ? String8(failure.message) : engine::to_str(failure.status);
-            co_await send_status_error(c, stream, failure.status, msg);
+            co_await send_failure(c, stream, get<engine::Failure>(result));
             co_return;
         }
-        const auto& prepared = get<engine::Prepared>(result);
-
-        Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
-        append_result_prepared(frame, prepared.id, *prepared.entry);
+        const auto& statement = get<prepared::Prepared>(result);
+        Frame       frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+        append_result_prepared(frame, statement.id, *statement.statement);
         co_await send_frame(frame);
     }
 
-    static coroutine::Task<> handle_execute(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
+    static coroutine::Task<> send_unprepared(ConnectionState& c, S16 stream, TArrayView<const U8> id) {
+        Frame frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
+        append_unprepared_error(frame, id.ptr, U16(id.length));
+        co_await send_frame(frame);
+    }
+
+    static coroutine::Task<> handle_execute(ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
         TArrayView<const U8> id = read_short_bytes(r);
         if (c.version >= 5) {
             (void)read_short_bytes(r); // result_metadata_id
@@ -387,55 +397,55 @@ namespace cql::native {
             co_await send_reader_error(c, stream, r);
             co_return;
         }
-        if (raw.params.has_paging) {
-            co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, "Paging state is not supported: this server never returns one");
-            co_return;
-        }
-        if (!client_timestamp_acceptable(raw.params.timestamp)) {
-            co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, CLIENT_TIMESTAMP_ERROR);
+        if (!co_await check_query_parameters(c, stream, raw.params)) {
             co_return;
         }
 
-        U64   prepared_id = prepared_id_from_bytes(id);
-        auto* entry       = engine::try_get_prepared(catalog, prepared_id);
-        if (entry == nullptr) {
-            Frame frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
-            append_unprepared_error(frame, id.ptr, U16(id.length));
-            co_await send_frame(frame);
+        prepared::PreparedStatement* statement = prepared::find(cache, database, prepared_id_from_bytes(id));
+        if (statement == nullptr) {
+            co_await send_unprepared(c, stream, id);
             co_return;
         }
-
-        DynamicArray<Term> values = decode_bound_values(r, raw, entry->bind_variables, c.version);
-        if (!reader_ok(r)) {
-            co_await send_reader_error(c, stream, r);
+        prepared::ParseResult parsed = prepared::reparse(*statement);
+        if (type_matches_tag<engine::Failure>(parsed)) {
+            co_await send_failure(c, stream, get<engine::Failure>(parsed));
             co_return;
         }
-        Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
-        RowsFrame rows{.frame = &rows_frame};
-        ZoneScopedN("engine::execute(prepared)");
-        auto result = co_await engine::execute(shard, catalog, prepared_id, move(values), rows_sink(rows));
-        if (type_matches_tag<engine::KeyspaceSet>(result)) {
-            set_keyspace(c, get<engine::KeyspaceSet>(result).keyspace);
+        auto& bound = get<prepared::ParsedStatement>(parsed);
+        if (!co_await decode_and_bind(c, stream, r, raw, bound)) {
+            co_return;
         }
-        co_await send_execution_result(c, subscribers, stream, result, rows);
+        co_await execute_and_respond(c, database, subscribers, stream, bound.statement, String8(statement->keyspace));
     }
 
-    static coroutine::Task<> handle_batch(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
-        struct RawChild {
-            U8                     kind = 0;
-            String8                query;
-            TArrayView<const U8>   id{};
-            DynamicArray<RawValue> values;
-        };
+    struct BatchChild {
+        U8                     kind = 0; // 0: query text, 1: prepared id
+        String8                query;
+        TArrayView<const U8>   id{};
+        DynamicArray<RawValue> values;
+    };
 
+    // The statement of a BATCH child, or empty when its prepared id is unknown.
+    static Optional<prepared::ParseResult> batch_child_statement(engine::Database& database, prepared::PreparedCache& cache, const BatchChild& child, String8 keyspace) {
+        if (child.kind == 0) {
+            return prepared::parse(database, child.query, keyspace);
+        }
+        prepared::PreparedStatement* statement = prepared::find(cache, database, prepared_id_from_bytes(child.id));
+        if (statement == nullptr) {
+            return {};
+        }
+        return prepared::reparse(*statement);
+    }
+
+    static coroutine::Task<> handle_batch(ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const SchemaChangeSubscribers& subscribers, S16 stream, Reader& r) {
         U8 batch_type = read_u8(r);
         if (reader_ok(r) && batch_type > 2) {
             reader_fail_protocol(r, "Invalid BATCH type");
         }
-        U16                    n = read_u16(r);
-        DynamicArray<RawChild> children;
+        U16                      n = read_u16(r);
+        DynamicArray<BatchChild> children;
         for (U16 i = 0; i < n && reader_ok(r); i++) {
-            RawChild child{};
+            BatchChild child{};
             child.kind = read_u8(r);
             if (child.kind == 0) {
                 child.query = read_long_string(r);
@@ -477,92 +487,48 @@ namespace cql::native {
             co_return;
         }
         if (!client_timestamp_acceptable(batch_timestamp)) {
-            co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, CLIENT_TIMESTAMP_ERROR);
+            co_await send_error(c, stream, error_codes::INVALID, CLIENT_TIMESTAMP_ERROR);
             co_return;
         }
 
-        engine::SchemaPin schema = engine::pin(catalog.schemas);
-        Batch             batch{};
+        Batch batch{};
         batch.kind = batch_type == 0 ? Batch::Kind::LOGGED
                    : batch_type == 1 ? Batch::Kind::UNLOGGED
                                      : Batch::Kind::COUNTER;
 
-        for (RawChild& child : children) {
-            Optional<Statement>                    stmt;
-            DynamicArray<engine::BindVariableSpec> specs;
-            if (child.kind == 0) {
-                auto parsed = parsers::parse(child.query);
-                if (!parsed.statement) {
-                    String8 msg = parsed.err.length ? String8(parsed.err) : String8("Failed to parse CQL in BATCH child");
-                    co_await send_status_error(c, stream, engine::ExecutionStatus::SyntaxError, msg);
-                    co_return;
-                }
-                auto binds = engine::collect_bind_variables(schema.version->schema, *parsed.statement, keyspace);
-                if (binds.error.length > 0) {
-                    co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, String8(binds.error));
-                    co_return;
-                }
-                specs = move(binds.specs);
-                engine::qualify_statement(*parsed.statement, keyspace);
-                stmt = move(*parsed.statement);
-            } else {
-                auto* entry = engine::try_get_prepared(catalog, prepared_id_from_bytes(child.id));
-                if (entry == nullptr) {
-                    Frame frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
-                    append_unprepared_error(frame, child.id.ptr, U16(child.id.length));
-                    co_await send_frame(frame);
-                    co_return;
-                }
-                auto parsed = parsers::parse(String8(entry->query_string));
-                if (!parsed.statement) {
-                    co_await send_status_error(c, stream, engine::ExecutionStatus::ServerError, "Failed to re-parse prepared BATCH child");
-                    co_return;
-                }
-                specs = entry->bind_variables;
-                engine::qualify_statement(*parsed.statement, String8(entry->prepare_keyspace));
-                stmt = move(*parsed.statement);
+        for (BatchChild& child : children) {
+            Optional<prepared::ParseResult> parsed = batch_child_statement(database, cache, child, keyspace);
+            if (!parsed) {
+                co_await send_unprepared(c, stream, child.id);
+                co_return;
             }
-
+            if (type_matches_tag<engine::Failure>(*parsed)) {
+                co_await send_failure(c, stream, get<engine::Failure>(*parsed));
+                co_return;
+            }
+            auto&              bound = get<prepared::ParsedStatement>(*parsed);
             RawQueryParameters raw{};
-            raw.has_values            = true;
-            raw.raw_values            = move(child.values);
-            DynamicArray<Term> values = decode_bound_values(r, raw, specs, c.version);
-            if (!reader_ok(r)) {
-                co_await send_reader_error(c, stream, r);
+            raw.has_values = true;
+            raw.raw_values = move(child.values);
+            if (!co_await decode_and_bind(c, stream, r, raw, bound)) {
                 co_return;
             }
-            if (AutoString8 bind_error = engine::bind_values_to_statement(*stmt, values); bind_error.length > 0) {
-                co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, String8(bind_error));
+            if (auto failure = prepared::add_to_batch(batch, move(bound.statement))) {
+                co_await send_failure(c, stream, *failure);
                 co_return;
             }
-
-            Batch::ModificationStatement mod;
-            bool                         is_mutation = visit(stmt->value, [&](auto& s) -> bool {
-                using ST = RemoveCVRef<decltype(s)>;
-                if constexpr (SameAs<ST, Insert> || SameAs<ST, Update> || SameAs<ST, Delete>) {
-                    mod.value = move(s);
-                    return true;
-                } else {
-                    return false;
-                }
-            });
-            if (!is_mutation) {
-                co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, "BATCH children must be INSERT, UPDATE, or DELETE");
-                co_return;
-            }
-            push_back(batch.statements, move(mod));
         }
 
         Statement stmt;
         stmt.value = move(batch);
-        co_await execute_and_respond(c, shard, catalog, subscribers, stream, stmt, DynamicArray<Term>{}, keyspace);
+        co_await execute_and_respond(c, database, subscribers, stream, stmt, keyspace);
     }
 
     // ========================================================================
     // envelope dispatch
     // ========================================================================
     // Returns false when the connection must be closed.
-    static coroutine::Task<bool> handle_envelope(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, const U8* header, const U8* body, U64 body_len) {
+    static coroutine::Task<bool> handle_envelope(ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, const U8* header, const U8* body, U64 body_len) {
         ZoneScopedN("handle_envelope");
         const U8  version = header[0] & 0x7Fu;
         const U8  flags   = header[1];
@@ -657,19 +623,19 @@ namespace cql::native {
                 co_await handle_register(c, subscribers, stream, r);
                 break;
             case op_codes::QUERY:
-                co_await handle_query(c, shard, catalog, subscribers, stream, r);
+                co_await handle_query(c, database, subscribers, stream, r);
                 cql::log::db_operation_duration(os::monotonic_us() - t0);
                 break;
             case op_codes::PREPARE:
-                co_await handle_prepare(c, catalog, stream, r);
+                co_await handle_prepare(c, database, cache, stream, r);
                 cql::log::db_operation_duration(os::monotonic_us() - t0);
                 break;
             case op_codes::EXECUTE:
-                co_await handle_execute(c, shard, catalog, subscribers, stream, r);
+                co_await handle_execute(c, database, cache, subscribers, stream, r);
                 cql::log::db_operation_duration(os::monotonic_us() - t0);
                 break;
             case op_codes::BATCH:
-                co_await handle_batch(c, shard, catalog, subscribers, stream, r);
+                co_await handle_batch(c, database, cache, subscribers, stream, r);
                 cql::log::db_operation_duration(os::monotonic_us() - t0);
                 break;
             default:
@@ -714,9 +680,9 @@ namespace cql::native {
     };
 
     // @note the shared state is owned by native::run and outlives every request task
-    static coroutine::Task<> run_request(ConnectionState* c, engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, DynamicArray<U8> envelope) {
+    static coroutine::Task<> run_request(ConnectionState* c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, DynamicArray<U8> envelope) {
         RequestHold hold{c};
-        bool        keep = co_await handle_envelope(*c, shard, catalog, config, subscribers, envelope.ptr, envelope.ptr + V4_FRAME_HEADER_BYTE_COUNT, envelope.length - V4_FRAME_HEADER_BYTE_COUNT);
+        bool        keep = co_await handle_envelope(*c, database, cache, config, subscribers, envelope.ptr, envelope.ptr + V4_FRAME_HEADER_BYTE_COUNT, envelope.length - V4_FRAME_HEADER_BYTE_COUNT);
         c->closing |= !keep;
         hold.finish();
     }
@@ -728,7 +694,7 @@ namespace cql::native {
 
     // Runs one complete envelope: inline after draining for connection-state requests, otherwise
     // as a concurrent request. Returns false once the connection must close.
-    static coroutine::Task<bool> dispatch_envelope(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const U8* envelope, U64 size) {
+    static coroutine::Task<bool> dispatch_envelope(ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const U8* envelope, U64 size) {
         if (runs_alone(c, envelope[4])) {
             while (c.in_flight > 0) {
                 co_await coroutine::wait(c.request_waiters);
@@ -736,7 +702,7 @@ namespace cql::native {
             if (c.closing) {
                 co_return false;
             }
-            co_return co_await handle_envelope(c, shard, catalog, config, subscribers, envelope, envelope + V4_FRAME_HEADER_BYTE_COUNT, size - V4_FRAME_HEADER_BYTE_COUNT);
+            co_return co_await handle_envelope(c, database, cache, config, subscribers, envelope, envelope + V4_FRAME_HEADER_BYTE_COUNT, size - V4_FRAME_HEADER_BYTE_COUNT);
         }
 
         U64 limit = max(config.max_in_flight_per_connection, U64(1));
@@ -752,11 +718,11 @@ namespace cql::native {
         resize(copy, size);
         os::memory_copy(copy.ptr, envelope, size);
         c.in_flight++;
-        coroutine::spawn(requests, run_request(&c, shard, catalog, config, subscribers, move(copy)));
+        coroutine::spawn(requests, run_request(&c, database, cache, config, subscribers, move(copy)));
         co_return !c.closing;
     }
 
-    static coroutine::Task<> connection_loop(ConnectionState& c, engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests) {
+    static coroutine::Task<> connection_loop(ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests) {
         DynamicArray<U8> buf{};
         DynamicArray<U8> payload{};
         DynamicArray<U8> large{}; // a v5 envelope spread over non-self-contained frames
@@ -787,7 +753,7 @@ namespace cql::native {
                 resize(env, size);
                 os::memory_copy(env.ptr, buf.ptr, size);
                 consume_front(buf, size);
-                if (!co_await dispatch_envelope(c, shard, catalog, config, subscribers, requests, env.ptr, size)) {
+                if (!co_await dispatch_envelope(c, database, cache, config, subscribers, requests, env.ptr, size)) {
                     co_return;
                 }
                 continue;
@@ -816,7 +782,7 @@ namespace cql::native {
                         co_await send_error(c, read_be_s16(p + 2), error_codes::PROTOCOL_ERROR, "Envelope does not fit its self-contained frame");
                         co_return;
                     }
-                    if (!co_await dispatch_envelope(c, shard, catalog, config, subscribers, requests, p, size)) {
+                    if (!co_await dispatch_envelope(c, database, cache, config, subscribers, requests, p, size)) {
                         co_return;
                     }
                     p += size;
@@ -836,7 +802,7 @@ namespace cql::native {
                 co_return;
             }
             if (large.length == size) {
-                bool keep    = co_await dispatch_envelope(c, shard, catalog, config, subscribers, requests, large.ptr, size);
+                bool keep    = co_await dispatch_envelope(c, database, cache, config, subscribers, requests, large.ptr, size);
                 large.length = 0;
                 if (!keep) {
                     co_return;
@@ -865,12 +831,12 @@ namespace cql::native {
         }
     };
 
-    coroutine::Task<void> handle_connection(engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req) {
+    coroutine::Task<void> handle_connection(engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req) {
         auto* c = new (os::allocate_zero(sizeof(ConnectionState))) ConnectionState{};
         c->req  = &req;
         ConnectionHold hold{c, &subscribers};
 
-        co_await connection_loop(*c, shard, catalog, config, subscribers, requests);
+        co_await connection_loop(*c, database, cache, config, subscribers, requests);
         c->closing = true;
         while (c->in_flight > 0) {
             co_await coroutine::wait(c->request_waiters);

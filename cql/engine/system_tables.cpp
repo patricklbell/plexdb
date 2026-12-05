@@ -1,4 +1,4 @@
-module cql.engine.system_schema;
+module cql.engine.system_tables;
 
 import cql.engine.column_value;
 import cql.engine.schema;
@@ -272,17 +272,17 @@ namespace cql::engine {
     };
 #undef BTBL
 
-    static DynamicArray<VirtualColumn> columns_from(const BuiltinCol* cols, U64 ncols) {
-        DynamicArray<VirtualColumn> out;
+    static DynamicArray<SystemColumn> columns_from(const BuiltinCol* cols, U64 ncols) {
+        DynamicArray<SystemColumn> out;
         for (U64 i = 0; i < ncols; i++) {
-            emplace_back(out, VirtualColumn{cols[i].name, cols[i].type});
+            emplace_back(out, SystemColumn{cols[i].name, cols[i].type});
         }
         return out;
     }
 #define BCOLS(arr) columns_from(arr, sizeof(arr) / sizeof((arr)[0]))
 
-    VirtualRows create_schema_keyspaces(schema::Schema& schema) {
-        VirtualRows vr;
+    static SystemRows create_schema_keyspaces(schema::Schema& schema) {
+        SystemRows vr;
         vr.keyspace = "system_schema";
         vr.table    = "keyspaces";
 
@@ -290,7 +290,7 @@ namespace cql::engine {
 
         const char* builtin_keyspaces[] = {"system", "system_schema"};
         for (auto ks_name : builtin_keyspaces) {
-            VirtualRow row;
+            SystemRow row;
             emplace_back(row.values, AutoString8(ks_name));
             emplace_back(row.values, U8(1));
             {
@@ -305,7 +305,7 @@ namespace cql::engine {
             if (ks.tombstone) {
                 continue;
             }
-            VirtualRow row;
+            SystemRow row;
             emplace_back(row.values, AutoString8(ks.name));
             emplace_back(row.values, U8(ks.do_durable_writes));
             {
@@ -326,15 +326,15 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_schema_tables(schema::Schema& schema) {
-        VirtualRows vr;
+    static SystemRows create_schema_tables(schema::Schema& schema) {
+        SystemRows vr;
         vr.keyspace = "system_schema";
         vr.table    = "tables";
 
         vr.columns = BCOLS(ss_tables_cols);
 
         for (auto& tbl : builtin_tables) {
-            VirtualRow row;
+            SystemRow row;
             emplace_back(row.values, AutoString8(tbl.ks));
             emplace_back(row.values, AutoString8(tbl.tbl));
             emplace_back(row.values, F64(0.01));
@@ -370,7 +370,7 @@ namespace cql::engine {
                 if (tbl.tombstone) {
                     continue;
                 }
-                VirtualRow row;
+                SystemRow row;
                 emplace_back(row.values, AutoString8(ks.name));
                 emplace_back(row.values, AutoString8(tbl.name));
                 emplace_back(row.values, F64(0.01));
@@ -402,8 +402,8 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_schema_columns(schema::Schema& schema) {
-        VirtualRows vr;
+    static SystemRows create_schema_columns(schema::Schema& schema) {
+        SystemRows vr;
         vr.keyspace = "system_schema";
         vr.table    = "columns";
 
@@ -411,8 +411,8 @@ namespace cql::engine {
 
         for (auto& tbl : builtin_tables) {
             for (U64 ci = 0; ci < tbl.ncols; ci++) {
-                auto&      col = tbl.cols[ci];
-                VirtualRow row;
+                auto&     col = tbl.cols[ci];
+                SystemRow row;
                 emplace_back(row.values, AutoString8(tbl.ks));
                 emplace_back(row.values, AutoString8(tbl.tbl));
                 emplace_back(row.values, AutoString8(col.name));
@@ -438,8 +438,8 @@ namespace cql::engine {
                     if (col.tombstone) {
                         continue;
                     }
-                    bool       is_k = (col.key_kind == schema::KeyKind::PartitionKey || col.key_kind == schema::KeyKind::ClusteringKey);
-                    VirtualRow row;
+                    bool      is_k = (col.key_kind == schema::KeyKind::PartitionKey || col.key_kind == schema::KeyKind::ClusteringKey);
+                    SystemRow row;
                     emplace_back(row.values, AutoString8(ks.name));
                     emplace_back(row.values, AutoString8(tbl.name));
                     emplace_back(row.values, AutoString8(col.name));
@@ -456,8 +456,8 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_schema_views(schema::Schema& schema) {
-        VirtualRows vr;
+    static SystemRows create_schema_views(schema::Schema& schema) {
+        SystemRows vr;
         vr.keyspace = "system_schema";
         vr.table    = "views";
 
@@ -468,8 +468,8 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_schema_indexes(schema::Schema& schema) {
-        VirtualRows vr;
+    static SystemRows create_schema_indexes(schema::Schema& schema) {
+        SystemRows vr;
         vr.keyspace = "system_schema";
         vr.table    = "indexes";
 
@@ -487,7 +487,7 @@ namespace cql::engine {
                     if (idx.tombstone) {
                         continue;
                     }
-                    VirtualRow row;
+                    SystemRow row;
                     emplace_back(row.values, AutoString8(ks.name));
                     emplace_back(row.values, AutoString8(tbl.name));
                     emplace_back(row.values, AutoString8(idx.name));
@@ -505,8 +505,8 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_schema_triggers(schema::Schema& schema) {
-        VirtualRows vr;
+    static SystemRows create_schema_triggers(schema::Schema& schema) {
+        SystemRows vr;
         vr.keyspace = "system_schema";
         vr.table    = "triggers";
 
@@ -517,8 +517,8 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_schema_dropped_columns(schema::Schema& schema) {
-        VirtualRows vr;
+    static SystemRows create_schema_dropped_columns(schema::Schema& schema) {
+        SystemRows vr;
         vr.keyspace = "system_schema";
         vr.table    = "dropped_columns";
 
@@ -529,8 +529,8 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_schema_types(schema::Schema& schema) {
-        VirtualRows vr;
+    static SystemRows create_schema_types(schema::Schema& schema) {
+        SystemRows vr;
         vr.keyspace = "system_schema";
         vr.table    = "types";
 
@@ -545,7 +545,7 @@ namespace cql::engine {
                 if (udt == nullptr) {
                     continue;
                 }
-                VirtualRow row;
+                SystemRow row;
                 emplace_back(row.values, AutoString8(ks.name));
                 emplace_back(row.values, AutoString8(udt->name));
                 {
@@ -568,8 +568,8 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_schema_functions(schema::Schema& schema) {
-        VirtualRows vr;
+    static SystemRows create_schema_functions(schema::Schema& schema) {
+        SystemRows vr;
         vr.keyspace = "system_schema";
         vr.table    = "functions";
 
@@ -580,8 +580,8 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_schema_aggregates(schema::Schema& schema) {
-        VirtualRows vr;
+    static SystemRows create_schema_aggregates(schema::Schema& schema) {
+        SystemRows vr;
         vr.keyspace = "system_schema";
         vr.table    = "aggregates";
 
@@ -643,8 +643,8 @@ namespace cql::engine {
         return out;
     }
 
-    VirtualRows create_system_local(U16 port, schema::Schema& schema) {
-        VirtualRows vr;
+    static SystemRows create_system_local(U16 port, schema::Schema& schema) {
+        SystemRows vr;
         vr.keyspace = "system";
         vr.table    = "local";
 
@@ -659,7 +659,7 @@ namespace cql::engine {
             return b;
         };
 
-        VirtualRow row;
+        SystemRow row;
         emplace_back(row.values, "local"_as);
         emplace_back(row.values, "COMPLETED"_as);
         emplace_back(row.values, create_loopback_ipv4()); // broadcast_address
@@ -692,8 +692,8 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_system_peers() {
-        VirtualRows vr;
+    static SystemRows create_system_peers() {
+        SystemRows vr;
         vr.keyspace = "system";
         vr.table    = "peers";
 
@@ -702,8 +702,8 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_system_peers_v2() {
-        VirtualRows vr;
+    static SystemRows create_system_peers_v2() {
+        SystemRows vr;
         vr.keyspace = "system";
         vr.table    = "peers_v2";
 
@@ -712,26 +712,26 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_virtual_schema_keyspaces() {
-        VirtualRows vr;
+    static SystemRows create_virtual_schema_keyspaces() {
+        SystemRows vr;
         vr.keyspace = "system_virtual_schema";
         vr.table    = "keyspaces";
         vr.columns  = BCOLS(vs_keyspaces_cols);
 
-        VirtualRow row;
+        SystemRow row;
         emplace_back(row.values, "system_virtual_schema"_as);
         emplace_back(vr.rows, move(row));
         return vr;
     }
 
-    VirtualRows create_virtual_schema_tables() {
-        VirtualRows vr;
+    static SystemRows create_virtual_schema_tables() {
+        SystemRows vr;
         vr.keyspace = "system_virtual_schema";
         vr.table    = "tables";
         vr.columns  = BCOLS(vs_tables_cols);
 
         for (auto& tbl : virtual_schema_tables) {
-            VirtualRow row;
+            SystemRow row;
             emplace_back(row.values, AutoString8(tbl.ks));
             emplace_back(row.values, AutoString8(tbl.tbl));
             emplace_back(row.values, ""_as);
@@ -740,8 +740,8 @@ namespace cql::engine {
         return vr;
     }
 
-    VirtualRows create_virtual_schema_columns() {
-        VirtualRows vr;
+    static SystemRows create_virtual_schema_columns() {
+        SystemRows vr;
         vr.keyspace = "system_virtual_schema";
         vr.table    = "columns";
         vr.columns  = BCOLS(vs_columns_cols);
@@ -756,7 +756,7 @@ namespace cql::engine {
                 }
                 bool is_clustering = String8(col.kind) == "clustering";
 
-                VirtualRow row;
+                SystemRow row;
                 emplace_back(row.values, AutoString8(tbl.ks));
                 emplace_back(row.values, AutoString8(tbl.tbl));
                 emplace_back(row.values, AutoString8(col.name));
@@ -771,4 +771,66 @@ namespace cql::engine {
         return vr;
     }
 #undef BCOLS
+
+    bool is_system_keyspace(String8 keyspace) {
+        return keyspace == "system" || keyspace == "system_schema" || keyspace == "system_virtual_schema" || keyspace == "system_auth" || keyspace == "system_distributed" || keyspace == "system_traces";
+    }
+
+    Optional<SystemRows> read_system_table(const LocalNode& node, schema::Schema& schema, String8 keyspace, String8 table) {
+        if (keyspace == "system") {
+            if (table == "local") {
+                return create_system_local(node.native_port, schema);
+            }
+            if (table == "peers") {
+                return create_system_peers();
+            }
+            if (table == "peers_v2") {
+                return create_system_peers_v2();
+            }
+        }
+        if (keyspace == "system_schema") {
+            if (table == "keyspaces") {
+                return create_schema_keyspaces(schema);
+            }
+            if (table == "tables") {
+                return create_schema_tables(schema);
+            }
+            if (table == "columns") {
+                return create_schema_columns(schema);
+            }
+            if (table == "views") {
+                return create_schema_views(schema);
+            }
+            if (table == "indexes") {
+                return create_schema_indexes(schema);
+            }
+            if (table == "triggers") {
+                return create_schema_triggers(schema);
+            }
+            if (table == "dropped_columns") {
+                return create_schema_dropped_columns(schema);
+            }
+            if (table == "types") {
+                return create_schema_types(schema);
+            }
+            if (table == "functions") {
+                return create_schema_functions(schema);
+            }
+            if (table == "aggregates") {
+                return create_schema_aggregates(schema);
+            }
+        }
+        if (keyspace == "system_virtual_schema") {
+            if (table == "keyspaces") {
+                return create_virtual_schema_keyspaces();
+            }
+            if (table == "tables") {
+                return create_virtual_schema_tables();
+            }
+            if (table == "columns") {
+                return create_virtual_schema_columns();
+            }
+        }
+        return {};
+    }
 }

@@ -8,6 +8,7 @@ import plexdb.dynamic.tagged_union;
 import cql.engine.column_value;
 import cql.engine.evaluator;
 import cql.engine.key;
+import cql.engine.result;
 import cql.engine.schema;
 import cql.engine.statements;
 import cql.engine.types;
@@ -199,4 +200,7 @@ export namespace cql::planner {
     MutationPlan plan_delete(const Delete& stmt, const schema::Table& tbl, const EvalContext& ctx);
 
     bool table_has_counter(const schema::Table& tbl);
+
+    // The failure to report for a plan that cannot run, or empty when it can.
+    Optional<engine::Failure> plan_failure(const PlanResult& result);
 }

@@ -148,6 +148,10 @@ namespace plexdb::pager {
         return horizon(pager.readers, pager.marks);
     }
 
+    U64 durable_snapshot(const Pager& pager) {
+        return pager.marks.durable;
+    }
+
     // ========================================================================
     // page accesses
     // ========================================================================

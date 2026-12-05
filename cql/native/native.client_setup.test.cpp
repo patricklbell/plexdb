@@ -31,7 +31,9 @@ namespace {
     constexpr U8  OP_AUTH_SUCCESS  = 0x10;
     constexpr S32 ERR_PROTOCOL     = 0x000A;
     constexpr S32 ERR_BAD_CREDS    = 0x0100;
+    constexpr S32 ERR_SYNTAX       = 0x2000;
     constexpr S32 ERR_INVALID      = 0x2200;
+    constexpr S32 ERR_EXISTS       = 0x2400;
 
     S32 error_code(const Frame& f) {
         return result_kind(f);
@@ -329,6 +331,28 @@ CQL_NATIVE_TEST_CASE("Malformed requests return errors instead of crashing", "[c
         Socket fresh = client_connect(port);
         connect_and_handshake(fresh, 4);
         CHECK(send_query(fresh, "SELECT v FROM m.t WHERE k = 1;").opcode == op::RESULT);
+        signal_notify_safe(interrupt);
+    });
+}
+
+CQL_NATIVE_TEST_CASE("Statement failures carry their protocol error code", "[cql.native][protocol]") {
+    run_native_server_with_config(fixture, {}, [](U16 port, Notifier& interrupt) {
+        Socket s = client_connect(port);
+        connect_and_handshake(s, 4);
+        CHECK(send_query(s, "CREATE KEYSPACE codes;").opcode == op::RESULT);
+
+        Frame syntax = send_query(s, "CREATE KEYSPAC codes;");
+        CHECK(syntax.opcode == op::ERROR);
+        CHECK(error_code(syntax) == ERR_SYNTAX);
+
+        Frame exists = send_query(s, "CREATE KEYSPACE codes;");
+        CHECK(exists.opcode == op::ERROR);
+        CHECK(error_code(exists) == ERR_EXISTS);
+        CHECK(body_contains(exists, "codes"));
+
+        Frame missing = send_query(s, "SELECT * FROM codes.none;");
+        CHECK(missing.opcode == op::ERROR);
+        CHECK(error_code(missing) == ERR_INVALID);
         signal_notify_safe(interrupt);
     });
 }

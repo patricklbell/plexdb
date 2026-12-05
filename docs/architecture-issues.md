@@ -6,46 +6,10 @@ wrong, where, and the direction of the fix. Delete an entry once it is fixed.
 
 ## CQL engine
 
-### `engine.cpp` is ~5,000 lines; `execute_inside_transaction` is ~1,270
-`cql/engine/engine.cpp` grew from ~1,300 lines (June) to ~5,000. `execute_inside_transaction` is
-one `visit` lambda with an `if constexpr` arm per statement. Split into one function per
-statement kind (DDL, DML, SELECT in separate units). The plan-tree redesign (R1 in
-`cql-conformance-plan.md`) is the full fix.
-
-### Parameter clumps in the SELECT executors
-`execute_select_index`, `execute_select_pk_in{,_ordered}`, `execute_select_with_meta` and
-`execute_select_aggregate` take the same 8–10 parameters (table, keyspace name, table name, plan,
-column indices, aliases, limit, context). Replacing `Engine&` with `Tx` touched ~100 call sites
-because of this. Bundle them into one `SelectRequest`.
-
-### PREPARE can see a schema that is not yet durable
-A DDL publishes its schema version before its commit is durable, tagged with the commit's seq so
-that requests reading a snapshot ignore it until then. `prepare` and bind-variable typing take the
-newest version instead, so they can see a DDL that a crash then loses. Pin the newest version at
-or below `durable_seq` there, once the catalog can reach a pager.
-
-### DDL is classified by exclusion
-`execute` (`engine.cpp`) treats a statement as DDL when it is *not* one of
-Select/Insert/Update/Delete/Batch/UseKeyspace. A new DML statement silently takes the DDL
-path. Classify positively (a trait per statement type, or a compile error for unclassified
-types).
-
-### `ExecutionResult` is every result kind at once
-`engine.cppm` `struct ExecutionResult` flattens status, message storage, schema-change target,
-row range, virtual rows, resolved table, projection indices and aliases, filter predicates and
-context, a schema pin and an open read transaction. Every result pays for every field and every
-consumer must know which fields go with which `kind`. Make it a tagged union of result kinds; the
-open transaction and schema pin belong to the request that streams the rows.
-
-### ALTER KEYSPACE does not persist
-The `AlterKeyspace` arm in `execute_inside_transaction` validates the options, logs and returns
-success without changing anything. `schema::alter_keyspace` (`schema.cpp`) writes the new
-options but has no caller, so `system_schema.keyspaces` keeps the old replication settings.
-
-### No direct tests for the engine and planner
-`engine.cpp` and `planner.cpp` are tested only through the native protocol
-(`cql/native/*.test.cpp`). Engine-level tests would localise failures and make the R1 rewrite
-safer.
+### Statements are re-parsed on every EXECUTE
+`prepared::reparse` parses the stored query text again for each EXECUTE and BATCH child, and
+the engine plans it again. Store a bound plan in `PreparedStatement` instead (R1 in
+`cql-conformance-plan.md`).
 
 ## CQL native
 

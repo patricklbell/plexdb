@@ -19,7 +19,7 @@ import cql.engine.io;
 import cql.engine.it;
 import cql.engine.key;
 import cql.engine.literal_widen;
-import cql.engine.lookup;
+import cql.engine.name_resolution;
 import cql.engine.planner;
 import cql.engine.rows;
 import cql.engine.types;
@@ -27,6 +27,30 @@ import cql.engine.types;
 using namespace cql::column_types;
 
 namespace cql::engine {
+    static Failure insert_value_count_mismatch(String8 keyspace_name, String8 table_name) {
+        return {.kind = FailureKind::Invalid, .message = AutoString8("Column count does not match value count"), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
+    }
+
+    static Failure insert_unknown_column(String8 keyspace_name, String8 table_name, String8 col_name) {
+        return {.kind = FailureKind::Invalid, .message = AutoString8("Undefined column name ") + AutoString8(col_name), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
+    }
+
+    static Failure insert_duplicate_column(String8 keyspace_name, String8 table_name, String8 col_name) {
+        return {.kind = FailureKind::Invalid, .message = AutoString8("Multiple definitions of identifier ") + AutoString8(col_name), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
+    }
+
+    static Failure insert_incompatible_literal(String8 keyspace_name, String8 table_name) {
+        return {.kind = FailureKind::Invalid, .message = AutoString8("Incompatible literal for column type"), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
+    }
+
+    static Failure missing_primary_key_part(String8 keyspace_name, String8 table_name, String8 col_name) {
+        return {.kind = FailureKind::Invalid, .message = AutoString8("Missing mandatory PRIMARY KEY part ") + AutoString8(col_name), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
+    }
+
+    static Failure unset_on_key_column(String8 keyspace_name, String8 table_name, String8 col_name) {
+        return {.kind = FailureKind::Invalid, .message = AutoString8("Invalid unset value for column ") + AutoString8(col_name), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
+    }
+
     // ========================================================================
     // USING parameters
     // ========================================================================
@@ -59,10 +83,10 @@ namespace cql::engine {
             }
             S64 secs = get<S64>(p.value);
             if (secs < 0) {
-                return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("A TTL must be greater or equal to 0")};
+                return Failure{.kind = FailureKind::Invalid, .message = AutoString8("A TTL must be greater or equal to 0")};
             }
             if (secs > MAX_TTL_SECONDS) {
-                return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("ttl is too large.")};
+                return Failure{.kind = FailureKind::Invalid, .message = AutoString8("ttl is too large.")};
             }
             break;
         }
@@ -77,7 +101,7 @@ namespace cql::engine {
     static Optional<Failure> reject_using_timestamp(const DynamicArray<UpdateParameter>& params) {
         for (const auto& p : params) {
             if (p.kind == UpdateParameter::Kind::TIMESTAMP) {
-                return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("USING TIMESTAMP is not supported: writes are ordered by arrival")};
+                return Failure{.kind = FailureKind::Invalid, .message = AutoString8("USING TIMESTAMP is not supported: writes are ordered by arrival")};
             }
         }
         return {};
@@ -1064,21 +1088,16 @@ namespace cql::engine {
         }
         assert_true(static_cast<bool>(stmt.insert_clause), "missing insert clause, this should never happen");
 
-        String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            co_return move(*ksr.error);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
+        if (resolved.failure) {
+            co_return move(*resolved.failure);
         }
-        auto ks = ksr.ks;
-
-        auto tbl = schema::read_table(*ks, stmt.table.table_name).value;
-        if (tbl == nullptr) {
-            co_return create_table_not_found(ks_name, stmt.table.table_name);
-        }
+        schema::Keyspace* ks  = resolved.keyspace;
+        schema::Table*    tbl = resolved.table;
 
         if (planner::table_has_counter(*tbl)) {
             co_return Failure{
-                .status  = ExecutionStatus::Invalid,
+                .kind    = FailureKind::Invalid,
                 .message = AutoString8("INSERT statements are not allowed on counter tables, use UPDATE instead"),
             };
         }
@@ -1088,7 +1107,7 @@ namespace cql::engine {
 
             if constexpr (SameAs<T, Insert::NamesValues>) {
                 if (v.names.length != v.values.length) {
-                    co_return create_insert_column_does_not_match_value_count(ks->name, tbl->name);
+                    co_return insert_value_count_mismatch(ks->name, tbl->name);
                 }
 
                 auto try_get_names_idx = [&v](const String8& q) -> Optional<U64> {
@@ -1109,11 +1128,11 @@ namespace cql::engine {
                         }
                     }
                     if (!found) {
-                        co_return create_insert_into_unknown_column(ks->name, tbl->name, v.names[ni].identifier);
+                        co_return insert_unknown_column(ks->name, tbl->name, v.names[ni].identifier);
                     }
                     for (U64 nj = 0; nj < ni; nj++) {
                         if (v.names[nj].identifier == v.names[ni].identifier) {
-                            co_return create_insert_duplicate_column(ks->name, tbl->name, v.names[ni].identifier);
+                            co_return insert_duplicate_column(ks->name, tbl->name, v.names[ni].identifier);
                         }
                     }
                 }
@@ -1127,23 +1146,23 @@ namespace cql::engine {
                         const auto& eval = evaluate(v.values[*names_idx_opt], ctx);
                         if (eval_is_unset(eval)) {
                             if (col.key_kind != schema::KeyKind::None) {
-                                co_return create_unset_on_key_column(ks->name, tbl->name, col.name);
+                                co_return unset_on_key_column(ks->name, tbl->name, col.name);
                             }
                             continue;
                         }
                         if (!io::can_write_evaluated_as_column_value(eval, col.type, ctx)) {
-                            co_return create_insert_incompatible_literal(ks->name, tbl->name);
+                            co_return insert_incompatible_literal(ks->name, tbl->name);
                         }
                         // @note clustering columns are capped on the whole encoded key below
                         if (col.key_kind == schema::KeyKind::PartitionKey && io::evaluated_exceeds_max_key_size(eval)) {
-                            co_return create_insert_incompatible_literal(ks->name, tbl->name);
+                            co_return insert_incompatible_literal(ks->name, tbl->name);
                         }
                     }
                 }
 
                 for (U64 pk_ci : tbl->partition_key_col_indices) {
                     if (!try_get_names_idx(tbl->cols[pk_ci].name)) {
-                        co_return create_missing_primary_key_part(ks->name, tbl->name, tbl->cols[pk_ci].name);
+                        co_return missing_primary_key_part(ks->name, tbl->name, tbl->cols[pk_ci].name);
                     }
                 }
 
@@ -1176,7 +1195,7 @@ namespace cql::engine {
                     if (needs_clustering_row) {
                         for (U64 ck_ci : tbl->clustering_key_col_indices) {
                             if (!try_get_names_idx(tbl->cols[ck_ci].name)) {
-                                co_return create_missing_primary_key_part(ks->name, tbl->name, tbl->cols[ck_ci].name);
+                                co_return missing_primary_key_part(ks->name, tbl->name, tbl->cols[ck_ci].name);
                             }
                         }
                         DynamicArray<Evaluated> clustering_evals;
@@ -1185,13 +1204,13 @@ namespace cql::engine {
                         }
                         ck_bytes = key::encode_clustering(*tbl, clustering_evals);
                         if (ck_bytes.length > io::MAX_CQL_KEY_VALUE_BYTES) {
-                            co_return create_invalid(AutoString8("Key length of ") + plexdb::to_str(S64(ck_bytes.length)) + AutoString8(" is longer than maximum of ") + plexdb::to_str(S64(io::MAX_CQL_KEY_VALUE_BYTES)));
+                            co_return invalid(AutoString8("Key length of ") + plexdb::to_str(S64(ck_bytes.length)) + AutoString8(" is longer than maximum of ") + plexdb::to_str(S64(io::MAX_CQL_KEY_VALUE_BYTES)));
                         }
                     }
                 }
 
                 if (stmt.if_not_exists) {
-                    co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("INSERT ... IF NOT EXISTS is not supported")};
+                    co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("INSERT ... IF NOT EXISTS is not supported")};
                 }
 
                 io::CellMetadata insert_cell_meta = resolve_mutation_cell_meta(stmt.using_parameters, tbl->options.default_ttl_ms);
@@ -1424,7 +1443,7 @@ namespace cql::engine {
 
                 co_return Done{};
             } else if constexpr (SameAs<T, Insert::JsonClause>) {
-                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("INSERT ... JSON is not supported")};
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("INSERT ... JSON is not supported")};
             } else {
                 static_assert(!SameAs<T, T>, "missing type case");
             }
@@ -1440,23 +1459,17 @@ namespace cql::engine {
             co_return move(*bad_ttl);
         }
         if (stmt.if_) {
-            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("UPDATE ... IF is not supported")};
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("UPDATE ... IF is not supported")};
         }
 
-        String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            co_return move(*ksr.error);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
+        if (resolved.failure) {
+            co_return move(*resolved.failure);
         }
-        auto ks = ksr.ks;
-
-        auto tbl = schema::read_table(*ks, stmt.table.table_name).value;
-        if (tbl == nullptr) {
-            co_return create_table_not_found(ks_name, stmt.table.table_name);
-        }
+        schema::Table* tbl = resolved.table;
 
         planner::MutationPlan mp = planner::plan_update(stmt, *tbl, ctx);
-        if (auto err = create_error_if_plan_invalid(mp.result)) {
+        if (auto err = planner::plan_failure(mp.result)) {
             co_return move(*err);
         }
         io::CellMetadata upd_cell_meta = resolve_mutation_cell_meta(stmt.using_parameters, tbl->options.default_ttl_ms);
@@ -1492,27 +1505,21 @@ namespace cql::engine {
         }
         for (const auto& param : stmt.using_parameters) {
             if (param.kind == UpdateParameter::Kind::TTL) {
-                co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("DELETE USING TTL is not implemented")};
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("DELETE USING TTL is not implemented")};
             }
         }
         if (stmt.if_) {
-            co_return Failure{.status = ExecutionStatus::Invalid, .message = AutoString8("DELETE ... IF is not supported")};
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("DELETE ... IF is not supported")};
         }
 
-        String8 ks_name = resolve_ks_name(stmt.table.keyspace_name, current_keyspace);
-        auto    ksr     = resolve_ks(schema, ks_name);
-        if (ksr.error) {
-            co_return move(*ksr.error);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
+        if (resolved.failure) {
+            co_return move(*resolved.failure);
         }
-        auto ks = ksr.ks;
-
-        auto tbl = schema::read_table(*ks, stmt.table.table_name).value;
-        if (tbl == nullptr) {
-            co_return create_table_not_found(ks_name, stmt.table.table_name);
-        }
+        schema::Table* tbl = resolved.table;
 
         planner::MutationPlan mp = planner::plan_delete(stmt, *tbl, ctx);
-        if (auto err = create_error_if_plan_invalid(mp.result)) {
+        if (auto err = planner::plan_failure(mp.result)) {
             co_return move(*err);
         }
         io::CellMetadata del_cell_meta{}; // column-level DELETE clears metadata on the touched cells
@@ -1564,7 +1571,7 @@ namespace cql::engine {
             }
             if (has_conditional) {
                 co_return Failure{
-                    .status  = ExecutionStatus::Invalid,
+                    .kind    = FailureKind::Invalid,
                     .message = AutoString8("Conditional statements (IF / IF NOT EXISTS) inside BATCH are not supported"),
                 };
             }

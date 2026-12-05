@@ -374,14 +374,29 @@ namespace cql::native {
         });
     }
 
-    void append_error_body(Frame& f, engine::ExecutionStatus status, String8 message, String8 keyspace, String8 table) {
-        append_be_s32(f, S32(static_cast<U16>(status)));
-        append_cql_string(f, message);
-        // ALREADY_EXISTS (0x2400) carries two extra [string] fields: the keyspace, and the table
-        // (empty for a keyspace-level conflict).
-        if (status == engine::ExecutionStatus::AlreadyExists) {
-            append_cql_string(f, keyspace);
-            append_cql_string(f, table);
+    static S32 error_code(engine::FailureKind kind) {
+        switch (kind) {
+            case engine::FailureKind::ServerError:
+                return error_codes::SERVER_ERROR;
+            case engine::FailureKind::SyntaxError:
+                return error_codes::SYNTAX_ERROR;
+            case engine::FailureKind::Invalid:
+                return error_codes::INVALID;
+            case engine::FailureKind::ConfigError:
+                return error_codes::CONFIG_ERROR;
+            case engine::FailureKind::AlreadyExists:
+                return error_codes::ALREADY_EXISTS;
+        }
+        return error_codes::SERVER_ERROR;
+    }
+
+    void append_failure(Frame& f, const engine::Failure& failure) {
+        append_be_s32(f, error_code(failure.kind));
+        append_cql_string(f, failure.message.length > 0 ? String8(failure.message) : engine::to_str(failure.kind));
+        // ALREADY_EXISTS carries the keyspace and the table, empty for a keyspace-level conflict.
+        if (failure.kind == engine::FailureKind::AlreadyExists) {
+            append_cql_string(f, String8(failure.keyspace));
+            append_cql_string(f, String8(failure.table));
         }
     }
 
@@ -393,7 +408,7 @@ namespace cql::native {
     // UNPREPARED (0x2500): [int code][string message][short bytes id]. Distinct from a generic
     // Invalid so the driver re-prepares the statement (keyed on the returned id) and retries.
     void append_unprepared_error(Frame& f, const U8* id, U16 id_len) {
-        append_be_s32(f, 0x2500);
+        append_be_s32(f, error_codes::UNPREPARED);
         append_cql_string(f, "Prepared statement not found");
         append_cql_short_bytes(f, id, id_len);
     }
@@ -462,7 +477,7 @@ namespace cql::native {
         append_cql_short_bytes(f, id_bytes, 8);
     }
 
-    void append_result_prepared(Frame& f, U64 id, const engine::PreparedEntry& entry) {
+    void append_result_prepared(Frame& f, U64 id, const prepared::PreparedStatement& statement) {
         const U8 version = f.conn->version;
         append_be_s32(f, result_codes::PREPARED);
         append_id_bytes(f, id);
@@ -471,26 +486,26 @@ namespace cql::native {
             // result_metadata_id: only the table identity, since result metadata is never
             // sent with the PREPARED response (No_metadata below).
             XXHash64 h(0xCA550DA7_u64);
-            h.add(entry.keyspace.c_str, entry.keyspace.length);
-            h.add(entry.table.c_str, entry.table.length);
+            h.add(statement.table_keyspace.c_str, statement.table_keyspace.length);
+            h.add(statement.table.c_str, statement.table.length);
             append_id_bytes(f, h.hash());
         }
 
         append_be_s32(f, 0x0001); // Global_tables_spec
-        append_be_s32(f, S32(entry.bind_variables.length));
+        append_be_s32(f, S32(statement.bind_variables.length));
         if (version >= 4) {
-            append_be_s32(f, S32(entry.pk_indices.length));
-            for (U16 idx : entry.pk_indices) {
+            append_be_s32(f, S32(statement.pk_indices.length));
+            for (U16 idx : statement.pk_indices) {
                 append_be_u16(f, idx);
             }
         }
 
-        append_cql_string(f, String8(entry.keyspace));
-        append_cql_string(f, String8(entry.table));
+        append_cql_string(f, String8(statement.table_keyspace));
+        append_cql_string(f, String8(statement.table));
 
-        for (U64 i = 0; i < entry.bind_variables.length; i++) {
-            append_cql_string(f, String8(entry.bind_variables[i].name));
-            append_type_codes_option(f, entry.bind_variables[i].type);
+        for (U64 i = 0; i < statement.bind_variables.length; i++) {
+            append_cql_string(f, String8(statement.bind_variables[i].name));
+            append_type_codes_option(f, statement.bind_variables[i].type);
         }
 
         append_be_s32(f, 0x0004); // result metadata: No_metadata
@@ -503,9 +518,9 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    coroutine::Task<> send_status_error(ConnectionState& c, S16 stream, engine::ExecutionStatus status, String8 message) {
+    coroutine::Task<> send_failure(ConnectionState& c, S16 stream, const engine::Failure& failure) {
         Frame frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
-        append_error_body(frame, status, message);
+        append_failure(frame, failure);
         co_await send_frame(frame);
     }
 
@@ -514,7 +529,7 @@ namespace cql::native {
         if (r.protocol_error.length) {
             co_await send_error(c, stream, error_codes::PROTOCOL_ERROR, r.protocol_error);
         } else {
-            co_await send_status_error(c, stream, engine::ExecutionStatus::Invalid, r.invalid_error);
+            co_await send_error(c, stream, error_codes::INVALID, r.invalid_error);
         }
     }
 }
