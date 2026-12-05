@@ -173,5 +173,4 @@ CQL_NATIVE_TEST_CASE("blob column round-trip via prepared statements", "[cql.nat
     INFO("first mismatch index=" << first_mismatch_index << " detail=" << first_mismatch_detail);
     INFO("total mismatches=" << mismatch_count << " / " << N);
     CHECK(mismatch_count == 0);
-    co_return;
 }

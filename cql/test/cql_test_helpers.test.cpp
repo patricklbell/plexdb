@@ -82,7 +82,7 @@ namespace cql::test {
         f.port    = next_test_port();
         f.db_file = file_tmp();
         assert_true(!is_zero_handle(f.db_file), "open_server failed to create temp file");
-        f.pager = create_test_pager(f.db_file, f.page_size);
+        f.pager = co_await create_test_pager(f.db_file, f.page_size);
         {
             pager::Transaction tx{&f.pager};
             co_await pager::begin(tx);
@@ -94,7 +94,7 @@ namespace cql::test {
     }
 
     void close_server(ServerFixture& f) {
-        destroy_test_pager(f.pager);
+        run_test_task(destroy_test_pager(f.pager));
         if (!is_zero_handle(f.db_file)) {
             file_close(f.db_file);
             f.db_file = zero_handle();

@@ -47,15 +47,6 @@ export namespace cql::native {
         U64 max_in_flight_per_connection = 128;
     };
 
-    // FIFO coroutine mutex serializing whole envelopes onto one socket.
-    struct WriteLock {
-        bool                                  held = false;
-        DynamicArray<std::coroutine_handle<>> waiters;
-    };
-
-    coroutine::Task<> lock(WriteLock& l);
-    void              unlock(WriteLock& l);
-
     struct ConnectionState {
         const tcp::Request* req = nullptr;
 
@@ -67,15 +58,15 @@ export namespace cql::native {
         bool write_failed  = false;
         U8   events        = 0; // event_types bitmask from REGISTER
 
-        AutoString8 keyspace{""};
-        WriteLock   write_lock;
+        AutoString8      keyspace{""};
+        coroutine::Mutex write_lock; // serializes whole envelopes onto the socket
 
         // @note shared by the connection and each of its in-flight requests, so a request that
         // outlives its connection (closed under it) never touches freed state
-        U32                            refs      = 0;
-        U64                            in_flight = 0;
-        bool                           closing   = false;
-        Deque<std::coroutine_handle<>> request_waiters;
+        U32                  refs      = 0;
+        U64                  in_flight = 0;
+        bool                 closing   = false;
+        coroutine::WaitQueue request_waiters;
         // keyspaces replaced while requests were in flight; they may still hold views of them
         DynamicArray<AutoString8> retired_keyspaces;
     };
@@ -83,8 +74,7 @@ export namespace cql::native {
     // connections that REGISTERed for SCHEMA_CHANGE events
     using SchemaChangeSubscribers = DynamicArray<ConnectionState*>;
 
-    // request tasks running detached from their connection's coroutine; finished ones are
-    // reaped lazily
-    using RequestTasks = DynamicArray<coroutine::Task<void, coroutine::Start::Eager>>;
+    // request tasks running detached from their connection's coroutine
+    using RequestTasks = coroutine::JobSet;
 
 }

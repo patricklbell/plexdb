@@ -65,11 +65,6 @@ export namespace plexdb::pager {
         U64                           max_seq    = 0;
     };
 
-    struct DurableWaiter {
-        std::coroutine_handle<> handle;
-        U64                     seq;
-    };
-
     enum class TxMode : U8 {
         Write,
         Read,
@@ -86,8 +81,8 @@ export namespace plexdb::pager {
         U64    checkpointed_seq = 0;     // every commit up to it is in the db file
         Header header           = {};    // as of snap
 
-        Optional<coroutine::Task<>>    task; // when running in the background
-        Deque<std::coroutine_handle<>> done_waiters;
+        coroutine::Job       job; // when running in the background
+        coroutine::WaitQueue done_waiters;
     };
 
     struct Pager;
@@ -131,38 +126,35 @@ export namespace plexdb::pager {
 
         Config config = {};
 
-        Header                         header              = {}; // as the active writer sees it
-        Header                         saved_header        = {};
-        Header                         durable_header      = {};
-        bool                           header_in_write_set = false;
-        bool                           writer_active       = false;
-        U32                            writer_generation   = 0;
-        Deque<std::coroutine_handle<>> tx_waiters; // writers
+        Header           header              = {}; // as the active writer sees it
+        Header           saved_header        = {};
+        Header           durable_header      = {};
+        bool             header_in_write_set = false;
+        U32              writer_generation   = 0;
+        coroutine::Mutex tx_lock; // held by the active write transaction
 
         bool tx_hold_lock_until_durable = false;
         U64  tx_base_seq                = 0;
         U64  visible_seq                = 0;
         U64  durable_seq                = 0;
 
-        DynamicArray<ReaderState*>     reader_states; // by slot
-        DynamicArray<U32>              free_reader_slots;
-        Deque<ReaderState*>            readers; // active, oldest first
-        U64                            reader_ticket = 0;
-        DynamicArray<RetiredVersions>  retired;
-        bool                           exclusive_writer = false;
-        Deque<std::coroutine_handle<>> reader_gate_waiters;
-        Deque<std::coroutine_handle<>> readers_drained_waiters;
+        DynamicArray<ReaderState*>    reader_states; // by slot
+        DynamicArray<U32>             free_reader_slots;
+        Deque<ReaderState*>           readers; // active, oldest first
+        U64                           reader_ticket = 0;
+        DynamicArray<RetiredVersions> retired;
+        bool                          exclusive_writer = false;
+        coroutine::WaitQueue          reader_gate_waiters;
+        coroutine::WaitQueue          readers_drained_waiters;
 
-        CommitBatch                    open_batch;
-        U64                            open_batch_first_seq = 1;
-        bool                           flush_in_progress    = false;
-        Optional<coroutine::Task<>>    flusher;
-        Deque<std::coroutine_handle<>> flush_idle_waiters;
-        CheckpointState                checkpoint_state;
-        Array<U64, 2>                  wal_reads_in_flight; // by segment
-        Deque<DurableWaiter>           durable_waiters;
-        Deque<std::coroutine_handle<>> batch_space_waiters;
-        Deque<std::coroutine_handle<>> wal_read_waiters;
+        CommitBatch          open_batch;
+        U64                  open_batch_first_seq = 1;
+        coroutine::Job       flusher; // running while a batch is being written
+        CheckpointState      checkpoint_state;
+        Array<U64, 2>        wal_reads_in_flight; // by segment
+        coroutine::WaitQueue durable_waiters;
+        coroutine::WaitQueue batch_space_waiters;
+        coroutine::WaitQueue wal_read_waiters;
 
         U64 wal_transaction_count = 0;
 

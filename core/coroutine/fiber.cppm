@@ -19,7 +19,7 @@ import plexdb.os.core;
 // code runs must be the one its zones were opened in. Otherwise the capture stops with
 // "Zone is ended twice." or "Invalid order of zone begin and end events.".
 //
-// A coroutine started on its own (resume(), Start::Eager, a when_all runner) gets its own
+// A coroutine started on its own (a Job or JobSet task, including run()'s root) gets its own
 // fiber. A coroutine that is co_awaited runs in its caller's fiber: the caller waits for it
 // to finish, so their zones nest.
 //
@@ -125,13 +125,6 @@ export namespace plexdb::coroutine::fiber {
     inline void created(EmptyFrameState&, const void*, bool) noexcept {
     }
 
-    // The coroutine is started directly with resume() instead of being co_awaited.
-    inline void started_as_root(FrameState& s) noexcept {
-        s.runs_in = s.own;
-    }
-    inline void started_as_root(EmptyFrameState&) noexcept {
-    }
-
     // The body begins running.
     inline void started(const FrameState& s) noexcept {
         enter(s.runs_in);
@@ -176,7 +169,7 @@ export namespace plexdb::coroutine::fiber {
         return std::noop_coroutine();
     }
 
-    // The body pauses until something outside calls resume() on it.
+    // The body pauses until it is woken and the scheduler resumes it.
     inline void park(Parked& parked) noexcept {
         parked.fiber = g_current;
         leave_to_resumer();

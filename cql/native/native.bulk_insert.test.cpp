@@ -76,5 +76,4 @@ CQL_NATIVE_TEST_CASE("bulk insert: many partition keys into a single table", "[c
     CHECK(create_tbl_ok);
     INFO("first failing row index=" << first_bad_index << " key=" << first_bad_key);
     REQUIRE(first_bad_index < 0);
-    co_return;
 }

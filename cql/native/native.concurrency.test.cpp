@@ -75,7 +75,6 @@ CQL_NATIVE_TEST_CASE("Pipelined requests on one connection all complete with the
         check_pipelined_inserts(client, 48);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("A query pipelined behind STARTUP runs after READY", "[cql.native][concurrency]") {
@@ -93,7 +92,6 @@ CQL_NATIVE_TEST_CASE("A query pipelined behind STARTUP runs after READY", "[cql.
         CHECK(rows.stream == 1);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("USE pipelined with queries never corrupts the connection keyspace", "[cql.native][concurrency]") {
@@ -128,7 +126,6 @@ CQL_NATIVE_TEST_CASE("USE pipelined with queries never corrupts the connection k
         CHECK(body_contains(sel, seven, 4));
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("Closing a connection with requests in flight leaves the server serving others", "[cql.native][concurrency]") {
@@ -159,5 +156,4 @@ CQL_NATIVE_TEST_CASE("Closing a connection with requests in flight leaves the se
         CHECK(send_query(client, "SELECT v FROM ks.t WHERE id = 5000;").opcode == op::RESULT);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }

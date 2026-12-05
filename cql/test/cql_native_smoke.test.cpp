@@ -16,7 +16,6 @@ CQL_NATIVE_TEST_CASE("smoke: STARTUP returns READY", "[cql.native][smoke]") {
         CHECK(ready.body_len == 0);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }
 
 CQL_NATIVE_TEST_CASE("smoke: round-trip insert/select", "[cql.native][smoke]") {
@@ -32,5 +31,4 @@ CQL_NATIVE_TEST_CASE("smoke: round-trip insert/select", "[cql.native][smoke]") {
 
         signal_notify_safe(interrupt);
     });
-    co_return;
 }

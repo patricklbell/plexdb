@@ -26,13 +26,13 @@ export namespace keyvalue::resp {
         Engine auto&        engine,
         const OnReady auto& on_ready_callback,
         bool                use_uring,
-        aio::EventConsumer& signal_consumer,
+        aio::Interrupt&     interrupt,
         os::Poll&           io_poll
     ) {
         S64 active_connections = 0;
 
         const auto connection_handler = [&engine, &active_connections](const tcp::Request& req)
-            -> coroutine::Task<void, coroutine::Start::Eager> {
+            -> coroutine::Task<> {
             log::db_connection_count(++active_connections);
             DynamicArray<U8> read_buf{};
             DynamicArray<U8> write_buf{};
@@ -100,7 +100,7 @@ export namespace keyvalue::resp {
 
             auto tcp_server = tcp::create_tcp_server(socket, &connection_handler, io_poll, use_uring);
             on_ready_callback();
-            aio::run_blocking_event_loop(io_poll, signal_consumer, tcp_server.consumer);
+            aio::run(io_poll, coroutine::wait(interrupt.fired), interrupt.consumer, tcp_server.consumer);
         }
 
         return {};

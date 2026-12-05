@@ -76,16 +76,16 @@ TEST_CASE("receives request", "[cql.tcp]") {
     });
 
     Poll poll{};
-    auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
+    auto handler = [&](Request req) -> coroutine::Task<> {
         DynamicArray<U8> buf{};
         CHECK(co_await tcp::receive(req, buf) == Error::None);
         received = AutoString8{buf.ptr, buf.length};
 
         done.signal();
     };
-    auto tcp               = create_tcp_server(server.socket, &handler, poll, try_uring);
-    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
-    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer);
+    auto           tcp = create_tcp_server(server.socket, &handler, poll, try_uring);
+    aio::Interrupt interrupt{server.interrupt, poll};
+    aio::run(poll, coroutine::wait(interrupt.fired), tcp.consumer, interrupt.consumer);
 
     REQUIRE(received == "HELLO");
 }
@@ -112,7 +112,7 @@ TEST_CASE("receives large request", "[cql.tcp]") {
     });
 
     Poll poll{};
-    auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
+    auto handler = [&](Request req) -> coroutine::Task<> {
         U64 total = 0;
         while (total < DATA_SIZE) {
             DynamicArray<U8> buf{};
@@ -122,9 +122,9 @@ TEST_CASE("receives large request", "[cql.tcp]") {
         total_received = total;
         done.signal();
     };
-    auto tcp               = create_tcp_server(server.socket, &handler, poll);
-    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
-    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer);
+    auto           tcp = create_tcp_server(server.socket, &handler, poll);
+    aio::Interrupt interrupt{server.interrupt, poll};
+    aio::run(poll, coroutine::wait(interrupt.fired), tcp.consumer, interrupt.consumer);
 
     REQUIRE(total_received >= DATA_SIZE);
 }
@@ -148,16 +148,16 @@ TEST_CASE("handles multiple sequential connections", "[cql.tcp]") {
     });
 
     Poll poll{};
-    auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
+    auto handler = [&](Request req) -> coroutine::Task<> {
         DynamicArray<U8> buf{};
         CHECK(co_await tcp::receive(req, buf) == Error::None);
 
         connection_count++;
         connection_sem.signal();
     };
-    auto tcp               = create_tcp_server(server.socket, &handler, poll);
-    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
-    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer);
+    auto           tcp = create_tcp_server(server.socket, &handler, poll);
+    aio::Interrupt interrupt{server.interrupt, poll};
+    aio::run(poll, coroutine::wait(interrupt.fired), tcp.consumer, interrupt.consumer);
 
     REQUIRE(connection_count == NUM_CONNECTIONS);
 }
@@ -191,16 +191,16 @@ TEST_CASE("handles concurrent connections", "[cql.tcp]") {
     });
 
     Poll poll{};
-    auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
+    auto handler = [&](Request req) -> coroutine::Task<> {
         DynamicArray<U8> buf{};
         CHECK(co_await tcp::receive(req, buf) == Error::None);
 
         request_count++;
         request_sem.signal();
     };
-    auto tcp               = create_tcp_server(server.socket, &handler, poll);
-    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
-    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer);
+    auto           tcp = create_tcp_server(server.socket, &handler, poll);
+    aio::Interrupt interrupt{server.interrupt, poll};
+    aio::run(poll, coroutine::wait(interrupt.fired), tcp.consumer, interrupt.consumer);
 
     REQUIRE(request_count == NUM_CLIENTS);
 }
@@ -220,15 +220,15 @@ TEST_CASE("handles client disconnect", "[cql.tcp]") {
     });
 
     Poll poll{};
-    auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
+    auto handler = [&](Request req) -> coroutine::Task<> {
         DynamicArray<U8> buf{};
         CHECK(co_await tcp::receive(req, buf) == Error::ConnectionClosed);
 
         done.signal();
     };
-    auto tcp               = create_tcp_server(server.socket, &handler, poll);
-    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
-    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer);
+    auto           tcp = create_tcp_server(server.socket, &handler, poll);
+    aio::Interrupt interrupt{server.interrupt, poll};
+    aio::run(poll, coroutine::wait(interrupt.fired), tcp.consumer, interrupt.consumer);
 }
 
 TEST_CASE("tracks statistics correctly", "[cql.tcp]") {
@@ -247,15 +247,15 @@ TEST_CASE("tracks statistics correctly", "[cql.tcp]") {
     });
 
     Poll poll{};
-    auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
+    auto handler = [&](Request req) -> coroutine::Task<> {
         DynamicArray<U8> buf{};
         CHECK(co_await tcp::receive(req, buf) == Error::None);
 
         done.signal();
     };
-    auto tcp               = create_tcp_server(server.socket, &handler, poll);
-    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
-    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer);
+    auto           tcp = create_tcp_server(server.socket, &handler, poll);
+    aio::Interrupt interrupt{server.interrupt, poll};
+    aio::run(poll, coroutine::wait(interrupt.fired), tcp.consumer, interrupt.consumer);
 
     REQUIRE(tcp.stats->total_connections >= 1);
     REQUIRE(tcp.stats->total_bytes_read >= 8);
@@ -279,16 +279,16 @@ TEST_CASE("binary data with null bytes", "[cql.tcp]") {
     });
 
     Poll poll{};
-    auto handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
+    auto handler = [&](Request req) -> coroutine::Task<> {
         DynamicArray<U8> buf{};
         CHECK(co_await tcp::receive(req, buf) == Error::None);
         received.assign(buf.ptr, buf.ptr + buf.length);
 
         done.signal();
     };
-    auto tcp               = create_tcp_server(server.socket, &handler, poll);
-    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
-    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer);
+    auto           tcp = create_tcp_server(server.socket, &handler, poll);
+    aio::Interrupt interrupt{server.interrupt, poll};
+    aio::run(poll, coroutine::wait(interrupt.fired), tcp.consumer, interrupt.consumer);
 
     REQUIRE(received.size() >= 10);
     REQUIRE(received[0] == 0x01);
@@ -317,7 +317,7 @@ namespace {
 
     // echoes back the first `length` bytes received
     auto make_echo_handler(U64 length) {
-        return [length](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
+        return [length](Request req) -> coroutine::Task<> {
             DynamicArray<U8> buf{};
             while (buf.length < length) {
                 if (co_await tcp::receive(req, buf) != Error::None) {
@@ -359,11 +359,11 @@ TEST_CASE("idle connections beyond the receive buffer count do not block others"
         }
     });
 
-    Poll poll{};
-    auto handler           = make_echo_handler(4);
-    auto tcp               = create_tcp_server(server.socket, &handler, poll, try_uring, uring::IOBudgetOverride{.buffer_size = {}, .buffer_count = 8, .queue_depth = {}});
-    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
-    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer);
+    Poll           poll{};
+    auto           handler = make_echo_handler(4);
+    auto           tcp     = create_tcp_server(server.socket, &handler, poll, try_uring, uring::IOBudgetOverride{.buffer_size = {}, .buffer_count = 8, .queue_depth = {}});
+    aio::Interrupt interrupt{server.interrupt, poll};
+    aio::run(poll, coroutine::wait(interrupt.fired), tcp.consumer, interrupt.consumer);
     client_thread = {};
 
     if (try_uring && get_kernel_features()->io_uring.supported) {
@@ -395,11 +395,11 @@ TEST_CASE("echoes a payload much larger than one receive or send", "[cql.tcp]") 
         server.stop();
     });
 
-    Poll poll{};
-    auto handler           = make_echo_handler(DATA_SIZE);
-    auto tcp               = create_tcp_server(server.socket, &handler, poll, try_uring);
-    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
-    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer);
+    Poll           poll{};
+    auto           handler = make_echo_handler(DATA_SIZE);
+    auto           tcp     = create_tcp_server(server.socket, &handler, poll, try_uring);
+    aio::Interrupt interrupt{server.interrupt, poll};
+    aio::run(poll, coroutine::wait(interrupt.fired), tcp.consumer, interrupt.consumer);
     client_thread = {};
 
     if (try_uring && get_kernel_features()->io_uring.supported) {
@@ -436,14 +436,14 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
         server.stop();
     });
 
-    std::coroutine_handle<> parked{};
-    auto                    handler = [&](Request req) -> coroutine::Task<void, coroutine::Start::Eager> {
+    coroutine::Waker parked{};
+    auto             handler = [&](Request req) -> coroutine::Task<> {
         DynamicArray<U8> first{};
         if (co_await tcp::receive(req, first) != Error::None) {
             co_return;
         }
         co_await coroutine::Awaitable{
-            [&](std::coroutine_handle<> h) { parked = h; },
+            [&](coroutine::Waker w) { parked = w; },
             []() {
             }
         };
@@ -456,36 +456,30 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
         co_await tcp::send(req, second.ptr, second.length);
     };
 
-    Poll poll{};
-    auto tcp               = create_tcp_server(server.socket, &handler, poll, try_uring);
-    auto notifier_consumer = aio::create_notifier_consumer(server.interrupt, poll);
+    Poll           poll{};
+    auto           tcp = create_tcp_server(server.socket, &handler, poll, try_uring);
+    aio::Interrupt interrupt{server.interrupt, poll};
 
     poll_unblock_on(poll, release);
     aio::EventConsumer release_consumer{
         .max_events = 1,
-        .on_unblock = aio::OnUnblockFunctor{[&](const TArrayView<PollEvent>& events) -> bool {
+        .on_unblock = aio::OnUnblockFunctor{[&](const TArrayView<PollEvent>& events) {
             if (aio::has_event_for(events, release.read)) {
                 drain_notifier(release);
-                if (parked) {
-                    std::coroutine_handle<> h = parked;
-                    parked                    = {};
-                    h.resume();
-                }
+                coroutine::wake(parked);
             }
-            return true;
         }}
     };
 
     U64                wakeups = 0;
     aio::EventConsumer counter{
         .max_events = 0,
-        .on_unblock = aio::OnUnblockFunctor{[&](const TArrayView<PollEvent>&) -> bool {
+        .on_unblock = aio::OnUnblockFunctor{[&](const TArrayView<PollEvent>&) {
             wakeups++;
-            return true;
         }}
     };
 
-    aio::run_blocking_event_loop(poll, tcp.consumer, notifier_consumer, release_consumer, counter);
+    aio::run(poll, coroutine::wait(interrupt.fired), tcp.consumer, interrupt.consumer, release_consumer, counter);
     client_thread = {};
 
     REQUIRE(replied);

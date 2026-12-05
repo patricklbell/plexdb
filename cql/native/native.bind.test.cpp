@@ -161,5 +161,4 @@ CQL_NATIVE_TEST_CASE("Bind markers are numbered in query-text order with schema 
         CHECK(result_kind(fn_arg) == ERR_INVALID);
         signal_notify_safe(interrupt);
     });
-    co_return;
 }

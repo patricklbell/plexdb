@@ -187,7 +187,7 @@ PAGER_TEST_CASE("btree stress", "[plexdb.btree.stress]") {
         for (U32 page_size : page_sizes) {
             CAPTURE(page_size);
             os::File pfile(os::file_tmp());
-            auto     pager = create_test_pager(pfile, static_cast<U64>(page_size));
+            auto     pager = co_await create_test_pager(pfile, static_cast<U64>(page_size));
 
             pager::Transaction tx{&pager};
             co_await pager::begin(tx);
@@ -235,7 +235,7 @@ PAGER_TEST_CASE("btree stress", "[plexdb.btree.stress]") {
             }
 
             co_await pager::commit(tx);
-            destroy_test_pager(pager);
+            co_await destroy_test_pager(pager);
         }
     }
 }

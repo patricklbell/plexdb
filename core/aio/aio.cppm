@@ -16,34 +16,56 @@ using namespace plexdb;
 
 export namespace plexdb::aio {
     // ========================================================================
-    // Event loop
+    // Event sources
+    //   An event consumer turns poll events into wakes. run() calls on_block for every
+    //   consumer right before it blocks, so work queued on one consumer by a coroutine woken
+    //   through another is submitted before the wait.
     // ========================================================================
-    using OnUnblockFunctor = AutoFunctor<bool(const TArrayView<os::PollEvent>&)>;
+    using OnUnblockFunctor = AutoFunctor<void(const TArrayView<os::PollEvent>&)>;
     using OnBlockFunctor   = AutoFunctor<void()>;
     struct EventConsumer {
-        U64              max_events;
-        OnUnblockFunctor on_unblock;
+        // @note 0 for a consumer that never needs to wait, such as synchronous file io
+        U64              max_events = 0;
+        OnUnblockFunctor on_unblock{};
 
         // @optional
-        // @note runs for every consumer right before the loop blocks, so a coroutine
-        // resumed by one consumer that queues work on another consumer is guaranteed
-        // to be submitted before we wait on the poll
         OnBlockFunctor on_block{};
     };
 
-    template<typename... Cs>
-    void run_blocking_event_loop(const os::Poll& unblock, Cs&... consumers) {
-        U64 total_max_events = (consumers.max_events + ... + U64(0));
-        if (total_max_events == 0) {
-            total_max_events = 1;
-        }
+    // Sets `fired` when the notifier is signalled.
+    // @note non-movable: the consumer points at `fired`
+    struct Interrupt {
+        coroutine::Event fired;
+        EventConsumer    consumer;
+
+        Interrupt(os::Notifier& notifier, os::Poll& poll);
+        Interrupt(const Interrupt&)            = delete;
+        Interrupt& operator=(const Interrupt&) = delete;
+    };
+
+    // check if there is an event for this handle
+    bool has_event_for(const TArrayView<os::PollEvent>& events, os::Handle handle);
+
+    // ========================================================================
+    // run
+    //   Runs `task` as the root coroutine and returns its result, waiting on the poll for the
+    //   consumers' events whenever no coroutine is ready. Call it from plain code, never from
+    //   inside a coroutine; see coroutine::run.
+    // ========================================================================
+    template<typename T, typename... Cs>
+    T run(os::Poll& poll, coroutine::Task<T> task, Cs&... consumers) {
+        U64 max_event_count = (consumers.max_events + ... + U64(0));
+        U64 storage_count   = max(max_event_count, U64(1));
 
         threads::Scope                  scratch        = threads::scratch();
-        os::PollEvent*                  events_storage = arena::push_array<os::PollEvent>(*scratch.arena, total_max_events);
-        CappedTArrayView<os::PollEvent> events_view{events_storage, total_max_events, 0};
+        os::PollEvent*                  events_storage = arena::push_array<os::PollEvent>(*scratch.arena, storage_count);
+        CappedTArrayView<os::PollEvent> events_view{events_storage, storage_count, 0};
 
-        while (true) {
-            auto on_block = [&](auto& c) {
+        auto block = [&]() -> bool {
+            if (max_event_count == 0) {
+                return false;
+            }
+            auto on_block = [](auto& c) {
                 if (c.on_block) {
                     c.on_block();
                 }
@@ -53,27 +75,21 @@ export namespace plexdb::aio {
             events_view.cap = 0;
             {
                 ZoneScopedNC("loop::epoll_wait", 0x808080);
-                os::block_until_poll_unblocks_wth_events(unblock, &events_view);
+                os::block_until_poll_unblocks_wth_events(poll, &events_view);
             }
             FrameMarkNamed("loop");
             TArrayView<os::PollEvent> events{events_view.ptr, events_view.cap};
 
-            bool stop       = false;
-            auto on_unblock = [&](auto& c) {
-                stop |= !c.on_unblock(events);
+            auto on_unblock = [&events](auto& c) {
+                if (c.on_unblock) {
+                    c.on_unblock(events);
+                }
             };
             (on_unblock(consumers), ...);
-
-            if (stop) {
-                break;
-            }
-        }
+            return true;
+        };
+        return coroutine::run(plexdb::move(task), block);
     }
-
-    EventConsumer create_notifier_consumer(os::Notifier& notifier, os::Poll& poll);
-
-    // check if there is an event for this handle
-    bool has_event_for(const TArrayView<os::PollEvent>& events, os::Handle handle);
 
     // ========================================================================
     // File I/O
@@ -96,41 +112,4 @@ export namespace plexdb::aio {
     Pair<FileIOContext, EventConsumer> create_aio_async_file_io_context(os::AIOContext* aio_ctx, arena::Arena& arena, os::Poll& poll);
     Pair<FileIOContext, EventConsumer> create_uring_async_file_io_context(uring::Ring* ring, arena::Arena& arena, os::Poll& poll);
     FileIOContext                      create_sync_file_io_context();
-
-    // ========================================================================
-    // drive
-    //   Drives a coroutine to completion, pumping the event consumer on each
-    //   suspension. Degrades to coroutine::drive behaviour for sync contexts
-    //   (max_events == 0) since their tasks never suspend.
-    // ========================================================================
-    template<typename TaskT>
-    void pump_task(TaskT& task, EventConsumer& consumer, os::Poll& poll) {
-        U64                             max_event_count = consumer.max_events > 0 ? consumer.max_events : 1;
-        threads::Scope                  scratch         = threads::scratch();
-        os::PollEvent*                  events_storage  = arena::push_array<os::PollEvent>(*scratch.arena, max_event_count);
-        CappedTArrayView<os::PollEvent> events_view{events_storage, max_event_count, 0};
-
-        task.resume();
-        while (!task.done()) {
-            if (consumer.on_block) {
-                consumer.on_block();
-            }
-
-            events_view.cap = 0;
-            os::block_until_poll_unblocks_wth_events(poll, &events_view);
-            TArrayView<os::PollEvent> events{events_view.ptr, events_view.cap};
-
-            assert_true_always(consumer.on_unblock(events), "event consumer stopping in pumped task is not implemented");
-        }
-    }
-
-    template<typename T>
-    T drive(coroutine::Task<T> task, EventConsumer& consumer, os::Poll& poll) {
-        pump_task(task, consumer, poll);
-        return plexdb::move(task.value());
-    }
-
-    inline void drive(coroutine::Task<void> task, EventConsumer& consumer, os::Poll& poll) {
-        pump_task(task, consumer, poll);
-    }
 }

@@ -53,14 +53,14 @@ export namespace cql::native {
     Optional<String8> run(
         U16 port, engine::ShardStorage& shard, engine::Catalog& catalog,
         const OnReady auto& on_ready_callback, bool use_uring,
-        aio::EventConsumer& file_io_consumer, aio::EventConsumer& signal_consumer, os::Poll& io_poll,
+        aio::EventConsumer& file_io_consumer, aio::Interrupt& interrupt, os::Poll& io_poll,
         uring::IOBudgetOverride network_override = {},
         const ServerConfig&     config           = {}
     ) {
         // @note declared before the listener: connections and their requests are torn down first
         SchemaChangeSubscribers subscribers;
         RequestTasks            requests;
-        const auto              connection_handler = [&shard, &catalog, &config, &subscribers, &requests](const tcp::Request& req) -> coroutine::Task<void, coroutine::Start::Eager> {
+        const auto              connection_handler = [&shard, &catalog, &config, &subscribers, &requests](const tcp::Request& req) -> coroutine::Task<> {
             ZoneScopedN("request");
             co_await handle_connection(shard, catalog, config, subscribers, requests, req);
             co_return;
@@ -85,7 +85,7 @@ export namespace cql::native {
 
             on_ready_callback();
 
-            aio::run_blocking_event_loop(io_poll, file_io_consumer, signal_consumer, tcp_server.consumer);
+            aio::run(io_poll, coroutine::wait(interrupt.fired), file_io_consumer, interrupt.consumer, tcp_server.consumer);
         }
 
         return {};
