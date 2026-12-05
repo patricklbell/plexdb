@@ -18,7 +18,7 @@ few of that plan's choices (§2).
 - **Request concurrency:** a connection runs many requests at once, and responses go back out
   of order by stream id.
 - **Token order:** the partition B-tree is ordered by the Cassandra Murmur3 token
-  (`cql/engine/token.cpp`), so a token range is one range walk.
+  (`cql/engine/storage/token.cpp`), so a token range is one range walk.
 - **Prepared metadata:** PREPARED results carry partition-key indexes, so drivers can compute
   tokens.
 - **Threads:** process statics and the plugin registry are thread-safe; two complete databases

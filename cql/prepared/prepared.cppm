@@ -5,8 +5,8 @@ import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 
 import cql.engine;
-import cql.engine.statements;
-import cql.engine.types;
+import cql.engine.language.statements;
+import cql.engine.language.types;
 
 using namespace plexdb;
 

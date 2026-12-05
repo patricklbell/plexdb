@@ -7,11 +7,11 @@ import plexdb.pager;
 import plexdb.pager.types;
 import plexdb.tagged_union;
 
-import cql.engine.ddl;
-import cql.engine.evaluator;
-import cql.engine.mutation;
-import cql.engine.select;
-import cql.engine.system_tables;
+import cql.engine.execute.ddl;
+import cql.engine.language.evaluator;
+import cql.engine.execute.mutation;
+import cql.engine.execute.select;
+import cql.engine.schema.system_tables;
 
 namespace cql::engine {
     // ========================================================================

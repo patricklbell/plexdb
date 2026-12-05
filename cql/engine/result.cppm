@@ -7,7 +7,7 @@ import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 
 import cql.column_types;
-import cql.engine.types;
+import cql.engine.language.types;
 
 using namespace plexdb;
 using namespace cql::column_types;

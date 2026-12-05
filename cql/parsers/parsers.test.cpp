@@ -9,8 +9,8 @@ import plexdb.dynamic.tagged_union;
 import plexdb.dynamic.containers;
 
 import cql.parsers;
-import cql.engine.statements;
-import cql.engine.types;
+import cql.engine.language.statements;
+import cql.engine.language.types;
 
 using namespace plexdb;
 using namespace cql;
@@ -1248,9 +1248,7 @@ TEST_CASE("Conformance: ALTER TABLE DROP with USING TIMESTAMP", "[cql.conformanc
     SECTION("ALTER TABLE ADD with map<text, text>") {
         auto r = parse("ALTER TABLE ks.tbl ADD myCollection map<text, text>;").statement;
         REQUIRE(r.has_value());
-        REQUIRE(type_matches_tag<AlterTable::AddColumnInstruction>(
-            get<AlterTable>(r->value).alter_table_instruction
-        ));
+        REQUIRE(type_matches_tag<AlterTable::AddColumnInstruction>(get<AlterTable>(r->value).alter_table_instruction));
     }
 }
 
