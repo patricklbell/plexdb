@@ -15,6 +15,7 @@ module;
 #include <sys/random.h>
 #include <sys/ioctl.h>
 #include <linux/fs.h>
+#include <sys/file.h>
 #endif
 
 module plexdb.os.core;
@@ -170,6 +171,24 @@ namespace plexdb::os {
         int fd  = handle_to_fd(file);
         int err = fsync(fd);
         assert_true_always(err == 0, "file sync error");
+    }
+    bool file_try_lock(Handle file) {
+        return ::flock(handle_to_fd(file), LOCK_EX | LOCK_NB) == 0;
+    }
+    void directory_sync_parent(String8 path) {
+        U64 end = path.length;
+        while (end > 0 && path.data[end - 1] != '/') {
+            end--;
+        }
+        // "a/b" → "a", "/b" → "/", "b" → "."
+        AutoString8 dir{"."};
+        if (end > 0) {
+            dir = AutoString8(String8{path.data, max(end - 1, U64(1))});
+        }
+        int fd = open(dir.c_str, O_RDONLY | O_DIRECTORY);
+        assert_true_always(fd != -1, "directory open error");
+        assert_true_always(fsync(fd) == 0, "directory sync error");
+        close(fd);
     }
     bool file_exists(String8 path) {
         struct stat st;

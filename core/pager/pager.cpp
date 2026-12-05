@@ -274,6 +274,8 @@ namespace plexdb::pager {
 
         os::file_resize_zero(file, base_offset + header.page_count * header.page_size);
         co_await aio::file_write(file_io_ctx, file, Rng1U64{.start = base_offset, .end = base_offset + sizeof(header)}, &header);
+        // @note recovery reads this header before replaying the WAL
+        co_await aio::file_sync(file_io_ctx, file);
 
         co_return header;
     }

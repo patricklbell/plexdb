@@ -18,12 +18,12 @@ extra conditions, only the simpler, weaker statement is given.
 
 ## Assumptions
 
-- A1. One server process owns its files (`<db>`, `<db>.wal`, `<db>.wal2`). Nothing enforces
-  this: the files are not locked.
+- A1. Only plexdb opens its files (`<db>`, `<db>.wal`, `<db>.wal2`). A second server on the
+  same `<db>` refuses to start (it is locked), but other programs are not stopped.
 - A2. A completed `fdatasync` means the written data survives power loss, and synced data is
   never altered afterwards except as covered by G6.
-- A3. The files' directory entries are durable. The server does not sync the directory after
-  creating them.
+- A3. The directory containing `<db>` already exists durably. The server syncs it after creating
+  its files, but not its ancestors.
 
 ## Model
 

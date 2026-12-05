@@ -130,6 +130,10 @@ int main(int argc, char* argv[]) {
         Optional<os::File> opt_wal_file;
         Optional<os::File> opt_wal2_file;
         os::File           db_file{os::file_open(db_path)};
+        if (!os::file_try_lock(db_file)) {
+            println("error: database \"", db_path, "\" is in use by another process");
+            return 1;
+        }
 
         U64  page_size = 4_kb;
         bool db_create = os::file_get_stats(db_file).byte_count == 0;
@@ -187,6 +191,9 @@ int main(int argc, char* argv[]) {
         };
 
         aio::drive(initialize_database(), file_io_consumer, io_poll);
+        // the db and WAL files may have just been created; their entries must be durable before
+        // any commit in them is acknowledged
+        os::directory_sync_parent(db_path);
 
         auto on_ready = [&port]() {
             println("listening on port ", to_str(port));
