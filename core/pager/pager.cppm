@@ -169,15 +169,14 @@ export namespace plexdb::pager {
         Array<Wal, 2> wal;
         U32           active_wal = 0;
 
+        // @note built in place and never moved: waiters and background jobs point back at it
         Pager() = default;
-        Pager(aio::FileIOContext* file_io_ctx, os::Handle file, const Header& header, Config config = {}, U64 base_offset = 0);
-        Pager(Pager&& other);
         ~Pager();
-
-        Pager& operator=(Pager&& other);
 
         Pager(const Pager&)            = delete;
         Pager& operator=(const Pager&) = delete;
+        Pager(Pager&&)                 = delete;
+        Pager& operator=(Pager&&)      = delete;
 
         operator bool() const {
             return !os::is_zero_handle(this->file);
@@ -189,7 +188,8 @@ export namespace plexdb::pager {
     // open: reads header from disk and optionally recovers WAL
     coroutine::Task<> init(Pager& pager, aio::FileIOContext* file_io_ctx, os::Handle file, Config config = {}, U64 base_offset = 0);
     coroutine::Task<> init(Pager& pager, aio::FileIOContext* file_io_ctx, os::Handle file, WalFiles wal_files, Config config = {}, U64 base_offset = 0);
-    // open with known header
+    // open a file just made by create()
+    coroutine::Task<> init(Pager& pager, aio::FileIOContext* file_io_ctx, os::Handle file, const Header& header, Config config = {}, U64 base_offset = 0);
     coroutine::Task<> init(Pager& pager, aio::FileIOContext* file_io_ctx, os::Handle file, WalFiles wal_files, const Header& header, Config config = {}, U64 base_offset = 0);
 
     // flush pending writes and mark pager as closed

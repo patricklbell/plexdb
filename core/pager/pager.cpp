@@ -504,13 +504,14 @@ namespace plexdb::pager {
         return wal::Sizing{.initial_bytes = config.wal_initial_bytes};
     }
 
-    Pager::Pager(aio::FileIOContext* file_io_ctx, os::Handle file, const Header& header, Config config, U64 base_offset)
-        : file_io_ctx(file_io_ctx)
-        , file(file)
-        , base_offset(base_offset)
-        , config(config)
-        , header(header)
-        , durable_header(header) {
+    coroutine::Task<> init(Pager& p, aio::FileIOContext* file_io_ctx, os::Handle file, const Header& header, Config config, U64 base_offset) {
+        p.file_io_ctx    = file_io_ctx;
+        p.file           = file;
+        p.base_offset    = base_offset;
+        p.config         = config;
+        p.header         = header;
+        p.durable_header = header;
+        co_return;
     }
 
     coroutine::Task<> init(Pager& p, aio::FileIOContext* file_io_ctx, os::Handle file, Config config, U64 base_offset) {
@@ -565,85 +566,8 @@ namespace plexdb::pager {
         p.file_io_ctx = nullptr;
     }
 
-    Pager::Pager(Pager&& other)
-        : file_io_ctx(other.file_io_ctx)
-        , file(other.file)
-        , base_offset(other.base_offset)
-        , config(other.config)
-        , header(other.header)
-        , saved_header(other.saved_header)
-        , durable_header(other.durable_header)
-        , header_in_write_set(other.header_in_write_set)
-        , writer_generation(other.writer_generation)
-        , tx_lock(move(other.tx_lock))
-        , visible_seq(other.visible_seq)
-        , durable_seq(other.durable_seq)
-        , open_batch(move(other.open_batch))
-        , open_batch_first_seq(other.open_batch_first_seq)
-        , wal_transaction_count(other.wal_transaction_count)
-        , page_cache(move(other.page_cache))
-        , tx_pages(move(other.tx_pages))
-        , arena(move(other.arena))
-        , free_versions(other.free_versions)
-        , spare_pages(other.spare_pages)
-        , version_count(other.version_count)
-        , active_wal(other.active_wal) {
-        assert_true(!coroutine::running(other.flusher) && coroutine::empty(other.durable_waiters), "pager moved during a flush");
-        assert_true(!other.checkpoint_state.in_progress, "pager moved during a checkpoint");
-        wal[0] = move(other.wal[0]);
-        wal[1] = move(other.wal[1]);
-        assert_true(other.readers.length == 0 && other.reader_states.length == 0, "pager moved with read transactions");
-        other.file          = os::zero_handle();
-        other.file_io_ctx   = nullptr;
-        other.tx_lock.held  = false;
-        other.version_count = 0;
-    }
-
     Pager::~Pager() {
         assert_true(file_io_ctx == nullptr, "pager destroyed without destroy()");
-    }
-
-    Pager& Pager::operator=(Pager&& other) {
-        if (this == &other) {
-            return *this;
-        }
-
-        assert_true(file_io_ctx == nullptr, "pager overwritten without destroy()");
-        assert_true(!coroutine::running(other.flusher) && coroutine::empty(other.durable_waiters), "pager moved during a flush");
-        assert_true(!other.checkpoint_state.in_progress, "pager moved during a checkpoint");
-
-        file                  = other.file;
-        base_offset           = other.base_offset;
-        file_io_ctx           = other.file_io_ctx;
-        config                = other.config;
-        header                = other.header;
-        saved_header          = other.saved_header;
-        durable_header        = other.durable_header;
-        header_in_write_set   = other.header_in_write_set;
-        writer_generation     = other.writer_generation;
-        tx_lock               = move(other.tx_lock);
-        visible_seq           = other.visible_seq;
-        durable_seq           = other.durable_seq;
-        open_batch            = move(other.open_batch);
-        open_batch_first_seq  = other.open_batch_first_seq;
-        wal_transaction_count = other.wal_transaction_count;
-        page_cache            = move(other.page_cache);
-        tx_pages              = move(other.tx_pages);
-        arena                 = move(other.arena);
-        free_versions         = other.free_versions;
-        spare_pages           = other.spare_pages;
-        version_count         = other.version_count;
-        wal[0]                = move(other.wal[0]);
-        wal[1]                = move(other.wal[1]);
-        active_wal            = other.active_wal;
-
-        assert_true(other.readers.length == 0 && other.reader_states.length == 0, "pager moved with read transactions");
-        other.file          = os::zero_handle();
-        other.file_io_ctx   = nullptr;
-        other.tx_lock.held  = false;
-        other.version_count = 0;
-
-        return *this;
     }
 
     // ========================================================================

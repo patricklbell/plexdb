@@ -26,39 +26,27 @@ export {
         .wal_initial_bytes   = TEST_WAL_SIZING.initial_bytes,
     };
 
-    inline coroutine::Task<Pager> test_pager(os::Handle f) {
-        Pager p;
+    inline coroutine::Task<> test_pager(Pager & p, os::Handle f) {
         co_await pager::init(p, &g_test_sync_file_io_ctx, f, TEST_PAGER_CONFIG);
-        co_return move(p);
     }
-    inline coroutine::Task<Pager> test_pager(os::Handle f, os::Handle wal) {
-        Pager p;
+    inline coroutine::Task<> test_pager(Pager & p, os::Handle f, os::Handle wal) {
         co_await pager::init(p, &g_test_sync_file_io_ctx, f, wal, TEST_PAGER_CONFIG);
-        co_return move(p);
     }
-
-    inline coroutine::Task<Pager> test_pager(os::Handle f, pager::WalFiles wal, pager::Config config) {
-        Pager p;
+    inline coroutine::Task<> test_pager(Pager & p, os::Handle f, pager::WalFiles wal, pager::Config config) {
         co_await pager::init(p, &g_test_sync_file_io_ctx, f, wal, config);
-        co_return move(p);
     }
 
-    inline coroutine::Task<Pager> create_test_pager(os::Handle f, U64 page_size) {
+    inline coroutine::Task<> create_test_pager(Pager & p, os::Handle f, U64 page_size) {
         pager::Header header = co_await pager::create(g_test_sync_file_io_ctx, f, page_size);
-        co_return Pager{&g_test_sync_file_io_ctx, f, header, TEST_PAGER_CONFIG};
+        co_await pager::init(p, &g_test_sync_file_io_ctx, f, header, TEST_PAGER_CONFIG);
     }
-    inline coroutine::Task<Pager> create_test_pager(os::Handle f, os::Handle wal, U64 page_size) {
-        Pager         p;
+    inline coroutine::Task<> create_test_pager(Pager & p, os::Handle f, os::Handle wal, U64 page_size) {
         pager::Header header = co_await pager::create(g_test_sync_file_io_ctx, f, page_size);
         co_await pager::init(p, &g_test_sync_file_io_ctx, f, wal, header, TEST_PAGER_CONFIG);
-        co_return move(p);
     }
-
-    inline coroutine::Task<Pager> create_test_pager(os::Handle f, pager::WalFiles wal, U64 page_size, pager::Config config) {
-        Pager         p;
+    inline coroutine::Task<> create_test_pager(Pager & p, os::Handle f, pager::WalFiles wal, U64 page_size, pager::Config config) {
         pager::Header header = co_await pager::create(g_test_sync_file_io_ctx, f, page_size);
         co_await pager::init(p, &g_test_sync_file_io_ctx, f, wal, header, config);
-        co_return move(p);
     }
 
     inline coroutine::Task<> destroy_test_pager(Pager & p) {

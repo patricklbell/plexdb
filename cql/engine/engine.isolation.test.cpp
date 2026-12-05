@@ -75,7 +75,7 @@ namespace {
         engine::ShardStorage shard{};
 
         Database() {
-            pager = run_test_task(create_test_pager(static_cast<os::Handle>(db), pager::WalFiles{static_cast<os::Handle>(wal)}, 4_kb, pager::Config{.checkpoint_interval = MAX_U64}));
+            run_test_task(create_test_pager(pager, static_cast<os::Handle>(db), pager::WalFiles{static_cast<os::Handle>(wal)}, 4_kb, pager::Config{.checkpoint_interval = MAX_U64}));
             run_test_task(create_database(&pager));
             // @note heap: the prepared cache is large for a stack
             catalog = new (os::allocate_zero(sizeof(engine::Catalog))) engine::Catalog{};

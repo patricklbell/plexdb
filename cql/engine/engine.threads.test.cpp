@@ -75,7 +75,8 @@ namespace {
 
         os::Handle    file   = os::file_tmp();
         pager::Header header = aio::run(poll, pager::create(io, file, 4_kb), consumer);
-        Pager         p{&io, file, header, TEST_PAGER_CONFIG};
+        Pager         p;
+        aio::run(poll, pager::init(p, &io, file, header, TEST_PAGER_CONFIG), consumer);
         aio::run(poll, create_database(p), consumer);
 
         // @note heap: the prepared cache is large for a thread stack

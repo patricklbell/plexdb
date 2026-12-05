@@ -164,7 +164,7 @@ int main(int argc, char* argv[]) {
                 // @todo make pager creation safe?
                 auto header = co_await pager::create(file_io_ctx, db_file, page_size);
                 if (no_wal) {
-                    pager = Pager{&file_io_ctx, static_cast<os::Handle>(db_file), header, pager_config};
+                    co_await pager::init(pager, &file_io_ctx, db_file, header, pager_config);
                 } else {
                     open_wal_files();
                     co_await pager::init(pager, &file_io_ctx, db_file, wal_files(), header, pager_config);

@@ -15,17 +15,6 @@ this struct.
 Split into per-concern structs passed explicitly: page cache / version store, reader registry,
 writer lock, commit pipeline (open batch, flusher, durable waiters), checkpoint, WAL.
 
-### Hand-written move constructor and assignment drift
-`Pager::Pager(Pager&&)` and `operator=` (`core/pager/pager.cpp`) list fields by hand and already
-skip about half of them: `tx_hold_lock_until_durable`, `tx_base_seq`, `exclusive_writer`,
-`reader_ticket`, `retired`, `checkpoint_state` (including `checkpointed_seq`),
-`wal_reads_in_flight`, the waiter queues, and more. Asserts cover only readers, flushes and a
-running checkpoint. A pager moved after use silently loses state.
-
-The moves exist only so `cql/entry/main.cpp` and `core/test/pager_test_helpers.test.cppm` can
-assign a constructed `Pager`. Construct in place and delete both, or make them fall out of the
-per-concern split above.
-
 ### Two commit paths
 `commit_transaction` has a no-WAL path (`commit_no_wal`, synchronous write + fsync, publish
 without a batch) beside the group-commit path, and `wal_enabled` branches appear in recovery,
