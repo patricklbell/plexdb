@@ -653,23 +653,26 @@ CQL_NATIVE_TEST_CASE("Static columns: rejected on table without clustering key",
     });
 }
 
-PAGER_TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
+// Creates the system tables in a fresh pager.
+static coroutine::Task<> init_database(Pager& pager) {
+    pager::Transaction tx{&pager};
+    co_await pager::begin(tx);
+    co_await engine::create_database(pager);
+    co_await pager::commit(tx);
+}
+
+TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
     U16    port1   = next_test_port();
     U16    port2   = next_test_port();
     Handle db_file = file_tmp();
     REQUIRE(!is_zero_handle(db_file));
 
     {
-        Pager pager = co_await create_test_pager(db_file, 4_kb);
-        {
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            co_await engine::create_database(pager);
-            co_await pager::commit(tx);
-        }
+        Pager pager = run_test_task(create_test_pager(db_file, 4_kb));
+        run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
         run_native_server_with_handshake(shard, catalog, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE pks;").opcode == op::RESULT);
@@ -677,14 +680,14 @@ PAGER_TEST_CASE("Native protocol data persists across restarts", "[cql.native]")
             CHECK(send_query(client, "INSERT INTO pks.data (id, val) VALUES (99, 'persisted');").opcode == op::RESULT);
             signal_notify_safe(interrupt);
         });
-        co_await destroy_test_pager(pager);
+        run_test_task(destroy_test_pager(pager));
     }
 
     {
-        Pager                pager = co_await test_pager(db_file);
+        Pager                pager = run_test_task(test_pager(db_file));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
         run_native_server_with_handshake(shard, catalog, port2, [&](Socket& client, Notifier& interrupt) {
             Frame sel = send_query(client, "SELECT * FROM pks.data;");
@@ -692,12 +695,12 @@ PAGER_TEST_CASE("Native protocol data persists across restarts", "[cql.native]")
             CHECK(body_contains(sel, "persisted"));
             signal_notify_safe(interrupt);
         });
-        co_await destroy_test_pager(pager);
+        run_test_task(destroy_test_pager(pager));
     }
     file_close(db_file);
 }
 
-PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.native]") {
+TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.native]") {
     U16         port1    = next_test_port();
     U16         port2    = next_test_port();
     Handle      pid      = process_get_handle();
@@ -714,16 +717,11 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
     {
         Handle db    = file_open(db_path);
         Handle wal   = file_open(wal_path);
-        Pager  pager = co_await create_test_pager(db, wal, 4_kb);
-        {
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            co_await engine::create_database(pager);
-            co_await pager::commit(tx);
-        }
+        Pager  pager = run_test_task(create_test_pager(db, wal, 4_kb));
+        run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
         run_native_server_with_handshake(shard, catalog, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE wks;").opcode == op::RESULT);
@@ -731,7 +729,7 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
             CHECK(send_query(client, "INSERT INTO wks.entries (id, msg) VALUES (1, 'durable');").opcode == op::RESULT);
             signal_notify_safe(interrupt);
         });
-        co_await destroy_test_pager(pager);
+        run_test_task(destroy_test_pager(pager));
         file_close(db);
         file_close(wal);
     }
@@ -739,10 +737,10 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
     {
         Handle               db    = file_open(db_path);
         Handle               wal   = file_open(wal_path);
-        Pager                pager = co_await test_pager(db, wal);
+        Pager                pager = run_test_task(test_pager(db, wal));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
         run_native_server_with_handshake(shard, catalog, port2, [&](Socket& client, Notifier& interrupt) {
             Frame sel = send_query(client, "SELECT * FROM wks.entries;");
@@ -750,7 +748,7 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
             CHECK(body_contains(sel, "durable"));
             signal_notify_safe(interrupt);
         });
-        co_await destroy_test_pager(pager);
+        run_test_task(destroy_test_pager(pager));
         file_close(db);
         file_close(wal);
     }
@@ -759,7 +757,7 @@ PAGER_TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cq
     file_delete(wal_path);
 }
 
-PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
+TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
     U16         port1    = next_test_port();
     U16         port2    = next_test_port();
     Handle      pid      = process_get_handle();
@@ -779,16 +777,11 @@ PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
     REQUIRE(!is_zero_handle(wal_file));
 
     {
-        Pager pager = co_await create_test_pager(db_file, wal_file, 4_kb);
-        {
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            co_await engine::create_database(pager);
-            co_await pager::commit(tx);
-        }
+        Pager pager = run_test_task(create_test_pager(db_file, wal_file, 4_kb));
+        run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
         run_native_server_with_handshake(shard, catalog, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE ks;").opcode == op::RESULT);
@@ -796,15 +789,15 @@ PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
             CHECK(send_query(client, "INSERT INTO ks.t (pk, ck, info) VALUES (7, 1, 'persistent');").opcode == op::RESULT);
             signal_notify_safe(interrupt);
         });
-        co_await destroy_test_pager(pager);
+        run_test_task(destroy_test_pager(pager));
     }
 
     Handle               db2    = file_open(db_path);
     Handle               wal2   = file_open(wal_path);
-    Pager                pager2 = co_await test_pager(db2, wal2);
+    Pager                pager2 = run_test_task(test_pager(db2, wal2));
     engine::ShardStorage shard2{.pager = &pager2, .virtual_tables = {}};
     engine::Catalog      catalog2;
-    co_await engine::load_catalog(catalog2, pager2);
+    run_test_task(engine::load_catalog(catalog2, pager2));
 
     run_native_server_with_handshake(shard2, catalog2, port2, [&](Socket& client, Notifier& interrupt) {
         Frame sel = send_query(client, "SELECT * FROM ks.t WHERE pk = 7;");
@@ -812,7 +805,7 @@ PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
         CHECK(body_contains(sel, "persistent"));
         signal_notify_safe(interrupt);
     });
-    co_await destroy_test_pager(pager2);
+    run_test_task(destroy_test_pager(pager2));
     file_close(db2);
     file_close(wal2);
     file_close(db_file);
@@ -829,7 +822,7 @@ PAGER_TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
 //   if row content collides with frame metadata. A parse_rows helper would
 //   make assertions exact.
 // ============================================================================
-PAGER_TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
+TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
     Handle      pid      = process_get_handle();
     AutoString8 db_path  = fmt("/tmp/plexdb_cql::crash_%" PLEXDB_FMT_U64 "_db", pid.u64[0]);
     AutoString8 wal_path = fmt("/tmp/plexdb_cql::crash_%" PLEXDB_FMT_U64 "_wal", pid.u64[0]);
@@ -854,16 +847,11 @@ PAGER_TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]")
     if (is_zero_handle(child)) {
         Handle db    = file_open(db_path);
         Handle wal   = file_open(wal_path);
-        Pager  pager = co_await create_test_pager(db, wal, 4_kb);
-        {
-            pager::Transaction tx{&pager};
-            co_await pager::begin(tx);
-            co_await engine::create_database(pager);
-            co_await pager::commit(tx);
-        }
+        Pager  pager = run_test_task(create_test_pager(db, wal, 4_kb));
+        run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
-        co_await engine::load_catalog(catalog, pager);
+        run_test_task(engine::load_catalog(catalog, pager));
 
         Poll           poll{};
         Notifier       interrupt{};
@@ -899,10 +887,10 @@ PAGER_TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]")
 
     Handle               db    = file_open(db_path);
     Handle               wal   = file_open(wal_path);
-    Pager                pager = co_await test_pager(db, wal);
+    Pager                pager = run_test_task(test_pager(db, wal));
     engine::ShardStorage shard2{.pager = &pager, .virtual_tables = {}};
     engine::Catalog      catalog2;
-    co_await engine::load_catalog(catalog2, pager);
+    run_test_task(engine::load_catalog(catalog2, pager));
 
     run_native_server_with_handshake(shard2, catalog2, port2, [&](Socket& client, Notifier& interrupt) {
         Frame sel = send_query(client, "SELECT * FROM ks.t;");
@@ -914,7 +902,7 @@ PAGER_TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]")
         signal_notify_safe(interrupt);
     });
 
-    co_await destroy_test_pager(pager);
+    run_test_task(destroy_test_pager(pager));
     file_close(db);
     file_close(wal);
     file_delete(db_path);
