@@ -8,6 +8,50 @@ module cql.engine.result;
 using namespace cql::column_types;
 
 namespace cql::engine {
+    String8 to_str(ExecutionStatus status) {
+        switch (status) {
+            case ExecutionStatus::Success:
+                return "SUCCESS";
+            case ExecutionStatus::ServerError:
+                return "SERVER_ERROR";
+            case ExecutionStatus::SyntaxError:
+                return "SYNTAX_ERROR";
+            case ExecutionStatus::Unauthorized:
+                return "UNAUTHORIZED";
+            case ExecutionStatus::Invalid:
+                return "INVALID";
+            case ExecutionStatus::ConfigError:
+                return "CONFIG_ERROR";
+            case ExecutionStatus::AlreadyExists:
+                return "ALREADY_EXISTS";
+        }
+        return "UNKNOWN";
+    }
+
+    String8 to_str(SchemaChangeTarget target) {
+        switch (target) {
+            case SchemaChangeTarget::Keyspace:
+                return "KEYSPACE";
+            case SchemaChangeTarget::Table:
+                return "TABLE";
+            case SchemaChangeTarget::Type:
+                return "TYPE";
+        }
+        return "KEYSPACE";
+    }
+
+    String8 to_str(SchemaChangeType change) {
+        switch (change) {
+            case SchemaChangeType::Created:
+                return "CREATED";
+            case SchemaChangeType::Updated:
+                return "UPDATED";
+            case SchemaChangeType::Dropped:
+                return "DROPPED";
+        }
+        return "UNKNOWN";
+    }
+
     SchemaChanged schema_changed(SchemaChangeType change, SchemaChangeTarget target, String8 keyspace, String8 name) {
         return {.change = change, .target = target, .keyspace = AutoString8(keyspace), .name = AutoString8(name)};
     }

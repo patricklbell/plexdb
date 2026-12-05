@@ -24,25 +24,7 @@ export namespace cql::engine {
         AlreadyExists = 0x2400, // Keyspace/table already exists
     };
 
-    constexpr String8 to_str(ExecutionStatus status) {
-        switch (status) {
-            case ExecutionStatus::Success:
-                return "SUCCESS";
-            case ExecutionStatus::ServerError:
-                return "SERVER_ERROR";
-            case ExecutionStatus::SyntaxError:
-                return "SYNTAX_ERROR";
-            case ExecutionStatus::Unauthorized:
-                return "UNAUTHORIZED";
-            case ExecutionStatus::Invalid:
-                return "INVALID";
-            case ExecutionStatus::ConfigError:
-                return "CONFIG_ERROR";
-            case ExecutionStatus::AlreadyExists:
-                return "ALREADY_EXISTS";
-        }
-        return "UNKNOWN";
-    }
+    String8 to_str(ExecutionStatus status);
 
     enum class SchemaChangeTarget : U8 {
         Keyspace = 0,
@@ -50,17 +32,7 @@ export namespace cql::engine {
         Type,
     };
 
-    constexpr String8 to_str(SchemaChangeTarget target) {
-        switch (target) {
-            case SchemaChangeTarget::Keyspace:
-                return "KEYSPACE";
-            case SchemaChangeTarget::Table:
-                return "TABLE";
-            case SchemaChangeTarget::Type:
-                return "TYPE";
-        }
-        return "KEYSPACE";
-    }
+    String8 to_str(SchemaChangeTarget target);
 
     enum class SchemaChangeType : U8 {
         Created,
@@ -68,17 +40,7 @@ export namespace cql::engine {
         Dropped,
     };
 
-    constexpr String8 to_str(SchemaChangeType change) {
-        switch (change) {
-            case SchemaChangeType::Created:
-                return "CREATED";
-            case SchemaChangeType::Updated:
-                return "UPDATED";
-            case SchemaChangeType::Dropped:
-                return "DROPPED";
-        }
-        return "UNKNOWN";
-    }
+    String8 to_str(SchemaChangeType change);
 
     // ========================================================================
     // execution result
