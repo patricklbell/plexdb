@@ -38,32 +38,32 @@ namespace cql::schema {
         });
     }
 
-    static coroutine::Task<void> put_u8(blob::BlobDynamicPaged& blob, U8 v, U64* offset) {
+    static coroutine::Task<void> put_u8(blob::BlobDynamicPaged<pager::WriteHandle>& blob, U8 v, U64* offset) {
         co_await blob::update(blob, &v, 1, *offset);
         *offset += 1;
     }
-    static coroutine::Task<void> put_u64(blob::BlobDynamicPaged& blob, U64 v, U64* offset) {
+    static coroutine::Task<void> put_u64(blob::BlobDynamicPaged<pager::WriteHandle>& blob, U64 v, U64* offset) {
         co_await blob::update(blob, reinterpret_cast<const U8*>(&v), sizeof(v), *offset);
         *offset += sizeof(v);
     }
-    static coroutine::Task<void> put_bytes(blob::BlobDynamicPaged& blob, const U8* data, U64 length, U64* offset) {
+    static coroutine::Task<void> put_bytes(blob::BlobDynamicPaged<pager::WriteHandle>& blob, const U8* data, U64 length, U64* offset) {
         co_await blob::update(blob, data, length, *offset);
         *offset += length;
     }
-    static coroutine::Task<U8> get_u8(blob::BlobDynamicPaged& blob, U64* offset) {
+    static coroutine::Task<U8> get_u8(blob::BlobDynamicPaged<pager::WriteHandle>& blob, U64* offset) {
         U8 v = 0;
         co_await blob::get(blob, &v, 1, *offset);
         *offset += 1;
         co_return v;
     }
-    static coroutine::Task<U64> get_u64(blob::BlobDynamicPaged& blob, U64* offset) {
+    static coroutine::Task<U64> get_u64(blob::BlobDynamicPaged<pager::WriteHandle>& blob, U64* offset) {
         U64 v = 0;
         co_await blob::get(blob, reinterpret_cast<U8*>(&v), sizeof(v), *offset);
         *offset += sizeof(v);
         co_return v;
     }
 
-    coroutine::Task<void> write_type(blob::BlobDynamicPaged& blob, const type::Type& t, U64* offset) {
+    coroutine::Task<void> write_type(blob::BlobDynamicPaged<pager::WriteHandle>& blob, const type::Type& t, U64* offset) {
         if (type_matches_tag<type::Basic>(t.value)) {
             co_await put_u8(blob, static_cast<U8>(get<type::Basic>(t.value)), offset);
             co_return;
@@ -117,7 +117,7 @@ namespace cql::schema {
         co_await put_bytes(blob, reinterpret_cast<const U8*>(u->name.data), u->name.length, offset);
     }
 
-    coroutine::Task<> skip_type(blob::BlobDynamicPaged& blob, U64* offset) {
+    coroutine::Task<> skip_type(blob::BlobDynamicPaged<pager::WriteHandle>& blob, U64* offset) {
         U8 raw_kind = co_await get_u8(blob, offset);
         if (raw_kind < static_cast<U8>(type::Basic::COUNT)) {
             co_return;
@@ -156,7 +156,7 @@ namespace cql::schema {
         assert_true(false, "invalid TypeKind in skip_type (blob corruption)");
     }
 
-    coroutine::Task<Result<type::Type>> read_type(blob::BlobDynamicPaged& blob, Keyspace* resolve_ks, U64* offset) {
+    coroutine::Task<Result<type::Type>> read_type(blob::BlobDynamicPaged<pager::WriteHandle>& blob, Keyspace* resolve_ks, U64* offset) {
         U8 raw_kind = co_await get_u8(blob, offset);
         if (raw_kind < static_cast<U8>(type::Basic::COUNT)) {
             co_return Result<type::Type>{type::create_basic(static_cast<type::Basic>(raw_kind))};

@@ -129,8 +129,8 @@ export namespace keyvalue::engine {
     };
 
     struct PagedEngine {
-        btree::BTreePaged<IndexKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>> index;
-        Pager*                                                                  pager = nullptr;
+        btree::BTreePaged<IndexKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>, pager::WriteHandle> index;
+        Pager*                                                                                      pager = nullptr;
     };
 
     template<typename E>
@@ -213,7 +213,7 @@ export namespace keyvalue::engine {
         if constexpr (SameAs<Decay<decltype(engine)>, InMemoryEngine>) {
             co_return co_await blob_read_key(*find(engine.blobs, id));
         } else {
-            blob::BlobDynamicPaged b;
+            blob::BlobDynamicPaged<pager::WriteHandle> b;
             co_await blob::load(b, engine.index.tx, id);
             co_return co_await blob_read_key(b);
         }
@@ -223,7 +223,7 @@ export namespace keyvalue::engine {
         if constexpr (SameAs<Decay<decltype(engine)>, InMemoryEngine>) {
             co_return co_await blob_read_value(*find(engine.blobs, id));
         } else {
-            blob::BlobDynamicPaged b;
+            blob::BlobDynamicPaged<pager::WriteHandle> b;
             co_await blob::load(b, engine.index.tx, id);
             co_return co_await blob_read_value(b);
         }
@@ -233,7 +233,7 @@ export namespace keyvalue::engine {
         if constexpr (SameAs<Decay<decltype(engine)>, InMemoryEngine>) {
             co_await write_blob(*find(engine.blobs, id), key, value);
         } else {
-            blob::BlobDynamicPaged b;
+            blob::BlobDynamicPaged<pager::WriteHandle> b;
             co_await blob::load(b, engine.index.tx, id);
             co_await write_blob(b, key, value);
         }
@@ -254,7 +254,7 @@ export namespace keyvalue::engine {
             remove(engine.blobs, id);
             co_return;
         } else {
-            blob::BlobDynamicPaged b;
+            blob::BlobDynamicPaged<pager::WriteHandle> b;
             co_await blob::load(b, engine.index.tx, id);
             co_await blob::remove(b);
         }
@@ -440,7 +440,7 @@ namespace keyvalue::engine {
             pager::WriteTx tx = co_await pager::begin_write(*engine.pager);
             engine.index.tx   = tx.handle;
             auto result       = co_await execute_inside_transaction(engine, statement);
-            co_await pager::commit(tx);
+            co_await pager::commit(move(tx));
 
             co_return result;
         } else {

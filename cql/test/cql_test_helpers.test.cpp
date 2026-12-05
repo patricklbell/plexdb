@@ -90,7 +90,7 @@ namespace cql::test {
     }
 
     void close_server(ServerFixture& f) {
-        run_test_task(destroy_test_pager(f.pager));
+        run_test_task(close_test_pager(f.pager));
         Handle* files[] = {&f.db_file, &f.wal_file};
         for (Handle* file : files) {
             if (!is_zero_handle(*file)) {

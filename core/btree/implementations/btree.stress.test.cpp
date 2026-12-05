@@ -234,8 +234,8 @@ PAGER_TEST_CASE("btree stress", "[plexdb.btree.stress]") {
                 REQUIRE(*found == v);
             }
 
-            co_await pager::commit(tx);
-            co_await destroy_test_pager(pager);
+            co_await pager::commit(move(tx));
+            co_await close_test_pager(pager);
         }
     }
 }

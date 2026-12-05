@@ -29,6 +29,7 @@ static void                                         assert_handler(const char* m
 static void                                         crash_handler(int signal_number);
 static void                                         signal_handler(int);
 static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override = {});
+static coroutine::Task<bool>                        open_database(Pager& pager, aio::FileIOContext& io, pager::PagerFiles files, pager::Config config, engine::Catalog& catalog);
 
 int main(int argc, char* argv[]) {
     plexdb::threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
@@ -125,16 +126,16 @@ int main(int argc, char* argv[]) {
         TaggedUnion<uring::Ring, os::AIOContext> file_io_resource;
         auto [file_io_ctx, file_io_consumer] = create_file_io_context(file_io_resource, *scratch.arena, io_poll, file_budget_override);
 
-        Optional<os::File> opt_wal_file;
-        Optional<os::File> opt_wal2_file;
-        os::File           db_file{os::file_open(db_path)};
+        os::File db_file{os::file_open(db_path)};
         if (!os::file_try_lock(db_file)) {
             println("error: database \"", db_path, "\" is in use by another process");
             return 1;
         }
-
-        U64  page_size = 4_kb;
-        bool db_create = os::file_get_stats(db_file).byte_count == 0;
+        // two WAL files, so checkpoints run while commits continue
+        os::File wal_file{os::file_open(db_path + ".wal"_as)};
+        os::File wal2_file{os::file_open(db_path + ".wal2"_as)};
+        os::file_try_disable_cow(wal_file);
+        os::file_try_disable_cow(wal2_file);
 
         Pager         pager;
         pager::Config pager_config{
@@ -142,40 +143,17 @@ int main(int argc, char* argv[]) {
             .page_cache_pages    = page_cache_pages,
             .wal_initial_bytes   = wal_initial_bytes,
         };
-
-        // two segments, so checkpoints run while commits continue
-        auto open_wal_files = [&]() {
-            opt_wal_file  = os::File{os::file_open(db_path + ".wal"_as)};
-            opt_wal2_file = os::File{os::file_open(db_path + ".wal2"_as)};
-        };
-        auto wal_files = [&]() {
-            return pager::WalFiles{static_cast<os::Handle>(*opt_wal_file), static_cast<os::Handle>(*opt_wal2_file)};
-        };
-
         engine::ShardStorage shard{
             .pager = &pager, .virtual_tables = {.native_port = port, .cache = {}}
         };
         engine::Catalog catalog;
 
-        auto initialize_database = [&]() -> coroutine::Task<> {
-            if (db_create) {
-                // @todo make pager creation safe?
-                auto header = co_await pager::create(file_io_ctx, db_file, page_size);
-                open_wal_files();
-                co_await pager::init(pager, &file_io_ctx, db_file, wal_files(), header, pager_config);
-
-                co_await engine::create_database(pager);
-
-                println("created new database \"", db_path, "\"");
-            } else {
-                open_wal_files();
-                co_await pager::init(pager, &file_io_ctx, db_file, wal_files(), pager_config);
-            }
-
-            co_await engine::load_catalog(catalog, pager);
+        pager::PagerFiles files{
+            .db = db_file, .wal = {os::Handle(wal_file), os::Handle(wal2_file)}
         };
-
-        aio::run(io_poll, initialize_database(), file_io_consumer);
+        if (aio::run(io_poll, open_database(pager, file_io_ctx, files, pager_config, catalog), file_io_consumer)) {
+            println("created new database \"", db_path, "\"");
+        }
         // the db and WAL files may have just been created; their entries must be durable before
         // any commit in them is acknowledged
         os::directory_sync_parent(db_path);
@@ -192,7 +170,7 @@ int main(int argc, char* argv[]) {
             println(*err);
         }
 
-        aio::run(io_poll, pager::destroy(pager), file_io_consumer);
+        aio::run(io_poll, pager::close(pager), file_io_consumer);
     }
 
     println("shutting down");
@@ -259,4 +237,14 @@ static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(Tagge
         aio::create_sync_file_io_context(),
         aio::EventConsumer{}
     };
+}
+
+// opens the database, creating it when its file is empty; true when it created one
+static coroutine::Task<bool> open_database(Pager& pager, aio::FileIOContext& io, pager::PagerFiles files, pager::Config config, engine::Catalog& catalog) {
+    bool created = co_await pager::open(pager, io, files, config);
+    if (created) {
+        co_await engine::create_database(pager);
+    }
+    co_await engine::load_catalog(catalog, pager);
+    co_return created;
 }

@@ -4,18 +4,6 @@ Known structural problems: the places where simple changes touch many sites, whe
 collected in one struct, or where the code no longer meets `AGENTS.md`. Each entry says what is
 wrong, where, and the direction of the fix. Delete an entry once it is fixed.
 
-## Pager
-
-### Most pager functions still take the whole `Pager`
-`Pager` is grouped into `WriteState`, `Readers`, `PageCache`, `CommitQueue`, `WalSegments` and
-`CheckpointState`, and the version and retirement helpers take only the groups they use. The
-cache, commit, checkpoint and recovery paths still take `Pager&` and reach into several groups;
-narrow them as they are next changed.
-
-### Page accesses take an untyped handle
-`ReadTx` and `WriteTx` are separate types, but both hand page accesses the same `Tx`, so `rwpage`
-on a read transaction's handle is an assert rather than a type error.
-
 ## CQL engine
 
 ### `engine.cpp` is ~5,000 lines; `execute_inside_transaction` is ~1,270

@@ -679,12 +679,12 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
             CHECK(send_query(client, "INSERT INTO pks.data (id, val) VALUES (99, 'persisted');").opcode == op::RESULT);
             signal_notify_safe(interrupt);
         });
-        run_test_task(destroy_test_pager(pager));
+        run_test_task(close_test_pager(pager));
     }
 
     {
         Pager pager;
-        run_test_task(test_pager(pager, db_file, db_file_wal));
+        run_test_task(open_test_pager(pager, db_file, db_file_wal));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
         run_test_task(engine::load_catalog(catalog, pager));
@@ -695,7 +695,7 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
             CHECK(body_contains(sel, "persisted"));
             signal_notify_safe(interrupt);
         });
-        run_test_task(destroy_test_pager(pager));
+        run_test_task(close_test_pager(pager));
     }
     file_close(db_file);
     file_close(db_file_wal);
@@ -731,7 +731,7 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
             CHECK(send_query(client, "INSERT INTO wks.entries (id, msg) VALUES (1, 'durable');").opcode == op::RESULT);
             signal_notify_safe(interrupt);
         });
-        run_test_task(destroy_test_pager(pager));
+        run_test_task(close_test_pager(pager));
         file_close(db);
         file_close(wal);
     }
@@ -740,7 +740,7 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
         Handle db  = file_open(db_path);
         Handle wal = file_open(wal_path);
         Pager  pager;
-        run_test_task(test_pager(pager, db, wal));
+        run_test_task(open_test_pager(pager, db, wal));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
         run_test_task(engine::load_catalog(catalog, pager));
@@ -751,7 +751,7 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
             CHECK(body_contains(sel, "durable"));
             signal_notify_safe(interrupt);
         });
-        run_test_task(destroy_test_pager(pager));
+        run_test_task(close_test_pager(pager));
         file_close(db);
         file_close(wal);
     }
@@ -793,13 +793,13 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
             CHECK(send_query(client, "INSERT INTO ks.t (pk, ck, info) VALUES (7, 1, 'persistent');").opcode == op::RESULT);
             signal_notify_safe(interrupt);
         });
-        run_test_task(destroy_test_pager(pager));
+        run_test_task(close_test_pager(pager));
     }
 
     Handle db2  = file_open(db_path);
     Handle wal2 = file_open(wal_path);
     Pager  pager2;
-    run_test_task(test_pager(pager2, db2, wal2));
+    run_test_task(open_test_pager(pager2, db2, wal2));
     engine::ShardStorage shard2{.pager = &pager2, .virtual_tables = {}};
     engine::Catalog      catalog2;
     run_test_task(engine::load_catalog(catalog2, pager2));
@@ -810,7 +810,7 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
         CHECK(body_contains(sel, "persistent"));
         signal_notify_safe(interrupt);
     });
-    run_test_task(destroy_test_pager(pager2));
+    run_test_task(close_test_pager(pager2));
     file_close(db2);
     file_close(wal2);
     file_close(db_file);
@@ -894,7 +894,7 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
     Handle db  = file_open(db_path);
     Handle wal = file_open(wal_path);
     Pager  pager;
-    run_test_task(test_pager(pager, db, wal));
+    run_test_task(open_test_pager(pager, db, wal));
     engine::ShardStorage shard2{.pager = &pager, .virtual_tables = {}};
     engine::Catalog      catalog2;
     run_test_task(engine::load_catalog(catalog2, pager));
@@ -909,7 +909,7 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
         signal_notify_safe(interrupt);
     });
 
-    run_test_task(destroy_test_pager(pager));
+    run_test_task(close_test_pager(pager));
     file_close(db);
     file_close(wal);
     file_delete(db_path);

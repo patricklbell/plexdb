@@ -23,11 +23,11 @@ using namespace cql::column_types;
 // small blob helpers
 // ============================================================================
 namespace cql::schema {
-    static coroutine::Task<void> get_bytes(blob::BlobDynamicPaged& blob, AutoString8& dst, U64* offset) {
+    static coroutine::Task<void> get_bytes(blob::BlobDynamicPaged<pager::WriteHandle>& blob, AutoString8& dst, U64* offset) {
         co_await blob::get(blob, reinterpret_cast<U8*>(dst.c_str), dst.length, *offset);
         *offset += dst.length;
     }
-    static coroutine::Task<void> put_bytes(blob::BlobDynamicPaged& blob, String8 src, U64* offset) {
+    static coroutine::Task<void> put_bytes(blob::BlobDynamicPaged<pager::WriteHandle>& blob, String8 src, U64* offset) {
         co_await blob::update(blob, reinterpret_cast<const U8*>(src.data), src.length, *offset);
         *offset += src.length;
     }
@@ -106,7 +106,7 @@ namespace cql::schema {
         }
     }
 
-    coroutine::Task<> load(Schema& schema, pager::Tx tx, U64 page) {
+    coroutine::Task<> load(Schema& schema, pager::WriteHandle tx, U64 page) {
         co_await blob::load(schema.schema_blob, tx, page, sizeof(SchemaHeader));
 
         SchemaHeader schema_header{};
@@ -358,7 +358,7 @@ namespace cql::schema {
         }
     }
 
-    coroutine::Task<U64> create_schema(pager::Tx tx) {
+    coroutine::Task<U64> create_schema(pager::WriteHandle tx) {
         U64 schema_page = co_await blob::create_paged_static(tx, sizeof(SchemaHeader));
 
         SchemaHeader header{
@@ -370,7 +370,7 @@ namespace cql::schema {
             .format_version = SCHEMA_FORMAT_VERSION,
         };
 
-        blob::BlobStaticPaged schema_blob;
+        blob::BlobStaticPaged<pager::WriteHandle> schema_blob;
         co_await blob::load(schema_blob, tx, schema_page, sizeof(SchemaHeader));
         co_await blob::tupdate(schema_blob, &header);
 
@@ -382,18 +382,25 @@ namespace cql::schema {
 // partition BTree
 // ============================================================================
 namespace cql::schema {
-    PartitionBTree partition_btree(const Table& tbl, pager::Tx tx) {
+    template<pager::Handle H>
+    PartitionBTree<H> partition_btree(const Table& tbl, H tx) {
         ClusteringKeyPolicy policy{
             clustering_compare::ClusteringKeyComparator{
                 TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.partition_key_specs.ptr, tbl.partition_key_specs.length)
             }
         };
-        return PartitionBTree{tx, tbl.partition_page, policy, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}};
+        return PartitionBTree<H>{tx, tbl.partition_page, policy, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}};
     }
 
-    IndexBTree index_btree(const Index& idx, pager::Tx tx) {
-        return IndexBTree{tx, idx.btree_page, make_index_key_policy(idx), btree::FixedValuePolicy<sizeof(IndexEntry)>{}};
+    template<pager::Handle H>
+    IndexBTree<H> index_btree(const Index& idx, H tx) {
+        return IndexBTree<H>{tx, idx.btree_page, make_index_key_policy(idx), btree::FixedValuePolicy<sizeof(IndexEntry)>{}};
     }
+
+    template PartitionBTree<pager::ReadHandle>  partition_btree(const Table&, pager::ReadHandle);
+    template PartitionBTree<pager::WriteHandle> partition_btree(const Table&, pager::WriteHandle);
+    template IndexBTree<pager::ReadHandle>      index_btree(const Index&, pager::ReadHandle);
+    template IndexBTree<pager::WriteHandle>     index_btree(const Index&, pager::WriteHandle);
 }
 
 // ============================================================================

@@ -12,18 +12,20 @@ import plexdb.btree.types;
 import plexdb.btree.policy;
 
 export namespace plexdb::btree {
-    template<KeyPolicy KP, ValuePolicy VP>
+    // A paged tree accessed through a transaction handle: one taking a `pager::ReadHandle` only
+    // reads, so a mutating operation on it does not compile.
+    template<KeyPolicy KP, ValuePolicy VP, pager::Handle H>
     struct BTreePaged {
         using kp_type                        = KP;
         using vp_type                        = VP;
-        pager::Tx                tx          = {};
+        H                        tx          = {};
         U64                      header_page = 0;
         [[no_unique_address]] KP kp{};
         [[no_unique_address]] VP vp{};
 
         BTreePaged() = default;
 
-        BTreePaged(pager::Tx in_tx, U64 hp, KP kp, VP vp)
+        BTreePaged(H in_tx, U64 hp, KP kp, VP vp)
             : tx(in_tx)
             , header_page(hp)
             , kp(kp)
@@ -32,10 +34,10 @@ export namespace plexdb::btree {
     };
 
     template<KeyPolicy KP, ValuePolicy VP>
-    coroutine::Task<U64> create_paged(pager::Tx tx, KP, VP);
+    coroutine::Task<U64> create_paged(pager::WriteHandle tx, KP, VP);
 
     template<KeyPolicy KP, ValuePolicy VP>
-    coroutine::Task<U64> create_paged(pager::Tx tx, KP, VP) {
+    coroutine::Task<U64> create_paged(pager::WriteHandle tx, KP, VP) {
         Header header{
             .depth  = 0,
             .size   = 0,

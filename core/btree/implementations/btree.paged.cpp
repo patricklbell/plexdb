@@ -11,8 +11,8 @@ import plexdb.os;
 namespace plexdb::btree {
 
     // Explicit instantiations
-    template struct BTreePaged<FixedKeyPolicy<U64>, FixedValuePolicy>;
-    template coroutine::Task<U64> create_paged(pager::Tx, FixedKeyPolicy<U64>, FixedValuePolicy);
-    template struct BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy<>>;
-    template coroutine::Task<U64> create_paged(pager::Tx, VarlenKeyPolicy<>, VarlenValuePolicy<>);
+    template struct BTreePaged<FixedKeyPolicy<U64>, FixedValuePolicy, pager::WriteHandle>;
+    template coroutine::Task<U64> create_paged(pager::WriteHandle, FixedKeyPolicy<U64>, FixedValuePolicy);
+    template struct BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy<>, pager::WriteHandle>;
+    template coroutine::Task<U64> create_paged(pager::WriteHandle, VarlenKeyPolicy<>, VarlenValuePolicy<>);
 }

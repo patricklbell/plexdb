@@ -95,6 +95,7 @@ target_sources(plexdb_core
             os/time.cppm
             os/uring.cppm
             pager/pager.cppm
+            pager/pager.core.cppm
             pager/pager.types.cppm
             pager/pager.wal.cppm
             plugin/plugin.cppm
@@ -129,6 +130,13 @@ target_sources(plexdb_core
         os/time.cpp
         os/uring.cpp
         pager/pager.cpp
+        pager/pager.checkpoint.cpp
+        pager/pager.commit.cpp
+        pager/pager.freemap.cpp
+        pager/pager.open.cpp
+        pager/pager.readers.cpp
+        pager/pager.versions.cpp
+        pager/pager.write.cpp
         pager/pager.wal.cpp
         plugin/plugin.cpp
         tcp/tcp.types.cpp

@@ -14,6 +14,18 @@ import plexdb.os.uring;
 import plexdb.tagged_union;
 
 namespace plexdb::aio {
+    static FileResizeFunctor os_file_resize() {
+        return FileResizeFunctor{[](os::Handle file, U64 byte_count) {
+            os::file_resize_zero(file, byte_count);
+        }};
+    }
+
+    static FileSizeFunctor os_file_size() {
+        return FileSizeFunctor{[](os::Handle file) {
+            return os::file_get_stats(file).byte_count;
+        }};
+    }
+
     coroutine::Task<> file_read(FileIOContext& ctx, os::Handle file, Rng1U64 rng, void* dst) {
         assert_true(ctx.read && ctx.sync, "Invalid io ctx for read");
         co_await ctx.read(file, rng, dst);
@@ -27,6 +39,14 @@ namespace plexdb::aio {
     coroutine::Task<> file_sync(FileIOContext& ctx, os::Handle file) {
         assert_true(!!ctx.sync, "Invalid io ctx for sync");
         co_await ctx.sync(file);
+    }
+
+    void file_resize(FileIOContext& ctx, os::Handle file, U64 byte_count) {
+        ctx.resize(file, byte_count);
+    }
+
+    U64 file_size(FileIOContext& ctx, os::Handle file) {
+        return ctx.size(file);
     }
 
     Pair<FileIOContext, EventConsumer> create_aio_async_file_io_context(os::AIOContext* aio_ctx, arena::Arena& arena, os::Poll& poll) {
@@ -97,7 +117,7 @@ namespace plexdb::aio {
         };
 
         return {
-            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn)},
+            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), os_file_resize(), os_file_size()},
             plexdb::move(consumer)
         };
     }
@@ -297,7 +317,7 @@ namespace plexdb::aio {
         };
 
         return {
-            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn)},
+            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), os_file_resize(), os_file_size()},
             plexdb::move(consumer)
         };
     }
@@ -315,7 +335,9 @@ namespace plexdb::aio {
             FileSyncFunctor{[](os::Handle f) -> coroutine::Task<> {
                 os::file_sync(f);
                 co_return;
-            }}
+            }},
+            os_file_resize(),
+            os_file_size(),
         };
     }
 

@@ -64,11 +64,14 @@ namespace {
         aio::EventConsumer consumer{};
         os::Poll           poll{};
 
-        os::Handle    file   = os::file_tmp();
-        os::Handle    wal    = os::file_tmp();
-        pager::Header header = aio::run(poll, pager::create(io, file, 4_kb), consumer);
-        Pager         p;
-        aio::run(poll, pager::init(p, &io, file, wal, header, TEST_PAGER_CONFIG), consumer);
+        os::Handle file = os::file_tmp();
+        os::Handle wal  = os::file_tmp();
+        Pager      p;
+        aio::run(poll, pager::open(p, io, pager::PagerFiles{
+                                              .db = file, .wal = {wal, os::zero_handle()}
+        },
+                                   TEST_PAGER_CONFIG),
+                 consumer);
         aio::run(poll, engine::create_database(p), consumer);
 
         // @note heap: the prepared cache is large for a thread stack
@@ -79,7 +82,7 @@ namespace {
 
         catalog->~Catalog();
         os::deallocate(catalog);
-        aio::run(poll, pager::destroy(p), consumer);
+        aio::run(poll, pager::close(p), consumer);
         os::file_close(file);
         os::file_close(wal);
     }

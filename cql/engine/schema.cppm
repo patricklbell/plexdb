@@ -74,10 +74,13 @@ export namespace cql::schema {
 
     // Outer partition BTree: [bigint: Murmur3 token] ++ [partition-key columns] → PartitionEntry.
     // Ordered by token, then key, as Cassandra orders partitions; see key::encode_partition_key.
-    using PartitionBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(PartitionEntry)>>;
+    // Each tree is read or written through the handle type `H`.
+    template<pager::Handle H>
+    using PartitionBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(PartitionEntry)>, H>;
 
     // Inner clustering BTree: ck_bytes → row_page (U64)
-    using ClusteringBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>>;
+    template<pager::Handle H>
+    using ClusteringBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>, H>;
 
 #pragma pack(push, 1)
     // static_page/row_page of the indexed row, captured at index-entry-write time so a hit
@@ -94,7 +97,8 @@ export namespace cql::schema {
     // ClusteringBTree — an index key is a longer sequence of typed components (indexed
     // value, then partition token, then pk columns, then ck columns; see Index::key_specs)
     // using the identical wire encoding and comparator.
-    using IndexBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(IndexEntry)>>;
+    template<pager::Handle H>
+    using IndexBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(IndexEntry)>, H>;
 }
 
 export namespace cql::schema {
@@ -190,8 +194,10 @@ export namespace cql::schema {
     };
 
     // the table's partition BTree accessed through `tx`
-    PartitionBTree partition_btree(const Table& tbl, pager::Tx tx);
-    IndexBTree     index_btree(const Index& idx, pager::Tx tx);
+    template<pager::Handle H>
+    PartitionBTree<H> partition_btree(const Table& tbl, H tx);
+    template<pager::Handle H>
+    IndexBTree<H> index_btree(const Index& idx, H tx);
 
     bool has_clustering_keys(const Table& tbl) {
         return tbl.clustering_key_col_indices.length > 0;
@@ -405,12 +411,13 @@ export namespace cql::schema {
 
         Storage storage;
 
-        blob::BlobStaticPaged  schema_blob;
-        blob::BlobDynamicPaged keyspaces_blob;
-        blob::BlobDynamicPaged tables_blob;
-        blob::BlobDynamicPaged columns_blob;
-        blob::BlobDynamicPaged udts_blob;
-        blob::BlobDynamicPaged indexes_blob;
+        // @note written only by the DDL transaction that loaded this schema
+        blob::BlobStaticPaged<pager::WriteHandle>  schema_blob;
+        blob::BlobDynamicPaged<pager::WriteHandle> keyspaces_blob;
+        blob::BlobDynamicPaged<pager::WriteHandle> tables_blob;
+        blob::BlobDynamicPaged<pager::WriteHandle> columns_blob;
+        blob::BlobDynamicPaged<pager::WriteHandle> udts_blob;
+        blob::BlobDynamicPaged<pager::WriteHandle> indexes_blob;
 
         // @note in-memory schema epoch: monotonic counter bumped on every DDL mutation.
         U64 version = 0;
@@ -422,8 +429,8 @@ export namespace cql::schema {
         schema.version++;
     }
 
-    coroutine::Task<>    load(Schema& schema, pager::Tx tx, U64 page);
-    coroutine::Task<U64> create_schema(pager::Tx tx);
+    coroutine::Task<>    load(Schema& schema, pager::WriteHandle tx, U64 page);
+    coroutine::Task<U64> create_schema(pager::WriteHandle tx);
 
     // ========================================================================
     // errors and result wrapper

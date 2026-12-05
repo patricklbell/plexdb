@@ -10,8 +10,9 @@ import plexdb.coroutine;
 import plexdb.blob.paged.detail;
 
 namespace plexdb::blob {
-    coroutine::Task<> load(BlobStaticPaged& blob, pager::Tx tx, U64 in_page, U64 in_size) {
-        const auto& page_size = tx.pager->header.page_size;
+    template<pager::Handle H>
+    coroutine::Task<> load(BlobStaticPaged<H>& blob, H tx, U64 in_page, U64 in_size) {
+        U64 page_size = pager::page_size(*tx.pager);
 
         blob.tx         = tx;
         blob.size_bytes = in_size;
@@ -56,7 +57,8 @@ namespace plexdb::blob {
         }
     }
 
-    BlobStaticPaged::BlobStaticPaged(BlobStaticPaged&& other)
+    template<pager::Handle H>
+    BlobStaticPaged<H>::BlobStaticPaged(BlobStaticPaged&& other)
         : tx(other.tx)
         , size_bytes(other.size_bytes)
         , header_bytes(other.header_bytes)
@@ -64,7 +66,8 @@ namespace plexdb::blob {
         other.pages.ptr = nullptr;
     }
 
-    BlobStaticPaged& BlobStaticPaged::operator=(BlobStaticPaged&& other) {
+    template<pager::Handle H>
+    BlobStaticPaged<H>& BlobStaticPaged<H>::operator=(BlobStaticPaged&& other) {
         if (this != &other) {
             os::deallocate(this->pages.ptr);
 
@@ -81,12 +84,13 @@ namespace plexdb::blob {
         return *this;
     }
 
-    BlobStaticPaged::~BlobStaticPaged() {
+    template<pager::Handle H>
+    BlobStaticPaged<H>::~BlobStaticPaged() {
         os::deallocate(this->pages.ptr);
     }
 
-    coroutine::Task<U64> create_paged_static(pager::Tx tx, U64 size) {
-        const auto& page_size = tx.pager->header.page_size;
+    coroutine::Task<U64> create_paged_static(pager::WriteHandle tx, U64 size) {
+        U64 page_size = pager::page_size(*tx.pager);
         assert_true(page_size >= 2 * sizeof(U64), "not enough space in page to fit blob header");
 
         if (size <= page_size) {
@@ -129,8 +133,9 @@ namespace plexdb::blob {
         co_return root;
     }
 
-    coroutine::Task<> load(BlobDynamicPaged& blob, pager::Tx tx, U64 in_page) {
-        const auto& page_size = tx.pager->header.page_size;
+    template<pager::Handle H>
+    coroutine::Task<> load(BlobDynamicPaged<H>& blob, H tx, U64 in_page) {
+        U64 page_size = pager::page_size(*tx.pager);
 
         blob.tx = tx;
 
@@ -185,7 +190,8 @@ namespace plexdb::blob {
         assert_true(blob.data_pages.length == data_page_count, "data page view matches calculation");
     }
 
-    BlobDynamicPaged::BlobDynamicPaged(BlobDynamicPaged&& other)
+    template<pager::Handle H>
+    BlobDynamicPaged<H>::BlobDynamicPaged(BlobDynamicPaged&& other)
         : tx(other.tx)
         , size_bytes(other.size_bytes)
         , header_pages(other.header_pages)
@@ -193,7 +199,8 @@ namespace plexdb::blob {
         other.data_pages.ptr = nullptr;
     }
 
-    BlobDynamicPaged& BlobDynamicPaged::operator=(BlobDynamicPaged&& other) {
+    template<pager::Handle H>
+    BlobDynamicPaged<H>& BlobDynamicPaged<H>::operator=(BlobDynamicPaged&& other) {
         if (this != &other) {
             os::deallocate(this->data_pages.ptr);
 
@@ -208,12 +215,13 @@ namespace plexdb::blob {
         return *this;
     }
 
-    BlobDynamicPaged::~BlobDynamicPaged() {
+    template<pager::Handle H>
+    BlobDynamicPaged<H>::~BlobDynamicPaged() {
         os::deallocate(this->data_pages.ptr);
     }
 
-    coroutine::Task<U64> create_paged_dynamic(pager::Tx tx, U64 initial_size) {
-        const auto& page_size = tx.pager->header.page_size;
+    coroutine::Task<U64> create_paged_dynamic(pager::WriteHandle tx, U64 initial_size) {
+        U64 page_size = pager::page_size(*tx.pager);
         assert_true(page_size > 2 * sizeof(U64), "enough space in page");
 
         U64  page     = co_await pager::new_page(tx);
@@ -222,11 +230,20 @@ namespace plexdb::blob {
 
         // @todo @perf avoid allocations and unnecessary reads
         if (initial_size != 0) {
-            BlobDynamicPaged blob;
+            BlobDynamicPaged<pager::WriteHandle> blob;
             co_await load(blob, tx, page);
             co_await resize_impl(blob, initial_size);
         }
 
         co_return page;
     }
+
+    template struct BlobStaticPaged<pager::ReadHandle>;
+    template struct BlobStaticPaged<pager::WriteHandle>;
+    template struct BlobDynamicPaged<pager::ReadHandle>;
+    template struct BlobDynamicPaged<pager::WriteHandle>;
+    template coroutine::Task<> load(BlobStaticPaged<pager::ReadHandle>&, pager::ReadHandle, U64, U64);
+    template coroutine::Task<> load(BlobStaticPaged<pager::WriteHandle>&, pager::WriteHandle, U64, U64);
+    template coroutine::Task<> load(BlobDynamicPaged<pager::ReadHandle>&, pager::ReadHandle, U64);
+    template coroutine::Task<> load(BlobDynamicPaged<pager::WriteHandle>&, pager::WriteHandle, U64);
 }

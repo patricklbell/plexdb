@@ -26,8 +26,8 @@ namespace cql {
     // ========================================================================
 
     static coroutine::Task<U64> read_blob_header(
-        blob::BlobDynamicPaged& b,
-        io::RowMetadata&        out_meta,
+        blob::BlobDynamicPaged<pager::ReadHandle>& b,
+        io::RowMetadata&                           out_meta,
         U64& out_col_count, DynamicArray<U64>& out_masks, DynamicArray<U64>& out_cell_meta_mask,
         U64 base_offset = 0
     ) {
@@ -62,7 +62,7 @@ namespace cql {
         }
     }
 
-    coroutine::Task<> load(ColumnIterator& it, pager::Tx tx, const schema::Table* table, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes) {
+    coroutine::Task<> load(ColumnIterator& it, pager::ReadHandle tx, const schema::Table* table, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes) {
         it.table = table;
         assert_true(it.table->cols.length != 0, "column cannot be empty, it must at least have a PK");
 
@@ -239,7 +239,7 @@ namespace cql {
         return bound.length == 0 || os::memory_compare(key.ptr, bound.ptr, bound.length) == 0;
     }
 
-    static coroutine::Task<void> setup_clustering_for_partition(RowIterator& it, pager::Tx tx, const schema::PartitionEntry& entry) {
+    static coroutine::Task<void> setup_clustering_for_partition(RowIterator& it, pager::ReadHandle tx, const schema::PartitionEntry& entry) {
         it.clustering_btree = ClusteringBTree{
             tx, entry.data_page,
             schema::make_clustering_key_policy(*it.table), btree::FixedValuePolicy<sizeof(U64)>{}
@@ -371,7 +371,7 @@ namespace cql {
         }
     }
 
-    static coroutine::Task<void> create_clustering(RowIterator& it, pager::Tx tx, schema::Table* table) {
+    static coroutine::Task<void> create_clustering(RowIterator& it, pager::ReadHandle tx, schema::Table* table) {
         if (schema::has_clustering_keys(*table) && it.partition_it != btree::end<schema::PartitionEntry>(it.partition_btree)) {
             auto entry = *it.partition_it;
             co_await setup_clustering_for_partition(it, tx, entry);
@@ -408,7 +408,7 @@ namespace cql {
         }
     }
 
-    RowIterator create_table_end_it(pager::Tx tx, schema::Table* table) {
+    RowIterator create_table_end_it(pager::ReadHandle tx, schema::Table* table) {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = schema::partition_btree(*table, tx);
@@ -417,7 +417,7 @@ namespace cql {
         return it;
     }
 
-    coroutine::Task<RowIterator> create_table_begin_it(pager::Tx tx, schema::Table* table) {
+    coroutine::Task<RowIterator> create_table_begin_it(pager::ReadHandle tx, schema::Table* table) {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = schema::partition_btree(*table, tx);
@@ -429,7 +429,7 @@ namespace cql {
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_eq_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
+    coroutine::Task<RowIterator> create_table_eq_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = schema::partition_btree(*table, tx);
@@ -441,7 +441,7 @@ namespace cql {
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_lt_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
+    coroutine::Task<RowIterator> create_table_lt_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = schema::partition_btree(*table, tx);
@@ -452,7 +452,7 @@ namespace cql {
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_le_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
+    coroutine::Task<RowIterator> create_table_le_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = schema::partition_btree(*table, tx);
@@ -463,7 +463,7 @@ namespace cql {
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_gt_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
+    coroutine::Task<RowIterator> create_table_gt_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = schema::partition_btree(*table, tx);
@@ -475,7 +475,7 @@ namespace cql {
         co_return it;
     }
 
-    coroutine::Task<RowIterator> create_table_ge_it(pager::Tx tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
+    coroutine::Task<RowIterator> create_table_ge_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
         RowIterator it;
         it.tx              = tx;
         it.partition_btree = schema::partition_btree(*table, tx);

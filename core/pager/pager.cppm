@@ -2,215 +2,76 @@ module;
 #include <coroutine>
 export module plexdb.pager;
 
-import plexdb.pager.wal;
-import plexdb.pager.types;
+export import :core;
 
 import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
 import plexdb.coroutine;
-import plexdb.arena;
 
 export namespace plexdb::pager {
-    struct Config {
-        U64 checkpoint_interval          = 1000;  // committed write transactions between checkpoints
-        U64 page_cache_pages             = 65536; // cached pages, excluding pinned ones
-        U64 group_commit_max_batch_tx    = 256;   // writers wait for the next batch beyond this
-        U64 group_commit_max_batch_bytes = 8_mb;
-        U64 wal_initial_bytes            = 4_mb; // preallocated on create; doubles whenever a batch does not fit
-        // @note bounds the file I/O a checkpoint holds, so WAL writes are not queued behind it
-        U64 checkpoint_max_writes_in_flight = 8;
-        U64 checkpoint_max_write_bytes      = 32_kb; // adjacent pages are written together up to this
+    // The db file and one or two WAL files, owned by the caller. With two WAL files a checkpoint
+    // runs while commits continue; with one, commits wait for it.
+    struct PagerFiles {
+        os::Handle           db  = os::zero_handle();
+        Array<os::Handle, 2> wal = {os::zero_handle(), os::zero_handle()}; // wal[1] optional
     };
 
-    // The WAL is one or two segments; commits append to the active one. With two, a checkpoint
-    // seals the active segment and copies it into the db file in the background while commits
-    // continue in the other. With one, commits wait for the checkpoint.
-    struct WalFiles {
-        os::Handle primary   = os::zero_handle();
-        os::Handle secondary = os::zero_handle(); // optional
-
-        WalFiles(os::Handle primary, os::Handle secondary = os::zero_handle())
-            : primary(primary)
-            , secondary(secondary) {
-        }
-    };
-
-    // Transactions:
-    //   - write transactions run one at a time; commit returns once the transaction is durable
-    //   - a read transaction sees the database as of the last durable commit when it began, for
-    //     its whole life, and never waits for writers
-    struct PageVersion {
-        U8* data = nullptr;
-        U64 seq  = 0; // commit that produced it; 0 = read from disk
-    };
-    using PageVersions = Stack<PageVersion>; // newest first
-    using VersionNode  = PageVersions::Node;
-
-    struct PageCacheEntry {
-        PageVersions versions;
-        bool         referenced = false;
-    };
-
-    struct PrivatePage {
-        VersionNode* node  = nullptr;
-        bool         dirty = false;
-    };
-
-    struct CommitBatch {
-        DynamicMap<U64, VersionNode*> pages; // newest version of each page in the batch
-        U64                           tx_count = 0;
-        U64                           max_seq  = 0;
-    };
-
-    struct CheckpointState {
-        bool in_progress      = false;
-        bool requested        = false; // by checkpoint(), for the flush loop to start after its current commit
-        U32  segment          = 0;     // being copied into the db file
-        U64  snap             = 0;     // versions visible at it are kept until the checkpoint ends
-        U64  checkpointed_seq = 0;     // every commit up to it is in the db file
-        U64  commits_since    = 0;     // write transactions committed since the last one
-
-        coroutine::Job       job; // when running in the background
-        coroutine::WaitQueue done_waiters;
-    };
-
-    struct Pager;
-
-    inline constexpr U32 NO_TX_SLOT     = MAX_U32;
-    inline constexpr U32 WRITER_TX_SLOT = MAX_U32 - 1;
-
-    // Handle to a transaction, passed to every page access. A value type: safe to copy into
-    // cursors, iterators and results. Using it after its transaction ends asserts: `generation`
-    // changes every time `slot` is reused.
-    struct Tx {
-        Pager* pager      = nullptr;
-        U32    slot       = NO_TX_SLOT;
-        U32    generation = 0;
-    };
-
-    struct ReaderState {
-        U32                       slot       = 0;
-        U32                       generation = 1;
-        bool                      active     = false;
-        U64                       snap       = 0;
-        U64                       ticket     = 0; // begin order
-        Deque<ReaderState*>::Node node{};
-    };
-
-    struct RetiredVersions {
-        PageVersions versions;
-        U64          ticket; // last reader ticket issued when retired
-    };
-
-    // the write transaction in progress
-    struct WriteState {
-        coroutine::Mutex             lock; // held by the active write transaction
-        U32                          generation       = 0;
-        U64                          base_seq         = 0; // the newest commit when it began
-        U64                          page_count       = 0; // the extent as it sees it
-        U64                          saved_page_count = 0; // restored on rollback
-        DynamicMap<U64, PrivatePage> pages;                // its private page copies
-    };
-
-    struct Readers {
-        DynamicArray<ReaderState*> slots; // by slot
-        DynamicArray<U32>          free_slots;
-        Deque<ReaderState*>        active; // oldest first
-        U64                        ticket = 0;
-    };
-
-    // committed page versions
-    struct PageCache {
-        DynamicMap<U64, PageCacheEntry> entries;
-        PageVersions                    free_versions;
-        U64                             spare_pages   = 0; // free nodes still holding a page buffer
-        U64                             version_count = 0;
-        DynamicArray<RetiredVersions>   retired;
-    };
-
-    // commits on their way into the WAL
-    struct CommitQueue {
-        U64                  visible_seq = 0; // the newest commit
-        U64                  durable_seq = 0; // the newest commit in the WAL
-        CommitBatch          batch;
-        U64                  batch_first_seq = 1;
-        coroutine::Job       flusher; // running while a batch is being written
-        coroutine::WaitQueue durable_waiters;
-        coroutine::WaitQueue batch_space_waiters;
-    };
-
-    struct WalSegments {
-        Array<Wal, 2>        segments; // segment 1 only with two WAL files
-        U32                  active = 0;
-        Array<U64, 2>        reads_in_flight; // by segment
-        coroutine::WaitQueue read_waiters;
-    };
-
-    struct Pager {
-        aio::FileIOContext* file_io_ctx = nullptr;
-
-        static constexpr U64 alignment   = sizeof(U64);
-        os::Handle           file        = os::zero_handle();
-        U64                  base_offset = 0;
-
-        Config config = {};
-        Header header = {};
-        Arena  arena{1_mb}; // version nodes and reader states
-
-        WriteState      writer;
-        Readers         readers;
-        PageCache       cache;
-        CommitQueue     commits;
-        WalSegments     wals;
-        CheckpointState checkpoint;
-
-        // @note built in place and never moved: waiters and background jobs point back at it
-        Pager() = default;
-        ~Pager();
-
-        Pager(const Pager&)            = delete;
-        Pager& operator=(const Pager&) = delete;
-        Pager(Pager&&)                 = delete;
-        Pager& operator=(Pager&&)      = delete;
-
-        operator bool() const {
-            return !os::is_zero_handle(this->file);
-        }
-    };
-
-    coroutine::Task<Header> create(aio::FileIOContext& file_io_ctx, os::Handle file, U64 page_size, U64 base_offset = 0);
-
-    // open: reads the header and recovers the WAL
-    coroutine::Task<> init(Pager& pager, aio::FileIOContext* file_io_ctx, os::Handle file, WalFiles wal_files, Config config = {}, U64 base_offset = 0);
-    // open a file just made by create()
-    coroutine::Task<> init(Pager& pager, aio::FileIOContext* file_io_ctx, os::Handle file, WalFiles wal_files, const Header& header, Config config = {}, U64 base_offset = 0);
-
-    // flush pending writes and mark pager as closed
-    coroutine::Task<> destroy(Pager& pager);
+    // Opens the database, recovering the WAL, or formats `files.db` as a new database when it is
+    // empty. Returns true when it formatted one.
+    // @note `io` must outlive the pager
+    coroutine::Task<bool> open(Pager& pager, aio::FileIOContext& io, PagerFiles files, Config config = {});
+    // ends the write transaction, if any, and waits for background work; no reader may be active
+    coroutine::Task<> close(Pager& pager);
 
     // copies every durable commit into the db file and empties the WAL
     coroutine::Task<> checkpoint(Pager& pager);
 
+    U64 page_size(const Pager& pager);
+
+    // ========================================================================
+    // Handles
+    //   Name a transaction for page accesses. Values: safe to copy into cursors, iterators and
+    //   results. Using one after its transaction ends asserts, as the generation changes every
+    //   time the transaction's slot is reused. A write handle reads too.
+    // ========================================================================
+    struct ReadHandle {
+        Pager* pager      = nullptr;
+        U32    slot       = 0;
+        U32    generation = 0;
+    };
+
+    struct WriteHandle {
+        Pager* pager      = nullptr;
+        U32    generation = 0;
+
+        operator ReadHandle() const;
+    };
+
+    template<typename H>
+    concept Handle = Either<H, ReadHandle, WriteHandle>;
+
     // @note a returned pointer is valid until the transaction ends; within a write transaction
     // every access to a page returns the same buffer
-    coroutine::Task<const U8*> rpage(Tx tx, U64 idx);
-    coroutine::Task<U8*>       rwpage(Tx tx, U64 idx);
-    coroutine::Task<U64>       new_page(Tx tx);
-    coroutine::Task<>          delete_page(Tx tx, U64 idx);
+    coroutine::Task<const U8*> rpage(ReadHandle tx, U64 idx);
+    coroutine::Task<const U8*> rpage(WriteHandle tx, U64 idx);
+    coroutine::Task<U8*>       rwpage(WriteHandle tx, U64 idx);
+    // a zeroed page
+    coroutine::Task<U64> new_page(WriteHandle tx);
+    coroutine::Task<>    delete_page(WriteHandle tx, U64 idx);
 
     // ========================================================================
     // Transactions
-    //   Owners are move-only and end their transaction when destroyed: a read ends, a write rolls
+    //   Move-only owners that end their transaction when destroyed: a read ends, a write rolls
     //   back. Ending never does IO. Pass `handle` to page accesses.
     // ========================================================================
 
     // sees the database as of the last durable commit when it began, and never waits for writers
     struct ReadTx {
-        Tx handle = {};
+        ReadHandle handle = {};
 
         ReadTx() = default;
-        explicit ReadTx(Tx handle);
+        explicit ReadTx(ReadHandle handle);
         ReadTx(ReadTx&& other);
         ReadTx& operator=(ReadTx&& other);
         ~ReadTx();
@@ -221,10 +82,10 @@ export namespace plexdb::pager {
 
     // write transactions run one at a time
     struct WriteTx {
-        Tx handle = {};
+        WriteHandle handle = {};
 
         WriteTx() = default;
-        explicit WriteTx(Tx handle);
+        explicit WriteTx(WriteHandle handle);
         WriteTx(WriteTx&& other);
         WriteTx& operator=(WriteTx&& other);
         ~WriteTx();
@@ -237,11 +98,11 @@ export namespace plexdb::pager {
     void                    end(ReadTx& tx); // no-op when already ended
 
     coroutine::Task<WriteTx> begin_write(Pager& pager);
-    // returns once the transaction is durable
-    coroutine::Task<> commit(WriteTx& tx);
-    void              rollback(WriteTx& tx); // no-op when already ended
+    // returns once the transaction is durable, with the seq of the state it is part of
+    coroutine::Task<U64> commit(WriteTx&& tx);
+    void                 rollback(WriteTx& tx); // no-op when already ended
     // rollback, returning once every commit the transaction may have read is durable
-    coroutine::Task<> abort(WriteTx& tx);
+    coroutine::Task<> abort(WriteTx&& tx);
 
     bool active(const ReadTx& tx);
     bool active(const WriteTx& tx);

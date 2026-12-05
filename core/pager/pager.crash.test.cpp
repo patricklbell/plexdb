@@ -45,7 +45,7 @@ namespace {
         }
         switch (below(w->rng, 6)) {
             case 0:
-                co_await pager::abort(tx);
+                co_await pager::abort(move(tx));
                 co_return;
             case 1:
                 co_return;
@@ -53,37 +53,34 @@ namespace {
                 break;
         }
         push_back(w->order, id);
-        co_await pager::commit(tx);
+        co_await pager::commit(move(tx));
         w->acked_ops[id] = w->disk->ops;
         pager::validate(*w->pager);
     }
 
-    struct CrashFiles {
-        os::File db{os::file_tmp()};
-        os::File wal0{os::file_tmp()};
-        os::File wal1{os::file_tmp()};
-    };
-
-    pager::WalFiles wal_files(const CrashFiles& f, bool two_segments) {
-        return pager::WalFiles{f.wal0, two_segments ? os::Handle(f.wal1) : os::zero_handle()};
+    // the disk's files: the db file, then the WAL files
+    pager::PagerFiles crash_files(bool two_segments) {
+        return pager::PagerFiles{
+            .db  = os::Handle{.u64 = {0}},
+            .wal = {os::Handle{.u64 = {1}}, two_segments ? os::Handle{.u64 = {2}} : os::zero_handle()},
+        };
     }
 
     constexpr pager::Config CRASH_CONFIG{
+        .page_size           = CRASH_PAGE_SIZE,
         .checkpoint_interval = 5,
         .wal_initial_bytes   = TEST_WAL_SIZING.initial_bytes,
     };
 
     // runs the workload on `disk`, capturing a crash image just before op `crash_at`
     coroutine::Task<> run_crash_workload(SimDisk& disk, Workload& w, bool two_segments, bool concurrent, U64& base_ops) {
-        CrashFiles files;
-        track(disk, files.db);
-        track(disk, files.wal0);
-        track(disk, files.wal1);
+        sim_file(disk);
+        sim_file(disk);
+        sim_file(disk);
         aio::FileIOContext ctx = sim_io_context(&disk);
 
-        Pager         p;
-        pager::Header header = co_await pager::create(ctx, files.db, CRASH_PAGE_SIZE);
-        co_await pager::init(p, &ctx, files.db, wal_files(files, two_segments), header, CRASH_CONFIG);
+        Pager p;
+        REQUIRE(co_await pager::open(p, ctx, crash_files(two_segments), CRASH_CONFIG));
         w.pager = &p;
         w.disk  = &disk;
         {
@@ -93,7 +90,7 @@ namespace {
                 os::memory_zero(co_await pager::rwpage(tx.handle, page), CRASH_PAGE_SIZE);
                 push_back(w.pages, page);
             }
-            co_await pager::commit(tx);
+            co_await pager::commit(move(tx));
         }
         base_ops = disk.ops;
 
@@ -112,19 +109,16 @@ namespace {
         }
         co_await coroutine::join_all(set);
         pager::validate(p);
-        co_await pager::destroy(p);
+        co_await pager::close(p);
         finish(disk);
     }
 
     // the first byte of every modelled page, after recovering from the crash image
     coroutine::Task<DynamicArray<U8>> recover(SimDisk& disk, const Workload& w, bool two_segments) {
-        CrashFiles files{
-            .db   = sim_write_image(disk.files[0].crashed),
-            .wal0 = sim_write_image(disk.files[1].crashed),
-            .wal1 = sim_write_image(disk.files[2].crashed),
-        };
-        Pager p;
-        co_await test_pager(p, files.db, wal_files(files, two_segments), CRASH_CONFIG);
+        SimDisk            restarted = sim_restart(disk);
+        aio::FileIOContext ctx       = sim_io_context(&restarted);
+        Pager              p;
+        REQUIRE(!co_await pager::open(p, ctx, crash_files(two_segments), CRASH_CONFIG));
         pager::validate(p);
         DynamicArray<U8> state;
         {
@@ -137,7 +131,7 @@ namespace {
                 push_back(state, r[0]);
             }
         }
-        co_await destroy_test_pager(p);
+        co_await pager::close(p);
         co_return state;
     }
 

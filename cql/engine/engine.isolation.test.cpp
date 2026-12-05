@@ -23,7 +23,7 @@ namespace {
     };
 
     aio::FileIOContext gated_context(SyncGate* gate) {
-        return aio::FileIOContext{
+        return test_io_context(
             aio::FileReadFunctor{[](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
                 os::file_read(f, rng, out);
                 co_return;
@@ -37,8 +37,8 @@ namespace {
                     co_await coroutine::wait(gate->pending);
                 }
                 os::file_sync(f);
-            }},
-        };
+            }}
+        );
     }
 
     coroutine::Task<> open(SyncGate& gate) {
@@ -66,7 +66,10 @@ namespace {
         engine::ShardStorage shard{};
 
         Database() {
-            run_test_task(create_test_pager(pager, static_cast<os::Handle>(db), pager::WalFiles{static_cast<os::Handle>(wal)}, 4_kb, pager::Config{.checkpoint_interval = MAX_U64}));
+            run_test_task(create_test_pager(pager, pager::PagerFiles{
+                                                       .db = db, .wal = {os::Handle(wal), os::zero_handle()}
+            },
+                                            4_kb, pager::Config{.checkpoint_interval = MAX_U64}));
             run_test_task(engine::create_database(pager));
             // @note heap: the prepared cache is large for a stack
             catalog = new (os::allocate_zero(sizeof(engine::Catalog))) engine::Catalog{};
@@ -75,10 +78,10 @@ namespace {
         }
 
         ~Database() {
-            pager.file_io_ctx = &g_test_sync_file_io_ctx;
+            pager.storage.io = &g_test_sync_file_io_ctx;
             catalog->~Catalog();
             os::deallocate(catalog);
-            run_test_task(destroy_test_pager(pager));
+            run_test_task(close_test_pager(pager));
         }
 
         bool exec(String8 cql) {
@@ -124,12 +127,12 @@ TEST_CASE("a failed statement has no effect", "[cql.engine][isolation]") {
     REQUIRE(d.exec("CREATE KEYSPACE ks;"));
     REQUIRE(d.exec("CREATE TABLE ks.t (k int PRIMARY KEY, v int);"));
 
-    U64 before = d.pager.commits.visible_seq;
+    U64 before = d.pager.marks.visible;
     CHECK(!d.exec("BEGIN BATCH INSERT INTO ks.t (k, v) VALUES (1, 1); INSERT INTO ks.missing (k) VALUES (2); APPLY BATCH;"));
-    CHECK(d.pager.commits.visible_seq == before);
+    CHECK(d.pager.marks.visible == before);
 
     CHECK(!d.exec("CREATE TABLE ks.u (k int PRIMARY KEY, v int, v text);"));
-    CHECK(d.pager.commits.visible_seq == before);
+    CHECK(d.pager.marks.visible == before);
     CHECK(d.exec("CREATE TABLE ks.u (k int PRIMARY KEY);"));
 }
 
@@ -140,7 +143,7 @@ TEST_CASE("a write after DDL uses its schema; a read during it sees the state be
 
     SyncGate           gate{};
     aio::FileIOContext gated = gated_context(&gate);
-    d.pager.file_io_ctx      = &gated;
+    d.pager.storage.io       = &gated;
 
     Outcomes outcomes;
     run_test_task(drop_while_others_wait(d, gate, outcomes));

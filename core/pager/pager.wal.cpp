@@ -214,8 +214,7 @@ namespace plexdb::wal {
         assert_true(!os::is_zero_handle(wal.file), "wal::create requires valid file handle");
         assert_true(page_size >= sizeof(Header) && page_size >= sizeof(RecordHeader), "wal: page size too small for a header block");
 
-        os::file_resize_zero(wal.file, 0);
-        os::file_try_disable_cow(wal.file);
+        aio::file_resize(ctx, wal.file, 0);
 
         wal.header = Header{
             .magic      = MAGIC,
@@ -236,13 +235,13 @@ namespace plexdb::wal {
 
     coroutine::Task<LoadResult> load(Wal& wal, aio::FileIOContext& ctx, U64 expected_page_size) {
         assert_true(!os::is_zero_handle(wal.file), "wal::load requires valid file handle");
-        U64           page_size = expected_page_size;
-        os::FileStats stats     = os::file_get_stats(wal.file);
-        if (stats.byte_count == 0) {
+        U64 page_size  = expected_page_size;
+        U64 file_bytes = aio::file_size(ctx, wal.file);
+        if (file_bytes == 0) {
             co_return LoadResult::Empty;
         }
 
-        U64           head_bytes = min(stats.byte_count, HEADER_SLOTS * page_size);
+        U64           head_bytes = min(file_bytes, HEADER_SLOTS * page_size);
         UniquePtr<U8> head{os::allocate_zero(HEADER_SLOTS * page_size)};
         co_await aio::file_read(ctx, wal.file, Rng1U64{.start = 0, .end = head_bytes}, head.ptr);
 
@@ -250,7 +249,7 @@ namespace plexdb::wal {
         bool   valid[HEADER_SLOTS]{};
         for (U64 slot = 0; slot < HEADER_SLOTS; slot++) {
             os::memory_copy(&copies[slot], head.ptr + slot * page_size, sizeof(Header));
-            valid[slot] = stats.byte_count >= (slot + 1) * page_size && header_valid(copies[slot], page_size);
+            valid[slot] = file_bytes >= (slot + 1) * page_size && header_valid(copies[slot], page_size);
         }
         if (!valid[0] && !valid[1]) {
             bool all_zero = true;
@@ -270,7 +269,7 @@ namespace plexdb::wal {
         U64 slot            = U64(valid[1] && (!valid[0] || copies[1].generation > copies[0].generation));
         wal.header          = copies[slot];
         wal.header_slot     = slot;
-        wal.capacity_blocks = stats.byte_count / page_size;
+        wal.capacity_blocks = file_bytes / page_size;
         begin_generation(wal);
 
         DynamicArray<U8> buf;
@@ -418,7 +417,7 @@ namespace plexdb::wal {
         }
         if (4 * used_blocks < wal.capacity_blocks && target < wal.capacity_blocks) {
             ZoneScopedN("wal::shrink");
-            os::file_resize_zero(wal.file, target * wal.header.page_size);
+            aio::file_resize(ctx, wal.file, target * wal.header.page_size);
             co_await aio::file_sync(ctx, wal.file);
             wal.capacity_blocks = target;
         }
