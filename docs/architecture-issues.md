@@ -15,12 +15,6 @@ this struct.
 Split into per-concern structs passed explicitly: page cache / version store, reader registry,
 writer lock, commit pipeline (open batch, flusher, durable waiters), checkpoint, WAL.
 
-### Two commit paths
-`commit_transaction` has a no-WAL path (`commit_no_wal`, synchronous write + fsync, publish
-without a batch) beside the group-commit path, and `wal_enabled` branches appear in recovery,
-commit and checkpoint. Each pager feature is written and tested twice. Decide whether the no-WAL
-mode is still needed outside tests.
-
 ### Does an exclusive write still need to drain readers?
 `WriteKind::Exclusive` (DDL) keeps the writer lock until its schema version is published
 (`commit_and_hold`, then `release`), waits for every reader to finish, and holds new ones back.

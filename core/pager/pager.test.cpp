@@ -26,6 +26,7 @@ using namespace plexdb;
 
 PAGER_TEST_CASE("write and check read back", "[plexdb.pager]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
     U64 page_size = 128;
@@ -35,7 +36,7 @@ PAGER_TEST_CASE("write and check read back", "[plexdb.pager]") {
 
     {
         Pager pager;
-        co_await create_test_pager(pager, f, page_size);
+        co_await create_test_pager(pager, f, f_wal, page_size);
         pager::WriteTx tx = co_await pager::begin_write(pager);
         pidx              = co_await new_page(tx.handle);
         U8* buffer        = co_await rwpage(tx.handle, pidx);
@@ -46,7 +47,7 @@ PAGER_TEST_CASE("write and check read back", "[plexdb.pager]") {
 
     {
         Pager pager;
-        co_await test_pager(pager, f);
+        co_await test_pager(pager, f, f_wal);
         REQUIRE(pager.header.page_size == page_size);
         pager::WriteTx tx = co_await pager::begin_write(pager);
         REQUIRE(ArrayView(data) == co_await rpage(tx.handle, pidx));
@@ -57,11 +58,12 @@ PAGER_TEST_CASE("write and check read back", "[plexdb.pager]") {
 
 PAGER_TEST_CASE("write many pages and check free reclaims space", "[plexdb.pager]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
-    U64   page_size = 32;
+    U64   page_size = 64;
     Pager pager;
-    co_await create_test_pager(pager, f, page_size);
+    co_await create_test_pager(pager, f, f_wal, page_size);
     pager::WriteTx tx            = co_await pager::begin_write(pager);
     U64            initial_pages = pager.header.page_count;
     U64            initial_bytes = os::file_get_stats(f).byte_count;
@@ -98,24 +100,25 @@ PAGER_TEST_CASE("write many pages and check free reclaims space", "[plexdb.pager
 
 PAGER_TEST_CASE("write many pages and check random free does not increase size", "[plexdb.pager]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
-    U64 page_size = 32;
+    U64 page_size = 64;
 
     U64              total_pages_after_write;
     U64              total_bytes_after_write;
     std::vector<U64> pages{};
     {
         Pager pager;
-        co_await create_test_pager(pager, f, page_size);
+        co_await create_test_pager(pager, f, f_wal, page_size);
         pager::WriteTx tx = co_await pager::begin_write(pager);
         for (int i = 0; i < 1000; i++) {
             pages.push_back(co_await new_page(tx.handle));
         }
         co_await pager::commit(tx);
         total_pages_after_write = pager.header.page_count;
-        total_bytes_after_write = os::file_get_stats(f).byte_count;
         co_await destroy_test_pager(pager);
+        total_bytes_after_write = os::file_get_stats(f).byte_count;
     }
 
     {
@@ -124,7 +127,7 @@ PAGER_TEST_CASE("write many pages and check random free does not increase size",
 
         Pager pager;
 
-        co_await test_pager(pager, f);
+        co_await test_pager(pager, f, f_wal);
         pager::WriteTx tx = co_await pager::begin_write(pager);
         for (int i = 0; i < 100; i++) {
             co_await delete_page(tx.handle, pages[i]);
@@ -132,20 +135,21 @@ PAGER_TEST_CASE("write many pages and check random free does not increase size",
         co_await pager::commit(tx);
 
         REQUIRE(pager.header.page_count <= total_pages_after_write);
-        REQUIRE(os::file_get_stats(f).byte_count <= total_bytes_after_write);
         co_await destroy_test_pager(pager);
+        REQUIRE(os::file_get_stats(f).byte_count <= total_bytes_after_write);
     }
 }
 
 PAGER_TEST_CASE("pager handles different page sizes and writes", "[plexdb.pager]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
-    U64 page_size = GENERATE(32_u64, 128_u64, 4096_u64, 65536_u64);
+    U64 page_size = GENERATE(64_u64, 128_u64, 4096_u64, 65536_u64);
 
     Pager pager;
 
-    co_await create_test_pager(pager, f, page_size);
+    co_await create_test_pager(pager, f, f_wal, page_size);
     pager::WriteTx tx = co_await pager::begin_write(pager);
 
     std::vector<U8> buffer(page_size, 0xAA);
@@ -162,11 +166,12 @@ PAGER_TEST_CASE("pager handles different page sizes and writes", "[plexdb.pager]
 
 PAGER_TEST_CASE("pager randomized stress and reuse freed pages", "[plexdb.pager]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
     U64   page_size = 64;
     Pager pager;
-    co_await create_test_pager(pager, f, page_size);
+    co_await create_test_pager(pager, f, f_wal, page_size);
     pager::WriteTx tx = co_await pager::begin_write(pager);
 
     std::vector<U64> pages;
@@ -207,11 +212,12 @@ PAGER_TEST_CASE("pager flush and file size consistency", "[plexdb.pager]") {
 
 PAGER_TEST_CASE("pager large-scale allocation", "[plexdb.pager]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
-    U64   page_size = 32;
+    U64   page_size = 64;
     Pager pager;
-    co_await create_test_pager(pager, f, page_size);
+    co_await create_test_pager(pager, f, f_wal, page_size);
     pager::WriteTx tx = co_await pager::begin_write(pager);
 
     for (int i = 0; i < 600; ++i) {
@@ -225,11 +231,12 @@ PAGER_TEST_CASE("pager large-scale allocation", "[plexdb.pager]") {
 
 PAGER_TEST_CASE("pager alignment and padding", "[plexdb.pager]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
-    U64   page_size = 40;
+    U64   page_size = 72;
     Pager pager;
-    co_await create_test_pager(pager, f, page_size);
+    co_await create_test_pager(pager, f, f_wal, page_size);
     pager::WriteTx tx = co_await pager::begin_write(pager);
 
     co_await new_page(tx.handle);
@@ -241,13 +248,14 @@ PAGER_TEST_CASE("pager alignment and padding", "[plexdb.pager]") {
 
 PAGER_TEST_CASE("pager partial writes do not corrupt", "[plexdb.pager]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
     U64 page_size = 64;
     U64 pidx;
     {
         Pager pager;
-        co_await create_test_pager(pager, f, page_size);
+        co_await create_test_pager(pager, f, f_wal, page_size);
         pager::WriteTx tx = co_await pager::begin_write(pager);
         pidx              = co_await new_page(tx.handle);
         std::vector<U8> buffer(page_size, 0xAA);
@@ -258,7 +266,7 @@ PAGER_TEST_CASE("pager partial writes do not corrupt", "[plexdb.pager]") {
 
     Pager pager;
 
-    co_await test_pager(pager, f);
+    co_await test_pager(pager, f, f_wal);
     pager::WriteTx tx       = co_await pager::begin_write(pager);
     auto           readback = co_await rpage(tx.handle, pidx);
     for (U64 i = 0; i < page_size / 2; ++i) {
@@ -270,11 +278,12 @@ PAGER_TEST_CASE("pager partial writes do not corrupt", "[plexdb.pager]") {
 
 PAGER_TEST_CASE("pager repeated reopen and free consistency", "[plexdb.pager]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
     {
         Pager pager;
-        co_await create_test_pager(pager, f, 32);
+        co_await create_test_pager(pager, f, f_wal, 64);
         pager::WriteTx tx   = co_await pager::begin_write(pager);
         U64            pidx = co_await new_page(tx.handle);
         co_await delete_page(tx.handle, pidx);
@@ -284,7 +293,7 @@ PAGER_TEST_CASE("pager repeated reopen and free consistency", "[plexdb.pager]") 
 
     {
         Pager pager;
-        co_await test_pager(pager, f);
+        co_await test_pager(pager, f, f_wal);
         pager::WriteTx tx   = co_await pager::begin_write(pager);
         U64            pidx = co_await new_page(tx.handle);
         co_await delete_page(tx.handle, pidx);
@@ -370,9 +379,10 @@ PAGER_TEST_CASE("committed WAL replays after abrupt process exit", "[plexdb.page
 
     {
         os::File db{os::file_open(db_path)};
+        os::File db_wal{os::file_tmp()};
         {
             Pager p;
-            co_await create_test_pager(p, db, page_size);
+            co_await create_test_pager(p, db, db_wal, page_size);
             pager::WriteTx tx = co_await pager::begin_write(p);
             pidx              = co_await new_page(tx.handle);
             os::memory_copy(co_await rwpage(tx.handle, pidx), original, sizeof(original));
@@ -1627,6 +1637,7 @@ PAGER_TEST_CASE("a writer that holds the lock until durable waits for readers an
 
 PAGER_TEST_CASE("begin and commit without WAL writes data to disk", "[plexdb.pager.transaction]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
     U64 page_size = 128;
@@ -1635,7 +1646,7 @@ PAGER_TEST_CASE("begin and commit without WAL writes data to disk", "[plexdb.pag
 
     {
         Pager pager;
-        co_await create_test_pager(pager, f, page_size);
+        co_await create_test_pager(pager, f, f_wal, page_size);
         pager::WriteTx tx = co_await pager::begin_write(pager);
         pidx              = co_await new_page(tx.handle);
         os::memory_copy(co_await rwpage(tx.handle, pidx), data, sizeof(data));
@@ -1645,7 +1656,7 @@ PAGER_TEST_CASE("begin and commit without WAL writes data to disk", "[plexdb.pag
 
     {
         Pager pager;
-        co_await test_pager(pager, f);
+        co_await test_pager(pager, f, f_wal);
         pager::WriteTx tx = co_await pager::begin_write(pager);
         const U8*      rb = co_await rpage(tx.handle, pidx);
         for (U64 i = 0; i < sizeof(data); i++) {
@@ -1658,6 +1669,7 @@ PAGER_TEST_CASE("begin and commit without WAL writes data to disk", "[plexdb.pag
 
 PAGER_TEST_CASE("rollback without WAL discards writes and restores page_count", "[plexdb.pager.transaction]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
     U64 page_size = 128;
@@ -1666,7 +1678,7 @@ PAGER_TEST_CASE("rollback without WAL discards writes and restores page_count", 
 
     {
         Pager pager;
-        co_await create_test_pager(pager, f, page_size);
+        co_await create_test_pager(pager, f, f_wal, page_size);
         pager::WriteTx tx = co_await pager::begin_write(pager);
         pidx              = co_await new_page(tx.handle);
         os::memory_copy(co_await rwpage(tx.handle, pidx), original, sizeof(original));
@@ -1676,7 +1688,7 @@ PAGER_TEST_CASE("rollback without WAL discards writes and restores page_count", 
 
     {
         Pager pager;
-        co_await test_pager(pager, f);
+        co_await test_pager(pager, f, f_wal);
         U64 count_before = pager.header.page_count;
 
         pager::WriteTx tx = co_await pager::begin_write(pager);
@@ -1691,7 +1703,7 @@ PAGER_TEST_CASE("rollback without WAL discards writes and restores page_count", 
 
     {
         Pager pager;
-        co_await test_pager(pager, f);
+        co_await test_pager(pager, f, f_wal);
         pager::WriteTx tx = co_await pager::begin_write(pager);
         const U8*      rb = co_await rpage(tx.handle, pidx);
         for (U64 i = 0; i < sizeof(original); i++) {
@@ -1704,6 +1716,7 @@ PAGER_TEST_CASE("rollback without WAL discards writes and restores page_count", 
 
 PAGER_TEST_CASE("multiple sequential transactions without WAL all persist", "[plexdb.pager.transaction]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
     U64 page_size = 128;
@@ -1713,7 +1726,7 @@ PAGER_TEST_CASE("multiple sequential transactions without WAL all persist", "[pl
 
     {
         Pager pager;
-        co_await create_test_pager(pager, f, page_size);
+        co_await create_test_pager(pager, f, f_wal, page_size);
         {
             pager::WriteTx tx = co_await pager::begin_write(pager);
             p1                = co_await new_page(tx.handle);
@@ -1733,7 +1746,7 @@ PAGER_TEST_CASE("multiple sequential transactions without WAL all persist", "[pl
 
     {
         Pager pager;
-        co_await test_pager(pager, f);
+        co_await test_pager(pager, f, f_wal);
         pager::WriteTx tx  = co_await pager::begin_write(pager);
         const U8*      rb1 = co_await rpage(tx.handle, p1);
         for (U64 i = 0; i < sizeof(data1); i++) {
@@ -1893,11 +1906,12 @@ PAGER_TEST_CASE("multiple sequential WAL transactions all persist", "[plexdb.pag
 
 PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue", "[plexdb.pager.transaction]") {
     os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
     U64   page_size = 128;
     Pager pager;
-    co_await create_test_pager(pager, f, page_size);
+    co_await create_test_pager(pager, f, f_wal, page_size);
     // yield_point lets task1 pause mid-transaction
     coroutine::Waker yield_point{};
 

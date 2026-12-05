@@ -659,14 +659,15 @@ static coroutine::Task<> init_database(Pager& pager) {
 }
 
 TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
-    U16    port1   = next_test_port();
-    U16    port2   = next_test_port();
-    Handle db_file = file_tmp();
+    U16    port1       = next_test_port();
+    U16    port2       = next_test_port();
+    Handle db_file     = file_tmp();
+    Handle db_file_wal = file_tmp();
     REQUIRE(!is_zero_handle(db_file));
 
     {
         Pager pager;
-        run_test_task(create_test_pager(pager, db_file, 4_kb));
+        run_test_task(create_test_pager(pager, db_file, db_file_wal, 4_kb));
         run_test_task(init_database(pager));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
@@ -683,7 +684,7 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
 
     {
         Pager pager;
-        run_test_task(test_pager(pager, db_file));
+        run_test_task(test_pager(pager, db_file, db_file_wal));
         engine::ShardStorage shard{.pager = &pager, .virtual_tables = {}};
         engine::Catalog      catalog;
         run_test_task(engine::load_catalog(catalog, pager));
@@ -697,6 +698,7 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
         run_test_task(destroy_test_pager(pager));
     }
     file_close(db_file);
+    file_close(db_file_wal);
 }
 
 TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.native]") {

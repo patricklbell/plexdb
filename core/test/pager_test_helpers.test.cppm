@@ -26,9 +26,6 @@ export {
         .wal_initial_bytes   = TEST_WAL_SIZING.initial_bytes,
     };
 
-    inline coroutine::Task<> test_pager(Pager & p, os::Handle f) {
-        co_await pager::init(p, &g_test_sync_file_io_ctx, f, TEST_PAGER_CONFIG);
-    }
     inline coroutine::Task<> test_pager(Pager & p, os::Handle f, os::Handle wal) {
         co_await pager::init(p, &g_test_sync_file_io_ctx, f, wal, TEST_PAGER_CONFIG);
     }
@@ -36,10 +33,6 @@ export {
         co_await pager::init(p, &g_test_sync_file_io_ctx, f, wal, config);
     }
 
-    inline coroutine::Task<> create_test_pager(Pager & p, os::Handle f, U64 page_size) {
-        pager::Header header = co_await pager::create(g_test_sync_file_io_ctx, f, page_size);
-        co_await pager::init(p, &g_test_sync_file_io_ctx, f, header, TEST_PAGER_CONFIG);
-    }
     inline coroutine::Task<> create_test_pager(Pager & p, os::Handle f, os::Handle wal, U64 page_size) {
         pager::Header header = co_await pager::create(g_test_sync_file_io_ctx, f, page_size);
         co_await pager::init(p, &g_test_sync_file_io_ctx, f, wal, header, TEST_PAGER_CONFIG);

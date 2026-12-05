@@ -187,8 +187,9 @@ PAGER_TEST_CASE("btree stress", "[plexdb.btree.stress]") {
         for (U32 page_size : page_sizes) {
             CAPTURE(page_size);
             os::File pfile(os::file_tmp());
+            os::File pfile_wal(os::file_tmp());
             Pager    pager;
-            co_await create_test_pager(pager, pfile, static_cast<U64>(page_size));
+            co_await create_test_pager(pager, pfile, pfile_wal, static_cast<U64>(page_size));
             pager::WriteTx tx          = co_await pager::begin_write(pager);
             U64            header_page = co_await btree::create_paged(tx.handle, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(U64)>{});
             BTreePaged     t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(U64)>{});

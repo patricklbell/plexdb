@@ -101,10 +101,6 @@ namespace plexdb::pager {
         return entry.versions.top;
     }
 
-    static bool wal_enabled(const Pager& pager) {
-        return static_cast<bool>(pager.wal[0]);
-    }
-
     // the oldest snapshot any reader can select a version for
     static U64 min_active_snap(const Pager& pager) {
         return pager.readers.length > 0 ? pager.readers.head->value->snap : pager.durable_seq;
@@ -408,24 +404,6 @@ namespace plexdb::pager {
         clear(pager.tx_pages);
     }
 
-    // @warn only use when wal is disabled
-    static coroutine::Task<> commit_no_wal(Pager& pager, TArrayView<const wal::PageWrite> writes) {
-        aio::FileIOContext& ctx = *pager.file_io_ctx;
-
-        auto write_one = [&ctx, &pager](const wal::PageWrite& w) -> coroutine::Task<> {
-            if (w.page_idx == MAX_U64) {
-                co_await aio::file_write(ctx, pager.file, Rng1U64{.start = pager.base_offset, .end = pager.base_offset + sizeof(pager.header)}, w.data);
-                co_return;
-            }
-            U64 offset = pager.base_offset + pager.header.page_size * w.page_idx;
-            co_await aio::file_write(ctx, pager.file, Rng1U64{.start = offset, .end = offset + pager.header.page_size}, w.data);
-        };
-        co_await coroutine::when_all(writes, write_one);
-
-        os::file_resize_zero(pager.file, pager.base_offset + pager.header.page_count * pager.header.page_size);
-        co_await aio::file_sync(ctx, pager.file);
-    }
-
     static coroutine::Task<> replay_segment(Pager& pager, Wal& wal) {
         aio::FileIOContext& ctx       = *pager.file_io_ctx;
         U64                 page_size = pager.header.page_size;
@@ -441,10 +419,7 @@ namespace plexdb::pager {
         }
     }
 
-    static coroutine::Task<> maybe_recover_wal(Pager& pager) {
-        if (!wal_enabled(pager)) {
-            co_return;
-        }
+    static coroutine::Task<> recover_wal(Pager& pager) {
         aio::FileIOContext& ctx           = *pager.file_io_ctx;
         U32                 segment_count = 1 + U32(static_cast<bool>(pager.wal[1]));
         bool                loaded[2]     = {};
@@ -504,24 +479,6 @@ namespace plexdb::pager {
         return wal::Sizing{.initial_bytes = config.wal_initial_bytes};
     }
 
-    coroutine::Task<> init(Pager& p, aio::FileIOContext* file_io_ctx, os::Handle file, const Header& header, Config config, U64 base_offset) {
-        p.file_io_ctx    = file_io_ctx;
-        p.file           = file;
-        p.base_offset    = base_offset;
-        p.config         = config;
-        p.header         = header;
-        p.durable_header = header;
-        co_return;
-    }
-
-    coroutine::Task<> init(Pager& p, aio::FileIOContext* file_io_ctx, os::Handle file, Config config, U64 base_offset) {
-        p.file_io_ctx = file_io_ctx;
-        p.file        = file;
-        p.base_offset = base_offset;
-        p.config      = config;
-        co_await read_header(p);
-    }
-
     coroutine::Task<> init(Pager& p, aio::FileIOContext* file_io_ctx, os::Handle file, WalFiles wal_files, Config config, U64 base_offset) {
         p.file_io_ctx = file_io_ctx;
         p.file        = file;
@@ -530,7 +487,7 @@ namespace plexdb::pager {
         p.wal[0]      = Wal{wal_files.primary, wal_sizing(config)};
         p.wal[1]      = Wal{wal_files.secondary, wal_sizing(config)};
         co_await read_header(p);
-        co_await maybe_recover_wal(p);
+        co_await recover_wal(p);
     }
 
     coroutine::Task<> init(Pager& p, aio::FileIOContext* file_io_ctx, os::Handle file, WalFiles wal_files, const Header& header, Config config, U64 base_offset) {
@@ -754,35 +711,6 @@ namespace plexdb::pager {
                 finish_transaction(pager);
             }
             co_await wait_durable(pager, base_seq);
-            co_return;
-        }
-
-        if (!wal_enabled(pager)) {
-            threads::Scope             sc            = threads::scratch();
-            wal::PageWrite*            write_storage = arena::push_array_no_zero<wal::PageWrite>(*sc.arena, write_count);
-            TArrayView<wal::PageWrite> writes{write_storage, write_count};
-            U64                        n = 0;
-            for (auto& pair : pager.tx_pages) {
-                if (is_written(pager, pair.first, pair.second)) {
-                    writes[n++] = wal::PageWrite{.page_idx = pair.first, .data = pair.second.node->value.data};
-                }
-            }
-            if (pager.header_in_write_set) {
-                writes[n++] = wal::PageWrite{.page_idx = MAX_U64, .data = reinterpret_cast<const U8*>(&pager.header)};
-            }
-            assert_true(n == write_count, "commit_transaction: dirty-page count changed between counting and gathering pass");
-            co_await commit_no_wal(pager, writes);
-
-            U64 seq                   = pager.visible_seq + 1;
-            pager.visible_seq         = seq;
-            pager.durable_seq         = seq;
-            pager.durable_header      = pager.header;
-            pager.header_in_write_set = false;
-            publish(pager, seq, nullptr);
-            if (!hold) {
-                finish_transaction(pager);
-            }
-            plugin::stat(stat_tx_committed, 1);
             co_return;
         }
 
@@ -1108,7 +1036,6 @@ namespace plexdb::pager {
     }
 
     coroutine::Task<> checkpoint(Pager& pager) {
-        assert_true(wal_enabled(pager), "checkpoint requires WAL");
         CheckpointState& state  = pager.checkpoint_state;
         U64              target = pager.durable_seq;
         // @note always starts one, so the WAL is empty afterwards when nothing commits meanwhile
@@ -1194,13 +1121,6 @@ namespace plexdb::pager {
         co_return reinterpret_cast<U64*>(co_await writer_page(pager, idx, true));
     }
 
-    // @note in WAL mode the db file only grows at checkpoint; pages past it live in the WAL or cache
-    static void grow_file(Pager& pager) {
-        if (!wal_enabled(pager)) {
-            os::file_resize_zero(pager.file, pager.base_offset + pager.header.page_count * pager.header.page_size);
-        }
-    }
-
     coroutine::Task<U64> new_page(Tx tx) {
         ZoneScopedN("pager::new_page");
         check_writer(tx);
@@ -1221,7 +1141,6 @@ namespace plexdb::pager {
                     if (free_page >= h.page_count) {
                         h.page_count              = free_page + 1;
                         pager.header_in_write_set = true;
-                        grow_file(pager);
                     }
                     private_page_zeroed(pager, free_page);
                     co_return free_page;
@@ -1234,7 +1153,6 @@ namespace plexdb::pager {
         U64 bitset_page           = h.page_count++;
         U64 free_page             = h.page_count++;
         pager.header_in_write_set = true;
-        grow_file(pager);
 
         private_page_zeroed(pager, bitset_page);
         U64* bitset = co_await rwbitset(pager, bitset_page);
