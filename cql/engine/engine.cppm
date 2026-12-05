@@ -30,8 +30,8 @@ using namespace plexdb;
 //     exclusive (DDL)        exclusive write       ddl; publishes the next schema version
 // ============================================================================
 export namespace cql::engine {
-    // `keyspace` resolves unqualified names. A successful USE returns KeyspaceSet; the caller
-    // decides what the session keyspace becomes.
+    // `keyspace` resolves unqualified names. USE does not change it: a successful USE returns
+    // the new keyspace in KeyspaceSet.
     coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, const Statement& statement, String8 keyspace, RowSink sink);
     coroutine::Task<ExecutionResult> execute(ShardStorage& shard, Catalog& catalog, Statement& statement, DynamicArray<Term>&& bound_values, String8 keyspace, RowSink sink);
     // A prepared statement resolves unqualified names against the keyspace it was prepared in.

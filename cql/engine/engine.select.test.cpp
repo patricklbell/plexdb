@@ -69,8 +69,10 @@ namespace {
 
     AutoString8 joined(const DynamicArray<AutoString8>& texts) {
         AutoString8 out{""};
-        for (U64 i = 0; i < texts.length; i++) {
-            out = out + (i == 0 ? "" : " | ") + texts[i];
+        String8     separator = "";
+        for (const auto& text : texts) {
+            out       = out + separator + text;
+            separator = " | ";
         }
         return out;
     }
@@ -106,8 +108,10 @@ namespace {
             }
         }
         AutoString8 out{""};
-        for (U64 i = 0; i < texts.length; i++) {
-            out = out + (i == 0 ? "" : " | ") + texts[i];
+        String8     separator = "";
+        for (const auto& text : texts) {
+            out       = out + separator + text;
+            separator = " | ";
         }
         return out;
     }
@@ -193,7 +197,6 @@ TEST_CASE("select reads cell metadata through a secondary index", "[cql][engine]
 
     auto rows = select(d, "SELECT k, TTL(v) FROM ks.t WHERE v = 'x';");
     REQUIRE(rows.rows.length == 1);
-    CHECK(String8(rows.rows[0]).length > 0);
     CHECK(rows.rows[0] != "4, null");
 
     rows = select(d, "SELECT TTL(v) FROM ks.t WHERE v = 'a';");

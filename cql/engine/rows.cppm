@@ -56,9 +56,8 @@ export namespace cql::engine {
     // across content changes; only actual row/partition deletion needs blob::remove.
     coroutine::Task<U64> write_blob_in_place(pager::Tx tx, U64 existing_page, const U8* data, U64 length);
 
-    // Writes the partition-key preamble shared by both pk-preamble locations (see
-    // rewrite_static / write_row_blob's callers): one io::write_column_value cell per
-    // partition-key column, in key_position order, no mask (pk values are never null).
+    // Writes the partition-key preamble: one io::write_column_value cell per partition-key
+    // column, in key_position order, no mask (pk values are never null).
     void write_pk_preamble(io::Writer write, const schema::Table* tbl, const DynamicArray<ColumnValue>& col_values, const DynamicArray<bool>& col_present);
 
     // Serialise non-key, non-static columns from col_values/col_present into the row blob;
@@ -71,12 +70,10 @@ export namespace cql::engine {
     // static-row-header section (RowMetadata + masks + cells) when the table has static
     // columns with values set. Reuses entry.static_page in place if already allocated, so
     // the page number — and any IndexEntry pointing at it — stays valid.
-    // @note precondition: col_values/col_present must already have every partition-key
-    // column populated — either injected from an existing partition's preamble (read via
-    // read_row_into) or explicitly materialized by the caller for a brand-new partition.
-    // Returns whether the table has any present static column value (callers use this,
-    // not entry.static_page, to decide whether an otherwise-empty partition should be
-    // dropped — the static page itself is now always present).
+    // @note col_values/col_present must have every partition-key column populated.
+    // Returns whether the table has any present static column value. The static page always
+    // exists, so this, not entry.static_page, decides whether an otherwise-empty partition is
+    // dropped.
     coroutine::Task<bool> rewrite_static(pager::Tx tx, schema::PartitionEntry& entry, const schema::Table* tbl, const DynamicArray<ColumnValue>& col_values, const DynamicArray<bool>& col_present, const DynamicArray<Optional<io::CellMetadata>>& cell_meta = {});
 
     coroutine::Task<RowRange> create_table_range_it(pager::Tx tx, schema::Table* tbl, const planner::RowLocator& locator);

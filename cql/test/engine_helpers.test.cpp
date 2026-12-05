@@ -18,8 +18,10 @@ namespace cql::test {
     static void collect_row(void* context, TArrayView<const ColumnValue> values) {
         auto&       rows = *static_cast<CollectedRows*>(context);
         AutoString8 text{""};
+        String8     separator = "";
         for (U64 i = 0; i < values.length; i++) {
-            text = text + (i == 0 ? "" : ", ") + to_str(values[i], rows.columns[i].type);
+            text      = text + separator + to_str(values[i], rows.columns[i].type);
+            separator = ", ";
         }
         push_back(rows.rows, move(text));
     }

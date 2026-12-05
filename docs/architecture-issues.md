@@ -29,35 +29,25 @@ on a read transaction's handle is an assert rather than a type error.
 
 ## CQL engine
 
-The engine is split by statement kind: `engine.cpp` classifies each statement by storage access
-and opens its transaction, then dispatches to `select`, `mutation`, `ddl` or `execute_use`.
-Results are a tagged union (`result.cppm`); a SELECT streams its rows to the request's `RowSink`.
-
 ### Prepared statements are re-parsed on every execute
-`execute(…, prepared_id, …)` (`engine.cpp`) re-parses the query string, re-qualifies it and
-substitutes the bound values into the tree on every execution. The prepared cache stores only the
-query text and bind specs. Caching a bound plan is part of R1 in `cql-conformance-plan.md`.
+`execute(…, prepared_id, …)` (`engine.cpp`) re-parses, re-qualifies and re-binds the query on
+every execution. Cache a bound plan (R1 in `cql-conformance-plan.md`).
 
 ### Row decoding suspends per column
-`ColumnIterator` (`it.cpp`) `co_await`s `io::read_column_value` for each column, so decoding a
-row resumes the coroutine once per column even when the row's pages are already resident. Decode
-a whole row from its pinned pages once the pager's page access API settles.
+`ColumnIterator` (`it.cpp`) `co_await`s each column, so a row whose pages are resident still
+resumes once per column. Decode a whole row from its pinned pages.
 
-### `mutation.cpp` holds collection patching and read-modify-write together
-`mutation.cpp` (~1,600 lines) is the largest unit: USING parameters, collection patch
-application, read-modify-write of a row, and the four statement functions. Collection patching
-(`apply_collection_patch`, `apply_merged_{map,set}_patches`) is independent of storage and can
-move to its own unit with direct tests.
+### Collection patching lives in `mutation.cpp`
+`apply_collection_patch` and `apply_merged_{map,set}_patches` do not touch storage but sit in the
+~1,600-line `mutation.cpp`. Move them to their own unit with direct tests.
 
 ### ALTER KEYSPACE does not persist
-`execute_ddl(…, const AlterKeyspace&)` (`ddl.cpp`) validates the options, logs and returns
-success without changing anything. `schema::alter_keyspace` (`schema.cpp`) writes the new
-options but has no caller, so `system_schema.keyspaces` keeps the old replication settings.
+`execute_ddl(…, const AlterKeyspace&)` (`ddl.cpp`) validates the options and returns success
+without changing anything. `schema::alter_keyspace` (`schema.cpp`) has no caller.
 
 ### No direct tests for the planner or mutations
-`engine.select.test.cpp` tests the SELECT pipeline through a collecting sink. `planner.cpp`, and
-INSERT/UPDATE/DELETE beyond what a SELECT can observe, are still tested only through the native
-protocol (`cql/native/*.test.cpp`).
+`planner.cpp` and INSERT/UPDATE/DELETE are tested only through the native protocol
+(`cql/native/*.test.cpp`).
 
 ## CQL native
 

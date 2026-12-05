@@ -28,7 +28,7 @@ namespace cql::engine {
     // system tables
     // ========================================================================
     // Rebuilds slot `idx` from build_fn only when the schema has changed since it was last
-    // cached; returns a copy so callers (which filter/project in place) can't corrupt the cache.
+    // cached. Returns a copy, which may be filtered and projected in place.
     static VirtualRows cached_virtual_rows(VirtualTables& vt, const schema::Schema& schema, U64 idx, auto&& build_fn) {
         VirtualTableCacheEntry& entry = vt.cache[idx];
         if (entry.schema_version != schema.version) {

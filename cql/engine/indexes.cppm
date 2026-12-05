@@ -15,9 +15,9 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 export namespace cql::engine {
-    // @note empty old_cv/old_present means "row did not exist"; empty new_cv/new_present means "row was deleted".
-    // entry_value is the {static_page,row_page} to store for any newly-added entry — the
-    // current location of the row/partition after this mutation.
+    // Replaces the index entries for a row's old values with entries for its new values.
+    // Empty old_cv/old_present means the row did not exist; empty new_cv/new_present means it was
+    // deleted. `entry_value` is the row's {static_page, row_page}, stored in every added entry.
     // @note `pk_view` is the row's partition key, which is also the partition component of its
     // index keys
     coroutine::Task<void> update_indexes(pager::Tx tx, schema::Table* tbl, TArrayView<const U8, U16> pk_view, TArrayView<const U8, U16> ck_bytes, schema::IndexEntry entry_value, const DynamicArray<ColumnValue>& old_cv, const DynamicArray<bool>& old_present, const DynamicArray<ColumnValue>& new_cv, const DynamicArray<bool>& new_present);

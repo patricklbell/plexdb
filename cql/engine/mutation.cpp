@@ -715,23 +715,12 @@ namespace cql::engine {
         }
     }
 
-    // Read+apply core of a row's read-modify-write — shared by every UPDATE (clustering,
-    // static-only, clustering-less), column-level DELETE, and INSERT read-modify-write path
-    // in this file. Cassandra INSERT skips omitted/UNSET columns exactly like UPDATE, so
-    // both need "keep what's not touched" rather than an overwrite of the row blob.
-    // ck_bytes is empty (NO_CK_BYTES) for static-only and clustering-less callers — the
-    // shared read_row_into/load underneath already treat that as a no-op, so one function
-    // covers both shapes. Callers still own deriving the row's TTL metadata (INSERT and
-    // UPDATE compute it differently — see any_regular_cell at the INSERT clustering-row call
-    // site), writing the blob (or rewrite_static, for static-only callers), inserting the
-    // row-page pointer if new, and maintaining indexes; those steps are cheap, near-identical
-    // one-liners at each call site and don't carry the same duplication risk as the
-    // read+apply sequence below.
-    //
-    // pk_inject_locator is non-null only when the caller must backfill partition-key
-    // columns into a brand-new partition's row before indexing it (UPDATE: the static page
-    // doesn't have the pk preamble yet when this runs; INSERT already wrote it via an
-    // earlier rewrite_static call, so it passes nullptr — see the call site).
+    // Reads a row and applies a mutation's column updates to it, keeping the columns the
+    // mutation does not touch (INSERT skips omitted and UNSET columns like UPDATE). `ck_bytes` is
+    // empty for a static-only row or a table without clustering keys. Row metadata, writing the
+    // blob and index maintenance are left to the statement.
+    // `pk_inject_locator` is non-null when a new partition's row needs its partition-key columns
+    // filled in before it is indexed, because its static page has no partition-key preamble yet.
     struct RmwRowState {
         DynamicArray<ColumnValue>                old_cv, col_values;
         DynamicArray<bool>                       old_present, col_present;
