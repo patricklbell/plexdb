@@ -136,6 +136,32 @@ namespace plexdb::aio {
         };
     }
 
+    struct Chunk {
+        Rng1U64 rng;
+        U64     offset; // of rng.start within the whole range
+    };
+
+    // runs `one` on pieces of `rng` of at most `buf_size` bytes, concurrently
+    template<typename OneFn>
+    static coroutine::Task<> in_chunks(U64 buf_size, Rng1U64 rng, OneFn one) {
+        U64 total = rng.end - rng.start;
+        if (total <= buf_size) {
+            co_await one(Chunk{.rng = rng, .offset = 0});
+            co_return;
+        }
+        U64               count  = (total + buf_size - 1) / buf_size;
+        threads::Scope    sc     = threads::scratch();
+        TArrayView<Chunk> chunks = {arena::push_array_no_zero<Chunk>(*sc.arena, count), count};
+        for (U64 i = 0; i < count; i++) {
+            U64 start = rng.start + i * buf_size;
+            chunks[i] = Chunk{
+                .rng    = Rng1U64{.start = start, .end = min(start + buf_size, rng.end)},
+                .offset = start - rng.start
+            };
+        }
+        co_await coroutine::when_all(chunks, one);
+    }
+
     Pair<FileIOContext, EventConsumer> create_uring_async_file_io_context(uring::Ring* ring, arena::Arena& arena, os::Poll& poll) {
         assert_true(ring && static_cast<bool>(*ring) && !os::is_zero_handle(ring->event_fd), "invalid ring for async file io context");
 
@@ -208,8 +234,7 @@ namespace plexdb::aio {
         auto* in_use = arena::push_array<bool>(arena, buf_count);
         auto* state  = new (arena::push_array_no_zero<State>(arena, 1)) State{ring, buf_size, buf_count, ops, in_use};
 
-        auto read_fn = FileReadFunctor{[state](os::Handle file, Rng1U64 rng, void* dst) -> coroutine::Task<> {
-            assert_true(rng.end - rng.start <= state->buf_size, "file read larger than ring buffer");
+        auto read_one_buffer = [state](os::Handle file, Rng1U64 rng, void* dst) -> coroutine::Task<> {
             U32 buf_idx = co_await state->acquire_buf();
 
             auto& op = state->ops[buf_idx];
@@ -231,6 +256,12 @@ namespace plexdb::aio {
                 os::memory_copy(op.dst, state->ring->buffers + U64(buf_idx) * state->buf_size, op.bytes);
             }
             state->release_buf(buf_idx);
+        };
+
+        auto read_fn = FileReadFunctor{[state, read_one_buffer](os::Handle file, Rng1U64 rng, void* dst) -> coroutine::Task<> {
+            co_await in_chunks(state->buf_size, rng, [file, dst, &read_one_buffer](const Chunk& c) -> coroutine::Task<> {
+                co_await read_one_buffer(file, c.rng, static_cast<U8*>(dst) + c.offset);
+            });
         }};
 
         auto write_one_buffer = [state](os::Handle file, Rng1U64 rng, const void* src) -> coroutine::Task<> {
@@ -259,36 +290,9 @@ namespace plexdb::aio {
         };
 
         auto write_fn = FileWriteFunctor{[state, write_one_buffer](os::Handle file, Rng1U64 rng, const void* src) -> coroutine::Task<> {
-            U64 total = rng.end - rng.start;
-            if (total <= state->buf_size) {
-                co_await write_one_buffer(file, rng, src);
-                co_return;
-            }
-
-            struct Chunk {
-                Rng1U64     rng;
-                const void* src;
-            };
-            U64 chunk_count = (total + state->buf_size - 1) / state->buf_size;
-
-            threads::Scope    sc            = threads::scratch();
-            Chunk*            chunk_storage = arena::push_array_no_zero<Chunk>(*sc.arena, chunk_count);
-            TArrayView<Chunk> chunks{chunk_storage, chunk_count};
-
-            for (U64 i = 0; i < chunk_count; i++) {
-                U64 start = rng.start + i * state->buf_size;
-                U64 end   = min(start + state->buf_size, rng.end);
-                chunks[i] = Chunk{
-                    Rng1U64{.start = start, .end = end},
-                    static_cast<const U8*>(src) + (start - rng.start)
-                };
-            }
-
-            auto write_chunk = [file, &write_one_buffer](const Chunk& c) -> coroutine::Task<> {
-                co_await write_one_buffer(file, c.rng, c.src);
-            };
-
-            co_await coroutine::when_all(chunks, write_chunk);
+            co_await in_chunks(state->buf_size, rng, [file, src, &write_one_buffer](const Chunk& c) -> coroutine::Task<> {
+                co_await write_one_buffer(file, c.rng, static_cast<const U8*>(src) + c.offset);
+            });
         }};
 
         auto sync_fn = FileSyncFunctor{[state](os::Handle file) -> coroutine::Task<> {
