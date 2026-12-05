@@ -7,6 +7,7 @@ module plexdb.pager;
 import :internal;
 
 import plexdb.base;
+import plexdb.coroutine;
 import plexdb.os;
 import plexdb.pager.types;
 

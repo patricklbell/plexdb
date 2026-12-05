@@ -12,6 +12,8 @@ import plexdb.plugin;
 import plexdb.aio;
 import plexdb.threads;
 import plexdb.arena;
+import plexdb.coroutine;
+import plexdb.pager.wal;
 
 namespace plexdb::pager {
     static plugin::Stat stat_cache_hit{&pager_producer, "cache.hit", plugin::StatType::Counter};
