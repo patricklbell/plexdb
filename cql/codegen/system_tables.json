@@ -1,0 +1,299 @@
+{
+  "about": {
+    "keyspaces": "Built-in keyspaces. A virtual keyspace is listed in system_virtual_schema, the others in system_schema.keyspaces.",
+    "reserved_keyspaces": "Names no user keyspace may take, though nothing is defined in them yet.",
+    "tables": "Built-in tables, as Cassandra defines them. A stored table is a B-tree written like any other; a generated table is computed on each read. Columns are listed in storage-slot order; partition_key and clustering list the key columns in key order, a clustering column suffixed ' DESC' when it sorts descending. Each table's id is Cassandra's: the version-3 UUID of its keyspace name followed by its table name."
+  },
+
+  "keyspaces": [
+    {"name": "system", "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}},
+    {"name": "system_schema", "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}},
+    {"name": "system_views", "virtual": true},
+    {"name": "system_virtual_schema", "virtual": true}
+  ],
+
+  "reserved_keyspaces": ["system_auth", "system_distributed", "system_traces"],
+
+  "tables": [
+    {
+      "keyspace": "system_schema", "name": "keyspaces", "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["durable_writes", "boolean"],
+        ["replication", "frozen<map<text, text>>"]
+      ]
+    },
+    {
+      "keyspace": "system_schema", "name": "tables", "source": "stored",
+      "partition_key": ["keyspace_name"], "clustering": ["table_name"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["table_name", "text"],
+        ["bloom_filter_fp_chance", "double"],
+        ["caching", "frozen<map<text, text>>"],
+        ["comment", "text"],
+        ["compaction", "frozen<map<text, text>>"],
+        ["compression", "frozen<map<text, text>>"],
+        ["crc_check_chance", "double"],
+        ["dclocal_read_repair_chance", "double"],
+        ["default_time_to_live", "int"],
+        ["extensions", "frozen<map<text, blob>>"],
+        ["flags", "frozen<set<text>>"],
+        ["gc_grace_seconds", "int"],
+        ["id", "uuid"],
+        ["max_index_interval", "int"],
+        ["memtable_flush_period_in_ms", "int"],
+        ["min_index_interval", "int"],
+        ["read_repair", "text"],
+        ["read_repair_chance", "double"],
+        ["speculative_retry", "text"]
+      ]
+    },
+    {
+      "keyspace": "system_schema", "name": "columns", "source": "stored",
+      "partition_key": ["keyspace_name"], "clustering": ["table_name", "column_name"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["table_name", "text"],
+        ["column_name", "text"],
+        ["clustering_order", "text"],
+        ["column_name_bytes", "blob"],
+        ["kind", "text"],
+        ["position", "int"],
+        ["type", "text"]
+      ]
+    },
+    {
+      "keyspace": "system_schema", "name": "dropped_columns", "source": "stored",
+      "partition_key": ["keyspace_name"], "clustering": ["table_name", "column_name"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["table_name", "text"],
+        ["column_name", "text"],
+        ["dropped_time", "timestamp"],
+        ["kind", "text"],
+        ["type", "text"]
+      ]
+    },
+    {
+      "keyspace": "system_schema", "name": "indexes", "source": "stored",
+      "partition_key": ["keyspace_name"], "clustering": ["table_name", "index_name"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["table_name", "text"],
+        ["index_name", "text"],
+        ["kind", "text"],
+        ["options", "frozen<map<text, text>>"]
+      ]
+    },
+    {
+      "keyspace": "system_schema", "name": "triggers", "source": "stored",
+      "partition_key": ["keyspace_name"], "clustering": ["table_name", "trigger_name"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["table_name", "text"],
+        ["trigger_name", "text"],
+        ["options", "frozen<map<text, text>>"]
+      ]
+    },
+    {
+      "keyspace": "system_schema", "name": "types", "source": "stored",
+      "partition_key": ["keyspace_name"], "clustering": ["type_name"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["type_name", "text"],
+        ["field_names", "frozen<list<text>>"],
+        ["field_types", "frozen<list<text>>"]
+      ]
+    },
+    {
+      "keyspace": "system_schema", "name": "views", "source": "stored",
+      "partition_key": ["keyspace_name"], "clustering": ["view_name"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["view_name", "text"],
+        ["base_table_id", "uuid"],
+        ["base_table_name", "text"],
+        ["bloom_filter_fp_chance", "double"],
+        ["caching", "frozen<map<text, text>>"],
+        ["comment", "text"],
+        ["compaction", "frozen<map<text, text>>"],
+        ["compression", "frozen<map<text, text>>"],
+        ["crc_check_chance", "double"],
+        ["dclocal_read_repair_chance", "double"],
+        ["default_time_to_live", "int"],
+        ["extensions", "frozen<map<text, blob>>"],
+        ["gc_grace_seconds", "int"],
+        ["id", "uuid"],
+        ["include_all_columns", "boolean"],
+        ["max_index_interval", "int"],
+        ["memtable_flush_period_in_ms", "int"],
+        ["min_index_interval", "int"],
+        ["read_repair_chance", "double"],
+        ["speculative_retry", "text"],
+        ["where_clause", "text"]
+      ]
+    },
+    {
+      "keyspace": "system_schema", "name": "functions", "source": "stored",
+      "partition_key": ["keyspace_name"], "clustering": ["function_name", "argument_types"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["function_name", "text"],
+        ["argument_types", "frozen<list<text>>"],
+        ["argument_names", "frozen<list<text>>"],
+        ["body", "text"],
+        ["called_on_null_input", "boolean"],
+        ["language", "text"],
+        ["return_type", "text"]
+      ]
+    },
+    {
+      "keyspace": "system_schema", "name": "aggregates", "source": "stored",
+      "partition_key": ["keyspace_name"], "clustering": ["aggregate_name", "argument_types"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["aggregate_name", "text"],
+        ["argument_types", "frozen<list<text>>"],
+        ["final_func", "text"],
+        ["initcond", "text"],
+        ["return_type", "text"],
+        ["state_func", "text"],
+        ["state_type", "text"]
+      ]
+    },
+    {
+      "keyspace": "system_schema", "name": "plexdb_storage", "source": "stored",
+      "partition_key": ["keyspace_name"], "clustering": ["table_name", "kind", "name"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["table_name", "text"],
+        ["kind", "text"],
+        ["name", "text"],
+        ["root_page", "bigint"],
+        ["slot", "int"]
+      ]
+    },
+
+    {
+      "keyspace": "system", "name": "local", "source": "generated",
+      "partition_key": ["key"],
+      "columns": [
+        ["key", "text"],
+        ["bootstrapped", "text"],
+        ["broadcast_address", "inet"],
+        ["broadcast_port", "int"],
+        ["cluster_name", "text"],
+        ["cql_version", "text"],
+        ["data_center", "text"],
+        ["host_id", "uuid"],
+        ["listen_address", "inet"],
+        ["listen_port", "int"],
+        ["native_protocol_version", "text"],
+        ["partitioner", "text"],
+        ["rack", "text"],
+        ["release_version", "text"],
+        ["rpc_address", "inet"],
+        ["rpc_port", "int"],
+        ["schema_version", "uuid"],
+        ["tokens", "set<text>"],
+        ["extensions", "map<text, blob>"]
+      ]
+    },
+    {
+      "keyspace": "system", "name": "peers", "source": "stored",
+      "partition_key": ["peer"],
+      "columns": [
+        ["peer", "inet"],
+        ["data_center", "text"],
+        ["host_id", "uuid"],
+        ["preferred_ip", "inet"],
+        ["rack", "text"],
+        ["release_version", "text"],
+        ["rpc_address", "inet"],
+        ["schema_version", "uuid"],
+        ["tokens", "set<text>"]
+      ]
+    },
+    {
+      "keyspace": "system", "name": "peers_v2", "source": "stored",
+      "partition_key": ["peer"], "clustering": ["peer_port"],
+      "columns": [
+        ["peer", "inet"],
+        ["peer_port", "int"],
+        ["data_center", "text"],
+        ["host_id", "uuid"],
+        ["native_address", "inet"],
+        ["native_port", "int"],
+        ["preferred_ip", "inet"],
+        ["preferred_port", "int"],
+        ["rack", "text"],
+        ["release_version", "text"],
+        ["schema_version", "uuid"],
+        ["tokens", "set<text>"]
+      ]
+    },
+    {
+      "keyspace": "system", "name": "IndexInfo", "source": "stored",
+      "partition_key": ["table_name"], "clustering": ["index_name"],
+      "columns": [
+        ["table_name", "text"],
+        ["index_name", "text"],
+        ["value", "blob"]
+      ]
+    },
+    {
+      "keyspace": "system", "name": "size_estimates", "source": "stored",
+      "partition_key": ["keyspace_name"], "clustering": ["table_name", "range_start", "range_end"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["table_name", "text"],
+        ["range_start", "text"],
+        ["range_end", "text"],
+        ["mean_partition_size", "bigint"],
+        ["partitions_count", "bigint"]
+      ]
+    },
+
+    {
+      "keyspace": "system_views", "name": "settings", "source": "generated",
+      "partition_key": ["name"],
+      "columns": [
+        ["name", "text"],
+        ["value", "text"]
+      ]
+    },
+
+    {
+      "keyspace": "system_virtual_schema", "name": "keyspaces", "source": "generated",
+      "partition_key": ["keyspace_name"],
+      "columns": [
+        ["keyspace_name", "text"]
+      ]
+    },
+    {
+      "keyspace": "system_virtual_schema", "name": "tables", "source": "generated",
+      "partition_key": ["keyspace_name"], "clustering": ["table_name"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["table_name", "text"],
+        ["comment", "text"]
+      ]
+    },
+    {
+      "keyspace": "system_virtual_schema", "name": "columns", "source": "generated",
+      "partition_key": ["keyspace_name"], "clustering": ["table_name", "column_name"],
+      "columns": [
+        ["keyspace_name", "text"],
+        ["table_name", "text"],
+        ["column_name", "text"],
+        ["clustering_order", "text"],
+        ["column_name_bytes", "blob"],
+        ["kind", "text"],
+        ["position", "int"],
+        ["type", "text"]
+      ]
+    }
+  ]
+}

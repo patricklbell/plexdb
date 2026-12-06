@@ -15,6 +15,7 @@ Usage: python3 generate.py   (run from anywhere; paths are relative to this file
 Requires: jinja2 (pip install jinja2). Not a build dependency — output is checked in; re-run
 this script by hand after editing types.json or any *.jinja template.
 """
+import hashlib
 import json
 import shutil
 import subprocess
@@ -27,9 +28,11 @@ ROOT = Path(__file__).resolve().parent
 CQL_ROOT = ROOT.parent
 SPEC_PATH = ROOT / "types.json"
 
+SYSTEM_TABLES_PATH = ROOT / "system_tables.json"
+
 GENERATED_HEADER = """\
 // GENERATED FILE — do not edit by hand.
-// Produced by cql/codegen/generate.py from cql/codegen/types.json.
+// Produced by cql/codegen/generate.py from cql/codegen/{spec}.
 // Re-run that script after editing the spec; do not hand-patch this file.
 """
 
@@ -176,6 +179,67 @@ def io_codec_wire_cppm_context(types: list[WireType]) -> dict:
     )
 
 
+@dataclass
+class BuiltinColumn:
+    name: str
+    type: str
+    role: str  # PartitionKey, Clustering or Regular
+    position: int  # key position; 0 for a regular column
+    descending: bool
+
+
+@dataclass
+class BuiltinTable:
+    keyspace: str
+    name: str
+    generated: bool
+    id: list[int]
+    columns: list[BuiltinColumn]
+
+
+def cassandra_table_id(keyspace: str, table: str) -> list[int]:
+    """Cassandra's id for a system table: the version-3 (MD5) UUID of the keyspace name followed by
+    the table name, with no namespace (java.util.UUID.nameUUIDFromBytes)."""
+    digest = bytearray(hashlib.md5((keyspace + table).encode()).digest())
+    digest[6] = (digest[6] & 0x0F) | 0x30
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return list(digest)
+
+
+def parse_builtin_table(raw: dict) -> BuiltinTable:
+    partition = raw["partition_key"]
+    clustering = [c.split(" ")[0] for c in raw.get("clustering", [])]
+    descending = {c.split(" ")[0] for c in raw.get("clustering", []) if c.endswith(" DESC")}
+    columns = []
+    for name, type_text in raw["columns"]:
+        if name in partition:
+            role, position = "PartitionKey", partition.index(name)
+        elif name in clustering:
+            role, position = "Clustering", clustering.index(name)
+        else:
+            role, position = "Regular", 0
+        columns.append(BuiltinColumn(name, type_text, role, position, name in descending))
+    names = [c.name for c in columns]
+    assert len(set(names)) == len(names), f"{raw['keyspace']}.{raw['name']}: duplicate column"
+    assert all(k in names for k in partition + clustering), f"{raw['keyspace']}.{raw['name']}: key names an unknown column"
+    assert raw["source"] in ("stored", "generated")
+    return BuiltinTable(raw["keyspace"], raw["name"], raw["source"] == "generated", cassandra_table_id(raw["keyspace"], raw["name"]), columns)
+
+
+def builtin_tables_context(_types: list[WireType]) -> dict:
+    spec = json.loads(SYSTEM_TABLES_PATH.read_text())
+    tables = [parse_builtin_table(t) for t in spec["tables"]]
+    keyspaces = spec["keyspaces"]
+    known = {k["name"] for k in keyspaces}
+    assert all(t.keyspace in known for t in tables), "a table names an unknown keyspace"
+    return dict(
+        keyspaces=keyspaces,
+        reserved_keyspaces=spec["reserved_keyspaces"],
+        tables=tables,
+        tables_by_keyspace={k["name"]: [(i, t) for i, t in enumerate(tables) if t.keyspace == k["name"]] for k in keyspaces},
+    )
+
+
 # Per-template extra render context, keyed by the template's own filename (a generic string,
 # not a reference to whichever package owns it). Templates not listed here just get the base
 # context (types, header).
@@ -183,6 +247,12 @@ EXTRA_CONTEXT = {
     "io_codec_wire.cppm.jinja": io_codec_wire_cppm_context,
     "token_wire.cpp.jinja": lambda types: dict(token_types=token_wire_types(types)),
     "native_wire.cppm.jinja": lambda types: dict(write_arm_types=dedup_by_ctype(types)),
+    "builtin_tables.cppm.jinja": builtin_tables_context,
+}
+
+# The spec a template is generated from, named in its header; types.json unless listed.
+TEMPLATE_SPEC = {
+    "builtin_tables.cppm.jinja": SYSTEM_TABLES_PATH.name,
 }
 
 
@@ -211,7 +281,8 @@ def main() -> None:
     )
 
     for template_path in templates:
-        context = dict(header=GENERATED_HEADER, types=types)
+        header = GENERATED_HEADER.format(spec=TEMPLATE_SPEC.get(template_path.name, SPEC_PATH.name))
+        context = dict(header=header, types=types)
         extra = EXTRA_CONTEXT.get(template_path.name)
         if extra is not None:
             context.update(extra(types))

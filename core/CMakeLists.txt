@@ -85,6 +85,7 @@ target_sources(plexdb_core
             directory/directory.cppm
             dynamic/containers.cppm
             dynamic/function.cppm
+            dynamic/shared.cppm
             dynamic/tagged_union.cppm
             os/aio.cppm
             os/core.cppm
