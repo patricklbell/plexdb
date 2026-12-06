@@ -1,6 +1,7 @@
 export module cql.engine.storage.io.evaluator;
 
 import plexdb.base;
+import plexdb.dynamic.containers;
 
 import cql.language.column_value;
 import cql.engine.execute.evaluator;
@@ -33,5 +34,5 @@ export namespace cql::io {
     Optional<ColumnValue> resolve_evaluated(const Evaluated& eval, const type::Type& cdtype, const EvalContext& ctx);
 
     bool can_write_evaluated_as_column_value(const Evaluated& evaluated, const type::Type& cdtype, const EvalContext& ctx);
-    void write_evaluated_as_column_value(Writer w, const Evaluated& evaluated, const type::Type& cdtype, const EvalContext& ctx);
+    void write_evaluated_as_column_value(DynamicArray<U8>& out, const Evaluated& evaluated, const type::Type& cdtype, const EvalContext& ctx);
 }

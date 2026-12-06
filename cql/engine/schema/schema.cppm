@@ -219,7 +219,7 @@ export namespace cql::schema {
 #pragma pack(push, 1)
     // @note bumped whenever stored keys or records change layout; a database of another version
     // is refused rather than misread
-    constexpr U64 SCHEMA_FORMAT_VERSION = 1;
+    constexpr U64 SCHEMA_FORMAT_VERSION = 2;
 
     struct SchemaHeader {
         U64 keyspaces_page;

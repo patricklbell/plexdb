@@ -53,7 +53,7 @@ export namespace cql::engine {
 
     // Writes the partition-key preamble: one io::write_column_value cell per partition-key
     // column, in key_position order, no mask (pk values are never null).
-    void write_pk_preamble(io::Writer write, const schema::Table* tbl, const DynamicArray<ColumnValue>& col_values, const DynamicArray<bool>& col_present);
+    void write_pk_preamble(DynamicArray<U8>& out, const schema::Table* tbl, const DynamicArray<ColumnValue>& col_values, const DynamicArray<bool>& col_present);
 
     // Serialise non-key, non-static columns from col_values/col_present into the row blob;
     // returns the page index (existing_page if reused in place, else a freshly allocated

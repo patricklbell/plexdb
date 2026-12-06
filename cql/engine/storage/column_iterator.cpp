@@ -14,6 +14,7 @@ import plexdb.blob;
 import plexdb.dynamic.containers;
 
 import cql.engine.storage.io;
+import cql.language.codec;
 import cql.engine.storage.key;
 import cql.engine.schema;
 import cql.language.types;
@@ -53,13 +54,45 @@ namespace cql {
         co_return off;
     }
 
-    // Reads the partition-key preamble shared by both pk-preamble locations (see
-    // rewrite_static / write_row_blob in engine.cpp): one io::write_column_value cell per
-    // partition-key column, in key_position order, no mask (pk values are never null).
-    static coroutine::Task<void> read_pk_preamble(io::Reader r, const schema::Table* table, DynamicArray<ColumnValue>& out) {
+    // the stored value at the cursor, advancing past it; decoded in place when it lies in one
+    // page block
+    static coroutine::Task<ColumnValue> read_value(blob::BlobCursor& cursor, const type::Type& type) {
+        TArrayView<const U8> view = co_await blob::peek(cursor);
+        U64                  size = codec::fixed_width(type);
+        if (size == 0 && view.length >= codec::LENGTH_PREFIX_BYTES) {
+            size = codec::stored_size(view.ptr, type);
+        } else if (size == 0) {
+            // @note the prefix straddles a block, so the value does too and `view` is not read again
+            U8 prefix[codec::LENGTH_PREFIX_BYTES];
+            co_await blob::get(cursor.blob, prefix, sizeof(prefix), cursor.offset);
+            size = codec::stored_size(prefix, type);
+        }
+        if (view.length >= size) {
+            ColumnValue v = codec::decode_stored(view.ptr, size, type);
+            blob::skip(cursor, size);
+            co_return v;
+        }
+        DynamicArray<U8> bytes;
+        resize(bytes, size);
+        co_await blob::read(cursor, bytes.ptr, size);
+        co_return codec::decode_stored(bytes.ptr, size, type);
+    }
+
+    static coroutine::Task<void> skip_value(blob::BlobCursor& cursor, const type::Type& type) {
+        U64 size = codec::fixed_width(type);
+        if (size == 0) {
+            U8 prefix[codec::LENGTH_PREFIX_BYTES];
+            co_await blob::get(cursor.blob, prefix, sizeof(prefix), cursor.offset);
+            size = codec::stored_size(prefix, type);
+        }
+        blob::skip(cursor, size);
+    }
+
+    // The partition-key preamble: one stored value per partition-key column, in key_position
+    // order, with no mask since partition-key values are never null.
+    static coroutine::Task<void> read_pk_preamble(blob::BlobCursor& cursor, const schema::Table* table, DynamicArray<ColumnValue>& out) {
         for (U64 pk_ci : table->partition_key_col_indices) {
-            ColumnValue v = co_await io::read_column_value(r, table->cols[pk_ci].type);
-            push_back(out, move(v));
+            push_back(out, co_await read_value(cursor, table->cols[pk_ci].type));
         }
     }
 
@@ -80,10 +113,7 @@ namespace cql {
         if (page_idx != 0) {
             it.row_cursor = co_await blob::create_cursor(tx, page_idx);
             if (ck_less) {
-                auto pk_r_fn = [&it](U8* dst, U64 size) -> coroutine::Task<void> {
-                    co_await blob::read(it.row_cursor, dst, size);
-                };
-                co_await read_pk_preamble(io::to_reader(pk_r_fn), table, it.injected_pk_values);
+                co_await read_pk_preamble(it.row_cursor, table, it.injected_pk_values);
             }
             U64 data_offset = co_await read_blob_header(
                 it.row_cursor.blob, it.metadata, it.row_column_count, it.masks, it.cell_meta_mask, it.row_cursor.offset
@@ -97,10 +127,7 @@ namespace cql {
             // io::write_column_value cell per partition-key column, in key_position order, no
             // mask — pk values are never null). The static-row-header section (RowMetadata +
             // masks + static column cells) follows only when the table has static columns.
-            auto pk_r_fn = [&it](U8* dst, U64 size) -> coroutine::Task<void> {
-                co_await blob::read(it.static_cursor, dst, size);
-            };
-            co_await read_pk_preamble(io::to_reader(pk_r_fn), table, it.injected_pk_values);
+            co_await read_pk_preamble(it.static_cursor, table, it.injected_pk_values);
             // The static-row-header section is only present when rewrite_static wrote one
             // (i.e. the partition has at least one present static value) — detect that from
             // the blob's actual size rather than the table's schema, since a partition with
@@ -183,7 +210,7 @@ namespace cql {
         } else {
             this->current_cell_metadata = derive_cell_meta_from_row(is_static ? this->static_metadata : this->metadata);
         }
-        ColumnValue result           = co_await io::read_column_value(io::to_reader(r_fn), this->table->cols[this->current_column_idx].type);
+        ColumnValue result           = co_await read_value(cursor, this->table->cols[this->current_column_idx].type);
         this->current_value_consumed = true;
         // An expired cell no longer exists; it reads as absent (and is dropped on rewrite).
         if (io::cell_has_ttl(this->current_cell_metadata) && this->current_cell_metadata.expiry_unix_ms <= S64(os::unix_ms_now())) {
@@ -217,7 +244,7 @@ namespace cql {
                 co_await r_fn(&flags, sizeof(flags));
                 co_await io::skip_cell_metadata(io::to_reader(r_fn), flags);
             }
-            co_await io::skip_column_value(io::to_reader(r_fn), this->table->cols[this->current_column_idx].type);
+            co_await skip_value(cursor, this->table->cols[this->current_column_idx].type);
         }
         this->current_value_consumed = false;
         this->current_column_idx++;

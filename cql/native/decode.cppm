@@ -49,9 +49,6 @@ export namespace cql::native {
     // [value] decoded as a bind Term of the given type. v3 has no UNSET values.
     Term read_value_as_term(Reader& r, const type::Type& dtype, U8 version);
 
-    // byte width of a fixed-width type's value, or -1 when its length varies
-    S32 basic_fixed_width(type::Basic b);
-
     U16 read_be_u16(const U8* p);
     S16 read_be_s16(const U8* p);
     S32 read_be_s32(const U8* p);
