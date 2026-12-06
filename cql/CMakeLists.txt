@@ -66,6 +66,7 @@ target_sources(plexdb_cql
             engine/row_sink.cppm
             engine/execute/planner.cppm
             engine/execute/select.cppm
+            language/codec.cppm
             language/column_value.cppm
             engine/execute/evaluator.cppm
             engine/execute/literal_widen.cppm
@@ -79,8 +80,6 @@ target_sources(plexdb_cql
             engine/storage/row_store.cppm
             engine/storage/clustering_compare.cppm
             engine/storage/column_iterator.cppm
-            engine/storage/generated/io_codec_wire.cppm
-            engine/storage/generated/token_wire.cppm
             engine/storage/io.codec.cppm
             engine/storage/io.cppm
             engine/storage/io.evaluator.cppm
@@ -99,7 +98,6 @@ target_sources(plexdb_cql
             native/decode.cppm
             native/framing.cppm
             native/encode.cppm
-            native/generated/native_wire.cppm
             third_party/lz4/lz4.cppm
             third_party/murmur3/murmur3.cppm
 
@@ -117,6 +115,7 @@ target_sources(plexdb_cql
         engine/result.cpp
         engine/execute/planner.cpp
         engine/execute/select.cpp
+        language/codec.cpp
         language/column_value.cpp
         engine/execute/evaluator.cpp
         engine/execute/literal_widen.cpp
@@ -129,9 +128,6 @@ target_sources(plexdb_cql
         engine/storage/row_store.cpp
         engine/storage/clustering_compare.cpp
         engine/storage/column_iterator.cpp
-        engine/storage/generated/io_codec_sync.cpp
-        engine/storage/generated/io_codec_wire.cpp
-        engine/storage/generated/token_wire.cpp
         engine/storage/io.codec.cpp
         engine/storage/io.evaluator.cpp
         engine/storage/key.cpp
@@ -139,7 +135,6 @@ target_sources(plexdb_cql
         engine/storage/token.cpp
         log/log.cpp
         parsers/parsers.cpp
-        native/generated/native_wire.cpp
         native/native.cpp
         native/request.cpp
         native/session.cpp

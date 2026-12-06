@@ -1253,7 +1253,7 @@ namespace cql::engine {
                         pk_col_values[pk_ci]  = co_await materialize_as_column_value(pk_eval, tbl->cols[pk_ci].type, ctx);
                         pk_col_present[pk_ci] = true;
                     }
-                    write_pk_preamble(write, tbl, pk_col_values, pk_col_present);
+                    write_pk_preamble(row_buffer, tbl, pk_col_values, pk_col_present);
                 }
                 io::write_row_metadata(write, row_meta);
                 io::write_column_mask(write, io::to_checker(row_is_active), tbl->cols.length);
@@ -1263,7 +1263,7 @@ namespace cql::engine {
                     if (row_is_active(ci)) {
                         io::write_cell_metadata(write, insert_cell_meta);
                         const auto& eval = evaluate(v.values[*try_get_names_idx(tbl->cols[ci].name)], ctx);
-                        io::write_evaluated_as_column_value(write, eval, tbl->cols[ci].type, ctx);
+                        io::write_evaluated_as_column_value(row_buffer, eval, tbl->cols[ci].type, ctx);
                     }
                 }
 

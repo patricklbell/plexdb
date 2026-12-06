@@ -14,7 +14,8 @@ import cql.column_types;
 import cql.language;
 import cql.prepared;
 import cql.native.protocol;
-import cql.native.wire;
+import cql.column_types.vint;
+import cql.language.codec;
 
 using namespace cql::column_types;
 
@@ -221,58 +222,6 @@ namespace cql::native {
         return true;
     }
 
-    // @note fixed width of a basic type's native body, or -1 for variable width
-    S32 basic_fixed_width(type::Basic b) {
-        switch (b) {
-            case type::Basic::tinyint:
-            case type::Basic::boolean:
-                return 1;
-            case type::Basic::smallint:
-                return 2;
-            case type::Basic::int_:
-            case type::Basic::date:
-            case type::Basic::float_:
-                return 4;
-            case type::Basic::bigint:
-            case type::Basic::timestamp:
-            case type::Basic::counter:
-            case type::Basic::time:
-            case type::Basic::double_:
-                return 8;
-            case type::Basic::uuid:
-            case type::Basic::timeuuid:
-                return 16;
-            default:
-                return -1;
-        }
-    }
-
-    // Unsigned VInt (Cassandra VIntCoding without zigzag), used by vector element lengths.
-    static bool read_unsigned_vint(const U8*& p, const U8* end, U64& out) {
-        if (p >= end) {
-            return false;
-        }
-        U8  first = *p++;
-        U32 extra = 0;
-        U8  mask  = 0x80;
-        while (extra < 8 && (first & mask)) {
-            extra++;
-            mask = U8(mask >> 1);
-        }
-        if (U64(end - p) < extra) {
-            return false;
-        }
-        U64 value = U64(first & U8(0xFFu >> extra));
-        if (extra == 8) {
-            value = 0;
-        }
-        for (U32 i = 0; i < extra; i++) {
-            value = (value << 8) | U64(*p++);
-        }
-        out = value;
-        return true;
-    }
-
     // Duration: three signed vints (months, days, nanoseconds) with a common sign.
     static bool validate_duration(Reader& r, const U8* data, S32 len) {
         const U8* p        = data;
@@ -280,7 +229,7 @@ namespace cql::native {
         S64       parts[3] = {};
         for (int i = 0; i < 3; i++) {
             U64 raw = 0;
-            if (!read_unsigned_vint(p, end, raw)) {
+            if (!vint::try_read_unsigned(p, end, raw)) {
                 reader_fail_invalid(r, "Invalid duration value: truncated vint");
                 return false;
             }
@@ -304,9 +253,9 @@ namespace cql::native {
     }
 
     static bool validate_basic(Reader& r, type::Basic b, const U8* data, S32 len) {
-        S32 width = basic_fixed_width(b);
-        if (width > 0 && len != width) {
-            reader_fail_invalid_owned(r, fmt("Expected %d bytes for this value type but got %d", width, len));
+        U64 width = codec::fixed_width(b);
+        if (width > 0 && U64(len) != width) {
+            reader_fail_invalid_owned(r, fmt("Expected %d bytes for this value type but got %d", S32(width), len));
             return false;
         }
         switch (b) {
@@ -376,7 +325,38 @@ namespace cql::native {
 
     static Term read_value_in_context(Reader& r, const type::Type& dtype, U8 version, ValueContext ctx);
 
-    // Decodes a non-null value body. `data - 4` must be the value's [int] length prefix.
+    // A Literal for kinds with literal syntax, so bound values widen as literals do; a ColumnValue
+    // for inet and decimal, which have none.
+    static Term basic_term(type::Basic b, const U8* data, S32 len) {
+        ColumnValue cv = codec::decode_body(data, U64(len), b);
+        return visit(cv, [&](auto& v) -> Term {
+            using T = Decay<decltype(v)>;
+            if constexpr (SameAs<T, U8>) {
+                if (b == type::Basic::boolean) {
+                    return Term{.value = Literal{.value = v != 0}};
+                }
+                return Term{.value = Literal{.value = S64(S8(v))}};
+            } else if constexpr (SameAs<T, S16> || SameAs<T, S32> || SameAs<T, S64>) {
+                return Term{.value = Literal{.value = S64(v)}};
+            } else if constexpr (SameAs<T, F32> || SameAs<T, F64>) {
+                return Term{.value = Literal{.value = F64(v)}};
+            } else if constexpr (SameAs<T, Blob>) {
+                if (b == type::Basic::hex) {
+                    return Term{.value = Literal{.value = Hex{.value = move(v.value)}}};
+                }
+                return Term{.value = Literal{.value = move(v)}};
+            } else if constexpr (SameAs<T, Inet> || SameAs<T, Decimal>) {
+                return Term{.value = ColumnValue{move(v)}};
+            } else if constexpr (SameAs<T, AutoString8> || SameAs<T, UUID> || SameAs<T, VarInt> || SameAs<T, Duration>) {
+                return Term{.value = Literal{.value = move(v)}};
+            } else {
+                assert_true(false, "a basic type decodes to a basic value");
+                return Term{.value = Literal{.value = Null{}}};
+            }
+        });
+    }
+
+    // Decodes a non-null value body.
     static Term decode_value_body(Reader& r, const type::Type& dtype, const U8* data, S32 len, U8 version) {
         return visit(dtype.value, [&](const auto& v) -> Term {
             using T = RemoveCVRef<decltype(v)>;
@@ -384,8 +364,7 @@ namespace cql::native {
                 if (!validate_basic(r, v, data, len)) {
                     return Term{.value = Literal{.value = Null{}}};
                 }
-                const U8* q = data - 4;
-                return native::wire::read_native_basic_value_as_term(q, data + len, v);
+                return basic_term(v, data, len);
             } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Set>) {
                 constexpr bool is_list = SameAs<T, type::List>;
                 Reader         cr{.p = data, .end = data + len};
@@ -476,17 +455,13 @@ namespace cql::native {
                     return Term{.value = Literal{.value = Null{}}};
                 }
                 const type::Basic   eb    = get<type::Basic>(v.element.value);
-                S32                 width = basic_fixed_width(eb);
+                U64                 width = codec::fixed_width(eb);
                 const U8*           p     = data;
                 const U8*           end   = data + len;
                 ListOrVectorLiteral lit{};
-                // Each element is re-framed as [int len][body] so the scalar decoder can be reused.
-                DynamicArray<U8> scratch;
                 for (U64 i = 0; i < v.count; i++) {
-                    U64 elen = 0;
-                    if (width > 0) {
-                        elen = U64(width);
-                    } else if (!read_unsigned_vint(p, end, elen)) {
+                    U64 elen = width;
+                    if (width == 0 && !vint::try_read_unsigned(p, end, elen)) {
                         reader_fail_invalid(r, "Invalid vector value: truncated element length");
                         return Term{.value = Literal{.value = Null{}}};
                     }
@@ -494,14 +469,8 @@ namespace cql::native {
                         reader_fail_invalid(r, "Invalid vector value: not enough bytes for the declared dimension");
                         return Term{.value = Literal{.value = Null{}}};
                     }
-                    resize(scratch, 4 + elen);
-                    scratch[0] = U8(elen >> 24);
-                    scratch[1] = U8(elen >> 16);
-                    scratch[2] = U8(elen >> 8);
-                    scratch[3] = U8(elen);
-                    os::memory_copy(scratch.ptr + 4, p, elen);
+                    Term t = decode_value_body(r, v.element, p, S32(elen), version);
                     p += elen;
-                    Term t = decode_value_body(r, v.element, scratch.ptr + 4, S32(elen), version);
                     if (!reader_ok(r)) {
                         return Term{.value = Literal{.value = Null{}}};
                     }

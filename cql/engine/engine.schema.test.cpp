@@ -186,6 +186,18 @@ TEST_CASE("Table definitions are checked as Cassandra checks them", "[cql][engin
     CHECK(compression.rows[0] == "{enabled: false}");
 }
 
+TEST_CASE("A vector literal must have the vector's dimension", "[cql][engine][schema]") {
+    Database d;
+    exec(d, "CREATE KEYSPACE ks;");
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v vector<int, 2>, w vector<text, 2>);");
+    CHECK(fails(d, "INSERT INTO ks.t (k, v) VALUES (0, [1, 2, 3]);"));
+    CHECK(fails(d, "INSERT INTO ks.t (k, w) VALUES (0, ['a']);"));
+    exec(d, "INSERT INTO ks.t (k, v, w) VALUES (0, [1, 2], ['a', 'b']);");
+    auto rows = select(d, "SELECT v, w FROM ks.t WHERE k = 0;");
+    REQUIRE(rows.rows.length == 1);
+    CHECK(rows.rows[0] == "[1, 2], [a, b]");
+}
+
 TEST_CASE("A table id given at creation is kept", "[cql][engine][schema]") {
     Database d;
     exec(d, "CREATE KEYSPACE ks;");

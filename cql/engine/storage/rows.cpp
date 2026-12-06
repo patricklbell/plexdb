@@ -148,10 +148,10 @@ namespace cql::engine {
         co_return existing_page;
     }
 
-    void write_pk_preamble(io::Writer write, const schema::Table* tbl, const DynamicArray<ColumnValue>& col_values, const DynamicArray<bool>& col_present) {
+    void write_pk_preamble(DynamicArray<U8>& out, const schema::Table* tbl, const DynamicArray<ColumnValue>& col_values, const DynamicArray<bool>& col_present) {
         for (U64 pk_ci : tbl->partition_key_col_indices) {
             assert_true(pk_ci < col_present.length && col_present[pk_ci], "partition-key columns must already be populated to write the pk preamble");
-            io::write_column_value(write, col_values[pk_ci], tbl->cols[pk_ci].type);
+            io::write_column_value(out, col_values[pk_ci], tbl->cols[pk_ci].type);
         }
     }
 
@@ -164,7 +164,7 @@ namespace cql::engine {
         // separate per-partition static page just to hold the pk preamble — prepend it
         // here instead (avoids doubling page-allocation count for such tables).
         if (!schema::has_clustering_keys(*tbl)) {
-            write_pk_preamble(write, tbl, col_values, col_present);
+            write_pk_preamble(buf, tbl, col_values, col_present);
         }
         auto is_active = [&](U64 idx) {
             return idx < col_present.length && col_present[idx] && is_regular_column(tbl, idx);
@@ -180,7 +180,7 @@ namespace cql::engine {
                 if (has_cell_meta(ci)) {
                     io::write_cell_metadata(write, *cell_meta[ci]);
                 }
-                io::write_column_value(write, col_values[ci], tbl->cols[ci].type);
+                io::write_column_value(buf, col_values[ci], tbl->cols[ci].type);
             }
         }
         co_return co_await write_blob_in_place(tx, existing_page, buf.ptr, buf.length);
@@ -198,7 +198,7 @@ namespace cql::engine {
         DynamicArray<U8> buf;
         auto             write_fn = io::sync_buffer_writer(buf);
         auto             write    = io::to_writer(write_fn);
-        write_pk_preamble(write, tbl, col_values, col_present);
+        write_pk_preamble(buf, tbl, col_values, col_present);
 
         if (any_static) {
             auto is_active = [&](U64 idx) {
@@ -216,7 +216,7 @@ namespace cql::engine {
                     if (has_cell_meta(ci)) {
                         io::write_cell_metadata(write, *cell_meta[ci]);
                     }
-                    io::write_column_value(write, col_values[ci], tbl->cols[ci].type);
+                    io::write_column_value(buf, col_values[ci], tbl->cols[ci].type);
                 }
             }
         }

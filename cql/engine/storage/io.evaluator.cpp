@@ -35,6 +35,64 @@ namespace cql::io {
         });
     }
 
+    static bool is_integer(type::Basic b) {
+        return b == type::Basic::tinyint || b == type::Basic::smallint || b == type::Basic::int_ || b == type::Basic::date || b == type::Basic::bigint || b == type::Basic::timestamp || b == type::Basic::counter || b == type::Basic::time;
+    }
+
+    static bool is_floating(type::Basic b) {
+        return b == type::Basic::float_ || b == type::Basic::double_;
+    }
+
+    // @note narrowing truncates, as Cassandra does for an out-of-range literal
+    static ColumnValue narrow_integer(S64 v, type::Basic b) {
+        switch (b) {
+            case type::Basic::tinyint:
+                return ColumnValue{U8(S8(v))};
+            case type::Basic::smallint:
+                return ColumnValue{S16(v)};
+            case type::Basic::int_:
+            case type::Basic::date:
+                return ColumnValue{S32(v)};
+            default:
+                return ColumnValue{v};
+        }
+    }
+
+    static ColumnValue narrow_floating(F64 v, type::Basic b) {
+        return b == type::Basic::float_ ? ColumnValue{F32(v)} : ColumnValue{v};
+    }
+
+    // whether a literal held as T can be written to a column of type `b`
+    template<typename T>
+    static bool literal_fits(type::Basic b) {
+        if constexpr (SameAs<T, S64>) {
+            return is_integer(b);
+        } else if constexpr (SameAs<T, F64>) {
+            return is_floating(b);
+        } else if constexpr (SameAs<T, bool>) {
+            return b == type::Basic::boolean;
+        } else if constexpr (SameAs<T, Null>) {
+            return true;
+        } else if constexpr (SameAs<T, Unset>) {
+            return false;
+        } else if constexpr (SameAs<T, Hex>) {
+            return b == type::Basic::hex;
+        } else if constexpr (SameAs<T, AutoString8>) {
+            return b == type::Basic::text || b == type::Basic::varchar || b == type::Basic::ascii;
+        } else if constexpr (SameAs<T, Blob>) {
+            return b == type::Basic::blob || b == type::Basic::hex;
+        } else if constexpr (SameAs<T, UUID>) {
+            return b == type::Basic::uuid || b == type::Basic::timeuuid;
+        } else if constexpr (SameAs<T, Duration>) {
+            return b == type::Basic::duration;
+        } else if constexpr (SameAs<T, VarInt>) {
+            return b == type::Basic::varint;
+        } else {
+            static_assert(!SameAs<T, T>, "missing literal case");
+            return false;
+        }
+    }
+
     Optional<ColumnValue> resolve_literal_scalar(const Literal& lit, const type::Type& cdtype) {
         if (!type_matches_tag<type::Basic>(cdtype.value)) {
             return {};
@@ -46,8 +104,7 @@ namespace cql::io {
             // Cassandra has no dedicated varint/decimal/inet literal syntax — the grammar
             // reuses the generic integer/float/string constants and the target column's
             // declared type decides how they widen (cassandra.apache.org/doc/4.1/cassandra/
-            // cql/types.html "Constants supported"). Handled here, ahead of the generic
-            // wire-shape compatibility gate below, which only knows exact storage shapes.
+            // cql/types.html "Constants supported"), so these widenings come before literal_fits.
             if constexpr (SameAs<T, VarInt>) {
                 if (b == type::Basic::varint) {
                     return ColumnValue{c};
@@ -57,8 +114,8 @@ namespace cql::io {
                         Decimal{0, c}
                     };
                 }
-                if (is_literal_integer_family(b)) {
-                    return narrow_s64_literal(s64_from_varint_truncating(c), b);
+                if (is_integer(b)) {
+                    return narrow_integer(s64_from_varint_truncating(c), b);
                 }
                 return {};
             }
@@ -77,20 +134,18 @@ namespace cql::io {
                 }
             }
 
-            // Single source of truth for compatibility — see can_write_typed_basic_as_column_value.
-            // Everything below is pure construction: dtype is already known-valid for T.
-            if (!can_write_typed_basic_as_column_value<T>(b)) {
+            if (!literal_fits<T>(b)) {
                 return {};
             }
             if constexpr (SameAs<T, Null>) {
                 // @note A null scalar carries no width; it is written via the column mask
                 return ColumnValue{Null{}};
             } else if constexpr (SameAs<T, S64>) {
-                return narrow_s64_literal(c, b);
+                return narrow_integer(c, b);
             } else if constexpr (SameAs<T, bool>) {
                 return ColumnValue{static_cast<U8>(c ? 1 : 0)};
             } else if constexpr (SameAs<T, F64>) {
-                return narrow_f64_literal(c, b);
+                return narrow_floating(c, b);
             } else if constexpr (SameAs<T, AutoString8>) {
                 return ColumnValue{AutoString8{c}}; // text/ascii/varchar are wire-identical
             } else if constexpr (SameAs<T, UUID>) {
@@ -122,6 +177,9 @@ namespace cql::io {
                 if (type_matches_tag<type::List>(cdtype.value)) {
                     el_type = &get<type::List>(cdtype.value).element;
                 } else if (type_matches_tag<type::Vector>(cdtype.value)) {
+                    if (cv.elements.length != get<type::Vector>(cdtype.value).count) {
+                        return {};
+                    }
                     el_type = &get<type::Vector>(cdtype.value).element;
                 } else {
                     return {};
@@ -221,9 +279,9 @@ namespace cql::io {
         return resolve_evaluated(evaluated, cdtype, ctx).has_value();
     }
 
-    void write_evaluated_as_column_value(Writer w, const Evaluated& evaluated, const type::Type& cdtype, const EvalContext& ctx) {
+    void write_evaluated_as_column_value(DynamicArray<U8>& out, const Evaluated& evaluated, const type::Type& cdtype, const EvalContext& ctx) {
         Optional<ColumnValue> cv = resolve_evaluated(evaluated, cdtype, ctx);
         assert_true(cv.has_value(), "invalid evaluated value for write");
-        write_column_value(w, *cv, cdtype);
+        write_column_value(out, *cv, cdtype);
     }
 }

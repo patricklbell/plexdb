@@ -32,6 +32,9 @@ export namespace plexdb::blob {
     coroutine::Task<BlobCursor> create_cursor(pager::ReadHandle tx, U64 page_idx);
     // copies `size` bytes at the cursor's offset into `dst`, advancing the offset by `size`
     coroutine::Task<void> read(BlobCursor& cursor, U8* dst, U64 size);
+    // the contiguous bytes from the cursor's offset to the end of their page block or of the
+    // blob, whichever comes first, without advancing the offset; valid until the next suspension
+    coroutine::Task<TArrayView<const U8>> peek(BlobCursor& cursor);
 
     // ========================================================================
     // untyped interface

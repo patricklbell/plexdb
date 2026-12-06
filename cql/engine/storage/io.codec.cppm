@@ -4,7 +4,6 @@ module;
 export module cql.engine.storage.io.codec;
 
 export import cql.column_types.io;
-export import cql.engine.storage.io.codec.wire;
 
 import plexdb.base;
 import plexdb.tagged_union;
@@ -84,19 +83,8 @@ export namespace cql::io {
     // (no prefix; the row's mask already carries the count).
     void write_mask_bits(Writer w, ColumnActiveChecker is_set, U64 column_count);
 
-    coroutine::Task<ColumnValue> read_column_value(Reader r, type::Basic dtype);
-    coroutine::Task<ColumnValue> read_column_value(Reader r, const type::Type& cdtype);
-    coroutine::Task<void>        skip_column_value(Reader r, type::Basic dtype);
-    coroutine::Task<void>        skip_column_value(Reader r, const type::Type& col_type);
-
-    // Synchronous, allocation-free counterpart to read_column_value — for callers that
-    // cannot suspend a coroutine (e.g. a noexcept BTree comparator).
-    ColumnValue read_column_value_sync(const U8* src, U16 len, U16* pos, type::Basic dtype);
-
-    void write_default_column_value(Writer w, type::Basic dtype);
-    void write_default_column_value(Writer w, const type::Type& cdtype);
-
     bool can_write_column_value(const ColumnValue& value, const type::Type& cdtype);
-    void write_column_value(Writer w, const ColumnValue& value, const type::Type& cdtype);
+    // appends `value` in its stored form (see cql.language.codec)
+    void write_column_value(DynamicArray<U8>& out, const ColumnValue& value, const type::Type& cdtype);
     void write_column_mask(Writer w, ColumnActiveChecker is_active, U64 column_count);
 }

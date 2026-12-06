@@ -67,7 +67,7 @@ export namespace cql::schema {
 // ============================================================================
 export namespace cql::schema {
     // The layout of stored keys, rows and schema rows.
-    constexpr U64 SCHEMA_FORMAT_VERSION = 2;
+    constexpr U64 SCHEMA_FORMAT_VERSION = 3;
 
     enum class KeyKind : U8 {
         None = 0,

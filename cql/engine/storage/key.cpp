@@ -12,6 +12,7 @@ import cql.engine.storage.io.codec;
 import cql.engine.storage.io.evaluator;
 import cql.engine.schema;
 import cql.engine.storage.token;
+import cql.language.codec;
 import cql.language.types;
 import cql.language.statements;
 
@@ -21,9 +22,7 @@ using namespace cql::column_types;
 namespace cql::key {
     static void append_component(DynamicArray<U8>& out, const ColumnValue& cv, type::Basic dtype) {
         assert_true(dtype != type::Basic::duration, "duration cannot be used as a clustering/index key component");
-        auto       sink = io::sync_buffer_writer(out);
-        io::Writer w    = io::to_writer(sink);
-        io::write_column_value(w, cv, type::Type{dtype});
+        io::write_column_value(out, cv, type::Type{dtype});
     }
 
     static ColumnValue eval_to_cv(const Evaluated& eval, type::Basic dtype) {
@@ -131,7 +130,7 @@ namespace cql::key {
         U64 skip_count = idx.key_specs.length - ck_count;
         U16 pos        = 0;
         for (U64 i = 0; i < skip_count; i++) {
-            io::read_column_value_sync(key_view.ptr, key_view.length, &pos, idx.key_specs[i].dtype);
+            pos = U16(pos + codec::stored_size(key_view.ptr + pos, idx.key_specs[i].dtype));
         }
         return pos;
     }
@@ -165,7 +164,10 @@ namespace cql::key {
             U64                   col_idx = tbl.clustering_key_col_indices[i];
             const schema::Column& col     = tbl.cols[col_idx];
             type::Basic           dtype   = get<type::Basic>(col.type.value);
-            push_back(out, io::read_column_value_sync(key_bytes.ptr, key_bytes.length, &pos, dtype));
+            U64                   size    = codec::stored_size(key_bytes.ptr + pos, dtype);
+            assert_true(pos + size <= key_bytes.length, "clustering key component exceeds the key");
+            push_back(out, codec::decode_stored(key_bytes.ptr + pos, size, dtype));
+            pos = U16(pos + size);
         }
         return out;
     }

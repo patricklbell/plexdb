@@ -4,8 +4,15 @@ module;
 module cql.engine.storage.token;
 
 import plexdb.base;
+import plexdb.dynamic.containers;
+
+import cql.column_types.io;
+import cql.language.codec;
+import cql.language.column_value;
+import cql.language.types;
 
 using namespace plexdb;
+using namespace cql::column_types;
 
 namespace cql::token {
     // @note Cassandra-flavoured Murmur3_x64_128. The body matches Austin
@@ -210,5 +217,23 @@ namespace cql::token {
             bits = (bits << 8) | U64(src[i]);
         }
         return static_cast<S64>(bits ^ 0x8000000000000000ULL);
+    }
+
+    void write_component(io::Writer w, const ColumnValue& cv, type::Basic dtype, bool is_composite) {
+        assert_true(dtype != type::Basic::duration, "duration cannot be a partition key component");
+        assert_true(codec::holds(cv, dtype), "partition key component does not match column type");
+        DynamicArray<U8> body;
+        codec::append_body(body, cv, type::Type{dtype});
+        if (is_composite) {
+            assert_true(body.length <= MAX_U16, "composite partition key component longer than 65535 bytes");
+            U8 length[2];
+            codec::store_be(length, U16(body.length));
+            w(length, sizeof(length));
+        }
+        w(body.ptr, body.length);
+        if (is_composite) {
+            U8 terminator = 0;
+            w(&terminator, 1);
+        }
     }
 }
