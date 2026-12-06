@@ -112,7 +112,7 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write("### CQL Driver Test Results (python-driver)\n\n")
-              f.write("Runs [datastax/python-driver](https://github.com/datastax/python-driver)'s ")
+              f.write("Runs [apache/cassandra-python-driver](https://github.com/apache/cassandra-python-driver)'s")
               f.write("own `tests/integration/standard/` suite, unmodified, against `plexdb_cql_server`.\n\n")
               if counts:
                   f.write(f"**{passed} / {total} passed**\n\n")

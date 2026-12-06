@@ -7,14 +7,13 @@
 #     rejects with SyntaxException, and bespoke rejection logic is not justified.
 #     Do NOT list tests that exercise genuinely fatal parsing here.
 #
-# (2) Unimplemented feature that currently ABORTS the server. These exercise
-#     secondary-index / ALLOW FILTERING / CONTAINS query paths plexdb does not
-#     implement; the code path hits an unimplemented assert or segfaults rather
-#     than returning a clean error. Because the harness runs one shared server,
-#     an abort restarts it and destabilises whichever test runs next (observed
-#     as flaky mustpass failures on unrelated tests). Skiplisted so the suite is
-#     deterministic. @todo make these paths return InvalidRequest instead of
-#     aborting (R3: ban assert_not_implemented), then re-enable.
+# (2) Unimplemented feature that currently ABORTS the server (frozen values as
+#     key columns, filtering on a UDT containing a duration). The code path hits
+#     an unimplemented assert or segfaults rather than returning a clean error.
+#     Because the harness runs one shared server, an abort restarts it and
+#     destabilises whichever test runs next (observed as flaky mustpass failures
+#     on unrelated tests). Skiplisted so the suite is deterministic. @todo make
+#     these paths return InvalidRequest instead of aborting, then re-enable.
 #
 # Regenerate or extend by hand. Loaded by tools/cql/conformance_tests/conftest.py.
 

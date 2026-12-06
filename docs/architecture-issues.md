@@ -9,8 +9,7 @@ wrong, where, and the direction of the fix. Delete an entry once it is fixed.
 ### `engine.cpp` is ~5,000 lines; `execute_inside_transaction` is ~1,270
 `cql/engine/engine.cpp` grew from ~1,300 lines (June) to ~5,000. `execute_inside_transaction` is
 one `visit` lambda with an `if constexpr` arm per statement. Split into one function per
-statement kind (DDL, DML, SELECT in separate units). The plan-tree redesign (R1 in
-`cql-conformance-plan.md`) is the full fix.
+statement kind (DDL, DML, SELECT in separate units).
 
 ### Parameter clumps in the SELECT executors
 `execute_select_index`, `execute_select_pk_in{,_ordered}`, `execute_select_with_meta` and
@@ -44,7 +43,7 @@ options but has no caller, so `system_schema.keyspaces` keeps the old replicatio
 
 ### No direct tests for the engine and planner
 `engine.cpp` and `planner.cpp` are tested only through the native protocol
-(`cql/native/*.test.cpp`). Engine-level tests would localise failures and make the R1 rewrite
+(`cql/native/*.test.cpp`). Engine-level tests would localise failures and make refactoring
 safer.
 
 ## CQL native

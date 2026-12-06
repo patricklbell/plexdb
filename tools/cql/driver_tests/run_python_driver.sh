@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# run_python_driver.sh — run DataStax python-driver's own integration test
-# suite, UNMODIFIED, against a local plexdb_cql_server.
+# run_python_driver.sh — run the Apache Cassandra python-driver's own
+# integration test suite, UNMODIFIED, against a local plexdb_cql_server.
 #
 # This does not port or rewrite any driver tests. It clones the driver
 # verbatim and runs its existing tests/integration/ suite by pointing it at
@@ -8,19 +8,15 @@
 # provides for testing against a hand-managed cluster instead of one CCM
 # spins up itself). A handful of environment-level compatibility shims are
 # needed, none of which touch driver test content:
-#   - EVENT_LOOP_MANAGER=gevent, since the driver's default connection-
-#     class probing (gevent/eventlet/libev/asyncore) finds nothing usable on
-#     a modern Python (asyncore was removed in 3.12) unless one is selected
-#     and monkey-patched up front -- this is the driver's own documented way
-#     of choosing a reactor, not a patch to it. Not eventlet: its partial
-#     patching intermittently deadlocked the driver's scheduler thread inside
-#     ThreadPoolExecutor.submit, hanging the run with an idle server. Not
-#     asyncio: cassandra.cluster needs a default (libev or a patched reactor)
-#     at import time, before the tests get to select asyncio.
+#   - EVENT_LOOP_MANAGER=asyncore plus the `pyasyncore` package. The driver
+#     probes libev then asyncore for its default connection class at import
+#     time; asyncore left the standard library in Python 3.12 and the libev
+#     extension needs libev-dev headers, so without pyasyncore nothing
+#     loads. The driver dropped its gevent/eventlet reactors (CASSPYTHON-13),
+#     and asyncio cannot be the default at import time.
 #   - build-libev-extension=false in the cloned driver's pyproject.toml,
 #     because building the libev C extension needs libev-dev headers that
-#     may not be installed; the driver works fine without it once a
-#     different reactor is selected via EVENT_LOOP_MANAGER above.
+#     may not be installed.
 #   - a one-line fix in the cloned driver's connection.py: with protocol v5
 #     checksumming, _process_segment_buffer leaves the buffer position at the
 #     end when fewer bytes than one segment header have arrived, and
@@ -61,7 +57,7 @@ PORT="9042"
 # @note pinned rather than trunk: mustpass.txt is only meaningful against the
 # test content it was generated from. Bump deliberately and regenerate
 # mustpass.txt in the same change.
-DRIVER_REF="ec21afc66790b0ca2b202e35e85b468e871d507c"
+DRIVER_REF="02c5f8baff52c2cbca28fe15867b612d1b89db60"
 TEST_PATH="standard"
 PYTEST_K=""
 # @note must match system.local release_version, which gates version-specific tests
@@ -111,7 +107,7 @@ if [ ! -d "$DRIVER_DIR" ] || [ "$(cat "$STAMP" 2>/dev/null || true)" != "$DRIVER
     rm -rf "$DRIVER_DIR"
     # fetch by commit (clone --branch only takes branch/tag names)
     git init -q "$DRIVER_DIR"
-    git -C "$DRIVER_DIR" fetch -q --depth 1 https://github.com/datastax/python-driver.git "$DRIVER_REF"
+    git -C "$DRIVER_DIR" fetch -q --depth 1 https://github.com/apache/cassandra-python-driver.git "$DRIVER_REF"
     git -C "$DRIVER_DIR" checkout -q FETCH_HEAD
     # Environment-level shim (see file header): the driver's C extensions are
     # optional speedups with pure-Python fallbacks, and building them depends
@@ -151,7 +147,7 @@ fi
 source "$VENV/bin/activate"
 uv pip install -q -U pip setuptools wheel Cython
 uv pip install -q --no-build-isolation -e "$DRIVER_DIR"
-uv pip install -q pytest "ccm==3.1.5" pytz pure-sasl six gevent eventlet scales cryptography
+uv pip install -q pytest "ccm==3.1.5" pytz pure-sasl six pyasyncore scales cryptography
 
 # Environment-level shim (see file header): pip's ccm predates HCD support,
 # but the driver's tests/integration/__init__.py imports it unconditionally.
@@ -194,7 +190,7 @@ sleep 1
 # ── Run the driver's own integration suite, unmodified ───────────────────
 export USE_CASS_EXTERNAL=1
 export CASSANDRA_VERSION="$CASS_VERSION"
-export EVENT_LOOP_MANAGER=gevent
+export EVENT_LOOP_MANAGER=asyncore
 export CLUSTER_IP=127.0.0.1
 
 cd "$DRIVER_DIR"

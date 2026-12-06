@@ -153,3 +153,52 @@ class config_value_context:
         pass
     def __exit__(self, *args):
         pass
+
+# Release-version gate behind upstream's new_to_cassandra_6 fixture.
+def is_cassandra_older_than(cql, version):
+    import re
+    if is_scylla(cql):
+        return False
+    release_version = cql.execute("SELECT release_version FROM system.local").one().release_version
+    return tuple(int(x) for x in re.findall(r'\d+', release_version)[:len(version)]) < version
+
+@contextmanager
+def new_user(cql, username='', with_superuser_privileges=False):
+    if not username:
+        username = unique_name()
+    cql.execute(f"CREATE ROLE {username} WITH PASSWORD = '{username}' AND SUPERUSER = {with_superuser_privileges} AND LOGIN = true")
+    try:
+        yield username
+    finally:
+        cql.execute(f"DROP ROLE {username}")
+
+@contextmanager
+def new_session(cql, username):
+    endpoint = cql.hosts[0].endpoint
+    with cql_session(host=endpoint.address, port=endpoint.port, is_ssl=False, username=username, password=username) as session:
+        yield session
+
+# Vector search outside Scylla is synchronous: there is no index build to wait
+# for, and the first query must already see the write.
+def wait_for_vector_index(cql, keyspace, index, expected_size=None, timeout=None):
+    return
+
+def wait_for_vector_search(cql, query, condition, message, *args, timeout=None):
+    rows = list(cql.execute(query, args) if args else cql.execute(query))
+    if not condition(rows):
+        raise AssertionError(message(rows) if callable(message) else message)
+    return rows
+
+# Upstream's Clock moves Scylla's clock through system.config; elsewhere a jump
+# is a real sleep, so the TTL stays short.
+class Clock:
+    ttl = 8
+
+    def __init__(self, cql):
+        self._cql = cql
+
+    def jump(self, seconds):
+        time.sleep(seconds)
+
+    def _restore(self):
+        pass
