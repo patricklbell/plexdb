@@ -3,70 +3,21 @@
 The redesigns that close conformance gaps as a class rather than one test at a time. Which tests
 each one closes, and the gaps that need no redesign, are in
 [`cql-conformance-status.md`](cql-conformance-status.md). All of them work on one node and one
-shard.
+shard. Prefer the simplest change that closes a gap; add a redesign here only when the current
+design has a concrete problem scaling or being maintained.
+
+Query execution needs none: statements are split by kind and SELECT runs as a source → filter →
+output pipeline, which the planner gaps (`GROUP BY`, `PER PARTITION LIMIT`, rejecting shapes
+Cassandra rejects) extend directly.
 
 | Redesign | Closes |
 |----------|--------|
-| [Plan tree](#plan-tree) | `IN` + `ORDER BY` results, `GROUP BY`, `PER PARTITION LIMIT`, planner shapes Cassandra rejects, prepared-statement reparse, planner backstop asserts |
 | [Message spec](#message-spec) | Hand-written protocol encoders, v5 metadata id and flags |
 | [Structured errors](#structured-errors) | Error-wording mismatches |
 | [Frozen values in keys](#frozen-values-in-keys) | Server crashes on frozen collection, tuple or UDT key columns; element validation; `FULL()` index targets |
 | [Timestamps and tombstones](#timestamps-and-tombstones) | `USING TIMESTAMP`, dropped-column shadowing, range tombstones |
 
-Order: the plan tree is the largest and can start now. Timestamps and tombstones build on it. The
-other three are independent and can land in any order.
-
----
-
-### Plan tree
-
-**Problem.** The AST is the runtime representation. `execute_inside_transaction` in `engine.cpp`
-dispatches on statement kind through `if constexpr` arms; type dispatch goes through
-`type_matches_tag<...>` chains in `engine.cpp` and `planner.cpp`; and `PreparedEntry` stores the
-query string, so every `EXECUTE` re-parses.
-
-**Design.** A typed physical plan tree, as in Postgres, DuckDB and Umbra:
-
-```
-PlanNode = tagged variant over kinds:
-    Access:    SeqScan | IndexScan | PartitionScan | PointLookup | StaticRowRead
-    Transform: Filter | Project | ProjectExpr
-    Aggregate: AggregateAll | GroupBy | CountStar
-    Order:     Sort | PerPartitionLimit | Limit
-    Set:       Union | IntersectByPk
-    Mutation:  InsertRow | UpdateRow | DeleteRow | DeleteRange
-             | DeletePartition | BatchApply
-    DDL:       CreateTable | DropTable | AlterTable | CreateType | ...
-
-  each node carries:
-    - kind tag
-    - fixed-size child pointer array
-    - kind-specific payload (POD)
-```
-
-Expressions get a tree of the same shape (`ExprNode`: column ref, bind ref, constant, binary op,
-function call, TTL, writetime, cast). The planner builds the tree; the walker dispatches on the
-kind tag exhaustively, so a missing arm is a build error (`-Werror=switch-enum`).
-
-`PreparedEntry` stores the plan tree. `EXECUTE` fills bind slots and enters the walker with no
-reparse and no re-plan; an ad-hoc `QUERY` plans once and enters the same walker.
-
-A tree rather than bytecode: the store is bound by pager I/O, not dispatch, so bytecode's
-constant-factor gain does not matter, and a tree keeps the walker readable, makes `EXPLAIN` a
-tree print and optimisation a tree rewrite. It also admits an LLVM lowering later if dispatch
-ever becomes the bottleneck.
-
-**Removes.** The `type_matches_tag<...>` chains in `engine.cpp` and `planner.cpp`;
-`evaluator.cpp`'s `apply_operator` (whose fallback still returns `false`), `evaluate_contains`
-and `evaluate_where`; the AST-visitor bind-numbering pass; the reparse on `EXECUTE`; and the
-"planner should have rejected" `assert_not_implemented` backstops in `engine.cpp` and
-`evaluator.cpp`, because the shapes that reach them become unrepresentable.
-
-**Invariants.** Every valid statement compiles to a plan tree the walker covers. Bind-marker
-numbering is assigned once, by the planner.
-
-**Verification.** Every test that passes today produces byte-equal frames through the walker.
-Property test: `plan(parse(s))` is idempotent.
+They are independent and can land in any order.
 
 ---
 
@@ -204,7 +155,7 @@ Point writes around a ranged delete give the same result in any order and across
 
   | Where | What | Closed by |
   |-------|------|-----------|
-  | `engine.cpp` (5), `evaluator.cpp` (1), `engine.cpp` `project_row_via_ops` | "planner should have rejected" backstops | Plan tree |
+  | `engine.cpp` (5), `evaluator.cpp` (1), `engine.cpp` `project_row_via_ops` | "planner should have rejected" backstops | Rejecting those shapes in the planner |
   | `column_types.cpp` | `to_str` for collection values | Frozen values in keys |
   | `schema.cpp` `index_key_spec` (2) | Index on a full map or an arbitrary column type | Index-on-collection support (status doc, secondary indexes) |
   | `generated/token_wire.cpp` | Token encoding for a non-token-eligible key type | Unreachable: `duration`, the only such type, is rejected in `PRIMARY KEY` |

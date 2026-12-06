@@ -15,9 +15,8 @@ allocator, or the promise-allocator override:
    allocations-per-query and wall-time for a representative mix (warm
    prepared point-lookup, cold ad-hoc `SELECT`, INSERT, batch).
 2. Confirm the store is not already pager-I/O bound to the point where
-   allocator time is in the noise. The conformance plan states the store is
-   "pager-I/O bound" (`cql-conformance-plan.md`, plan tree) — if that is
-   true, this work moves nanoseconds and is not worth its complexity.
+   allocator time is in the noise. If the store is pager-I/O bound, this
+   work moves nanoseconds and is not worth its complexity.
 3. Only if malloc traffic is a real fraction of query latency, and only for
    the query classes where it is, proceed — and land the two pieces below in
    the order given, re-measuring after each. Stop as soon as the number

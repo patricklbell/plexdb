@@ -34,7 +34,7 @@ Counts are failing conformance tests (fail + error) unless marked otherwise.
 | [Secondary indexes](#secondary-indexes) | Fix now | 36 | 1 |
 | [Validation and error wording](#validation-and-error-wording) | Fix now; wording as a class is a redesign | ~75 | ~10 |
 | [Native protocol](#native-protocol-and-observability) | Fix now | ~4 | ~25 |
-| [Planner](#redesigns) (`IN` + `ORDER BY`, `GROUP BY`, `PER PARTITION LIMIT`) | Plan tree | ~20 | — |
+| [Query planning](#query-planning) (`GROUP BY`, `PER PARTITION LIMIT`, empty restrictions) | Fix now | ~20 | — |
 | [Timestamps and tombstones](#redesigns) | Redesign | 23 | — |
 | [User-defined functions](#user-defined-functions-and-aggregates) | New subsystem | 62 | ~15 |
 | [Roles and permissions](#roles-and-permissions) | New subsystem | 15 + setup errors | — |
@@ -168,8 +168,7 @@ rejected cleanly today. The value-codec walk can produce JSON directly.
 
 - **Statements Cassandra rejects but plexdb accepts** (`DID NOT RAISE`, 44):
   - Planner shapes: the `ALLOW FILTERING` gate, `DISTINCT` and slices on composite keys,
-    `token()` misuse, partition-key slices, `CONTAINS` on durations. Most close as a class with
-    the [plan tree](cql-conformance-plan.md#plan-tree).
+    `token()` misuse, partition-key slices, `CONTAINS` on durations.
   - Counter and non-counter BATCH mixing, oversized batches.
   - UDT definitions (circular references, non-frozen nesting).
   - Table options (`bloom_filter_fp_chance`, `default_time_to_live` ≤ max TTL, table `id`).
@@ -181,6 +180,19 @@ rejected cleanly today. The value-codec walk can produce JSON directly.
 - **Null and unset literals** (10): `null` inside tuples, UDTs and collection conditions, and
   date/time string literals (`testDate`, `testDateCompatibility`), currently rejected as
   "Incompatible literal for column type".
+
+### Query planning
+
+Extensions to the SELECT pipeline (source → filter → output):
+- `GROUP BY` (`select_group_by_test`) and `PER PARTITION LIMIT` (`select_limit_test`), both
+  rejected today.
+- `IN` with `ORDER BY`: re-check `testOrderByForInClause*`, `testInOrderByWithoutSelecting` and
+  `testINWithDuplicateValue` now that sorted IN merges partitions.
+- Empty restriction values (`testEmptyRestrictionValue*`, 4) and filtering on durations
+  (`testFilteringOnDurationColumn`, `…TupleContainingDurations`), which return wrong rows.
+- Function calls in `WHERE` and key positions.
+- Shapes that reach the "planner should have rejected" `assert_not_implemented` backstops in
+  `engine.cpp` and `evaluator.cpp`: reject them in the planner.
 
 ### Native protocol and observability
 
@@ -205,7 +217,6 @@ Described in [`cql-conformance-plan.md`](cql-conformance-plan.md).
 
 | Redesign | Tests it closes |
 |----------|-----------------|
-| [Plan tree](cql-conformance-plan.md#plan-tree) | `IN` + `ORDER BY` (`testOrderByForInClause*`, `testInOrderByWithoutSelecting`, `testINWithDuplicateValue`), `testEmptyRestrictionValue*` (4), `testFilteringOnDurationColumn` and `…TupleContainingDurations`, `GROUP BY` (`select_group_by_test`), `PER PARTITION LIMIT` (`select_limit_test`), function calls in `WHERE` and key positions, most planner `DID NOT RAISE` cases |
 | [Message spec](cql-conformance-plan.md#message-spec) | v5 metadata id and flags, unless fixed by hand first |
 | [Structured errors](cql-conformance-plan.md#structured-errors) | The 18 wording mismatches |
 | [Frozen values in keys](cql-conformance-plan.md#frozen-values-in-keys) | The 31 key crashes, element validation, `FULL()` index targets |

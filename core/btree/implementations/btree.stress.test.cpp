@@ -120,9 +120,8 @@ PAGER_TEST_CASE("btree stress", "[plexdb.btree.stress]") {
         // Node sizes chosen so a full node can always split into two non-empty
         // halves (and, for internal nodes, still extract a separator) even at
         // max key/value length; smaller sizes can produce a full node with only
-        // 1-2 entries, which no split point can satisfy — the same class of
-        // "entry too large for node" limitation tracked in btree/TODO.md under
-        // overflow pages, not something this test is meant to exercise.
+        // 1-2 entries, which no split point can satisfy (an entry too large for
+        // its node), which this test does not exercise.
         U32 node_sizes[] = {160, 200, 256, 320};
         for (U32 node_size : node_sizes) {
             CAPTURE(node_size);

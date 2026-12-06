@@ -9,6 +9,7 @@
 ## Commenting style
 - Minimal comments. Do not explain what is obvious from the code.
 - Use `@todo` for future work, `@note` for important assumptions, `@profile` for performance notes, `@padding` for struct padding.
+- Never reference plans, design docs, TODO files, or their sections, phases or labels from code. State the constraint itself; citing external standards (RFCs, the native protocol spec) is fine.
 - Never reference specific tasks, fixes, callers, or changes in comments. No "added for X", "changed to Y", "round-trip:", "old/new path:", or any annotation that will rot as the code evolves.
 
 ## Coroutines

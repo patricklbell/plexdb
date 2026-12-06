@@ -18,7 +18,7 @@ export namespace cql::io {
     // narrower and stranger than "always reject" (scylladb/scylladb#7745: map keys and
     // set elements over 64K are rejected only in unprepared statements; list elements
     // and prepared-statement bind values aren't limited at all), so getting it exactly
-    // right isn't worth it — see cql-conformance-status.md's "Deliberate divergences".
+    // right isn't worth it.
     constexpr U64 MAX_CQL_KEY_VALUE_BYTES = 65535;
 
     // True if `eval` resolves to a text/blob/hex literal longer than MAX_CQL_KEY_VALUE_BYTES.
