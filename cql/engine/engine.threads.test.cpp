@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <coroutine>
+#include <new>
 
 import plexdb.base;
 import plexdb.os;
@@ -9,9 +10,13 @@ import plexdb.pager.types;
 import plexdb.threads;
 import plexdb.coroutine;
 import plexdb.test.pager_helpers;
+import plexdb.tagged_union;
+import plexdb.dynamic.tagged_union;
 
 import cql.engine;
+import cql.prepared;
 import cql.parsers;
+import cql.test.engine_helpers;
 
 using namespace plexdb;
 using namespace cql;
@@ -22,40 +27,38 @@ namespace {
         U64 failed    = 0;
     };
 
-    coroutine::Task<bool> run(engine::ShardStorage& shard, engine::Catalog& catalog, String8 cql) {
+    coroutine::Task<bool> run(engine::Database& database, String8 cql) {
         auto pr = parsers::parse(cql);
         if (!pr.statement) {
             co_return false;
         }
-        AutoString8 keyspace{""};
-        auto        result = co_await engine::execute(shard, catalog, *pr.statement, keyspace);
-        pager::end(result.read_tx);
-        co_return result.status == engine::ExecutionStatus::Success;
+        auto result = co_await engine::execute(database, *pr.statement, "", test::discard_rows());
+        co_return !type_matches_tag<engine::Failure>(result);
     }
 
     // DDL (schema publishing), writes calling a builtin function, point reads, system tables
     // and a prepare: the paths that touch process-wide state.
-    coroutine::Task<> workload(engine::ShardStorage& shard, engine::Catalog& catalog, WorkloadResult& out) {
+    coroutine::Task<> workload(engine::Database& database, prepared::PreparedCache& cache, WorkloadResult& out) {
         auto record = [&out](bool ok) {
             ok ? out.succeeded++ : out.failed++;
         };
-        record(co_await run(shard, catalog, "CREATE KEYSPACE ks;"));
-        record(co_await run(shard, catalog, "CREATE TABLE ks.t (k int PRIMARY KEY, v text, id uuid);"));
+        record(co_await run(database, "CREATE KEYSPACE ks;"));
+        record(co_await run(database, "CREATE TABLE ks.t (k int PRIMARY KEY, v text, id uuid);"));
         for (U64 i = 0; i < 200; i++) {
             AutoString8 insert = AutoString8(fmt("INSERT INTO ks.t (k, v, id) VALUES (%llu, 'value', uuid());", (unsigned long long)i));
-            record(co_await run(shard, catalog, String8(insert)));
+            record(co_await run(database, String8(insert)));
             AutoString8 select = AutoString8(fmt("SELECT v FROM ks.t WHERE k = %llu;", (unsigned long long)i));
-            record(co_await run(shard, catalog, String8(select)));
+            record(co_await run(database, String8(select)));
             if (i % 50 == 0) {
                 AutoString8 ddl = AutoString8(fmt("CREATE TABLE ks.t%llu (k int PRIMARY KEY);", (unsigned long long)i));
-                record(co_await run(shard, catalog, String8(ddl)));
-                record(co_await run(shard, catalog, "SELECT * FROM system_schema.tables;"));
+                record(co_await run(database, String8(ddl)));
+                record(co_await run(database, "SELECT * FROM system_schema.tables;"));
             }
         }
-        record(engine::prepare(catalog, "SELECT v FROM ks.t WHERE k = ?;", "").status == engine::ExecutionStatus::Success);
+        record(type_matches_tag<prepared::Prepared>(prepared::prepare(cache, database, "SELECT v FROM ks.t WHERE k = ?;", "")));
     }
 
-    // One complete database, with its own file, pager, catalog and event loop.
+    // One complete database, with its own file, pager, schema and event loop.
     void run_database(WorkloadResult& out) {
         threads::Context context{.arenas = {}, .is_main = false};
         threads::equip(&context);
@@ -75,13 +78,14 @@ namespace {
         aio::run(poll, engine::create_database(p), consumer);
 
         // @note heap: the prepared cache is large for a thread stack
-        auto*                catalog = new (os::allocate_zero(sizeof(engine::Catalog))) engine::Catalog{};
-        engine::ShardStorage shard{.pager = &p, .virtual_tables = {}};
-        aio::run(poll, engine::load_catalog(*catalog, p), consumer);
-        aio::run(poll, workload(shard, *catalog, out), consumer);
+        auto*            cache = new (os::allocate_zero(sizeof(prepared::PreparedCache))) prepared::PreparedCache{};
+        engine::Database database{.pager = &p, .schemas = {}, .node = {}};
+        aio::run(poll, engine::load_schema(database), consumer);
+        aio::run(poll, workload(database, *cache, out), consumer);
 
-        catalog->~Catalog();
-        os::deallocate(catalog);
+        database = engine::Database{};
+        cache->~PreparedCache();
+        os::deallocate(cache);
         aio::run(poll, pager::close(p), consumer);
         os::file_close(file);
         os::file_close(wal);

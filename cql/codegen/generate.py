@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generic codegen driver: renders every cql/*/templates/*.jinja against cql/codegen/types.json,
+"""Generic codegen driver: renders every cql/**/templates/*.jinja against cql/codegen/types.json,
 writing each to the sibling cql/*/generated/ directory.
 
 This script has no knowledge of which packages exist under cql/ (no "engine"/"native" special
@@ -187,8 +187,8 @@ EXTRA_CONTEXT = {
 
 
 def discover_templates() -> list[Path]:
-    """Every *.jinja file under a cql/*/templates/ directory, sorted for reproducible output."""
-    return sorted(CQL_ROOT.glob("*/templates/*.jinja"))
+    """Every *.jinja file under a cql/**/templates/ directory, sorted for reproducible output."""
+    return sorted(CQL_ROOT.glob("**/templates/*.jinja"))
 
 
 def output_path_for(template_path: Path) -> Path:

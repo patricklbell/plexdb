@@ -10,40 +10,39 @@ import plexdb.os;
 import plexdb.os.uring;
 import plexdb.aio;
 import plexdb.dynamic.containers;
-import plexdb.btree;
-import plexdb.tagged_union;
-import plexdb.dynamic.tagged_union;
 import plexdb.coroutine;
 import plexdb.tcp;
-import plexdb.pager;
 
-import cql.crc;
-import cql.parsers;
-import cql.column_types;
 import cql.engine;
-import cql.engine.types;
-import cql.engine.column_value;
-import cql.engine.statements;
-import cql.engine.evaluator;
-import cql.engine.io;
-import cql.native.wire;
-import cql.log;
-import cql.lz4;
+import cql.prepared;
 
-import xxhash;
-export import cql.native.protocol;
 export import cql.native.auth;
 export import cql.native.connection;
 export import cql.native.decode;
-export import cql.native.framing;
 export import cql.native.encode;
+export import cql.native.framing;
+export import cql.native.protocol;
+export import cql.native.request;
+export import cql.native.session;
 
 using namespace plexdb;
 using namespace cql;
-using namespace cql::column_types;
 
 export namespace cql::native {
-    coroutine::Task<void> handle_connection(engine::ShardStorage& shard, engine::Catalog& catalog, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req);
+    struct ServerConfig {
+        // @note empty disables authentication
+        DynamicArray<AuthCredential> credentials;
+        // requests of one connection running at once; reading stops while the limit is reached
+        U64 max_in_flight_per_connection = 128;
+    };
+
+    struct ConnectionState;
+    // connections that REGISTERed for SCHEMA_CHANGE events
+    using SchemaChangeSubscribers = DynamicArray<ConnectionState*>;
+    // requests and event sends, which may outlive their connection
+    using RequestTasks = coroutine::JobSet;
+
+    coroutine::Task<void> handle_connection(engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req);
 }
 
 export namespace cql::native {
@@ -51,7 +50,7 @@ export namespace cql::native {
     concept OnReady = requires(F f) { f(); };
 
     Optional<String8> run(
-        U16 port, engine::ShardStorage& shard, engine::Catalog& catalog,
+        U16 port, engine::Database& database, prepared::PreparedCache& cache,
         const OnReady auto& on_ready_callback, bool use_uring,
         aio::EventConsumer& file_io_consumer, aio::Interrupt& interrupt, os::Poll& io_poll,
         uring::IOBudgetOverride network_override = {},
@@ -60,9 +59,9 @@ export namespace cql::native {
         // @note declared before the listener: connections and their requests are torn down first
         SchemaChangeSubscribers subscribers;
         RequestTasks            requests;
-        const auto              connection_handler = [&shard, &catalog, &config, &subscribers, &requests](const tcp::Request& req) -> coroutine::Task<> {
+        const auto              connection_handler = [&database, &cache, &config, &subscribers, &requests](const tcp::Request& req) -> coroutine::Task<> {
             ZoneScopedN("request");
-            co_await handle_connection(shard, catalog, config, subscribers, requests, req);
+            co_await handle_connection(database, cache, config, subscribers, requests, req);
             co_return;
         };
 

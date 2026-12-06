@@ -54,30 +54,42 @@ target_sources(plexdb_cql
             column_types/twos_complement.cppm
             column_types/vint.cppm
             crc/crc.cppm
+            engine/database.cppm
+            language/language.cppm
             engine/engine.cppm
-            engine/clustering_compare.cppm
-            engine/column_value.cppm
-            engine/evaluator.cppm
-            engine/io.cppm
-            engine/io.codec.cppm
-            engine/io.evaluator.cppm
-            engine/io.types.cppm
-            engine/literal_widen.cppm
-            engine/generated/io_codec_wire.cppm
-            engine/generated/token_wire.cppm
-            engine/it.cppm
-            engine/key.cppm
-            engine/planner.cppm
-            engine/schema.cppm
-            engine/schema.types.cppm
-            engine/system_schema.cppm
-            engine/statements.cppm
-            engine/token.cppm
-            engine/types.cppm
-            engine/virtual_table.cppm
+            engine/execute/ddl.cppm
+            engine/execute/mutation.cppm
+            engine/schema/name_resolution.cppm
+            engine/storage/indexes.cppm
+            prepared/prepared.cppm
+            engine/result.cppm
+            engine/row_sink.cppm
+            engine/execute/planner.cppm
+            engine/execute/select.cppm
+            language/column_value.cppm
+            engine/execute/evaluator.cppm
+            engine/execute/literal_widen.cppm
+            language/statements.cppm
+            language/types.cppm
+            engine/schema/schema.cppm
+            engine/schema/schema.types.cppm
+            engine/schema/system_tables.cppm
+            engine/storage/clustering_compare.cppm
+            engine/storage/column_iterator.cppm
+            engine/storage/generated/io_codec_wire.cppm
+            engine/storage/generated/token_wire.cppm
+            engine/storage/io.codec.cppm
+            engine/storage/io.cppm
+            engine/storage/io.evaluator.cppm
+            column_types/io.cppm
+            engine/storage/key.cppm
+            engine/storage/rows.cppm
+            engine/storage/token.cppm
             log/log.cppm
             parsers/parsers.cppm
             native/native.cppm
+            native/request.cppm
+            native/session.cppm
             native/protocol.cppm
             native/auth.cppm
             native/connection.cppm
@@ -92,29 +104,40 @@ target_sources(plexdb_cql
         column_types/column_types.cpp
         column_types/twos_complement.cpp
         column_types/vint.cpp
+        engine/database.cpp
         engine/engine.cpp
-        engine/clustering_compare.cpp
-        engine/column_value.cpp
-        engine/evaluator.cpp
-        engine/io.codec.cpp
-        engine/io.evaluator.cpp
-        engine/literal_widen.cpp
-        engine/generated/io_codec_wire.cpp
-        engine/generated/io_codec_sync.cpp
-        engine/generated/token_wire.cpp
-        engine/it.cpp
-        engine/key.cpp
-        engine/planner.cpp
-        engine/schema.cpp
-        engine/schema.types.cpp
-        engine/statements.cpp
-        engine/system_schema.cpp
-        engine/token.cpp
-        engine/types.cpp
+        engine/execute/ddl.cpp
+        engine/execute/mutation.cpp
+        engine/schema/name_resolution.cpp
+        engine/storage/indexes.cpp
+        prepared/prepared.cpp
+        engine/result.cpp
+        engine/execute/planner.cpp
+        engine/execute/select.cpp
+        language/column_value.cpp
+        engine/execute/evaluator.cpp
+        engine/execute/literal_widen.cpp
+        language/statements.cpp
+        language/types.cpp
+        engine/schema/schema.cpp
+        engine/schema/schema.types.cpp
+        engine/schema/system_tables.cpp
+        engine/storage/clustering_compare.cpp
+        engine/storage/column_iterator.cpp
+        engine/storage/generated/io_codec_sync.cpp
+        engine/storage/generated/io_codec_wire.cpp
+        engine/storage/generated/token_wire.cpp
+        engine/storage/io.codec.cpp
+        engine/storage/io.evaluator.cpp
+        engine/storage/key.cpp
+        engine/storage/rows.cpp
+        engine/storage/token.cpp
         log/log.cpp
         parsers/parsers.cpp
         native/generated/native_wire.cpp
         native/native.cpp
+        native/request.cpp
+        native/session.cpp
         native/auth.cpp
         native/decode.cpp
         native/framing.cpp

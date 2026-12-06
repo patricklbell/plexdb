@@ -28,9 +28,7 @@ namespace {
 
     // Negotiated per-connection protocol version, set by handshake() and
     // consulted by send_frame/recv_frame. Each test's client runs on its own
-    // dedicated background thread with exactly one connection, so thread_local
-    // scoping matches the actual connection lifetime with no extra state to
-    // thread through every call site.
+    // dedicated background thread with exactly one connection.
     thread_local U8 g_conn_version = 4;
 
     // v5 outer-frame constants (uncompressed only — none of the test clients
@@ -85,8 +83,8 @@ namespace cql::test {
         assert_true(!is_zero_handle(f.db_file) && !is_zero_handle(f.wal_file), "open_server failed to create temp files");
         co_await create_test_pager(f.pager, f.db_file, f.wal_file, f.page_size);
         co_await engine::create_database(f.pager);
-        f.shard = engine::ShardStorage{.pager = &f.pager, .virtual_tables = {}};
-        co_await engine::load_catalog(f.catalog, f.pager);
+        f.database = engine::Database{.pager = &f.pager, .schemas = {}, .node = {}};
+        co_await engine::load_schema(f.database);
     }
 
     void close_server(ServerFixture& f) {

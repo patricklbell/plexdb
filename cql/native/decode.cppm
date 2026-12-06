@@ -4,32 +4,11 @@ module;
 export module cql.native.decode;
 
 import plexdb.base;
-import plexdb.os;
-import plexdb.os.uring;
-import plexdb.aio;
 import plexdb.dynamic.containers;
-import plexdb.btree;
-import plexdb.tagged_union;
-import plexdb.dynamic.tagged_union;
-import plexdb.coroutine;
-import plexdb.tcp;
-import plexdb.pager;
 
-import cql.crc;
-import cql.parsers;
 import cql.column_types;
-import cql.engine;
-import cql.engine.types;
-import cql.engine.column_value;
-import cql.engine.statements;
-import cql.engine.evaluator;
-import cql.engine.io;
-import cql.native.wire;
-import cql.log;
-import cql.lz4;
-
-import xxhash;
-export import cql.native.protocol;
+import cql.language;
+import cql.prepared;
 
 using namespace plexdb;
 using namespace cql;
@@ -106,5 +85,5 @@ export namespace cql::native {
     // <query_parameters> with the bound values left undecoded
     RawQueryParameters read_raw_query_parameters(Reader& r, U8 version);
     // decodes raw bound values against `specs`, failing `err` on a mismatch
-    DynamicArray<Term> decode_bound_values(Reader& err, const RawQueryParameters& raw, const DynamicArray<engine::BindVariableSpec>& specs, U8 version);
+    DynamicArray<Term> decode_bound_values(Reader& err, const RawQueryParameters& raw, const DynamicArray<prepared::BindVariable>& specs, U8 version);
 }

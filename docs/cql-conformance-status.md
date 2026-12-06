@@ -71,7 +71,7 @@ a canonical comparable encoding, is
 These affect every driver, not only the tests.
 
 - **`system_schema.columns` reports every clustering column as `partition_key`, with
-  `position` 0 and `clustering_order` `none`** (`system_schema.cpp`, the `@todo check this`
+  `position` 0 and `clustering_order` `none`** (`system_tables.cpp`, the `@todo check this`
   arm). Drivers then build a partition key that includes the clustering columns, render the
   wrong `PRIMARY KEY ((a, b))` in `DESCRIBE`, and route token-aware requests on the wrong
   columns. Correct values: `kind` ∈ {`partition_key`, `clustering`, `static`, `regular`},

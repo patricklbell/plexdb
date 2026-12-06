@@ -8,9 +8,13 @@ import plexdb.pager;
 import plexdb.pager.types;
 import plexdb.coroutine;
 import plexdb.test.pager_helpers;
+import plexdb.tagged_union;
+import plexdb.dynamic.tagged_union;
 
 import cql.engine;
+import cql.engine.schema;
 import cql.parsers;
+import cql.test.engine_helpers;
 
 using namespace plexdb;
 using namespace cql;
@@ -47,23 +51,20 @@ namespace {
         co_await settle();
     }
 
-    coroutine::Task<bool> execute(engine::ShardStorage* shard, engine::Catalog* catalog, String8 cql) {
+    coroutine::Task<bool> execute(engine::Database* database, String8 cql) {
         auto pr = parsers::parse(cql);
         if (!pr.statement) {
             co_return false;
         }
-        AutoString8 keyspace{""};
-        auto        result = co_await engine::execute(*shard, *catalog, *pr.statement, keyspace);
-        pager::end(result.read_tx);
-        co_return result.status == engine::ExecutionStatus::Success;
+        auto result = co_await engine::execute(*database, *pr.statement, "", test::discard_rows());
+        co_return !type_matches_tag<engine::Failure>(result);
     }
 
     struct Database {
-        os::File             db{os::file_tmp()};
-        os::File             wal{os::file_tmp()};
-        Pager                pager;
-        engine::Catalog*     catalog = nullptr;
-        engine::ShardStorage shard{};
+        os::File         db{os::file_tmp()};
+        os::File         wal{os::file_tmp()};
+        Pager            pager;
+        engine::Database database{.pager = &pager, .schemas = {}, .node = {}};
 
         Database() {
             run_test_task(create_test_pager(pager, pager::PagerFiles{
@@ -71,21 +72,17 @@ namespace {
             },
                                             4_kb, pager::Config{.checkpoint_interval = MAX_U64}));
             run_test_task(engine::create_database(pager));
-            // @note heap: the prepared cache is large for a stack
-            catalog = new (os::allocate_zero(sizeof(engine::Catalog))) engine::Catalog{};
-            shard   = engine::ShardStorage{.pager = &pager, .virtual_tables = {}};
-            run_test_task(engine::load_catalog(*catalog, pager));
+            run_test_task(engine::load_schema(database));
         }
 
         ~Database() {
             pager.storage.io = &g_test_sync_file_io_ctx;
-            catalog->~Catalog();
-            os::deallocate(catalog);
+            database         = engine::Database{};
             run_test_task(close_test_pager(pager));
         }
 
         bool exec(String8 cql) {
-            return run_test_task(execute(&shard, catalog, cql));
+            return run_test_task(execute(&database, cql));
         }
     };
 }
@@ -97,20 +94,20 @@ namespace {
         bool query  = true;
     };
 
-    coroutine::Task<> execute_into(engine::ShardStorage* shard, engine::Catalog* catalog, String8 cql, bool* out) {
-        *out = co_await execute(shard, catalog, cql);
+    coroutine::Task<> execute_into(engine::Database* database, String8 cql, bool* out) {
+        *out = co_await execute(database, cql);
     }
 
     // an INSERT and a SELECT arrive while a DROP TABLE's commit is held at its fsync
     coroutine::Task<> drop_while_others_wait(Database& d, SyncGate& gate, Outcomes& outcomes) {
         coroutine::Job drop;
-        coroutine::start(drop, execute_into(&d.shard, d.catalog, "DROP TABLE ks.t;", &outcomes.drop));
+        coroutine::start(drop, execute_into(&d.database, "DROP TABLE ks.t;", &outcomes.drop));
         co_await settle();
         REQUIRE(coroutine::running(drop));
         coroutine::Job insert;
-        coroutine::start(insert, execute_into(&d.shard, d.catalog, "INSERT INTO ks.t (k, v) VALUES (1, 1);", &outcomes.insert));
+        coroutine::start(insert, execute_into(&d.database, "INSERT INTO ks.t (k, v) VALUES (1, 1);", &outcomes.insert));
         coroutine::Job query;
-        coroutine::start(query, execute_into(&d.shard, d.catalog, "SELECT * FROM ks.t;", &outcomes.query));
+        coroutine::start(query, execute_into(&d.database, "SELECT * FROM ks.t;", &outcomes.query));
         co_await settle();
         REQUIRE(coroutine::running(insert));
         REQUIRE(!coroutine::running(query));
@@ -161,20 +158,20 @@ namespace {
     coroutine::Task<> read_across_ddl(Database& d) {
         pager::ReadTx reader = co_await pager::begin_read(d.pager);
         U64           snap   = pager::read_snapshot(reader);
-        REQUIRE(co_await execute(&d.shard, d.catalog, "CREATE TABLE ks.u (k int PRIMARY KEY);"));
-        REQUIRE(co_await execute(&d.shard, d.catalog, "CREATE TABLE ks.w (k int PRIMARY KEY);"));
+        REQUIRE(co_await execute(&d.database, "CREATE TABLE ks.u (k int PRIMARY KEY);"));
+        REQUIRE(co_await execute(&d.database, "CREATE TABLE ks.w (k int PRIMARY KEY);"));
 
-        engine::SchemaPin seen = engine::pin_at(d.catalog->schemas, snap);
+        engine::SchemaPin seen = engine::pin_at(d.database.schemas, snap);
         CHECK(has_table(seen, "t"));
         CHECK(!has_table(seen, "u"));
-        engine::SchemaPin newest = engine::pin(d.catalog->schemas);
+        engine::SchemaPin newest = engine::pin(d.database.schemas);
         CHECK(has_table(newest, "u"));
         CHECK(has_table(newest, "w"));
 
-        engine::prune(d.catalog->schemas, pager::oldest_snapshot(d.pager));
+        engine::prune(d.database.schemas, pager::oldest_snapshot(d.pager));
         CHECK(newest.version->previous.version != nullptr);
         pager::end(reader);
-        engine::prune(d.catalog->schemas, pager::oldest_snapshot(d.pager));
+        engine::prune(d.database.schemas, pager::oldest_snapshot(d.pager));
         CHECK(newest.version->previous.version == nullptr);
     }
 }

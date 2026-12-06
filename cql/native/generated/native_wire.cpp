@@ -15,7 +15,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.dynamic.containers;
 
-import cql.engine.statements;
+import cql.language.statements;
 
 using namespace plexdb;
 using namespace cql::column_types;

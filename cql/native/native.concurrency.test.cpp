@@ -12,6 +12,7 @@ import plexdb.pager;
 import plexdb.test.pager_helpers;
 import plexdb.aio;
 import plexdb.test.server_helpers;
+import plexdb.dynamic.containers;
 
 import cql.engine;
 import cql.native;

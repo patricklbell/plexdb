@@ -6,6 +6,7 @@
 
 import plexdb.os;
 import plexdb.base;
+import plexdb.dynamic.containers;
 import cql.column_types;
 
 using namespace plexdb;

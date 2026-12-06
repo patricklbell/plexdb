@@ -5,32 +5,16 @@ module;
 module cql.native.decode;
 
 import plexdb.base;
-import plexdb.os;
-import plexdb.os.uring;
-import plexdb.aio;
 import plexdb.dynamic.containers;
-import plexdb.btree;
+import plexdb.os;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
-import plexdb.coroutine;
-import plexdb.tcp;
-import plexdb.pager;
 
-import cql.crc;
-import cql.parsers;
 import cql.column_types;
-import cql.engine;
-import cql.engine.types;
-import cql.engine.column_value;
-import cql.engine.statements;
-import cql.engine.evaluator;
-import cql.engine.io;
-import cql.native.wire;
-import cql.log;
-import cql.lz4;
-
-import xxhash;
+import cql.language;
+import cql.prepared;
 import cql.native.protocol;
+import cql.native.wire;
 
 using namespace cql::column_types;
 
@@ -616,7 +600,7 @@ namespace cql::native {
         return out;
     }
 
-    DynamicArray<Term> decode_bound_values(Reader& err, const RawQueryParameters& raw, const DynamicArray<engine::BindVariableSpec>& specs, U8 version) {
+    DynamicArray<Term> decode_bound_values(Reader& err, const RawQueryParameters& raw, const DynamicArray<prepared::BindVariable>& specs, U8 version) {
         DynamicArray<Term> values;
         if (!raw.named) {
             if (raw.raw_values.length != specs.length) {

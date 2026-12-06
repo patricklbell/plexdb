@@ -15,6 +15,8 @@ import plexdb.test.pager_helpers;
 import plexdb.test.server_helpers;
 
 import cql.engine;
+import cql.column_types;
+import cql.prepared;
 import cql.native;
 
 using namespace plexdb;
@@ -55,13 +57,13 @@ export namespace cql::test {
     //   lives on the stack and is mutated by open/close.
     // ========================================================================
     struct ServerFixture {
-        Handle               db_file  = zero_handle();
-        Handle               wal_file = zero_handle();
-        Pager                pager;
-        engine::ShardStorage shard;
-        engine::Catalog      catalog;
-        U16                  port      = 0;
-        U64                  page_size = 4_kb;
+        Handle                  db_file  = zero_handle();
+        Handle                  wal_file = zero_handle();
+        Pager                   pager;
+        engine::Database        database;
+        prepared::PreparedCache cache;
+        U16                     port      = 0;
+        U64                     page_size = 4_kb;
     };
 
     U16 next_test_port();
@@ -175,28 +177,27 @@ export namespace cql::test {
     void run_native_server(ServerFixture& f, ClientFn&& client_fn) {
         run_server_test("cql-test-client", [&](Notifier& interrupt) {
                 Socket client = client_connect(f.port);
-                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(f.port, f.shard, f.catalog, on_ready, false, g_test_sync_consumer, server_interrupt, poll); });
+                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(f.port, f.database, f.cache, on_ready, false, g_test_sync_consumer, server_interrupt, poll); });
     }
 
     // Fixture variant with a server configuration (e.g. authentication). The client lambda
     // receives the port so it can open extra connections.
     template<typename ClientFn>
     void run_native_server_with_config(ServerFixture& f, const native::ServerConfig& config, ClientFn&& client_fn) {
-        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(f.port, f.shard, f.catalog, on_ready, false, g_test_sync_consumer, server_interrupt, poll, {}, config); });
+        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(f.port, f.database, f.cache, on_ready, false, g_test_sync_consumer, server_interrupt, poll, {}, config); });
     }
 
     // Variant for multi-session / WAL / crash tests where the caller manages
     // file handles and pager lifecycle manually.
     template<typename ClientFn>
-    void run_native_server(engine::ShardStorage& shard, engine::Catalog& catalog, U16 port, ClientFn&& client_fn) {
+    void run_native_server(engine::Database& database, prepared::PreparedCache& cache, U16 port, ClientFn&& client_fn) {
         run_server_test("cql-test-client", [&](Notifier& interrupt) {
                 Socket client = client_connect(port);
-                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(port, shard, catalog, on_ready, false, g_test_sync_consumer, server_interrupt, poll); });
+                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(port, database, cache, on_ready, false, g_test_sync_consumer, server_interrupt, poll); });
     }
 
     // Handshake variants (perform STARTUP before handing socket to client_fn).
-    // `version` selects the negotiated protocol (4 or 5) for the whole
-    // connection; defaults to 4 so existing callers are unaffected.
+    // `version` is the protocol version (4 or 5) for the whole connection.
     template<typename ClientFn>
     void run_native_server_with_handshake(ServerFixture& f, ClientFn&& client_fn, U8 version = 4) {
         run_native_server(f, [&](Socket& client, Notifier& interrupt) {
@@ -206,8 +207,8 @@ export namespace cql::test {
     }
 
     template<typename ClientFn>
-    void run_native_server_with_handshake(engine::ShardStorage& shard, engine::Catalog& catalog, U16 port, ClientFn&& client_fn, U8 version = 4) {
-        run_native_server(shard, catalog, port, [&](Socket& client, Notifier& interrupt) {
+    void run_native_server_with_handshake(engine::Database& database, prepared::PreparedCache& cache, U16 port, ClientFn&& client_fn, U8 version = 4) {
+        run_native_server(database, cache, port, [&](Socket& client, Notifier& interrupt) {
             handshake(client, version);
             client_fn(client, interrupt);
         });

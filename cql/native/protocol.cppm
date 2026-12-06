@@ -4,31 +4,9 @@ module;
 export module cql.native.protocol;
 
 import plexdb.base;
-import plexdb.os;
-import plexdb.os.uring;
-import plexdb.aio;
-import plexdb.dynamic.containers;
-import plexdb.btree;
-import plexdb.tagged_union;
-import plexdb.dynamic.tagged_union;
-import plexdb.coroutine;
-import plexdb.tcp;
-import plexdb.pager;
 
-import cql.crc;
-import cql.parsers;
 import cql.column_types;
-import cql.engine;
-import cql.engine.types;
-import cql.engine.column_value;
-import cql.engine.statements;
-import cql.engine.evaluator;
-import cql.engine.io;
-import cql.native.wire;
-import cql.log;
-import cql.lz4;
-
-import xxhash;
+import cql.language;
 
 using namespace plexdb;
 using namespace cql;
@@ -81,6 +59,11 @@ export namespace cql::native {
         constexpr S32 SERVER_ERROR    = 0x0000;
         constexpr S32 PROTOCOL_ERROR  = 0x000A;
         constexpr S32 BAD_CREDENTIALS = 0x0100;
+        constexpr S32 SYNTAX_ERROR    = 0x2000;
+        constexpr S32 INVALID         = 0x2200;
+        constexpr S32 CONFIG_ERROR    = 0x2300;
+        constexpr S32 ALREADY_EXISTS  = 0x2400;
+        constexpr S32 UNPREPARED      = 0x2500;
     }
 
     namespace event_types {

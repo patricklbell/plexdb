@@ -114,6 +114,8 @@ export namespace plexdb::pager {
     U64 next_commit_seq(const WriteTx& tx);
     // no read transaction, current or future, has an older snapshot
     U64 oldest_snapshot(const Pager& pager);
+    // the snapshot of a read transaction begun now
+    U64 durable_snapshot(const Pager& pager);
 
     // asserts the invariants that hold between operations
     void validate(const Pager& pager);

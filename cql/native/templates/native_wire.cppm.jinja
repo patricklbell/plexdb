@@ -1,7 +1,7 @@
 {{ header }}
 export module cql.native.wire;
 
-import cql.engine.io.types;
+import cql.column_types.io;
 import cql.column_types;
 import cql.column_types.twos_complement;
 import cql.column_types.vint;
@@ -9,7 +9,7 @@ import cql.column_types.vint;
 import plexdb.base;
 import plexdb.os;
 
-import cql.engine.statements;
+import cql.language.statements;
 
 using namespace plexdb;
 using namespace cql::column_types;
@@ -22,7 +22,7 @@ export namespace cql::native::wire {
     // (host-native storage layout) and cql::token::write_component (partition-key hashing
     // input) — all three are generated from the same types.json but differ in byte
     // order/shape where Cassandra's own formats differ. Depends only on cql.column_types (the
-    // value shapes) and cql.engine.statements (Term/Literal) — not on cql.engine as a whole.
+    // value shapes) and cql.language.statements (Term/Literal) — not on cql.engine as a whole.
     template<typename T>
     U64 native_basic_body_length([[maybe_unused]] Basic dtype, const T& v) {
 {% for t in write_arm_types %}
