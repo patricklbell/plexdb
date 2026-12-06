@@ -11,28 +11,6 @@ wrong, where, and the direction of the fix. Delete an entry once it is fixed.
 the engine plans it again. Store a bound plan in `PreparedStatement` instead (R1 in
 `cql-conformance-plan.md`).
 
-## CQL native
-
-### Keyspace strings outlive their owner by hand
-`ConnectionState::retired_keyspaces` (`connection.cppm`) keeps replaced keyspaces alive because
-in-flight requests hold `String8` views of the connection's keyspace. Copy the keyspace into each
-request at dispatch and delete the retired list.
-
-### Manual connection lifetime
-`ConnectionState` is reference-counted by hand (`refs`, `retain`/`release`, `RequestHold`,
-`ConnectionHold`, plus the schema-change subscriber list). Revisit once requests own what they
-read from the connection (above); the remaining shared state may fit a single owner.
-
-### Every envelope is copied twice
-`connection_loop` copies each v4 envelope out of the read buffer (`env`), then
-`dispatch_envelope` copies it again (`copy`) for the request task. Hand the first copy to the
-request.
-
-### Copy-pasted module imports
-The units from the native split (`connection`, `decode`, `encode`, `framing`, `protocol`,
-`native`) each import the same ~25 modules, including `btree`, `lz4`, `xxhash` and the parsers
-where they are unused. Trim each to what it uses so module dependencies show the real layering.
-
 ## Process
 
 ### Broken and no-op commits on `master`

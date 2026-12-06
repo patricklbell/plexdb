@@ -130,7 +130,7 @@ namespace cql::engine {
     static coroutine::Task<ColumnValue> materialize_as_column_value(
         const Evaluated& eval, const type::Type& cdtype, const EvalContext& ctx
     ) {
-        // Direct Evaluated -> ColumnValue (coercion spec §4, §5); no serialize/deserialize round-trip.
+        // Evaluated -> ColumnValue directly, without serializing.
         // resolve_evaluated is total over every arm that passes can_cast_write.
         Optional<ColumnValue> direct = io::resolve_evaluated(eval, cdtype, ctx);
         assert_true(direct.has_value(), "resolve_evaluated failed for a writable value");

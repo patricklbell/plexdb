@@ -5,32 +5,14 @@ module;
 module cql.native.decode;
 
 import plexdb.base;
-import plexdb.os;
-import plexdb.os.uring;
-import plexdb.aio;
 import plexdb.dynamic.containers;
-import plexdb.btree;
-import plexdb.tagged_union;
-import plexdb.dynamic.tagged_union;
-import plexdb.coroutine;
-import plexdb.tcp;
-import plexdb.pager;
+import plexdb.os;
 
-import cql.crc;
-import cql.parsers;
 import cql.column_types;
-import cql.engine;
-import cql.language.types;
-import cql.language.column_value;
-import cql.language.statements;
-import cql.engine.execute.evaluator;
-import cql.engine.storage.io;
-import cql.native.wire;
-import cql.log;
-import cql.lz4;
-
-import xxhash;
+import cql.language;
+import cql.prepared;
 import cql.native.protocol;
+import cql.native.wire;
 
 using namespace cql::column_types;
 

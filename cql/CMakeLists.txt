@@ -88,6 +88,8 @@ target_sources(plexdb_cql
             log/log.cppm
             parsers/parsers.cppm
             native/native.cppm
+            native/request.cppm
+            native/session.cppm
             native/protocol.cppm
             native/auth.cppm
             native/connection.cppm
@@ -134,6 +136,8 @@ target_sources(plexdb_cql
         parsers/parsers.cpp
         native/generated/native_wire.cpp
         native/native.cpp
+        native/request.cpp
+        native/session.cpp
         native/auth.cpp
         native/decode.cpp
         native/framing.cpp

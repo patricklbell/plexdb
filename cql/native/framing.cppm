@@ -4,38 +4,14 @@ module;
 export module cql.native.framing;
 
 import plexdb.base;
-import plexdb.os;
-import plexdb.os.uring;
-import plexdb.aio;
 import plexdb.dynamic.containers;
-import plexdb.btree;
-import plexdb.tagged_union;
-import plexdb.dynamic.tagged_union;
 import plexdb.coroutine;
 import plexdb.tcp;
-import plexdb.pager;
 
-import cql.crc;
-import cql.parsers;
-import cql.column_types;
-import cql.engine;
-import cql.language.types;
-import cql.language.column_value;
-import cql.language.statements;
-import cql.engine.execute.evaluator;
-import cql.engine.storage.io;
-import cql.native.wire;
-import cql.log;
-import cql.lz4;
-
-import xxhash;
-export import cql.native.protocol;
-export import cql.native.connection;
-export import cql.native.decode;
+import cql.native.connection;
 
 using namespace plexdb;
 using namespace cql;
-using namespace cql::column_types;
 
 export namespace cql::native {
     // ========================================================================
@@ -43,18 +19,18 @@ export namespace cql::native {
     // ========================================================================
     struct Frame {
         DynamicArray<U8> body;
-        ConnectionState* conn;
+        Connection*      conn;
         U8               op;
         S16              stream;
     };
 
     // reading envelopes: each returns false once the connection is closed or failed
     void                  consume_front(DynamicArray<U8>& buf, U64 n);
-    coroutine::Task<bool> fill_to(ConnectionState& c, DynamicArray<U8>& buf, U64 n);
+    coroutine::Task<bool> fill_to(Connection& c, DynamicArray<U8>& buf, U64 n);
     // total size of the envelope whose header starts at `header`, or 0 if its length is invalid
     U64 envelope_size(const U8* header);
     // appends one v5 outer frame's (decompressed) payload to `payload`
-    coroutine::Task<bool> read_v5_frame(ConnectionState& c, DynamicArray<U8>& buf, DynamicArray<U8>& payload, bool& self_contained);
+    coroutine::Task<bool> read_v5_frame(Connection& c, DynamicArray<U8>& buf, DynamicArray<U8>& payload, bool& self_contained);
 
     // Appends whatever arrives next to buf; false once the connection is closed or failed.
     coroutine::Task<bool> try_append_tcp_read(const tcp::Request& req, DynamicArray<U8>& buf);

@@ -5,36 +5,16 @@ module;
 module cql.native.framing;
 
 import plexdb.base;
-import plexdb.os;
-import plexdb.os.uring;
-import plexdb.aio;
 import plexdb.dynamic.containers;
-import plexdb.btree;
-import plexdb.tagged_union;
-import plexdb.dynamic.tagged_union;
+import plexdb.os;
 import plexdb.coroutine;
 import plexdb.tcp;
-import plexdb.pager;
 
 import cql.crc;
-import cql.parsers;
-import cql.column_types;
-import cql.engine;
-import cql.language.types;
-import cql.language.column_value;
-import cql.language.statements;
-import cql.engine.execute.evaluator;
-import cql.engine.storage.io;
-import cql.native.wire;
 import cql.log;
 import cql.lz4;
-
-import xxhash;
-import cql.native.protocol;
-import cql.native.connection;
 import cql.native.decode;
-
-using namespace cql::column_types;
+import cql.native.protocol;
 
 namespace cql::native {
     coroutine::Task<bool> try_append_tcp_read(const tcp::Request& req, DynamicArray<U8>& buf) {
@@ -45,7 +25,7 @@ namespace cql::native {
     // ========================================================================
     // output
     // ========================================================================
-    static coroutine::Task<> send_bytes(ConnectionState& c, const U8* data, U64 len) {
+    static coroutine::Task<> send_bytes(Connection& c, const U8* data, U64 len) {
         if (!c.write_failed && co_await tcp::send(*c.req, data, len) != tcp::Error::None) {
             c.write_failed = true;
         }
@@ -63,7 +43,7 @@ namespace cql::native {
     // @note an envelope's frames go out in one send: a header sent on its own makes a read
     // boundary inside it likely, and some clients (python-driver 3.30.1) drop a partially
     // received header.
-    static void encode_v5_outer_frames(const ConnectionState& c, const U8* data, U64 data_len, DynamicArray<U8>& out) {
+    static void encode_v5_outer_frames(const Connection& c, const U8* data, U64 data_len, DynamicArray<U8>& out) {
         const bool self_contained = data_len <= V5_MAX_PAYLOAD_BYTE_COUNT;
         U64        offset         = 0;
         do {
@@ -120,7 +100,7 @@ namespace cql::native {
 
     coroutine::Task<> send_frame(Frame& f) {
         ZoneScopedN("send_frame");
-        ConnectionState& c = *f.conn;
+        Connection& c = *f.conn;
 
         assert_true(f.body.length <= MAX_U32, "body length too large");
         U32 body_len = U32(f.body.length);
@@ -169,7 +149,7 @@ namespace cql::native {
         resize(buf, rem);
     }
 
-    coroutine::Task<bool> fill_to(ConnectionState& c, DynamicArray<U8>& buf, U64 n) {
+    coroutine::Task<bool> fill_to(Connection& c, DynamicArray<U8>& buf, U64 n) {
         while (buf.length < n) {
             if (!co_await try_append_tcp_read(*c.req, buf)) {
                 co_return false;
@@ -188,7 +168,7 @@ namespace cql::native {
     }
 
     // Reads one v5 outer frame and appends its (decompressed) payload to `payload`.
-    coroutine::Task<bool> read_v5_frame(ConnectionState& c, DynamicArray<U8>& buf, DynamicArray<U8>& payload, bool& self_contained) {
+    coroutine::Task<bool> read_v5_frame(Connection& c, DynamicArray<U8>& buf, DynamicArray<U8>& payload, bool& self_contained) {
         const U64 hdr_len = c.compressed ? V5_COMP_HDR_BYTE_COUNT : V5_UNCOMP_HDR_BYTE_COUNT;
         if (!co_await fill_to(c, buf, hdr_len + V5_HDR_CRC24_BYTE_COUNT)) {
             co_return false;

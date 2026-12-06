@@ -4,36 +4,16 @@ module;
 export module cql.native.encode;
 
 import plexdb.base;
-import plexdb.os;
-import plexdb.os.uring;
-import plexdb.aio;
 import plexdb.dynamic.containers;
-import plexdb.btree;
-import plexdb.tagged_union;
-import plexdb.dynamic.tagged_union;
 import plexdb.coroutine;
-import plexdb.tcp;
-import plexdb.pager;
 
-import cql.crc;
-import cql.parsers;
 import cql.column_types;
+import cql.language;
 import cql.engine;
 import cql.prepared;
-import cql.language.types;
-import cql.language.column_value;
-import cql.language.statements;
-import cql.engine.execute.evaluator;
-import cql.engine.storage.io;
-import cql.native.wire;
-import cql.log;
-import cql.lz4;
-
-import xxhash;
-export import cql.native.protocol;
-export import cql.native.connection;
-export import cql.native.decode;
-export import cql.native.framing;
+import cql.native.connection;
+import cql.native.decode;
+import cql.native.framing;
 
 using namespace plexdb;
 using namespace cql;
@@ -71,8 +51,8 @@ export namespace cql::native {
     void append_string_list(Frame& f, const String8* items, U16 n);
     void append_result_prepared(Frame& f, U64 id, const prepared::PreparedStatement& statement);
 
-    coroutine::Task<> send_error(ConnectionState& c, S16 stream, S32 code, String8 message);
-    coroutine::Task<> send_failure(ConnectionState& c, S16 stream, const engine::Failure& failure);
+    coroutine::Task<> send_error(Connection& c, S16 stream, S32 code, String8 message);
+    coroutine::Task<> send_failure(Connection& c, S16 stream, const engine::Failure& failure);
     // a Reader failure: framing problems as PROTOCOL_ERROR, bad values as INVALID
-    coroutine::Task<> send_reader_error(ConnectionState& c, S16 stream, const Reader& r);
+    coroutine::Task<> send_reader_error(Connection& c, S16 stream, const Reader& r);
 }

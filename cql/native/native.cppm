@@ -10,40 +10,38 @@ import plexdb.os;
 import plexdb.os.uring;
 import plexdb.aio;
 import plexdb.dynamic.containers;
-import plexdb.btree;
-import plexdb.tagged_union;
-import plexdb.dynamic.tagged_union;
 import plexdb.coroutine;
 import plexdb.tcp;
-import plexdb.pager;
 
-import cql.crc;
-import cql.parsers;
-import cql.column_types;
 import cql.engine;
 import cql.prepared;
-import cql.language.types;
-import cql.language.column_value;
-import cql.language.statements;
-import cql.engine.execute.evaluator;
-import cql.engine.storage.io;
-import cql.native.wire;
-import cql.log;
-import cql.lz4;
 
-import xxhash;
-export import cql.native.protocol;
 export import cql.native.auth;
 export import cql.native.connection;
 export import cql.native.decode;
-export import cql.native.framing;
 export import cql.native.encode;
+export import cql.native.framing;
+export import cql.native.protocol;
+export import cql.native.request;
+export import cql.native.session;
 
 using namespace plexdb;
 using namespace cql;
-using namespace cql::column_types;
 
 export namespace cql::native {
+    struct ServerConfig {
+        // @note empty disables authentication
+        DynamicArray<AuthCredential> credentials;
+        // requests of one connection running at once; reading stops while the limit is reached
+        U64 max_in_flight_per_connection = 128;
+    };
+
+    struct ConnectionState;
+    // connections that REGISTERed for SCHEMA_CHANGE events
+    using SchemaChangeSubscribers = DynamicArray<ConnectionState*>;
+    // requests and event sends, which may outlive their connection
+    using RequestTasks = coroutine::JobSet;
+
     coroutine::Task<void> handle_connection(engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req);
 }
 

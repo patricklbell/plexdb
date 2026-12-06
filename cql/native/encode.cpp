@@ -5,35 +5,21 @@ module;
 module cql.native.encode;
 
 import plexdb.base;
-import plexdb.os;
-import plexdb.os.uring;
-import plexdb.aio;
 import plexdb.dynamic.containers;
-import plexdb.btree;
+import plexdb.os;
 import plexdb.tagged_union;
-import plexdb.dynamic.tagged_union;
 import plexdb.coroutine;
-import plexdb.tcp;
-import plexdb.pager;
 
-import cql.crc;
-import cql.parsers;
 import cql.column_types;
+import cql.language;
+import cql.column_types.io;
 import cql.engine;
-import cql.language.types;
-import cql.language.column_value;
-import cql.language.statements;
-import cql.engine.execute.evaluator;
-import cql.engine.storage.io;
-import cql.native.wire;
+import cql.prepared;
 import cql.log;
-import cql.lz4;
+import cql.native.protocol;
+import cql.native.wire;
 
 import xxhash;
-import cql.native.protocol;
-import cql.native.connection;
-import cql.native.decode;
-import cql.native.framing;
 
 using namespace cql::column_types;
 
@@ -512,20 +498,20 @@ namespace cql::native {
         append_be_s32(f, 0);
     }
 
-    coroutine::Task<> send_error(ConnectionState& c, S16 stream, S32 code, String8 message) {
+    coroutine::Task<> send_error(Connection& c, S16 stream, S32 code, String8 message) {
         Frame frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
         append_raw_error(frame, code, message);
         co_await send_frame(frame);
     }
 
-    coroutine::Task<> send_failure(ConnectionState& c, S16 stream, const engine::Failure& failure) {
+    coroutine::Task<> send_failure(Connection& c, S16 stream, const engine::Failure& failure) {
         Frame frame{.body = {}, .conn = &c, .op = op_codes::ERROR, .stream = stream};
         append_failure(frame, failure);
         co_await send_frame(frame);
     }
 
     // Reports a Reader failure: framing problems as PROTOCOL_ERROR, bad values as INVALID.
-    coroutine::Task<> send_reader_error(ConnectionState& c, S16 stream, const Reader& r) {
+    coroutine::Task<> send_reader_error(Connection& c, S16 stream, const Reader& r) {
         if (r.protocol_error.length) {
             co_await send_error(c, stream, error_codes::PROTOCOL_ERROR, r.protocol_error);
         } else {
