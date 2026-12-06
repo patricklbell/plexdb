@@ -9,6 +9,7 @@ import plexdb.os;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.coroutine;
+import plexdb.dynamic.tagged_union;
 
 import cql.column_types;
 import cql.engine;

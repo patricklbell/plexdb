@@ -28,9 +28,7 @@ namespace {
 
     // Negotiated per-connection protocol version, set by handshake() and
     // consulted by send_frame/recv_frame. Each test's client runs on its own
-    // dedicated background thread with exactly one connection, so thread_local
-    // scoping matches the actual connection lifetime with no extra state to
-    // thread through every call site.
+    // dedicated background thread with exactly one connection.
     thread_local U8 g_conn_version = 4;
 
     // v5 outer-frame constants (uncompressed only — none of the test clients

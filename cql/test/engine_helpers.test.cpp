@@ -8,6 +8,8 @@ module cql.test.engine_helpers;
 import plexdb.coroutine;
 import plexdb.pager.types;
 import plexdb.test.pager_helpers;
+import plexdb.tagged_union;
+import plexdb.dynamic.tagged_union;
 
 import cql.column_types;
 import cql.language.column_value;

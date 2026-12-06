@@ -10,6 +10,8 @@ import plexdb.pager.types;
 import plexdb.threads;
 import plexdb.coroutine;
 import plexdb.test.pager_helpers;
+import plexdb.tagged_union;
+import plexdb.dynamic.tagged_union;
 
 import cql.engine;
 import cql.prepared;

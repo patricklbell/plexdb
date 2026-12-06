@@ -1,7 +1,5 @@
 export module cql.engine.storage.token;
 
-// .wire is generated from types.json (token::write_component) — re-exported here so
-// callers only need `import cql.engine.storage.token;`.
 export import cql.engine.storage.token.wire;
 
 import plexdb.base;
@@ -27,11 +25,8 @@ export namespace cql::token {
     // Inverse of encode_token_be.
     S64 decode_token_be(const U8* src);
 
-    // Incremental counterpart to murmur3_token — lets a component encoder feed
-    // wire bytes straight into the hash via repeated update() calls instead of
-    // materializing them in an intermediate buffer first. Buffers only the
-    // trailing <16-byte carry between calls; finalize() applies the same tail
-    // handling as the one-shot implementation.
+    // murmur3_token over bytes given in pieces: finalize() equals murmur3_token of their
+    // concatenation.
     struct Murmur3State {
         U64 h1        = 0;
         U64 h2        = 0;

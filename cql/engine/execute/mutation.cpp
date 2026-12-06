@@ -11,6 +11,7 @@ import plexdb.btree.types;
 import plexdb.dynamic.tagged_union;
 import plexdb.os;
 import plexdb.tagged_union;
+import plexdb.dynamic.containers;
 
 import cql.column_types;
 import cql.language.column_value;
@@ -1240,10 +1241,8 @@ namespace cql::engine {
                     }
                     return true;
                 };
-                // @note tables without a clustering key have exactly one row blob per
-                // partition and can never have static columns, so the pk preamble is
-                // prepended here instead of maintaining a separate static page for it
-                // (matches write_row_blob's convention for the UPDATE path).
+                // @note a table without a clustering key keeps its partition key at the start
+                // of its single row blob, and has no static page
                 if (!schema::has_clustering_keys(*tbl)) {
                     DynamicArray<ColumnValue> pk_col_values;
                     DynamicArray<bool>        pk_col_present;

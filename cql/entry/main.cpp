@@ -14,6 +14,7 @@ import plexdb.argparse;
 import plexdb.threads;
 import plexdb.arena;
 import plexdb.aio;
+import plexdb.dynamic.tagged_union;
 
 import cql.engine;
 import cql.column_types;

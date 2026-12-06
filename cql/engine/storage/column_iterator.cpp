@@ -11,6 +11,7 @@ import plexdb.pager;
 import plexdb.btree;
 import plexdb.btree.types;
 import plexdb.blob;
+import plexdb.dynamic.containers;
 
 import cql.engine.storage.io;
 import cql.engine.storage.key;
@@ -73,10 +74,8 @@ namespace cql {
         it.metadata           = {};
         it.static_metadata    = {};
         it.injected_pk_values = {};
-        // Tables without a clustering key can never have static columns and have exactly one
-        // row blob per partition, so their pk preamble is prepended to that row blob instead
-        // of a separate static page (see engine.cpp's write_row_blob) — avoids doubling the
-        // per-partition page count for such tables.
+        // @note a table without a clustering key keeps its partition key at the start of its
+        // single row blob, and has no static page
         bool ck_less = !schema::has_clustering_keys(*table);
         if (page_idx != 0) {
             it.row_cursor = co_await blob::create_cursor(tx, page_idx);

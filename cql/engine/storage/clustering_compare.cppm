@@ -13,9 +13,6 @@ import cql.language.statements;
 using namespace plexdb;
 using namespace cql::column_types;
 
-// Clustering-key column ordering. Component encoding is the generic io.codec column-value
-// wire shape (used directly by callers, not re-exported here) — this module owns only the
-// per-column sort spec and the resulting byte-string comparator.
 export namespace cql::clustering_compare {
     struct ClusteringColumnSpec {
         type::Basic dtype;

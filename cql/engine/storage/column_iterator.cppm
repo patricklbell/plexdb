@@ -6,6 +6,7 @@ import plexdb.os;
 import plexdb.pager;
 import plexdb.btree;
 import plexdb.blob;
+import plexdb.dynamic.containers;
 
 import cql.language.column_value;
 import cql.engine.storage.io;

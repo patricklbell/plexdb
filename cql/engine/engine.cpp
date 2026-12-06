@@ -6,6 +6,7 @@ module cql.engine;
 import plexdb.pager;
 import plexdb.pager.types;
 import plexdb.tagged_union;
+import plexdb.dynamic.tagged_union;
 
 import cql.engine.execute.ddl;
 import cql.engine.schema;

@@ -5,6 +5,7 @@ import cql.engine.schema;
 import cql.language.types;
 import cql.engine.execute.evaluator;
 import cql.language.statements;
+import plexdb.dynamic.containers;
 
 using namespace plexdb;
 using namespace cql::column_types;

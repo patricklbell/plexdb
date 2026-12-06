@@ -7,6 +7,8 @@ module cql.native.decode;
 import plexdb.base;
 import plexdb.dynamic.containers;
 import plexdb.os;
+import plexdb.tagged_union;
+import plexdb.dynamic.tagged_union;
 
 import cql.column_types;
 import cql.language;

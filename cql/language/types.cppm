@@ -153,14 +153,7 @@ export namespace cql {
         }
 
         // ====================================================================
-        // type ast (parser-only)
-        //
-        // The parser cannot resolve `[ks.]name` references against the schema, so it emits a
-        // separate `ast::Type` tree that mirrors `type::Type` but uses `ast::UdtRef` (a textual
-        // [keyspace.]name) wherever `type::Type` would carry a `UDT*`. The engine converts
-        // `ast::Type` → `type::Type` via `schema::resolve_type_ast(...)` before any storage or
-        // type-checking takes place; resolution looks up the keyspace's UDT pool and binds a
-        // stable pointer.
+        // types as parsed: a UDT is named, not resolved (see schema::resolve_type_ast)
         // ====================================================================
         namespace ast {
             struct ListAst;

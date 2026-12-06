@@ -197,8 +197,7 @@ export namespace cql::test {
     }
 
     // Handshake variants (perform STARTUP before handing socket to client_fn).
-    // `version` selects the negotiated protocol (4 or 5) for the whole
-    // connection; defaults to 4 so existing callers are unaffected.
+    // `version` is the protocol version (4 or 5) for the whole connection.
     template<typename ClientFn>
     void run_native_server_with_handshake(ServerFixture& f, ClientFn&& client_fn, U8 version = 4) {
         run_native_server(f, [&](Socket& client, Notifier& interrupt) {

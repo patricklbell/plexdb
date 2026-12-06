@@ -8,14 +8,6 @@ import plexdb.dynamic.containers;
 
 using namespace plexdb;
 
-// The physical value shapes a CQL column can hold, and the tag (type::Basic) that selects
-// among them. Deliberately independent of cql.engine (no Schema/Table/AST dependency) so that
-// cql.native's wire codecs can depend on these shapes directly instead of on the engine as a
-// whole. cql.language.types/cql.language.column_value re-export this module unchanged, so existing
-// `import cql.language.types;`/`import cql.language.column_value;` call sites need no changes as
-// long as they also add `using namespace cql::column_types;` (this namespace is not itself
-// `cql`, so it isn't picked up implicitly the way plain `cql::` members are from code already
-// nested under `namespace cql { ... }`).
 export namespace cql::column_types {
     // ========================================================================
     // value types
@@ -209,13 +201,8 @@ export namespace cql::column_types {
         return plexdb::hash(plexdb::String8(buf, 16));
     }
 
-    // @note NOT nested in a `type` sub-namespace (unlike cql::engine::type::Type, the schema
-    // tree) — a second namespace also named `type` here would collide with cql::type wherever
-    // both get pulled in via `using namespace`, making every `type::X` reference ambiguous.
-    // cql.language.types re-exposes this as `cql::type::Basic` via a using-declaration so existing
-    // `type::Basic::X` call sites keep working without touching them.
-    // @warn be careful about changing these values as they are encoded directly in the schema's
-    // type registry, see schema.cppm
+    // @warn the values are stored in the schema: any change bumps schema::SCHEMA_FORMAT_VERSION
+    // @note not in a namespace named `type`, which would make `type::` ambiguous beside cql::type
     enum class Basic : U8 {
         ascii = 0,
         bigint,
@@ -243,7 +230,7 @@ export namespace cql::column_types {
     };
 
     // ========================================================================
-    // ColumnValue — the tagged union of every physical shape a column can hold
+    // column value
     // ========================================================================
     struct NestedColumnValue; // @note forward declare for recursive collection types
 

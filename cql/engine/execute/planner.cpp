@@ -606,11 +606,7 @@ namespace cql::planner {
                         Evaluated eval = evaluate(r.value, ctx);
                         if (r.operator_ == Operator::eq) {
                             if (!is_null_eval(eval) && io::evaluated_exceeds_max_key_size(eval)) {
-                                // @note build_row_locator returns a bare RowLocator/FilterPlan
-                                // pair (no PlanResult at this layer), so reuse the chain_violation
-                                // slot every caller (plan_select/update/delete) already checks
-                                // to surface a clean Invalid, the same way an illegal CK
-                                // restriction chain does.
+                                // @note reported through chain_violation: this layer has no PlanResult
                                 filter.chain_violation         = PlanError::TypeMismatch;
                                 filter.chain_violation_message = AutoString8("Key value too large");
                             } else if (!is_null_eval(eval)) {

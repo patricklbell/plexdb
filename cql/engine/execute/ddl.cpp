@@ -9,6 +9,9 @@ import plexdb.blob;
 import plexdb.btree;
 import plexdb.btree.types;
 import plexdb.os;
+import plexdb.tagged_union;
+import plexdb.dynamic.tagged_union;
+import plexdb.dynamic.containers;
 
 import cql.column_types;
 import cql.engine.storage.indexes;

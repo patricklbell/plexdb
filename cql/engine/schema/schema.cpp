@@ -10,6 +10,7 @@ import plexdb.dynamic.tagged_union;
 import plexdb.coroutine;
 import plexdb.os;
 import plexdb.support.sort;
+import plexdb.dynamic.containers;
 
 import cql.engine.schema.types;
 import cql.language.types;

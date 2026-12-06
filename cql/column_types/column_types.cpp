@@ -3,6 +3,8 @@ module cql.column_types;
 import plexdb.base;
 import plexdb.os;
 import plexdb.dynamic.containers;
+import plexdb.tagged_union;
+import plexdb.dynamic.tagged_union;
 
 using namespace plexdb;
 

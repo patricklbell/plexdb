@@ -933,12 +933,8 @@ namespace cql {
             return c.has_value() && apply_operator(*c, cer.operator_);
         }
 
-        // Type-aware path: reuses compare_column_value (Cassandra's AbstractType.compare per
-        // dtype — the same rules clustering/index keys sort by) rather than re-implementing
-        // per-type comparison here. This gets uuid/timeuuid/varint/decimal ordering right,
-        // which the untyped fallback below cannot. Only engages when the rhs term resolves
-        // cleanly to the column's own dtype; anything it can't resolve (implicit numeric
-        // widening, cross-type literals, etc.) falls through unchanged.
+        // Compared by the column's type when the right-hand side resolves to it; otherwise by
+        // the untyped fallback below, which misorders uuid, timeuuid, varint and decimal.
         if (type_matches_tag<ColumnValue>(lhs.value)) {
             const ColumnValue& lhs_cv = get<ColumnValue>(lhs.value);
             if (!type_matches_tag<Null>(lhs_cv) && type_matches_tag<type::Basic>(ctx.table->cols[*col_ci].type.value)) {
