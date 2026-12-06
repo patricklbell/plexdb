@@ -1,4 +1,6 @@
 module;
+#include <atomic>
+#include <new>
 #include <coroutine>
 #include <cstring>
 #include <plexdb/support/tracy/tracy.hpp>

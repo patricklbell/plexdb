@@ -1,6 +1,7 @@
 module;
 #include <catch2/catch_test_macros.hpp>
 #include <coroutine>
+#include <new>
 
 module cql.test.engine_helpers;
 
