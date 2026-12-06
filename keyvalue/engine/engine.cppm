@@ -12,6 +12,7 @@ import plexdb.btree;
 import plexdb.btree.types;
 import plexdb.blob;
 import plexdb.pager;
+import plexdb.directory;
 import plexdb.coroutine;
 import plexdb.tagged_union;
 
@@ -135,6 +136,12 @@ export namespace keyvalue::engine {
 
     template<typename E>
     concept Engine = Either<E, InMemoryEngine, PagedEngine>;
+
+    // The directory name of database 0's index.
+    constexpr char DATABASE_0[] = "resp.db.0";
+
+    // Opens database 0 of `pager`, creating its index on first use.
+    coroutine::Task<void> open(PagedEngine& engine, Pager& pager);
 
     coroutine::Task<AutoString8> read_key(Engine auto& engine, U64 id);
 
@@ -387,6 +394,19 @@ namespace keyvalue::engine {
                 co_return create_error("internal error"_as);
             }
         });
+    }
+
+    export coroutine::Task<void> open(PagedEngine& engine, Pager& pager) {
+        pager::WriteTx tx = co_await pager::begin_write(pager);
+        co_await directory::ensure(tx.handle);
+        Optional<U64> page = co_await directory::find(tx.handle, DATABASE_0);
+        if (!page) {
+            page = co_await btree::create_paged(tx.handle, IndexKeyPolicy{}, btree::FixedValuePolicy<sizeof(U64)>{});
+            co_await directory::set(tx.handle, DATABASE_0, *page);
+        }
+        co_await pager::commit(move(tx));
+        engine.index = {{}, *page, IndexKeyPolicy{}, btree::FixedValuePolicy<sizeof(U64)>{}};
+        engine.pager = &pager;
     }
 
     export template<Engine E>
