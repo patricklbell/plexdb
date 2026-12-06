@@ -88,7 +88,7 @@ namespace cql::engine {
 
     static bool is_regular_column(const schema::Table* tbl, U64 ci) {
         const schema::Column& c = tbl->cols[ci];
-        return !c.is_static && !c.tombstone && c.key_kind == schema::KeyKind::None;
+        return !c.is_static && !c.dropped && c.key_kind == schema::KeyKind::None;
     }
 
     Optional<io::RowMetadata> recompute_row_metadata(const schema::Table* tbl, const DynamicArray<bool>& col_present, const DynamicArray<Optional<io::CellMetadata>>& cell_meta, const RowMarker& marker) {
@@ -126,7 +126,7 @@ namespace cql::engine {
 
     bool any_static_cell(const schema::Table* tbl, const DynamicArray<bool>& col_present) {
         for (U64 si : tbl->static_col_indices) {
-            if (!tbl->cols[si].tombstone && si < col_present.length && col_present[si]) {
+            if (!tbl->cols[si].dropped && si < col_present.length && col_present[si]) {
                 return true;
             }
         }
@@ -202,7 +202,7 @@ namespace cql::engine {
 
         if (any_static) {
             auto is_active = [&](U64 idx) {
-                return idx < col_present.length && col_present[idx] && tbl->cols[idx].is_static;
+                return idx < col_present.length && col_present[idx] && tbl->cols[idx].is_static && !tbl->cols[idx].dropped;
             };
             auto has_cell_meta = [&](U64 idx) {
                 return is_active(idx) && idx < cell_meta.length && cell_meta[idx].has_value();
@@ -272,7 +272,7 @@ namespace cql::engine {
         co_return RowRange{move(start_it), move(stop_it)};
     }
 
-    coroutine::Task<void> remove_partition_if_empty(pager::WriteHandle tx, schema::Table* tbl, TArrayView<const U8, U16> pk_bytes, const schema::PartitionEntry& entry) {
+    coroutine::Task<void> remove_partition_if_empty(pager::WriteHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk_bytes, const schema::PartitionEntry& entry) {
         schema::ClusteringBTree ck_btree{
             tx, entry.data_page,
             schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}

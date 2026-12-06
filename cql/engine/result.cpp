@@ -60,6 +60,10 @@ namespace cql::engine {
         return {.kind = FailureKind::Invalid, .message = move(msg)};
     }
 
+    Failure invalid(String8 msg) {
+        return {.kind = FailureKind::Invalid, .message = AutoString8(msg)};
+    }
+
     Failure system_keyspace_invalid() {
         return {.kind = FailureKind::Invalid, .message = AutoString8("system keyspaces cannot be modified")};
     }

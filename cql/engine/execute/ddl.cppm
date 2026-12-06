@@ -10,23 +10,25 @@ import plexdb.pager;
 
 import cql.engine.result;
 import cql.engine.schema;
+import cql.engine.schema.store;
 import cql.language.statements;
 
 using namespace plexdb;
 
 export namespace cql::engine {
-    // Schema statements, inside the exclusive write transaction `tx`. `schema` is the next
-    // version, published once `tx` commits. `current_keyspace` resolves unqualified names.
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const CreateKeyspace& stmt);
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const AlterKeyspace& stmt);
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const DropKeyspace& stmt);
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const CreateTable& stmt);
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const AlterTable& stmt);
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const DropTable& stmt);
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const TruncateTable& stmt);
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const CreateIndex& stmt);
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const DropIndex& stmt);
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const CreateType& stmt);
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const AlterType& stmt);
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const DropType& stmt);
+    // Schema statements, inside the exclusive write transaction `tx`. Each validates against
+    // `schema`, the newest version, writes the schema rows the statement changes and marks them
+    // in `changes`. `current_keyspace` resolves unqualified names.
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const CreateKeyspace& stmt);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const AlterKeyspace& stmt);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const DropKeyspace& stmt);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const CreateTable& stmt);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const AlterTable& stmt);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const DropTable& stmt);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const TruncateTable& stmt);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const CreateIndex& stmt);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const DropIndex& stmt);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const CreateType& stmt);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const AlterType& stmt);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, schema::store::Changes& changes, const DropType& stmt);
 }

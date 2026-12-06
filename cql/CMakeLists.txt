@@ -73,7 +73,10 @@ target_sources(plexdb_cql
             language/types.cppm
             engine/schema/schema.cppm
             engine/schema/schema.types.cppm
-            engine/schema/system_tables.cppm
+            engine/schema/store.cppm
+            engine/schema/generated/builtin_tables.cppm
+            engine/execute/system_views.cppm
+            engine/storage/row_store.cppm
             engine/storage/clustering_compare.cppm
             engine/storage/column_iterator.cppm
             engine/storage/generated/io_codec_wire.cppm
@@ -121,7 +124,9 @@ target_sources(plexdb_cql
         language/types.cpp
         engine/schema/schema.cpp
         engine/schema/schema.types.cpp
-        engine/schema/system_tables.cpp
+        engine/schema/store.cpp
+        engine/execute/system_views.cpp
+        engine/storage/row_store.cpp
         engine/storage/clustering_compare.cpp
         engine/storage/column_iterator.cpp
         engine/storage/generated/io_codec_sync.cpp

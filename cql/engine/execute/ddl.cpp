@@ -1,6 +1,5 @@
 module;
 #include <coroutine>
-#include <cstring>
 #include <plexdb/support/tracy/tracy.hpp>
 
 module cql.engine.execute.ddl;
@@ -9,16 +8,19 @@ import plexdb.blob;
 import plexdb.btree;
 import plexdb.btree.types;
 import plexdb.os;
+import plexdb.os.time;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 import plexdb.dynamic.containers;
+import plexdb.dynamic.shared;
 
 import cql.column_types;
 import cql.engine.storage.indexes;
 import cql.engine.storage.io;
+import cql.engine.schema.builtin;
 import cql.engine.schema.name_resolution;
-import cql.engine.schema.system_tables;
 import cql.engine.storage.rows;
+import cql.engine.storage.row_store;
 import cql.engine.schema.types;
 import cql.language.types;
 import cql.log;
@@ -26,9 +28,32 @@ import cql.log;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    // After a regular column is dropped, rewrites every row without its cells. A row that was
-    // only alive through dropped cells (no marker, no other regular cell) is deleted.
-    static coroutine::Task<void> compact_after_column_drop(pager::WriteHandle tx, schema::Table* tbl) {
+    namespace store = schema::store;
+    namespace ss    = schema::builtin::system_schema;
+
+    static Failure config_error(AutoString8 message) {
+        return Failure{.kind = FailureKind::ConfigError, .message = move(message)};
+    }
+
+    static Failure config_error(String8 message) {
+        return config_error(AutoString8(message));
+    }
+
+    static Failure syntax_error(AutoString8 message) {
+        return Failure{.kind = FailureKind::SyntaxError, .message = move(message)};
+    }
+
+    static String8 cstr(const char* s) {
+        return String8(s, __builtin_strlen(s));
+    }
+
+    // ========================================================================
+    // dropping columns
+    // ========================================================================
+    // Rewrites every row of `tbl`, whose dropped columns are marked but keep their types, without
+    // the dropped cells. A row that was only alive through dropped cells (no marker, no other
+    // regular cell) is deleted, and so is a partition left with no rows and no static cell.
+    static coroutine::Task<void> compact_after_column_drop(pager::WriteHandle tx, schema::Table* tbl, bool dropped_static) {
         const bool have_indexes = tbl->indexes.length > 0;
 
         struct PartitionRef {
@@ -50,7 +75,7 @@ namespace cql::engine {
             }
         }
 
-        for (const PartitionRef& part : partitions) {
+        for (PartitionRef& part : partitions) {
             auto part_key = TArrayView<const U8, U16>(part.key.ptr, static_cast<U16>(part.key.length));
             if (!schema::has_clustering_keys(*tbl)) {
                 DynamicArray<ColumnValue>                cv;
@@ -69,6 +94,14 @@ namespace cql::engine {
                 co_await btree::remove(partition_tree, part_key);
                 co_await clear_indexes_for_deleted_row(tx, tbl, part_key, NO_CK_BYTES, have_indexes, cv, present);
                 continue;
+            }
+
+            if (dropped_static && part.entry.static_page != 0) {
+                DynamicArray<ColumnValue>                cv;
+                DynamicArray<bool>                       present;
+                DynamicArray<Optional<io::CellMetadata>> cell_meta;
+                co_await read_row_into(tx, tbl, 0, part.entry.static_page, cv, present, nullptr, &cell_meta);
+                co_await rewrite_static(tx, part.entry, tbl, cv, present, cell_meta);
             }
 
             schema::ClusteringBTree ck_btree{
@@ -92,7 +125,6 @@ namespace cql::engine {
                     co_await it.advance();
                 }
             }
-            bool removed_any = false;
             for (const RowRef& row : rows) {
                 auto                                     ck_v = TArrayView<const U8, U16>(row.key.ptr, static_cast<U16>(row.key.length));
                 DynamicArray<ColumnValue>                cv;
@@ -110,65 +142,207 @@ namespace cql::engine {
                 co_await blob::remove(row_blob);
                 co_await btree::remove(ck_btree, ck_v);
                 co_await clear_indexes_for_deleted_row(tx, tbl, part_key, ck_v, have_indexes, cv, present);
-                removed_any = true;
             }
-            if (removed_any) {
-                co_await remove_partition_if_empty(tx, tbl, part_key, part.entry);
-            }
+            co_await remove_partition_if_empty(tx, tbl, part_key, part.entry);
         }
     }
 
-    static Failure keyspace_options_failure(schema::Error error, String8 message) {
-        switch (error) {
-            case schema::Error::SyntaxOptions:
-                return Failure{.kind = FailureKind::SyntaxError, .message = AutoString8(message)};
-            case schema::Error::InvalidOptions:
-                return Failure{.kind = FailureKind::ConfigError, .message = AutoString8(message)};
+    // ========================================================================
+    // table options
+    //   Each WITH option sets the system_schema.tables column of its name; builtin::TABLE_OPTIONS
+    //   gives its bounds.
+    // ========================================================================
+    static Optional<AutoString8> option_text(const OptionValue& v) {
+        if (type_matches_tag<AutoString8>(v)) {
+            return get<AutoString8>(v);
+        }
+        if (!type_matches_tag<Literal>(v)) {
+            return {};
+        }
+        const auto& value = get<Literal>(v).value;
+        if (type_matches_tag<AutoString8>(value)) {
+            return get<AutoString8>(value);
+        }
+        if (type_matches_tag<S64>(value)) {
+            return plexdb::to_str(get<S64>(value));
+        }
+        if (type_matches_tag<F64>(value)) {
+            return plexdb::to_str(get<F64>(value));
+        }
+        if (type_matches_tag<bool>(value)) {
+            return AutoString8(get<bool>(value) ? "true" : "false");
+        }
+        return {};
+    }
+
+    static Optional<AutoString8> term_text(const Term& term) {
+        if (!type_matches_tag<Literal>(term.value)) {
+            return {};
+        }
+        return option_text(OptionValue{get<Literal>(term.value)});
+    }
+
+    static Optional<F64> option_number(const OptionValue& v) {
+        if (type_matches_tag<Literal>(v)) {
+            const auto& value = get<Literal>(v).value;
+            if (type_matches_tag<S64>(value)) {
+                return F64(get<S64>(value));
+            }
+            if (type_matches_tag<F64>(value)) {
+                return get<F64>(value);
+            }
+        }
+        Optional<AutoString8> text = option_text(v);
+        if (!text || text->length == 0) {
+            return {};
+        }
+        for (U64 i = 0; i < text->length; i++) {
+            char c = text->c_str[i];
+            if (!((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E')) {
+                return {};
+            }
+        }
+        return f64_from_str(*text);
+    }
+
+    static Optional<Failure> check_bounds(const schema::builtin::TableOptionSpec& o, F64 value, String8 text) {
+        if (o.has_min && (o.min_exclusive ? value <= o.min : value < o.min)) {
+            return config_error(AutoString8(cstr(o.name)) + " must be greater than " + String8(o.min_exclusive ? "" : "or equal to ") + plexdb::to_str(o.min) + " (got " + text + ")");
+        }
+        if (o.has_max && value > o.max) {
+            return config_error(AutoString8(cstr(o.name)) + " must be less than or equal to " + plexdb::to_str(o.max) + " (got " + text + ")");
+        }
+        return {};
+    }
+
+    static Optional<Failure> set_map_option(const schema::builtin::TableOptionSpec& o, ColumnValue& out, const OptionValue& v) {
+        if (!type_matches_tag<MapLiteral>(v)) {
+            return syntax_error(AutoString8("Invalid value for property '") + cstr(o.name) + "'. It should be a map.");
+        }
+        DynamicMap<NestedColumnValue, NestedColumnValue> m;
+        bool                                             has_class = false;
+        for (const auto& [key_term, value_term] : get<MapLiteral>(v).key_values) {
+            Optional<AutoString8> key   = term_text(key_term);
+            Optional<AutoString8> value = term_text(value_term);
+            if (!key || !value) {
+                return syntax_error(AutoString8("Invalid value for property '") + cstr(o.name) + "'");
+            }
+            if (*key == "class") {
+                has_class = true;
+                if (cstr(o.class_package).length > 0 && !find(String8(*value), '.')) {
+                    *value = AutoString8(cstr(o.class_package)) + String8(*value);
+                }
+            }
+            insert(m, NestedColumnValue{ColumnValue{move(*key)}}, NestedColumnValue{ColumnValue{move(*value)}});
+        }
+        if (cstr(o.name) == "compaction" && !has_class) {
+            return config_error("Missing sub-option 'class' for the 'compaction' option.");
+        }
+        // @note Cassandra stores an empty compression map as compression disabled
+        if (cstr(o.name) == "compression" && length(m) == 0) {
+            insert(m, NestedColumnValue{ColumnValue{AutoString8("enabled")}}, NestedColumnValue{ColumnValue{AutoString8("false")}});
+        }
+        out = ColumnValue{move(m)};
+        return {};
+    }
+
+    static Optional<Failure> set_table_option(store::Row& row, const schema::Table& tables, bool creating, String8 key, const OptionValue& v) {
+        for (const char* obsolete : schema::builtin::OBSOLETE_TABLE_OPTIONS) {
+            if (cstr(obsolete) == key) {
+                return syntax_error(AutoString8("Unknown property '") + key + "'");
+            }
+        }
+        if (key == "id") {
+            if (!creating) {
+                return config_error("Cannot alter table id.");
+            }
+            if (!type_matches_tag<Literal>(v) || !type_matches_tag<UUID>(get<Literal>(v).value)) {
+                return config_error("Invalid table id");
+            }
+            row[ss::tables::id] = ColumnValue{get<UUID>(get<Literal>(v).value)};
+            return {};
+        }
+        const schema::builtin::TableOptionSpec* spec = nullptr;
+        for (const schema::builtin::TableOptionSpec& o : schema::builtin::TABLE_OPTIONS) {
+            spec = cstr(o.name) == key ? &o : spec;
+        }
+        if (spec == nullptr) {
+            return syntax_error(AutoString8("Unknown property '") + key + "'");
+        }
+        const type::Type& type = tables.cols[spec->column].type;
+        if (!type_matches_tag<type::Basic>(type.value)) {
+            return set_map_option(*spec, row[spec->column], v);
+        }
+        Optional<AutoString8> text = option_text(v);
+        if (!text) {
+            return syntax_error(AutoString8("Invalid value for property '") + key + "'");
+        }
+        switch (get<type::Basic>(type.value)) {
+            case type::Basic::boolean: {
+                if (*text != "true" && *text != "false") {
+                    return syntax_error(AutoString8("Invalid boolean value '") + String8(*text) + "' for '" + key + "'");
+                }
+                row[spec->column] = ColumnValue{U8(*text == "true")};
+                return {};
+            }
+            case type::Basic::double_:
+            case type::Basic::int_: {
+                Optional<F64> number = option_number(v);
+                bool          is_int = get<type::Basic>(type.value) == type::Basic::int_;
+                if (!number || (is_int && *number != F64(S64(*number)))) {
+                    return syntax_error(AutoString8("Invalid ") + (is_int ? "integer" : "double") + " value '" + String8(*text) + "' for '" + key + "'");
+                }
+                if (auto bad = check_bounds(*spec, *number, *text)) {
+                    return bad;
+                }
+                row[spec->column] = is_int ? ColumnValue{S32(*number)} : ColumnValue{F64(*number)};
+                return {};
+            }
             default:
-                return server_error(message);
+                row[spec->column] = ColumnValue{move(*text)};
+                return {};
         }
     }
 
     // ========================================================================
     // keyspaces
     // ========================================================================
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8, const CreateKeyspace& stmt) {
-        if (is_system_keyspace(stmt.name)) {
+    static Failure keyspace_options_failure(schema::Error error, String8 message) {
+        switch (error) {
+            case schema::Error::SyntaxOptions:
+                return syntax_error(AutoString8(message));
+            case schema::Error::InvalidOptions:
+                return config_error(AutoString8(message));
+            default:
+                return server_error(message);
+        }
+    }
+
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8, store::Changes& changes, const CreateKeyspace& stmt) {
+        if (schema::is_reserved_keyspace(stmt.name) || schema::read_keyspace(schema, stmt.name).value != nullptr) {
             if (stmt.if_not_exists) {
                 co_return Done{};
             }
             co_return keyspace_already_exists(stmt.name);
         }
-
         // @note Cassandra/Scylla allow keyspace names up to 192 chars.
         if (stmt.name.length > 192) {
-            co_return Failure{
-                .kind    = FailureKind::Invalid,
-                .message = AutoString8("Keyspace name exceeds 192 characters"),
-            };
+            co_return invalid("Keyspace name exceeds 192 characters");
         }
-
-        if (auto existing = schema::read_keyspace(schema, stmt.name).value; existing != nullptr) {
-            if (stmt.if_not_exists) {
-                co_return Done{};
-            }
-            co_return keyspace_already_exists(stmt.name);
+        auto options = schema::parse_keyspace_options(stmt.options);
+        if (options.error != schema::Error::None) {
+            co_return keyspace_options_failure(options.error, options.message);
         }
-
-        auto ks_res = co_await schema::create_keyspace(schema, stmt);
-        if (ks_res.value == nullptr) {
-            co_return keyspace_options_failure(ks_res.error, ks_res.message);
-        }
-
+        co_await store::put_keyspace(tx, schema, stmt.name, options.value);
+        store::mark_keyspace(changes, stmt.name);
         co_return schema_changed(SchemaChangeType::Created, SchemaChangeTarget::Keyspace, stmt.name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8, const AlterKeyspace& stmt) {
-        if (is_system_keyspace(stmt.keyspace)) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8, store::Changes& changes, const AlterKeyspace& stmt) {
+        if (schema::is_reserved_keyspace(stmt.keyspace)) {
             co_return system_keyspace_invalid();
         }
-
-        auto ks = schema::read_keyspace(schema, stmt.keyspace).value;
+        schema::Keyspace* ks = schema::read_keyspace(schema, stmt.keyspace).value;
         if (ks == nullptr) {
             if (stmt.if_exists) {
                 co_return Done{};
@@ -176,74 +350,184 @@ namespace cql::engine {
             co_return keyspace_not_found(stmt.keyspace);
         }
 
-        // ALTER KEYSPACE must specify at least one replication option when changing
-        // strategy. CREATE allows defaults, but ALTER requires explicit options for
-        // SimpleStrategy (replication_factor) and NetworkTopologyStrategy (any DC).
-        for (const auto& opt : stmt.options.identifier_values) {
-            if (opt.first != "replication") {
+        // ALTER KEYSPACE must give a replication option besides the class.
+        for (const auto& [key, value] : stmt.options.identifier_values) {
+            if (key != "replication" || !type_matches_tag<MapLiteral>(value)) {
                 continue;
             }
-            if (!type_matches_tag<MapLiteral>(opt.second)) {
-                continue;
-            }
-            const auto& m               = get<MapLiteral>(opt.second);
-            U64         non_class_count = 0;
-            for (const auto& [kt, vt] : m.key_values) {
-                if (!type_matches_tag<Literal>(kt.value)) {
-                    continue;
-                }
-                const auto& kc = get<Literal>(kt.value);
-                if (!type_matches_tag<AutoString8>(kc.value)) {
-                    continue;
-                }
-                if (get<AutoString8>(kc.value) != "class") {
-                    non_class_count++;
-                }
+            U64 non_class_count = 0;
+            for (const auto& kv : get<MapLiteral>(value).key_values) {
+                Optional<AutoString8> name = term_text(kv.first);
+                non_class_count += name && *name != "class" ? 1 : 0;
             }
             if (non_class_count == 0) {
-                co_return Failure{
-                    .kind    = FailureKind::ConfigError,
-                    .message = AutoString8("ALTER KEYSPACE requires at least one replication option"),
-                };
+                co_return config_error("ALTER KEYSPACE requires at least one replication option");
             }
         }
 
-        if (auto altered = co_await schema::alter_keyspace(schema, *ks, stmt.options); altered.error != schema::Error::None) {
-            co_return keyspace_options_failure(altered.error, altered.message);
+        schema::KeyspaceOptionsParsed current{
+            .replication_class  = ks->replication_class,
+            .replication_factor = ks->replication_factor,
+            .do_durable_writes  = ks->do_durable_writes,
+        };
+        auto options = schema::parse_keyspace_options(stmt.options, current);
+        if (options.error != schema::Error::None) {
+            co_return keyspace_options_failure(options.error, options.message);
         }
+        co_await store::put_keyspace(tx, schema, stmt.keyspace, options.value);
+        store::mark_keyspace(changes, stmt.keyspace);
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Keyspace, stmt.keyspace);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8, const DropKeyspace& stmt) {
-        if (is_system_keyspace(stmt.keyspace)) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8, store::Changes& changes, const DropKeyspace& stmt) {
+        if (schema::is_reserved_keyspace(stmt.keyspace)) {
             co_return system_keyspace_invalid();
         }
-
-        auto ks = schema::read_keyspace(schema, stmt.keyspace).value;
-        if (ks == nullptr) {
+        if (schema::read_keyspace(schema, stmt.keyspace).value == nullptr) {
             if (stmt.if_exists) {
                 co_return Done{};
             }
             co_return keyspace_not_found(stmt.keyspace);
         }
-
-        co_await schema::delete_keyspace(schema, stmt.keyspace);
-
+        co_await store::drop_keyspace(tx, schema, stmt.keyspace);
+        store::mark_keyspace(changes, stmt.keyspace);
         co_return schema_changed(SchemaChangeType::Dropped, SchemaChangeTarget::Keyspace, stmt.keyspace, "");
     }
 
     // ========================================================================
     // tables
     // ========================================================================
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const CreateTable& stmt) {
+    static bool ast_is_basic(const type::ast::Type& t, type::Basic basic) {
+        return type_matches_tag<type::Basic>(t.value) && get<type::Basic>(t.value) == basic;
+    }
+
+    static bool ast_contains_counter(const type::ast::Type& t) {
+        return visit(t.value, [&](const auto& v) -> bool {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, type::Basic>) {
+                return v == type::Basic::counter;
+            } else if constexpr (SameAs<T, type::ast::ListAst> || SameAs<T, type::ast::VectorAst>) {
+                return ast_contains_counter(v.element);
+            } else if constexpr (SameAs<T, type::ast::SetAst>) {
+                return ast_contains_counter(v.key);
+            } else if constexpr (SameAs<T, type::ast::MapAst>) {
+                return ast_contains_counter(v.key) || ast_contains_counter(v.value);
+            } else if constexpr (SameAs<T, type::ast::TupleAst>) {
+                for (const auto& e : v.elements) {
+                    if (ast_contains_counter(e)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else {
+                static_assert(SameAs<T, type::ast::UdtRef>, "unhandled ast::Type variant");
+                return false;
+            }
+        });
+    }
+
+    struct PrimaryKeyDefs {
+        DynamicArray<U64> partition; // indices into column_definitions, in key order
+        DynamicArray<U64> clustering;
+    };
+
+    static Optional<PrimaryKeyDefs> primary_key_defs(const CreateTable& create) {
+        PrimaryKeyDefs keys{};
+        for (U64 i = 0; i < create.column_definitions.length; i++) {
+            if (create.column_definitions[i].primary_key) {
+                push_back(keys.partition, i);
+                return keys;
+            }
+        }
+        if (!create.primary_key) {
+            return {};
+        }
+        auto def_of = [&](String8 name) -> Optional<U64> {
+            for (U64 i = 0; i < create.column_definitions.length; i++) {
+                if (create.column_definitions[i].name.identifier == name) {
+                    return i;
+                }
+            }
+            return {};
+        };
+        const auto& pk = *create.primary_key;
+        if (type_matches_tag<ColumnName>(pk.partition_key.column_or_columns)) {
+            if (auto i = def_of(get<ColumnName>(pk.partition_key.column_or_columns).identifier)) {
+                push_back(keys.partition, *i);
+            }
+        } else {
+            for (const auto& name : get<DynamicArray<ColumnName>>(pk.partition_key.column_or_columns)) {
+                if (auto i = def_of(name.identifier)) {
+                    push_back(keys.partition, *i);
+                }
+            }
+        }
+        for (const auto& name : pk.clustering_columns) {
+            if (auto i = def_of(name.identifier)) {
+                push_back(keys.clustering, *i);
+            }
+        }
+        if (keys.partition.length == 0) {
+            return {};
+        }
+        return keys;
+    }
+
+    static Optional<U64> position_in(const DynamicArray<U64>& defs, U64 def) {
+        for (U64 i = 0; i < defs.length; i++) {
+            if (defs[i] == def) {
+                return i;
+            }
+        }
+        return {};
+    }
+
+    // Rejects a key, counter or static column Cassandra rejects, or one the engine cannot store.
+    static Optional<Failure> check_columns(const CreateTable& create, const PrimaryKeyDefs& keys) {
+        bool any_counter = false, any_non_counter = false;
+        for (U64 i = 0; i < create.column_definitions.length; i++) {
+            const ColumnDefinition& def    = create.column_definitions[i];
+            bool                    is_key = position_in(keys.partition, i) || position_in(keys.clustering, i);
+            if (is_key && ast_is_basic(def.type, type::Basic::counter)) {
+                return invalid("counter type is not supported for PRIMARY KEY");
+            }
+            if (is_key && ast_is_basic(def.type, type::Basic::duration)) {
+                return invalid("duration type is not supported for PRIMARY KEY");
+            }
+            if (is_key && !type_matches_tag<type::Basic>(def.type.value)) {
+                return invalid(AutoString8("Invalid type for PRIMARY KEY component ") + String8(def.name.identifier) + ": only scalar types are supported");
+            }
+            if (!ast_is_basic(def.type, type::Basic::counter) && ast_contains_counter(def.type)) {
+                return invalid("counter type is not allowed inside collections");
+            }
+            if (def.mask) {
+                return invalid("MASK is not supported");
+            }
+            if (def._static && keys.clustering.length == 0) {
+                return invalid("static columns require at least one clustering column");
+            }
+            if (def._static && is_key) {
+                return invalid("primary key columns cannot be static");
+            }
+            if (!is_key) {
+                any_counter     = any_counter || ast_is_basic(def.type, type::Basic::counter);
+                any_non_counter = any_non_counter || !ast_is_basic(def.type, type::Basic::counter);
+            }
+        }
+        if (any_counter && any_non_counter) {
+            return invalid("Cannot mix counter and non counter columns in the same table");
+        }
+        return {};
+    }
+
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const CreateTable& stmt) {
         String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
         ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }
         schema::Keyspace* ks = resolved.keyspace;
-
-        if (auto existing = schema::read_table(*ks, stmt.name.table_name); existing.value != nullptr) {
+        if (schema::read_table(*ks, stmt.name.table_name).value != nullptr) {
             if (stmt.if_not_exists) {
                 co_return Done{};
             }
@@ -253,41 +537,197 @@ namespace cql::engine {
         for (U64 i = 0; i < stmt.column_definitions.length; i++) {
             for (U64 j = i + 1; j < stmt.column_definitions.length; j++) {
                 if (stmt.column_definitions[i].name.identifier == stmt.column_definitions[j].name.identifier) {
-                    co_return Failure{
-                        .kind    = FailureKind::Invalid,
-                        .message = AutoString8("Multiple definition of identifier ") + AutoString8(stmt.column_definitions[i].name.identifier),
-                    };
+                    co_return invalid(AutoString8("Multiple definition of identifier ") + AutoString8(stmt.column_definitions[i].name.identifier));
                 }
             }
         }
-
-        auto tbl_res = co_await schema::create_table(schema, *ks, stmt);
-        if (tbl_res.value == nullptr) {
-            if (tbl_res.error == schema::Error::SyntaxOptions) {
-                co_return Failure{
-                    .kind    = FailureKind::SyntaxError,
-                    .message = AutoString8(tbl_res.message),
-                };
-            }
-            if (tbl_res.error == schema::Error::InvalidOptions) {
-                co_return Failure{
-                    .kind    = FailureKind::Invalid,
-                    .message = AutoString8(tbl_res.message),
-                };
-            }
-            if (tbl_res.error == schema::Error::MissingPrimaryKey) {
-                co_return Failure{
-                    .kind    = FailureKind::Invalid,
-                    .message = AutoString8("No PRIMARY KEY specified (exactly one required)"),
-                };
-            }
-            co_return server_error("Failed to create table");
+        U64 inline_keys = 0;
+        for (const ColumnDefinition& def : stmt.column_definitions) {
+            inline_keys += def.primary_key ? 1 : 0;
+        }
+        if (inline_keys > 1 || (inline_keys == 1 && stmt.primary_key)) {
+            co_return invalid("Multiple PRIMARY KEYs specified");
+        }
+        Optional<PrimaryKeyDefs> keys = primary_key_defs(stmt);
+        if (!keys) {
+            co_return invalid("No PRIMARY KEY specified (exactly one required)");
+        }
+        if (auto bad = check_columns(stmt, *keys)) {
+            co_return move(*bad);
         }
 
+        DynamicArray<Sort> orders;
+        resize(orders, keys->clustering.length);
+        for (Sort& order : orders) {
+            order = Sort::ASC;
+        }
+        store::Row row = store::new_table_row(schema, ks_name, stmt.name.table_name, store::new_table_id());
+        for (const auto& option : stmt.options.value) {
+            Optional<Failure> bad = visit(option, [&](const auto& o) -> Optional<Failure> {
+                using O = RemoveCVRef<decltype(o)>;
+                if constexpr (SameAs<O, CreateTable::CompactStorage>) {
+                    log::schema_info("ignoring COMPACT STORAGE (single-node no-op)");
+                    return {};
+                } else if constexpr (SameAs<O, CreateTable::ClusteringOrder>) {
+                    for (U64 i = 0; i < o.column_orders.length; i++) {
+                        if (i >= orders.length || stmt.column_definitions[keys->clustering[i]].name.identifier != o.column_orders[i].column.identifier) {
+                            return invalid("CLUSTERING ORDER BY must list a sequential prefix of the table's clustering columns");
+                        }
+                        orders[i] = o.column_orders[i].sort;
+                    }
+                    return {};
+                } else {
+                    return set_table_option(row, store::builtin_table(schema, ss::tables::TABLE), true, o.first, o.second);
+                }
+            });
+            if (bad) {
+                co_return move(*bad);
+            }
+        }
+
+        DynamicArray<type::Type> types;
+        reserve(types, stmt.column_definitions.length);
+        for (const ColumnDefinition& def : stmt.column_definitions) {
+            auto type = schema::resolve_type_ast(&*ks->types, ks_name, def.type);
+            if (type.error != schema::Error::None) {
+                co_return invalid(AutoString8(type.message));
+            }
+            push_back(types, move(type.value));
+        }
+        DynamicArray<store::NewColumn> columns;
+        for (U64 i = 0; i < stmt.column_definitions.length; i++) {
+            const ColumnDefinition& def = stmt.column_definitions[i];
+            store::NewColumn        col{.name = def.name.identifier, .type = &types[i], .is_static = def._static};
+            if (auto p = position_in(keys->partition, i)) {
+                col.key_kind     = schema::KeyKind::PartitionKey;
+                col.key_position = static_cast<U16>(*p);
+            } else if (auto c = position_in(keys->clustering, i)) {
+                col.key_kind     = schema::KeyKind::ClusteringKey;
+                col.key_position = static_cast<U16>(*c);
+                col.order        = orders[*c];
+            }
+            push_back(columns, col);
+        }
+        co_await store::create_table(tx, schema, row, columns);
+        store::mark_table(changes, ks_name, stmt.name.table_name);
         co_return schema_changed(SchemaChangeType::Created, SchemaChangeTarget::Table, ks_name, stmt.name.table_name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const AlterTable& stmt) {
+    static Optional<Failure> index_on_column(const schema::Table& tbl, String8 column) {
+        for (const schema::Index& idx : tbl.indexes) {
+            if (String8(tbl.cols[idx.col_idx].name) == column) {
+                return invalid(AutoString8("Cannot drop column ") + column + " because it has dependent secondary indexes (" + String8(idx.name) + ")");
+            }
+        }
+        return {};
+    }
+
+    static coroutine::Task<ExecutionResult> add_columns(const schema::Schema& schema, pager::WriteHandle tx, String8 ks_name, const schema::Table& tbl, const AlterTable::AddColumnInstruction& instr, store::Changes& changes) {
+        U64 slot = tbl.cols.length;
+        for (const ColumnDefinition& def : instr.column_definitions) {
+            auto type = schema::resolve_type_ast(&*tbl.types, ks_name, def.type);
+            if (type.error != schema::Error::None) {
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8(type.message), .keyspace = AutoString8(ks_name)};
+            }
+            if (schema::find_column(tbl, def.name.identifier)) {
+                if (instr.if_not_exists) {
+                    continue;
+                }
+                co_return invalid("Column already exists");
+            }
+            if (def._static && !schema::has_clustering_keys(tbl)) {
+                co_return invalid("Static columns are only useful (and thus allowed) if the table has at least one clustering column");
+            }
+            Optional<store::Row> dropped = co_await store::find_dropped_column(tx, schema, ks_name, tbl.name, def.name.identifier);
+            if (dropped) {
+                bool same_type = String8(get<AutoString8>((*dropped)[ss::dropped_columns::type])) == String8(plexdb::to_str(type.value));
+                bool same_kind = (String8(get<AutoString8>((*dropped)[ss::dropped_columns::kind])) == "static") == def._static;
+                if (!same_type || !same_kind) {
+                    if (instr.if_not_exists) {
+                        continue;
+                    }
+                    co_return invalid("Cannot re-add previously dropped column");
+                }
+            }
+            co_await store::add_column(tx, schema, ks_name, tbl.name, store::NewColumn{.name = def.name.identifier, .type = &type.value, .is_static = def._static}, slot++);
+        }
+        store::mark_table(changes, ks_name, tbl.name);
+        co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, tbl.name);
+    }
+
+    static coroutine::Task<ExecutionResult> drop_columns(const schema::Schema& schema, pager::WriteHandle tx, String8 ks_name, const schema::Table& tbl, const AlterTable::DropColumnInstruction& instr, store::Changes& changes) {
+        // Every column is checked before any is dropped, so a rejected statement changes nothing.
+        schema::Table working        = tbl;
+        bool          dropped_static = false;
+        for (const ColumnName& name : instr.columns) {
+            Optional<U64> col = schema::find_column(tbl, name.identifier);
+            if (!col) {
+                if (instr.if_exists) {
+                    continue;
+                }
+                co_return invalid("Column does not exist");
+            }
+            if (tbl.cols[*col].key_kind != schema::KeyKind::None) {
+                co_return invalid(AutoString8("Cannot drop PRIMARY KEY part ") + String8(name.identifier));
+            }
+            if (auto bad = index_on_column(tbl, name.identifier)) {
+                co_return move(*bad);
+            }
+            working.cols[*col].dropped = true;
+            dropped_static             = dropped_static || tbl.cols[*col].is_static;
+        }
+        S64 now = static_cast<S64>(os::unix_ms_now());
+        for (U64 ci = 0; ci < tbl.cols.length; ci++) {
+            if (working.cols[ci].dropped && !tbl.cols[ci].dropped) {
+                co_await store::drop_column(tx, schema, ks_name, tbl.name, tbl.cols[ci], now);
+            }
+        }
+        schema::finish_table(working);
+        co_await compact_after_column_drop(tx, &working, dropped_static);
+        store::mark_table(changes, ks_name, tbl.name);
+        co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, tbl.name);
+    }
+
+    static coroutine::Task<ExecutionResult> rename_columns(const schema::Schema& schema, pager::WriteHandle tx, String8 ks_name, const schema::Table& tbl, const AlterTable::RenameColumnInstruction& instr, store::Changes& changes) {
+        AutoString8 qualified = AutoString8(ks_name) + "." + String8(tbl.name);
+        for (const auto& [from, to] : instr.old_to_new_columns) {
+            Optional<U64> col = schema::find_column(tbl, from.identifier);
+            if (!col) {
+                if (instr.if_exists) {
+                    continue;
+                }
+                co_return invalid(AutoString8("Cannot rename unknown column ") + String8(from.identifier) + " in table " + String8(qualified));
+            }
+            if (schema::find_column(tbl, to.identifier)) {
+                co_return invalid(AutoString8("Cannot rename column ") + String8(from.identifier) + " to " + String8(to.identifier) + " in table " + String8(qualified) + "; another column of that name already exist");
+            }
+            if (tbl.cols[*col].key_kind == schema::KeyKind::None) {
+                co_return invalid(AutoString8("Cannot rename non PRIMARY KEY column ") + String8(from.identifier));
+            }
+            for (const schema::Index& idx : tbl.indexes) {
+                if (idx.col_idx == *col) {
+                    co_return invalid(AutoString8("Cannot rename column ") + String8(from.identifier) + " because it has dependent secondary indexes (" + String8(idx.name) + ")");
+                }
+            }
+            co_await store::rename_column(tx, schema, ks_name, tbl, *col, to.identifier);
+        }
+        store::mark_table(changes, ks_name, tbl.name);
+        co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, tbl.name);
+    }
+
+    static coroutine::Task<ExecutionResult> alter_options(const schema::Schema& schema, pager::WriteHandle tx, String8 ks_name, const schema::Table& tbl, const Options& options, store::Changes& changes) {
+        store::Row row = co_await store::read_table_row(tx, schema, ks_name, tbl.name);
+        for (const auto& [key, value] : options.identifier_values) {
+            if (auto bad = set_table_option(row, store::builtin_table(schema, ss::tables::TABLE), false, key, value)) {
+                co_return move(*bad);
+            }
+        }
+        co_await store::put_table_row(tx, schema, row);
+        store::mark_table(changes, ks_name, tbl.name);
+        co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, tbl.name);
+    }
+
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const AlterTable& stmt) {
         ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
         if (resolved.failure) {
             if (stmt.if_exists && resolved.not_found) {
@@ -295,184 +735,72 @@ namespace cql::engine {
             }
             co_return move(*resolved.failure);
         }
-        String8        ks_name = resolved.keyspace_name;
-        schema::Table* tbl     = resolved.table;
-
-        co_return co_await visit(stmt.alter_table_instruction, [tx, &schema, tbl, &ks_name, &stmt](const auto& instr) -> coroutine::Task<ExecutionResult> {
+        String8              ks_name = resolved.keyspace_name;
+        const schema::Table& tbl     = *resolved.table;
+        co_return co_await visit(stmt.alter_table_instruction, [&](const auto& instr) -> coroutine::Task<ExecutionResult> {
             using I = RemoveCVRef<decltype(instr)>;
             if constexpr (SameAs<I, AlterTable::AddColumnInstruction>) {
-                for (const auto& col_def : instr.column_definitions) {
-                    auto resolved = schema::resolve_type_ast(schema, ks_name, col_def.type);
-                    if (resolved.error != schema::Error::None) {
-                        co_return Failure{
-                            .kind     = FailureKind::Invalid,
-                            .message  = AutoString8(resolved.message),
-                            .keyspace = AutoString8(ks_name),
-                        };
-                    }
-                    auto existing = schema::read_column(*tbl, col_def.name.identifier);
-                    if (existing.error == schema::Error::None) {
-                        if (instr.if_not_exists) {
-                            continue;
-                        }
-                        co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Column already exists")};
-                    }
-                    bool found_tombstoned = false;
-                    for (const auto& col : tbl->cols) {
-                        if (col.tombstone && col.name == col_def.name.identifier) {
-                            found_tombstoned = true;
-                            bool same_type   = col.type == resolved.value;
-                            bool same_static = col.is_static == col_def._static;
-                            if (!same_type || !same_static) {
-                                if (instr.if_not_exists) {
-                                    goto next_col;
-                                }
-                                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot re-add previously dropped column")};
-                            }
-                            break;
-                        }
-                    }
-                    if (found_tombstoned && instr.if_not_exists) {
-                        goto next_col;
-                    }
-                    if (auto res = co_await schema::create_column(schema, *tbl, String8{col_def.name.identifier.c_str, col_def.name.identifier.length}, move(resolved.value), col_def._static); res.error != schema::Error::None) {
-                        co_return server_error("Failed to add column");
-                    }
-                next_col:;
-                }
-                co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
+                co_return co_await add_columns(schema, tx, ks_name, tbl, instr, changes);
             } else if constexpr (SameAs<I, AlterTable::DropColumnInstruction>) {
-                // Validate every column before dropping any, so a rejected statement changes nothing.
-                for (const auto& col_name : instr.columns) {
-                    auto col_res = schema::read_column(*tbl, col_name.identifier);
-                    if (col_res.error != schema::Error::None) {
-                        if (instr.if_exists) {
-                            continue;
-                        }
-                        co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Column does not exist")};
-                    }
-                    Failure rejected{.kind = FailureKind::Invalid};
-                    if (col_res.value->key_kind != schema::KeyKind::None) {
-                        rejected.message = AutoString8("Cannot drop PRIMARY KEY part ") + String8(col_name.identifier);
-                    }
-                    for (const auto& idx : tbl->indexes) {
-                        if (!idx.tombstone && String8(tbl->cols[idx.col_idx].name) == String8(col_name.identifier)) {
-                            rejected.message = AutoString8("Cannot drop column ") + String8(col_name.identifier) + " because it has dependent secondary indexes (" + idx.name + ")";
-                        }
-                    }
-                    if (rejected.message.length > 0) {
-                        co_return rejected;
-                    }
-                }
-                bool dropped_regular = false;
-                for (const auto& col_name : instr.columns) {
-                    auto col_res = schema::read_column(*tbl, col_name.identifier);
-                    if (col_res.error != schema::Error::None) {
-                        continue;
-                    }
-                    dropped_regular = dropped_regular || !col_res.value->is_static;
-                    co_await schema::delete_column(schema, *tbl, col_name.identifier);
-                }
-                if (dropped_regular) {
-                    co_await compact_after_column_drop(tx, tbl);
-                }
-                co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
+                co_return co_await drop_columns(schema, tx, ks_name, tbl, instr, changes);
             } else if constexpr (SameAs<I, AlterTable::RenameColumnInstruction>) {
-                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("ALTER TABLE ... RENAME is not supported")};
+                co_return co_await rename_columns(schema, tx, ks_name, tbl, instr, changes);
             } else if constexpr (SameAs<I, AlterTable::AlterColumnInstruction>) {
-                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("ALTER TABLE ... ALTER is not supported")};
-            } else if constexpr (SameAs<I, Options>) {
-                // Wrap loose Options in a TableOptions AST node so we can reuse schema::parse_table_options
-                CreateTable::TableOptions wrapped{};
-                for (const auto& opt : instr.identifier_values) {
-                    push_back(wrapped.value, decltype(wrapped.value)::Element{opt});
-                }
-                auto popts = schema::parse_table_options(wrapped);
-                if (popts.error != schema::Error::None) {
-                    co_return Failure{
-                        .kind    = FailureKind::SyntaxError,
-                        .message = AutoString8(popts.message),
-                    };
-                }
-                // Merge: start with current options, overwrite only those mentioned in WITH.
-                schema::TableOptions merged = tbl->options;
-                for (const auto& opt : instr.identifier_values) {
-                    String8 key = opt.first;
-                    if (key == "default_time_to_live") {
-                        merged.default_ttl_ms = popts.value.options.default_ttl_ms;
-                    } else if (key == "gc_grace_seconds") {
-                        merged.gc_grace_seconds = popts.value.options.gc_grace_seconds;
-                    } else if (key == "min_index_interval") {
-                        merged.min_index_interval = popts.value.options.min_index_interval;
-                    } else if (key == "max_index_interval") {
-                        merged.max_index_interval = popts.value.options.max_index_interval;
-                    } else if (key == "memtable_flush_period_in_ms") {
-                        merged.memtable_flush_period_in_ms = popts.value.options.memtable_flush_period_in_ms;
-                    }
-                }
-                co_await schema::set_table_options(schema, *tbl, merged);
-                co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
+                co_return invalid("ALTER TABLE ... ALTER is not supported");
             } else {
-                static_assert(!SameAs<I, I>);
-                co_return ExecutionResult{};
+                static_assert(SameAs<I, Options>, "unhandled ALTER TABLE instruction");
+                co_return co_await alter_options(schema, tx, ks_name, tbl, instr, changes);
             }
         });
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const DropTable& stmt) {
-        String8          ks_name  = statement_keyspace(stmt.table.keyspace_name, current_keyspace);
-        ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const DropTable& stmt) {
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
         if (resolved.failure) {
             if (stmt.if_exists && resolved.not_found) {
                 co_return Done{};
             }
             co_return move(*resolved.failure);
         }
-        schema::Keyspace* ks = resolved.keyspace;
-
-        if ((co_await schema::delete_table(schema, *ks, stmt.table.table_name)).error != schema::Error::None) {
-            if (stmt.if_exists) {
-                co_return Done{};
-            }
-            co_return table_not_found(ks_name, stmt.table.table_name);
-        }
-
-        co_return schema_changed(SchemaChangeType::Dropped, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
+        co_await store::drop_table(tx, schema, resolved.keyspace_name, stmt.table.table_name);
+        store::mark_table(changes, resolved.keyspace_name, stmt.table.table_name);
+        co_return schema_changed(SchemaChangeType::Dropped, SchemaChangeTarget::Table, resolved.keyspace_name, stmt.table.table_name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const TruncateTable& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes&, const TruncateTable& stmt) {
         ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }
-        schema::Table* tbl = resolved.table;
-
-        auto partitions = schema::partition_btree(*tbl, tx);
+        auto partitions = schema::partition_btree(*resolved.table, tx);
         co_await btree::truncate(partitions);
-
+        for (const schema::Index& idx : resolved.table->indexes) {
+            auto entries = schema::index_btree(idx, tx);
+            co_await btree::truncate(entries);
+        }
         co_return Done{};
     }
 
     // ========================================================================
     // secondary indexes
     // ========================================================================
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, const CreateIndex& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const CreateIndex& stmt) {
         ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }
-        String8        ks_name = resolved.keyspace_name;
-        schema::Table* tbl     = resolved.table;
+        String8              ks_name = resolved.keyspace_name;
+        const schema::Table& tbl     = *resolved.table;
 
-        Optional<U64> col_idx = schema::find_column(*tbl, stmt.column_name);
+        Optional<U64> col_idx = schema::find_column(tbl, stmt.column_name);
         if (!col_idx) {
-            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("column not found")};
+            co_return invalid("column not found");
         }
-        const auto& col_type = tbl->cols[*col_idx].type.value;
+        const auto& col_type = tbl.cols[*col_idx].type.value;
 
         schema::IndexKind kind = schema::IndexKind::Values;
         if (stmt.selector) {
-            String8 sel(stmt.selector->c_str, stmt.selector->length);
+            String8 sel(*stmt.selector);
             if (sel == "values") {
                 kind = schema::IndexKind::Values;
             } else if (sel == "keys") {
@@ -482,70 +810,58 @@ namespace cql::engine {
             } else if (sel == "full") {
                 kind = schema::IndexKind::Full;
             } else {
-                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Unsupported index selector function")};
+                co_return invalid("Unsupported index selector function");
             }
         }
 
         if (type_matches_tag<type::Basic>(col_type)) {
             if (stmt.selector) {
-                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Selector function on non-collection column")};
+                co_return invalid("Selector function on non-collection column");
             }
         } else if (type_matches_tag<type::List>(col_type) || type_matches_tag<type::Set>(col_type)) {
             if (kind == schema::IndexKind::Keys || kind == schema::IndexKind::Entries) {
-                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot create keys() or entries() index on a list/set column")};
+                co_return invalid("Cannot create keys() or entries() index on a list/set column");
             }
-            const auto& el = type_matches_tag<type::List>(col_type)
-                               ? get<type::List>(col_type).element
-                               : get<type::Set>(col_type).key;
+            const auto& el = type_matches_tag<type::List>(col_type) ? get<type::List>(col_type).element : get<type::Set>(col_type).key;
             if (!type_matches_tag<type::Basic>(el.value)) {
-                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot index collection of complex element type")};
+                co_return invalid("Cannot index collection of complex element type");
             }
         } else if (type_matches_tag<type::Map>(col_type)) {
             // @note Cassandra/Scylla default plain `CREATE INDEX ON map_col` to values(map_col).
             const auto& m = get<type::Map>(col_type);
             if (!type_matches_tag<type::Basic>(m.key.value) || !type_matches_tag<type::Basic>(m.value.value)) {
-                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot index map with complex key or value type")};
+                co_return invalid("Cannot index map with complex key or value type");
             }
         } else {
-            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot create index on column of this type")};
+            co_return invalid("Cannot create index on column of this type");
         }
-        if (tbl->cols[*col_idx].key_kind == schema::KeyKind::PartitionKey && tbl->partition_key_col_indices.length == 1) {
-            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("cannot create secondary index on the only partition key column")};
+        if (tbl.cols[*col_idx].key_kind == schema::KeyKind::PartitionKey && tbl.partition_key_col_indices.length == 1) {
+            co_return invalid("cannot create secondary index on the only partition key column");
         }
-
-        AutoString8 index_name;
-        if (stmt.index_name) {
-            index_name = *stmt.index_name;
-        } else {
-            index_name = AutoString8(stmt.table.table_name);
-            append(index_name, "_");
-            append(index_name, stmt.column_name);
-            append(index_name, "_idx");
+        if (!schema::index_key_kind_supported(tbl.cols[*col_idx].type, kind)) {
+            co_return invalid("Indexing this column type is not supported");
         }
 
-        if (schema::read_index(*tbl, index_name).error == schema::Error::None) {
-            if (stmt.if_not_exists) {
-                co_return Done{};
+        AutoString8 index_name = stmt.index_name ? AutoString8(*stmt.index_name) : AutoString8(stmt.table.table_name) + "_" + String8(stmt.column_name) + "_idx";
+        // @note index names are unique within a keyspace
+        for (const Shared<schema::Table>& other : resolved.keyspace->tbls) {
+            if (schema::read_index(*other, index_name).error == schema::Error::None) {
+                if (stmt.if_not_exists) {
+                    co_return Done{};
+                }
+                co_return Failure{.kind = FailureKind::AlreadyExists, .message = AutoString8("index already exists")};
             }
-            co_return Failure{.kind = FailureKind::AlreadyExists, .message = AutoString8("index already exists")};
         }
 
-        auto res = co_await schema::create_index(schema, *tbl, *col_idx, index_name, kind);
-        if (res.error == schema::Error::InvalidOptions) {
-            co_return Failure{
-                .kind    = FailureKind::Invalid,
-                .message = AutoString8(res.message),
-            };
-        }
-        if (res.error != schema::Error::None) {
-            co_return server_error("failed to create index");
-        }
-        co_await backfill_index(tx, tbl, *res.value);
-
+        co_await store::create_index(tx, schema, ks_name, tbl, index_name, *col_idx, kind);
+        Shared<schema::Table> updated = co_await store::load_table(tx, schema, ks_name, tbl.name);
+        const U64*            index   = find(updated->indexes_by_name, String8(index_name));
+        co_await backfill_index(tx, &*updated, updated->indexes[*index]);
+        store::mark_table(changes, ks_name, tbl.name);
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const DropIndex& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const DropIndex& stmt) {
         String8          ks_name  = statement_keyspace(stmt.index_name.keyspace_name, current_keyspace);
         ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
         if (resolved.failure) {
@@ -554,33 +870,43 @@ namespace cql::engine {
             }
             co_return move(*resolved.failure);
         }
-        schema::Keyspace* ks = resolved.keyspace;
-
         // @note DROP INDEX <name> doesn't say which table; scan every table in the keyspace.
-        String8        idx_name_str(stmt.index_name.table_name.c_str, stmt.index_name.table_name.length);
-        schema::Table* found_tbl = nullptr;
-        for (auto& tbl : ks->tbls) {
-            if (!tbl.tombstone) {
-                if (schema::read_index(tbl, idx_name_str).error == schema::Error::None) {
-                    found_tbl = &tbl;
-                    break;
-                }
+        String8              idx_name(stmt.index_name.table_name);
+        const schema::Table* found = nullptr;
+        for (const Shared<schema::Table>& tbl : resolved.keyspace->tbls) {
+            if (schema::read_index(*tbl, idx_name).error == schema::Error::None) {
+                found = &*tbl;
+                break;
             }
         }
-        if (found_tbl == nullptr) {
+        if (found == nullptr) {
             if (stmt.if_exists) {
                 co_return Done{};
             }
-            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("index not found")};
+            co_return invalid("index not found");
         }
-        co_await schema::delete_index(schema, *found_tbl, idx_name_str);
-        co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, found_tbl->name);
+        co_await store::drop_index(tx, schema, ks_name, found->name, idx_name);
+        store::mark_table(changes, ks_name, found->name);
+        co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, found->name);
     }
 
     // ========================================================================
     // user-defined types
+    //   A type change reloads its whole keyspace: column types point at its types.
     // ========================================================================
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const CreateType& stmt) {
+    static Failure type_failure(String8 ks_name, AutoString8 message) {
+        return Failure{.kind = FailureKind::Invalid, .message = move(message), .keyspace = AutoString8(ks_name)};
+    }
+
+    static Failure type_failure(String8 ks_name, String8 message) {
+        return type_failure(ks_name, AutoString8(message));
+    }
+
+    static AutoString8 type_name(String8 ks_name, String8 name) {
+        return AutoString8("Type ") + ks_name + "." + name;
+    }
+
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const CreateType& stmt) {
         String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
         ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
         if (resolved.failure) {
@@ -591,87 +917,89 @@ namespace cql::engine {
             if (stmt.if_not_exists) {
                 co_return Done{};
             }
-            co_return Failure{
-                .kind     = FailureKind::AlreadyExists,
-                .message  = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " already exists",
-                .keyspace = AutoString8(ks_name),
-            };
+            co_return Failure{.kind = FailureKind::AlreadyExists, .message = type_name(ks_name, stmt.name.table_name) + " already exists", .keyspace = AutoString8(ks_name)};
         }
-
+        if (stmt.fields.length == 0) {
+            co_return type_failure(ks_name, "user-defined type must have at least one field");
+        }
         DynamicArray<AutoString8> field_names;
         DynamicArray<type::Type>  field_types;
         for (const auto& fd : stmt.fields) {
-            auto resolved = schema::resolve_type_ast(schema, ks_name, fd.type);
-            if (resolved.error != schema::Error::None) {
-                co_return Failure{
-                    .kind     = FailureKind::Invalid,
-                    .message  = AutoString8(resolved.message),
-                    .keyspace = AutoString8(ks_name),
-                };
+            for (const AutoString8& seen : field_names) {
+                if (seen == fd.name.identifier) {
+                    co_return type_failure(ks_name, AutoString8("Duplicate field name ") + String8(fd.name.identifier) + " in type " + String8(stmt.name.table_name));
+                }
+            }
+            auto type = schema::resolve_type_ast(&*ks->types, ks_name, fd.type);
+            if (type.error != schema::Error::None) {
+                co_return type_failure(ks_name, AutoString8(type.message));
             }
             push_back(field_names, AutoString8(fd.name.identifier));
-            push_back(field_types, move(resolved.value));
+            push_back(field_types, move(type.value));
         }
-        auto res = co_await schema::create_udt(schema, *ks, stmt.name.table_name, move(field_names), move(field_types));
-        if (res.error != schema::Error::None) {
-            co_return Failure{
-                .kind     = FailureKind::Invalid,
-                .message  = AutoString8(res.message),
-                .keyspace = AutoString8(ks_name),
-            };
-        }
+        co_await store::put_type(tx, schema, ks_name, stmt.name.table_name, field_names, field_types);
+        store::mark_keyspace(changes, ks_name);
         co_return schema_changed(SchemaChangeType::Created, SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const AlterType& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const AlterType& stmt) {
         String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
         ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }
-        schema::Keyspace* ks = resolved.keyspace;
-        if (schema::read_udt(*ks, stmt.name.table_name).value == nullptr) {
-            co_return Failure{
-                .kind     = FailureKind::Invalid,
-                .message  = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " does not exist",
-                .keyspace = AutoString8(ks_name),
-            };
+        schema::Keyspace* ks  = resolved.keyspace;
+        type::UDT*        udt = schema::read_udt(*ks, stmt.name.table_name).value;
+        if (udt == nullptr) {
+            co_return type_failure(ks_name, type_name(ks_name, stmt.name.table_name) + " does not exist");
+        }
+        DynamicArray<AutoString8> field_names;
+        DynamicArray<type::Type>  field_types;
+        for (U64 i = 0; i < udt->field_names.length; i++) {
+            push_back(field_names, AutoString8(udt->field_names[i]));
+            push_back(field_types, udt->field_types[i]);
         }
         if (type_matches_tag<AlterType::AddFieldInstruction>(stmt.instruction)) {
-            const auto& ins = get<AlterType::AddFieldInstruction>(stmt.instruction);
-            for (const auto& fd : ins.fields) {
-                auto resolved = schema::resolve_type_ast(schema, ks_name, fd.type);
-                if (resolved.error != schema::Error::None) {
-                    co_return Failure{
-                        .kind     = FailureKind::Invalid,
-                        .message  = AutoString8(resolved.message),
-                        .keyspace = AutoString8(ks_name),
-                    };
+            for (const auto& tbl : ks->tbls) {
+                for (const auto& col : tbl->cols) {
+                    if (!col.dropped && col.key_kind != schema::KeyKind::None && schema::type_references_udt(col.type, udt)) {
+                        co_return type_failure(ks_name, "Cannot add new field to a user type used in a primary key");
+                    }
                 }
-                auto res = co_await schema::alter_udt_add_field(schema, *ks, stmt.name.table_name, AutoString8(fd.name.identifier), move(resolved.value));
-                if (res.error != schema::Error::None) {
-                    co_return Failure{
-                        .kind     = FailureKind::Invalid,
-                        .message  = AutoString8(res.message),
-                        .keyspace = AutoString8(ks_name),
-                    };
+            }
+            for (const auto& fd : get<AlterType::AddFieldInstruction>(stmt.instruction).fields) {
+                for (const AutoString8& seen : field_names) {
+                    if (seen == fd.name.identifier) {
+                        co_return type_failure(ks_name, AutoString8("Cannot add new field ") + String8(fd.name.identifier) + " to type " + String8(stmt.name.table_name) + ": a field of the same name already exists");
+                    }
                 }
+                auto type = schema::resolve_type_ast(&*ks->types, ks_name, fd.type);
+                if (type.error != schema::Error::None) {
+                    co_return type_failure(ks_name, AutoString8(type.message));
+                }
+                push_back(field_names, AutoString8(fd.name.identifier));
+                push_back(field_types, move(type.value));
             }
         } else {
-            const auto& ins = get<AlterType::RenameFieldInstruction>(stmt.instruction);
-            auto        res = co_await schema::alter_udt_rename_fields(schema, *ks, stmt.name.table_name, ins.old_to_new_fields);
-            if (res.error != schema::Error::None) {
-                co_return Failure{
-                    .kind     = FailureKind::Invalid,
-                    .message  = AutoString8(res.message),
-                    .keyspace = AutoString8(ks_name),
-                };
+            for (const auto& [from, to] : get<AlterType::RenameFieldInstruction>(stmt.instruction).old_to_new_fields) {
+                bool renamed = false;
+                for (AutoString8& name : field_names) {
+                    if (!renamed && name == from.identifier) {
+                        name    = AutoString8(to.identifier);
+                        renamed = true;
+                    }
+                }
+                if (!renamed) {
+                    co_return type_failure(ks_name, AutoString8("Unknown field ") + String8(from.identifier) + " in user type " + String8(stmt.name.table_name));
+                }
             }
         }
+        co_await store::put_type(tx, schema, ks_name, stmt.name.table_name, field_names, field_types);
+        store::mark_keyspace(changes, ks_name);
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(schema::Schema& schema, pager::WriteHandle, String8 current_keyspace, const DropType& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const DropType& stmt) {
         String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
         ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name);
         if (resolved.failure) {
@@ -685,20 +1013,13 @@ namespace cql::engine {
             if (stmt.if_exists) {
                 co_return Done{};
             }
-            co_return Failure{
-                .kind     = FailureKind::Invalid,
-                .message  = AutoString8("Type ") + AutoString8(ks_name) + "." + AutoString8(stmt.name.table_name) + " does not exist",
-                .keyspace = AutoString8(ks_name),
-            };
+            co_return type_failure(ks_name, type_name(ks_name, stmt.name.table_name) + " does not exist");
         }
-        auto res = co_await schema::delete_udt(schema, *ks, stmt.name.table_name);
-        if (res.error != schema::Error::None) {
-            co_return Failure{
-                .kind     = FailureKind::Invalid,
-                .message  = AutoString8(res.message),
-                .keyspace = AutoString8(ks_name),
-            };
+        if (schema::find_udt_dependents(*ks, stmt.name.table_name).length > 0) {
+            co_return type_failure(ks_name, "Cannot drop user type currently in use");
         }
+        co_await store::drop_type(tx, schema, ks_name, stmt.name.table_name);
+        store::mark_keyspace(changes, ks_name);
         co_return schema_changed(SchemaChangeType::Dropped, SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
     }
 }

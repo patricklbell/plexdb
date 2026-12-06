@@ -919,20 +919,31 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
     file_delete(wal_path);
 }
 
-CQL_NATIVE_TEST_CASE("CREATE TABLE WITH: unknown options are ignored", "[cql.native]") {
+CQL_NATIVE_TEST_CASE("CREATE TABLE WITH: options are stored, checked and read back", "[cql.native]") {
     run_native_server_with_handshake(fixture, [](Socket& client, Notifier& interrupt) {
         CHECK(send_query(client, "CREATE KEYSPACE ks;").opcode == op::RESULT);
         CHECK(send_query(client, "CREATE TABLE ks.t (id int PRIMARY KEY, val text) "
                                  "WITH default_time_to_live = 0 "
                                  "AND compaction = {'class': 'LeveledCompactionStrategy'} "
-                                 "AND gc_grace_seconds = 864000 "
-                                 "AND unknown_option = 'ignored';")
+                                 "AND comment = 'kept' "
+                                 "AND gc_grace_seconds = 864000;")
                   .opcode
               == op::RESULT);
         CHECK(send_query(client, "INSERT INTO ks.t (id, val) VALUES (1, 'a');").opcode == op::RESULT);
         Frame sel = send_query(client, "SELECT * FROM ks.t;");
         CHECK(result_kind(sel) == result::ROWS);
         CHECK(body_contains(sel, "a"));
+
+        Frame options = send_query(client, "SELECT comment, compaction, bloom_filter_fp_chance FROM system_schema.tables WHERE keyspace_name = 'ks' AND table_name = 't';");
+        CHECK(result_kind(options) == result::ROWS);
+        CHECK(body_contains(options, "kept"));
+        CHECK(body_contains(options, "org.apache.cassandra.db.compaction.LeveledCompactionStrategy"));
+
+        // @note Cassandra rejects an unknown property, and an out-of-range one
+        CHECK(send_query(client, "CREATE TABLE ks.u (id int PRIMARY KEY) WITH unknown_option = 'x';").opcode == op::ERROR);
+        CHECK(send_query(client, "CREATE TABLE ks.u (id int PRIMARY KEY) WITH bloom_filter_fp_chance = 0;").opcode == op::ERROR);
+        CHECK(send_query(client, "CREATE TABLE ks.u (id int PRIMARY KEY) WITH default_time_to_live = -1;").opcode == op::ERROR);
+        CHECK(send_query(client, "CREATE TABLE ks.u (id int PRIMARY KEY) WITH compaction = {'max_threshold': '8'};").opcode == op::ERROR);
         signal_notify_safe(interrupt);
     });
 }

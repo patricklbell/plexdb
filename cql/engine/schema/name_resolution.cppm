@@ -11,8 +11,8 @@ using namespace plexdb;
 // ============================================================================
 // name resolution
 //   Resolves the keyspace and table a statement names, possibly unqualified, against the schema.
-//   Only user keyspaces resolve: system keyspaces are read through system_tables and never
-//   changed.
+//   A statement that changes data or schema resolves only user keyspaces; a read also resolves
+//   the built-in ones.
 // ============================================================================
 export namespace cql::engine {
     // The statement's own keyspace qualifier, else the session keyspace.
@@ -25,7 +25,7 @@ export namespace cql::engine {
         bool not_found = false;
     };
 
-    ResolvedKeyspace resolve_keyspace(schema::Schema& schema, String8 name);
+    ResolvedKeyspace resolve_keyspace(const schema::Schema& schema, String8 name);
 
     struct ResolvedTable {
         String8           keyspace_name;
@@ -36,5 +36,7 @@ export namespace cql::engine {
         bool not_found = false;
     };
 
-    ResolvedTable resolve_table(schema::Schema& schema, const TableName& name, String8 session_keyspace);
+    ResolvedTable resolve_table(const schema::Schema& schema, const TableName& name, String8 session_keyspace);
+    // Also resolves a table of a built-in keyspace.
+    ResolvedTable resolve_readable_table(const schema::Schema& schema, const TableName& name, String8 session_keyspace);
 }

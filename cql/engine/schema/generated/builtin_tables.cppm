@@ -59,8 +59,11 @@ export namespace cql::schema::builtin {
     inline constexpr ColumnSpec COLUMNS_1[] = {
         {              "keyspace_name",                    "text", ColumnRole::PartitionKey, 0, false},
         {                 "table_name",                    "text",   ColumnRole::Clustering, 0, false},
+        {    "additional_write_policy",                    "text",      ColumnRole::Regular, 0, false},
+        {        "allow_auto_snapshot",                 "boolean",      ColumnRole::Regular, 0, false},
         {     "bloom_filter_fp_chance",                  "double",      ColumnRole::Regular, 0, false},
         {                    "caching", "frozen<map<text, text>>",      ColumnRole::Regular, 0, false},
+        {                        "cdc",                 "boolean",      ColumnRole::Regular, 0, false},
         {                    "comment",                    "text",      ColumnRole::Regular, 0, false},
         {                 "compaction", "frozen<map<text, text>>",      ColumnRole::Regular, 0, false},
         {                "compression", "frozen<map<text, text>>",      ColumnRole::Regular, 0, false},
@@ -71,7 +74,9 @@ export namespace cql::schema::builtin {
         {                      "flags",       "frozen<set<text>>",      ColumnRole::Regular, 0, false},
         {           "gc_grace_seconds",                     "int",      ColumnRole::Regular, 0, false},
         {                         "id",                    "uuid",      ColumnRole::Regular, 0, false},
+        {        "incremental_backups",                 "boolean",      ColumnRole::Regular, 0, false},
         {         "max_index_interval",                     "int",      ColumnRole::Regular, 0, false},
+        {                   "memtable",                    "text",      ColumnRole::Regular, 0, false},
         {"memtable_flush_period_in_ms",                     "int",      ColumnRole::Regular, 0, false},
         {         "min_index_interval",                     "int",      ColumnRole::Regular, 0, false},
         {                "read_repair",                    "text",      ColumnRole::Regular, 0, false},
@@ -118,10 +123,12 @@ export namespace cql::schema::builtin {
     inline constexpr ColumnSpec COLUMNS_7[] = {
         {              "keyspace_name",                    "text", ColumnRole::PartitionKey, 0, false},
         {                  "view_name",                    "text",   ColumnRole::Clustering, 0, false},
+        {    "additional_write_policy",                    "text",      ColumnRole::Regular, 0, false},
         {              "base_table_id",                    "uuid",      ColumnRole::Regular, 0, false},
         {            "base_table_name",                    "text",      ColumnRole::Regular, 0, false},
         {     "bloom_filter_fp_chance",                  "double",      ColumnRole::Regular, 0, false},
         {                    "caching", "frozen<map<text, text>>",      ColumnRole::Regular, 0, false},
+        {                        "cdc",                 "boolean",      ColumnRole::Regular, 0, false},
         {                    "comment",                    "text",      ColumnRole::Regular, 0, false},
         {                 "compaction", "frozen<map<text, text>>",      ColumnRole::Regular, 0, false},
         {                "compression", "frozen<map<text, text>>",      ColumnRole::Regular, 0, false},
@@ -133,8 +140,10 @@ export namespace cql::schema::builtin {
         {                         "id",                    "uuid",      ColumnRole::Regular, 0, false},
         {        "include_all_columns",                 "boolean",      ColumnRole::Regular, 0, false},
         {         "max_index_interval",                     "int",      ColumnRole::Regular, 0, false},
+        {                   "memtable",                    "text",      ColumnRole::Regular, 0, false},
         {"memtable_flush_period_in_ms",                     "int",      ColumnRole::Regular, 0, false},
         {         "min_index_interval",                     "int",      ColumnRole::Regular, 0, false},
+        {                "read_repair",                    "text",      ColumnRole::Regular, 0, false},
         {         "read_repair_chance",                  "double",      ColumnRole::Regular, 0, false},
         {          "speculative_retry",                    "text",      ColumnRole::Regular, 0, false},
         {               "where_clause",                    "text",      ColumnRole::Regular, 0, false},
@@ -251,13 +260,13 @@ export namespace cql::schema::builtin {
 
     inline constexpr TableSpec TABLES[] = {
         {        "system_schema",       "keyspaces", false, {171, 172, 86, 130, 222, 166, 49, 197, 181, 53, 179, 214, 207, 253, 15, 182},  COLUMNS_0,  3},
-        {        "system_schema",          "tables", false,    {175, 221, 251, 157, 188, 30, 48, 104, 128, 86, 238, 214, 195, 2, 186, 9},  COLUMNS_1, 20},
+        {        "system_schema",          "tables", false,    {175, 221, 251, 157, 188, 30, 48, 104, 128, 86, 238, 214, 195, 2, 186, 9},  COLUMNS_1, 25},
         {        "system_schema",         "columns", false,    {36, 16, 28, 37, 162, 174, 58, 247, 135, 193, 180, 14, 225, 172, 163, 63},  COLUMNS_2,  8},
         {        "system_schema", "dropped_columns", false, {94, 117, 131, 181, 243, 244, 58, 241, 154, 57, 183, 225, 214, 245, 241, 31},  COLUMNS_3,  6},
         {        "system_schema",         "indexes", false,       {15, 235, 87, 172, 49, 31, 56, 47, 186, 109, 144, 36, 211, 5, 112, 47},  COLUMNS_4,  5},
         {        "system_schema",        "triggers", false,        {77, 247, 11, 102, 107, 5, 50, 81, 149, 161, 50, 181, 64, 5, 253, 72},  COLUMNS_5,  4},
         {        "system_schema",           "types", false,     {90, 139, 28, 168, 102, 2, 63, 119, 160, 69, 146, 115, 211, 8, 145, 122},  COLUMNS_6,  4},
-        {        "system_schema",           "views", false,    {151, 134, 172, 28, 221, 88, 50, 1, 167, 205, 173, 85, 100, 16, 201, 133},  COLUMNS_7, 22},
+        {        "system_schema",           "views", false,    {151, 134, 172, 28, 221, 88, 50, 1, 167, 205, 173, 85, 100, 16, 201, 133},  COLUMNS_7, 26},
         {        "system_schema",       "functions", false,    {150, 72, 155, 121, 128, 190, 62, 20, 167, 1, 102, 160, 185, 21, 148, 80},  COLUMNS_8,  8},
         {        "system_schema",      "aggregates", false,      {146, 76, 85, 135, 46, 58, 52, 91, 177, 12, 18, 243, 124, 27, 168, 149},  COLUMNS_9,  8},
         {        "system_schema",  "plexdb_storage", false,     {100, 179, 173, 58, 121, 143, 54, 8, 163, 109, 212, 57, 14, 97, 98, 228}, COLUMNS_10,  6},
@@ -273,6 +282,79 @@ export namespace cql::schema::builtin {
     };
 
     inline constexpr U16 TABLE_COUNT = 20;
+
+    // A WITH option of CREATE and ALTER TABLE: the system_schema.tables column it sets.
+    struct TableOptionSpec {
+        const char* name;
+        U16         column;
+        // The default, read as the column's type: text, a number (1 or 0 for a boolean), or a
+        // map of text given as its keys and values in turn.
+        const char*        default_text;
+        F64                default_number;
+        const char* const* default_pairs;
+        U16                default_pair_count;
+        bool               has_min;
+        bool               min_exclusive;
+        F64                min;
+        bool               has_max;
+        F64                max;
+        const char*        class_package; // prefixed to a class named without a package; empty if none
+    };
+
+    inline constexpr const char* TABLE_OPTION_DEFAULT_3[] = {
+        "keys",
+        "ALL",
+        "rows_per_partition",
+        "NONE",
+    };
+    inline constexpr const char* TABLE_OPTION_DEFAULT_6[] = {
+        "class",
+        "org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy",
+        "max_threshold",
+        "32",
+        "min_threshold",
+        "4",
+    };
+    inline constexpr const char* TABLE_OPTION_DEFAULT_7[] = {
+        "chunk_length_in_kb",
+        "16",
+        "class",
+        "org.apache.cassandra.io.compress.LZ4Compressor",
+    };
+
+    inline constexpr TableOptionSpec TABLE_OPTIONS[] = {
+        {    "additional_write_policy",  2,      "99p",      0.0,                nullptr, 0, false, false, 0, false,         0,                                    ""},
+        {        "allow_auto_snapshot",  3,         "",      1.0,                nullptr, 0, false, false, 0, false,         0,                                    ""},
+        {     "bloom_filter_fp_chance",  4,         "",     0.01,                nullptr, 0,  true,  true, 0,  true,         1,                                    ""},
+        {                    "caching",  5,         "",      0.0, TABLE_OPTION_DEFAULT_3, 4, false, false, 0, false,         0,                                    ""},
+        {                        "cdc",  6,         "",      0.0,                nullptr, 0, false, false, 0, false,         0,                                    ""},
+        {                    "comment",  7,         "",      0.0,                nullptr, 0, false, false, 0, false,         0,                                    ""},
+        {                 "compaction",  8,         "",      0.0, TABLE_OPTION_DEFAULT_6, 6, false, false, 0, false,         0, "org.apache.cassandra.db.compaction."},
+        {                "compression",  9,         "",      0.0, TABLE_OPTION_DEFAULT_7, 4, false, false, 0, false,         0,   "org.apache.cassandra.io.compress."},
+        {           "crc_check_chance", 10,         "",      1.0,                nullptr, 0,  true, false, 0,  true,         1,                                    ""},
+        { "dclocal_read_repair_chance", 11,         "",      0.0,                nullptr, 0,  true, false, 0,  true,         1,                                    ""},
+        {       "default_time_to_live", 12,         "",      0.0,                nullptr, 0,  true, false, 0,  true, 630720000,                                    ""},
+        {                 "extensions", 13,         "",      0.0,                nullptr, 0, false, false, 0, false,         0,                                    ""},
+        {           "gc_grace_seconds", 15,         "", 864000.0,                nullptr, 0,  true, false, 0, false,         0,                                    ""},
+        {        "incremental_backups", 17,         "",      1.0,                nullptr, 0, false, false, 0, false,         0,                                    ""},
+        {         "max_index_interval", 18,         "",   2048.0,                nullptr, 0,  true, false, 1, false,         0,                                    ""},
+        {                   "memtable", 19,  "default",      0.0,                nullptr, 0, false, false, 0, false,         0,                                    ""},
+        {"memtable_flush_period_in_ms", 20,         "",      0.0,                nullptr, 0,  true, false, 0, false,         0,                                    ""},
+        {         "min_index_interval", 21,         "",    128.0,                nullptr, 0,  true, false, 1, false,         0,                                    ""},
+        {                "read_repair", 22, "BLOCKING",      0.0,                nullptr, 0, false, false, 0, false,         0,                                    ""},
+        {         "read_repair_chance", 23,         "",      0.0,                nullptr, 0,  true, false, 0,  true,         1,                                    ""},
+        {          "speculative_retry", 24,      "99p",      0.0,                nullptr, 0, false, false, 0, false,         0,                                    ""},
+    };
+
+    inline constexpr const char* OBSOLETE_TABLE_OPTIONS[] = {
+        "default_validation",
+        "key_validation",
+        "row_cache_size",
+        "key_cache_size",
+        "index_interval",
+        "replicate_on_write",
+        "populate_io_cache_on_flush",
+    };
 
     // One struct per table: TABLE is its index in TABLES, and each column's enumerator is its slot.
     namespace system {
@@ -371,8 +453,11 @@ export namespace cql::schema::builtin {
             enum Column : U16 {
                 keyspace_name,
                 table_name,
+                additional_write_policy,
+                allow_auto_snapshot,
                 bloom_filter_fp_chance,
                 caching,
+                cdc,
                 comment,
                 compaction,
                 compression,
@@ -383,7 +468,9 @@ export namespace cql::schema::builtin {
                 flags,
                 gc_grace_seconds,
                 id,
+                incremental_backups,
                 max_index_interval,
+                memtable,
                 memtable_flush_period_in_ms,
                 min_index_interval,
                 read_repair,
@@ -454,10 +541,12 @@ export namespace cql::schema::builtin {
             enum Column : U16 {
                 keyspace_name,
                 view_name,
+                additional_write_policy,
                 base_table_id,
                 base_table_name,
                 bloom_filter_fp_chance,
                 caching,
+                cdc,
                 comment,
                 compaction,
                 compression,
@@ -469,8 +558,10 @@ export namespace cql::schema::builtin {
                 id,
                 include_all_columns,
                 max_index_interval,
+                memtable,
                 memtable_flush_period_in_ms,
                 min_index_interval,
+                read_repair,
                 read_repair_chance,
                 speculative_retry,
                 where_clause,

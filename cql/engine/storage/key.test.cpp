@@ -22,9 +22,9 @@ using namespace cql::column_types;
 namespace {
     schema::Column make_ck_col(String8 name, type::Basic dtype, Sort order = Sort::ASC) {
         return schema::Column{
-            .tombstone        = false,
+            .dropped          = false,
             .is_static        = false,
-            .name             = name,
+            .name             = AutoString8(name),
             .type             = type::create_basic(dtype),
             .key_kind         = schema::KeyKind::ClusteringKey,
             .key_position     = 0,
@@ -117,9 +117,9 @@ namespace {
     schema::Table make_single_pk_table(type::Basic dtype) {
         schema::Table  tbl;
         schema::Column col{
-            .tombstone    = false,
+            .dropped      = false,
             .is_static    = false,
-            .name         = "pk",
+            .name         = AutoString8("pk"),
             .type         = type::create_basic(dtype),
             .key_kind     = schema::KeyKind::PartitionKey,
             .key_position = 0,

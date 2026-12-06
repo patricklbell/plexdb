@@ -63,6 +63,42 @@ export namespace cql::schema::builtin {
 
     inline constexpr U16 TABLE_COUNT = {{ tables | length }};
 
+    // A WITH option of CREATE and ALTER TABLE: the system_schema.tables column it sets.
+    struct TableOptionSpec {
+        const char* name;
+        U16         column;
+        // The default, read as the column's type: text, a number (1 or 0 for a boolean), or a
+        // map of text given as its keys and values in turn.
+        const char*        default_text;
+        F64                default_number;
+        const char* const* default_pairs;
+        U16                default_pair_count;
+        bool               has_min;
+        bool               min_exclusive;
+        F64                min;
+        bool               has_max;
+        F64                max;
+        const char*        class_package; // prefixed to a class named without a package; empty if none
+    };
+
+{% for o in table_options %}
+{% if o.pairs %}
+    inline constexpr const char* TABLE_OPTION_DEFAULT_{{ loop.index0 }}[] = { {% for s in o.pairs %}"{{ s }}", {% endfor %} };
+{% endif %}
+{% endfor %}
+
+    inline constexpr TableOptionSpec TABLE_OPTIONS[] = {
+{% for o in table_options %}
+        {"{{ o.name }}", {{ o.column }}, "{{ o.text }}", {{ o.number }}, {{ ("TABLE_OPTION_DEFAULT_" ~ loop.index0) if o.pairs else "nullptr" }}, {{ o.pairs | length }}, {{ "true" if o.min is not none else "false" }}, {{ "true" if o.min_exclusive else "false" }}, {{ o.min if o.min is not none else 0 }}, {{ "true" if o.max is not none else "false" }}, {{ o.max if o.max is not none else 0 }}, "{{ o.class_package }}"},
+{% endfor %}
+    };
+
+    inline constexpr const char* OBSOLETE_TABLE_OPTIONS[] = {
+{% for o in obsolete_table_options %}
+        "{{ o }}",
+{% endfor %}
+    };
+
     // One struct per table: TABLE is its index in TABLES, and each column's enumerator is its slot.
 {% for k in keyspaces %}
 {% if tables_by_keyspace[k.name] %}

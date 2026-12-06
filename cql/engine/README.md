@@ -18,12 +18,36 @@ A request reaches the engine through `cql.prepared` (parse, type and bind the va
 |-------------|----------------------------------------------------------------------------|
 | `.`         | `execute`, `Database`, results, the row sink                               |
 | `execute/`  | one executor per statement kind, the planner and expression evaluation     |
-| `schema/`   | the schema, name resolution, and the system tables built from it           |
-| `storage/`  | key encoding, row records, B-tree iteration, indexes                       |
+| `schema/`   | the in-memory schema, its store in the system_schema tables, name resolution |
+| `storage/`  | key encoding, row records, B-tree iteration, indexes, whole-row access       |
 
-## Schema versions
+## Publishing schema versions
 
 A published schema version is never changed. A DDL loads the next version inside its write
 transaction and publishes it before committing, tagged with the seq its commit takes. A read
 uses the newest version at or before its snapshot, a write uses the newest, and PREPARE uses
 the durable one.
+
+## Where the schema lives
+
+The schema is rows in the `system_schema` tables (`keyspaces`, `tables`, `columns`, `indexes`,
+`types`, `dropped_columns`, ...), which are ordinary B-tree tables read and written through
+`storage/row_store`. `system_schema.plexdb_storage` holds what Cassandra's tables do not: the root
+page of each table and index, and the record slot of each column. Its key is
+`((keyspace_name), table_name, kind, name)`, so it can hold more per-object storage facts later.
+
+The built-in keyspaces and tables are generated from `cql/codegen/system_tables.json`, with
+Cassandra's table ids. Their roots are found through the directory entries `cql.storage`, `cql.format`
+(the stored layout, `schema::SCHEMA_FORMAT_VERSION`) and `cql.builtin` (a hash of the built-in
+spec; when it changes the built-in rows are rewritten on open).
+
+A built-in table is either *stored* (a B-tree, like any user table) or *generated*
+(`system.local`, `system_views.*`, `system_virtual_schema.*`): its rows are computed from the
+schema and node on each read by `execute/system_views`, then sorted and filtered by key like a
+stored table's. No built-in keyspace accepts DDL or DML.
+
+## Reloading what a DDL changed
+
+A DDL writes its rows and marks what it changed in `store::Changes`; `store::refresh` reloads only
+the marked tables, or the whole keyspace when a user type changed, and shares every untouched
+`Keyspace` and `Table` with the previous version through `Shared<T>`.

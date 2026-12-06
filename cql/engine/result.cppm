@@ -79,6 +79,7 @@ export namespace cql::engine {
     Failure server_error(String8 msg);
 
     Failure invalid(AutoString8 msg);
+    Failure invalid(String8 msg);
 
     Failure system_keyspace_invalid();
 

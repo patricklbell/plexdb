@@ -226,17 +226,51 @@ def parse_builtin_table(raw: dict) -> BuiltinTable:
     return BuiltinTable(raw["keyspace"], raw["name"], raw["source"] == "generated", cassandra_table_id(raw["keyspace"], raw["name"]), columns)
 
 
+@dataclass
+class TableOption:
+    name: str
+    column: int  # slot in system_schema.tables
+    text: str
+    number: float
+    pairs: list[str]  # a map default, flattened key, value, key, value...
+    min: float | None
+    max: float | None
+    min_exclusive: bool
+    class_package: str
+
+
+def parse_table_option(raw: dict, tables_columns: list[BuiltinColumn]) -> TableOption:
+    names = [c.name for c in tables_columns]
+    assert raw["name"] in names, f"table option {raw['name']} is not a column of system_schema.tables"
+    default = raw["default"]
+    assert "min" not in raw or "above" not in raw, f"{raw['name']}: give min or above, not both"
+    return TableOption(
+        name=raw["name"],
+        column=names.index(raw["name"]),
+        text=default if isinstance(default, str) else "",
+        number=float(default) if isinstance(default, (bool, int, float)) else 0.0,
+        pairs=[s for kv in default.items() for s in kv] if isinstance(default, dict) else [],
+        min=raw.get("min", raw.get("above")),
+        max=raw.get("max"),
+        min_exclusive="above" in raw,
+        class_package=raw.get("class_package", ""),
+    )
+
+
 def builtin_tables_context(_types: list[WireType]) -> dict:
     spec = json.loads(SYSTEM_TABLES_PATH.read_text())
     tables = [parse_builtin_table(t) for t in spec["tables"]]
     keyspaces = spec["keyspaces"]
     known = {k["name"] for k in keyspaces}
     assert all(t.keyspace in known for t in tables), "a table names an unknown keyspace"
+    schema_tables = next(t for t in tables if t.keyspace == "system_schema" and t.name == "tables")
     return dict(
         keyspaces=keyspaces,
         reserved_keyspaces=spec["reserved_keyspaces"],
         tables=tables,
         tables_by_keyspace={k["name"]: [(i, t) for i, t in enumerate(tables) if t.keyspace == k["name"]] for k in keyspaces},
+        table_options=[parse_table_option(o, schema_tables.columns) for o in spec["table_options"]["options"]],
+        obsolete_table_options=spec["table_options"]["obsolete"],
     )
 
 

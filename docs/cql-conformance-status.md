@@ -1,15 +1,16 @@
 ## CQL conformance status
 
-Snapshot of **2026-12-06**: plexdb `e324525` against the upstream heads of both suites.
+Snapshot of **2026-12-06**: plexdb with the schema stored in the `system_schema` tables, against the
+pinned refs of both suites.
 
 | Suite | Upstream ref | Collected | Pass | Fail + error | Skip | xfail / xpass | Crashes |
 |-------|--------------|----------:|-----:|-------------:|-----:|--------------:|--------:|
-| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **354** | 618 + 35 | 406 | 195 / 26 | 33 |
-| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **155** | 130 + 13 | 99 | — | 1 |
+| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **387** | 584 + 35 | 407 | 194 / 27 | 6 |
+| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **177** | 108 + 13 | 99 | — | 0 |
 
 Reproduce with `bash tools/cql/conformance_tests/run.sh -b <server>` and
 `bash tools/cql/driver_tests/run_python_driver.sh -b <server>`. Both are pinned to the refs above,
-and each `mustpass.txt` is the passing set of these runs. The 26 xpasses (features ScyllaDB
+and each `mustpass.txt` is the passing set of these runs. The 27 xpasses (features ScyllaDB
 lacks, such as `ALTER ... IF [NOT] EXISTS` and `DISTINCT` over static columns) are in the
 mustpass list like any other pass.
 
@@ -24,13 +25,13 @@ Counts are failing conformance tests (fail + error) unless marked otherwise.
 
 | Area | Needs | Conformance | Driver |
 |------|-------|------------:|-------:|
-| [Crashes](#crashes) on non-scalar key columns | Fix now; full fix is a redesign | 33 | 1 |
-| [`system_schema` metadata](#system_schema-metadata) | Fix now | — | ~19 |
+| [Crashes](#crashes) | Fix now | 6 | — |
+| [`system_schema` metadata](#system_schema-metadata) | Fix now | — | ~2 |
 | [Literals and grammar](#literals-and-grammar) | Fix now | ~50 | ~25 |
 | [Lightweight transactions](#lightweight-transactions) | Fix now | 68 | 7 |
 | [Functions and aggregates](#functions-and-aggregates) | Fix now | ~60 | — |
 | [JSON](#json) | Fix now | 24 | 1 |
-| [System tables](#system-tables) | Fix now | 29 | 1 |
+| [System tables](#system-tables) | Fix now | ≤ 11 | — |
 | [Secondary indexes](#secondary-indexes) | Fix now | 36 | 1 |
 | [Validation and error wording](#validation-and-error-wording) | Fix now; wording as a class is a redesign | ~75 | ~10 |
 | [Native protocol](#native-protocol-and-observability) | Fix now | ~4 | ~25 |
@@ -49,40 +50,28 @@ Counts are failing conformance tests (fail + error) unless marked otherwise.
 
 ### Crashes
 
-All 33 crashes are SIGSEGV. The shared server restarts after each, which destabilises the next
-test.
-
-- **31 tests:** a frozen collection, tuple or UDT as a partition or clustering key column, or as
-  an `IN`/slice value against one. The fault is in `key::eval_to_cv` →
-  `io::resolve_literal_scalar`, reached from `encode_clustering_prefix` (30) and
-  `encode_partition_key_from_evals` (6). Tests: `frozen_collections_test` key-usage tests (16),
-  `collections_test::*ParameterizedQueriesIsKeyOrderIndependent*` (6), `json_test` paging with
-  frozen keys (5), `tuple_type_test::testTupleIn{Partition,Clustering}Key`,
-  `user_types_test::testFor7684`, `secondary_index_test::testFullIndexOnClusteringColumn`.
-- **2 tests:** `RowIterator::deref` (`simple_query_test::testStaticColumns`,
-  `select_ordered_partitioner_test::testRangeKey`). Not yet investigated.
-
-Reject non-scalar key columns at `CREATE TABLE` with a clean `InvalidRequest` now. The full fix,
-a canonical comparable encoding, is
+Each crash is an assert; the shared server restarts after it, which destabilises the next test.
+A frozen collection, tuple or UDT as a partition or clustering key column is rejected at
+`CREATE TABLE` with `InvalidRequest`; the full fix, a canonical comparable encoding, is
 [frozen values in keys](cql-conformance-plan.md#frozen-values-in-keys).
+
+- **3 tests:** filtering on a list, map or tuple containing a duration reaches
+  `compare_column_value` (`select_test::testFilteringOn{List,Map,Tuple}ContainingDurations`).
+  Reject the comparison in the planner.
+- **2 tests:** a clustering key read past its buffer in `ClusteringKeyComparator`
+  (`simple_query_test::testStaticColumns`, `select_ordered_partitioner_test::testRangeKey`),
+  only after earlier tests ran on the same server. Not yet investigated.
+- **1 test:** `split_index_leaf: cannot split an empty leaf` for a clustering key larger than a
+  page (`insert_invalidate_sized_records_test::testsingleValueClustering`). Reject oversized keys.
 
 ### `system_schema` metadata
 
-These affect every driver, not only the tests.
+These affect every driver, not only the tests. The schema is rows in the `system_schema` tables,
+so `keyspaces`, `tables`, `columns`, `indexes`, `types` and `dropped_columns` read back what DDL
+wrote, with Cassandra's table options and defaults.
 
-- **`system_schema.columns` reports every clustering column as `partition_key`, with
-  `position` 0 and `clustering_order` `none`** (`system_tables.cpp`, the `@todo check this`
-  arm). Drivers then build a partition key that includes the clustering columns, render the
-  wrong `PRIMARY KEY ((a, b))` in `DESCRIBE`, and route token-aware requests on the wrong
-  columns. Correct values: `kind` ∈ {`partition_key`, `clustering`, `static`, `regular`},
-  `position` = key index (−1 for regular and static), `clustering_order` from the table. Fails
-  11 `test_metadata` tests directly; the most valuable fix in this document.
-- Table options are accepted but read back as defaults: `compression = {'enabled': 'false'}`
-  and compaction sub-options (`test_compression_disabled`, `test_non_size_tiered_compaction`).
-- Index target `values(b)` reads back as `b` (`test_multiple_indices`).
-- `ALTER KEYSPACE` does not persist (`architecture-issues.md`, `test_keyspace_alter`).
-- `test_refresh_{keyspace,schema}_metadata`, `test_export_keyspace_schema_udts`,
-  `test_case_sensitivity`: re-check after the columns fix.
+- `test_refresh_schema_metadata` reaches `CREATE FUNCTION` ([user-defined functions](#user-defined-functions-and-aggregates)).
+- `test_collection_indexes`: `keys()`/`entries()` index targets on a map are rejected.
 
 ### Literals and grammar
 
@@ -95,15 +84,14 @@ These affect every driver, not only the tests.
   and validate on decode (5 driver tests including `test_unicode`).
 - `NaN`, `Infinity`, `-Infinity` float literals (`testNanInfinityValues`), and the remaining
   exponent form in `testFloatWithExponent`.
-- **`vector<T, N>` in DDL.** The engine type, codec and literal exist, but the column-type
-  grammar has no `vector`. Most of the 61 vector-test failures stop at `CREATE TABLE`, as do 10
-  driver `TypeTestsVector` tests.
+- **`vector<T, N>`** parses in DDL. Remaining vector failures are in functions, literals of
+  nested vectors and validation.
 - UDT field selection `SELECT v.a` (`testFieldSelectionOrderSingleClustering`,
   `testUserDefinedTypes`, `testNullsIn*UDT`); non-frozen UDT field update and delete
   (`SET v.a = …`, `DELETE v.a`); nested frozen literals inside map and set
   (`testFrozenMapInSet`, `testFrozenSetInMap`); `ALTER TYPE … ADD` with existing data
   (`testAddUDTField*`, `testAlterUDT`).
-- `ALTER TABLE … RENAME` (`testrenameToEmptyTest`, `testRenameColumnWithIndex`).
+- `ALTER TABLE … RENAME` of an empty name (`testrenameToEmptyTest`).
 - Reserved-keyword and identifier validation (`overflow_test::testReservedKeywords`,
   `testIdentifiers`, `keywords_test`).
 
@@ -145,13 +133,12 @@ rejected cleanly today. The value-codec walk can produce JSON directly.
 
 ### System tables
 
-- `system."IndexInfo"` (built indexes), queried by every `cassandra_index_test` test (25).
-- The `system_views` keyspace (`clients`, `settings`; `testImprovedMaxTTL`).
-- **A prepared `SELECT … FROM system_schema.keyspaces WHERE keyspace_name = ?` fails** with
-  "unconfigured table keyspaces"; the unprepared query and prepared `system.local` work. Fails
-  `testDropCreate{Keyspace,Table,Type}IfNotExists` and the driver's `test_pool_management`.
-- `system_schema.views`, `triggers`, `dropped_columns`, `functions` and `aggregates` are
-  stubs, filled by the features that own them.
+Built-in tables are generated from `cql/codegen/system_tables.json`. Stored ones are ordinary
+B-trees; `system.local`, `system_views.*` and `system_virtual_schema.*` are computed on read.
+
+- `system_views.clients` and the rest of `settings` (`testImprovedMaxTTL`).
+- `system_schema.views`, `triggers`, `functions` and `aggregates` are empty, filled by the
+  features that own them.
 
 ### Secondary indexes
 

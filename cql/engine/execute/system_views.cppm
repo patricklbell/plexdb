@@ -1,0 +1,15 @@
+export module cql.engine.execute.system_views;
+
+import plexdb.base;
+import plexdb.dynamic.containers;
+
+import cql.engine.database;
+import cql.engine.schema;
+import cql.engine.storage.row_store;
+
+using namespace plexdb;
+
+export namespace cql::engine {
+    // The rows of a generated built-in table, one value per column slot, in no particular order.
+    DynamicArray<row_store::Row> generate_rows(const LocalNode& node, const schema::Schema& schema, const schema::Table& tbl);
+}

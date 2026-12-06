@@ -166,7 +166,7 @@ namespace cql::planner {
 
     bool table_has_counter(const schema::Table& tbl) {
         for (const auto& col : tbl.cols) {
-            if (!col.tombstone && col_is_counter(col)) {
+            if (!col.dropped && col_is_counter(col)) {
                 return true;
             }
         }
@@ -289,7 +289,7 @@ namespace cql::planner {
                     }
                     String8 cname(r.column.identifier.c_str, r.column.identifier.length);
                     for (const auto& col : tbl.cols) {
-                        if (!col.tombstone && col.name == cname && col_is_counter(col)) {
+                        if (!col.dropped && col.name == cname && col_is_counter(col)) {
                             return true;
                         }
                     }
@@ -348,7 +348,7 @@ namespace cql::planner {
             String8 cname(r.column.identifier.c_str, r.column.identifier.length);
             for (const auto& col : tbl.cols) {
                 // @note durations are unordered, including inside collections, tuples and UDTs
-                if (!col.tombstone && col.name == cname && type_contains_duration(col.type)) {
+                if (!col.dropped && col.name == cname && type_contains_duration(col.type)) {
                     return true;
                 }
             }
@@ -539,7 +539,7 @@ namespace cql::planner {
         }
         const schema::Index* matched = nullptr;
         for (const auto& idx : tbl.indexes) {
-            if (!idx.tombstone && idx.col_idx == ci && idx.kind == want_kind) {
+            if (idx.col_idx == ci && idx.kind == want_kind) {
                 matched = &idx;
                 break;
             }
@@ -564,7 +564,7 @@ namespace cql::planner {
                 return false;
             }
             for (const auto& idx : tbl.indexes) {
-                if (!idx.tombstone && idx.col_idx == ci) {
+                if (idx.col_idx == ci) {
                     return true;
                 }
             }
@@ -889,7 +889,7 @@ namespace cql::planner {
                             Evaluated   val_eval = evaluate(r.value, ctx);
                             if (!is_null_eval(key_eval) && !is_null_eval(val_eval) && type_matches_tag<type::Basic>(m.key.value) && type_matches_tag<type::Basic>(m.value.value)) {
                                 for (const auto& idx : tbl.indexes) {
-                                    if (!idx.tombstone && idx.col_idx == ci && idx.kind == schema::IndexKind::Entries && !locator.index_col_idx) {
+                                    if (idx.col_idx == ci && idx.kind == schema::IndexKind::Entries && !locator.index_col_idx) {
                                         locator.index_col_idx    = ci;
                                         locator.index_key_prefix = key::encode_index_prefix_entries(key_eval, get<type::Basic>(m.key.value), val_eval, get<type::Basic>(m.value.value));
                                         covered_by_index         = true;

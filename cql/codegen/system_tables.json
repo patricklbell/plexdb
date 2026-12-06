@@ -2,21 +2,27 @@
   "about": {
     "keyspaces": "Built-in keyspaces. A virtual keyspace is listed in system_virtual_schema, the others in system_schema.keyspaces.",
     "reserved_keyspaces": "Names no user keyspace may take, though nothing is defined in them yet.",
-    "tables": "Built-in tables, as Cassandra defines them. A stored table is a B-tree written like any other; a generated table is computed on each read. Columns are listed in storage-slot order; partition_key and clustering list the key columns in key order, a clustering column suffixed ' DESC' when it sorts descending. Each table's id is Cassandra's: the version-3 UUID of its keyspace name followed by its table name."
+    "tables": "Built-in tables, as Cassandra defines them. A stored table is a B-tree written like any other; a generated table is computed on each read. Columns are listed in storage-slot order; partition_key and clustering list the key columns in key order, a clustering column suffixed ' DESC' when it sorts descending. Each table's id is Cassandra's: the version-3 UUID of its keyspace name followed by its table name.",
+    "table_options": "The WITH options of CREATE and ALTER TABLE. Each is the column of system_schema.tables of the same name, set to its default when a table is created without it. A number option may give the bounds it must lie within (min and max inclusive, above exclusive); a class option names the package of a class given without one. Obsolete options are rejected as Cassandra rejects them."
   },
-
   "keyspaces": [
-    {"name": "system", "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}},
-    {"name": "system_schema", "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}},
+    {
+      "name": "system",
+      "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}
+    },
+    {
+      "name": "system_schema",
+      "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}
+    },
     {"name": "system_views", "virtual": true},
     {"name": "system_virtual_schema", "virtual": true}
   ],
-
   "reserved_keyspaces": ["system_auth", "system_distributed", "system_traces"],
-
   "tables": [
     {
-      "keyspace": "system_schema", "name": "keyspaces", "source": "stored",
+      "keyspace": "system_schema",
+      "name": "keyspaces",
+      "source": "stored",
       "partition_key": ["keyspace_name"],
       "columns": [
         ["keyspace_name", "text"],
@@ -25,13 +31,19 @@
       ]
     },
     {
-      "keyspace": "system_schema", "name": "tables", "source": "stored",
-      "partition_key": ["keyspace_name"], "clustering": ["table_name"],
+      "keyspace": "system_schema",
+      "name": "tables",
+      "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["table_name"],
       "columns": [
         ["keyspace_name", "text"],
         ["table_name", "text"],
+        ["additional_write_policy", "text"],
+        ["allow_auto_snapshot", "boolean"],
         ["bloom_filter_fp_chance", "double"],
         ["caching", "frozen<map<text, text>>"],
+        ["cdc", "boolean"],
         ["comment", "text"],
         ["compaction", "frozen<map<text, text>>"],
         ["compression", "frozen<map<text, text>>"],
@@ -42,7 +54,9 @@
         ["flags", "frozen<set<text>>"],
         ["gc_grace_seconds", "int"],
         ["id", "uuid"],
+        ["incremental_backups", "boolean"],
         ["max_index_interval", "int"],
+        ["memtable", "text"],
         ["memtable_flush_period_in_ms", "int"],
         ["min_index_interval", "int"],
         ["read_repair", "text"],
@@ -51,8 +65,11 @@
       ]
     },
     {
-      "keyspace": "system_schema", "name": "columns", "source": "stored",
-      "partition_key": ["keyspace_name"], "clustering": ["table_name", "column_name"],
+      "keyspace": "system_schema",
+      "name": "columns",
+      "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["table_name", "column_name"],
       "columns": [
         ["keyspace_name", "text"],
         ["table_name", "text"],
@@ -65,8 +82,11 @@
       ]
     },
     {
-      "keyspace": "system_schema", "name": "dropped_columns", "source": "stored",
-      "partition_key": ["keyspace_name"], "clustering": ["table_name", "column_name"],
+      "keyspace": "system_schema",
+      "name": "dropped_columns",
+      "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["table_name", "column_name"],
       "columns": [
         ["keyspace_name", "text"],
         ["table_name", "text"],
@@ -77,8 +97,11 @@
       ]
     },
     {
-      "keyspace": "system_schema", "name": "indexes", "source": "stored",
-      "partition_key": ["keyspace_name"], "clustering": ["table_name", "index_name"],
+      "keyspace": "system_schema",
+      "name": "indexes",
+      "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["table_name", "index_name"],
       "columns": [
         ["keyspace_name", "text"],
         ["table_name", "text"],
@@ -88,8 +111,11 @@
       ]
     },
     {
-      "keyspace": "system_schema", "name": "triggers", "source": "stored",
-      "partition_key": ["keyspace_name"], "clustering": ["table_name", "trigger_name"],
+      "keyspace": "system_schema",
+      "name": "triggers",
+      "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["table_name", "trigger_name"],
       "columns": [
         ["keyspace_name", "text"],
         ["table_name", "text"],
@@ -98,8 +124,11 @@
       ]
     },
     {
-      "keyspace": "system_schema", "name": "types", "source": "stored",
-      "partition_key": ["keyspace_name"], "clustering": ["type_name"],
+      "keyspace": "system_schema",
+      "name": "types",
+      "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["type_name"],
       "columns": [
         ["keyspace_name", "text"],
         ["type_name", "text"],
@@ -108,15 +137,20 @@
       ]
     },
     {
-      "keyspace": "system_schema", "name": "views", "source": "stored",
-      "partition_key": ["keyspace_name"], "clustering": ["view_name"],
+      "keyspace": "system_schema",
+      "name": "views",
+      "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["view_name"],
       "columns": [
         ["keyspace_name", "text"],
         ["view_name", "text"],
+        ["additional_write_policy", "text"],
         ["base_table_id", "uuid"],
         ["base_table_name", "text"],
         ["bloom_filter_fp_chance", "double"],
         ["caching", "frozen<map<text, text>>"],
+        ["cdc", "boolean"],
         ["comment", "text"],
         ["compaction", "frozen<map<text, text>>"],
         ["compression", "frozen<map<text, text>>"],
@@ -128,16 +162,21 @@
         ["id", "uuid"],
         ["include_all_columns", "boolean"],
         ["max_index_interval", "int"],
+        ["memtable", "text"],
         ["memtable_flush_period_in_ms", "int"],
         ["min_index_interval", "int"],
+        ["read_repair", "text"],
         ["read_repair_chance", "double"],
         ["speculative_retry", "text"],
         ["where_clause", "text"]
       ]
     },
     {
-      "keyspace": "system_schema", "name": "functions", "source": "stored",
-      "partition_key": ["keyspace_name"], "clustering": ["function_name", "argument_types"],
+      "keyspace": "system_schema",
+      "name": "functions",
+      "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["function_name", "argument_types"],
       "columns": [
         ["keyspace_name", "text"],
         ["function_name", "text"],
@@ -150,8 +189,11 @@
       ]
     },
     {
-      "keyspace": "system_schema", "name": "aggregates", "source": "stored",
-      "partition_key": ["keyspace_name"], "clustering": ["aggregate_name", "argument_types"],
+      "keyspace": "system_schema",
+      "name": "aggregates",
+      "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["aggregate_name", "argument_types"],
       "columns": [
         ["keyspace_name", "text"],
         ["aggregate_name", "text"],
@@ -164,8 +206,11 @@
       ]
     },
     {
-      "keyspace": "system_schema", "name": "plexdb_storage", "source": "stored",
-      "partition_key": ["keyspace_name"], "clustering": ["table_name", "kind", "name"],
+      "keyspace": "system_schema",
+      "name": "plexdb_storage",
+      "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["table_name", "kind", "name"],
       "columns": [
         ["keyspace_name", "text"],
         ["table_name", "text"],
@@ -175,9 +220,10 @@
         ["slot", "int"]
       ]
     },
-
     {
-      "keyspace": "system", "name": "local", "source": "generated",
+      "keyspace": "system",
+      "name": "local",
+      "source": "generated",
       "partition_key": ["key"],
       "columns": [
         ["key", "text"],
@@ -202,7 +248,9 @@
       ]
     },
     {
-      "keyspace": "system", "name": "peers", "source": "stored",
+      "keyspace": "system",
+      "name": "peers",
+      "source": "stored",
       "partition_key": ["peer"],
       "columns": [
         ["peer", "inet"],
@@ -217,8 +265,11 @@
       ]
     },
     {
-      "keyspace": "system", "name": "peers_v2", "source": "stored",
-      "partition_key": ["peer"], "clustering": ["peer_port"],
+      "keyspace": "system",
+      "name": "peers_v2",
+      "source": "stored",
+      "partition_key": ["peer"],
+      "clustering": ["peer_port"],
       "columns": [
         ["peer", "inet"],
         ["peer_port", "int"],
@@ -235,8 +286,11 @@
       ]
     },
     {
-      "keyspace": "system", "name": "IndexInfo", "source": "stored",
-      "partition_key": ["table_name"], "clustering": ["index_name"],
+      "keyspace": "system",
+      "name": "IndexInfo",
+      "source": "stored",
+      "partition_key": ["table_name"],
+      "clustering": ["index_name"],
       "columns": [
         ["table_name", "text"],
         ["index_name", "text"],
@@ -244,8 +298,11 @@
       ]
     },
     {
-      "keyspace": "system", "name": "size_estimates", "source": "stored",
-      "partition_key": ["keyspace_name"], "clustering": ["table_name", "range_start", "range_end"],
+      "keyspace": "system",
+      "name": "size_estimates",
+      "source": "stored",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["table_name", "range_start", "range_end"],
       "columns": [
         ["keyspace_name", "text"],
         ["table_name", "text"],
@@ -255,26 +312,31 @@
         ["partitions_count", "bigint"]
       ]
     },
-
     {
-      "keyspace": "system_views", "name": "settings", "source": "generated",
+      "keyspace": "system_views",
+      "name": "settings",
+      "source": "generated",
       "partition_key": ["name"],
       "columns": [
         ["name", "text"],
         ["value", "text"]
       ]
     },
-
     {
-      "keyspace": "system_virtual_schema", "name": "keyspaces", "source": "generated",
+      "keyspace": "system_virtual_schema",
+      "name": "keyspaces",
+      "source": "generated",
       "partition_key": ["keyspace_name"],
       "columns": [
         ["keyspace_name", "text"]
       ]
     },
     {
-      "keyspace": "system_virtual_schema", "name": "tables", "source": "generated",
-      "partition_key": ["keyspace_name"], "clustering": ["table_name"],
+      "keyspace": "system_virtual_schema",
+      "name": "tables",
+      "source": "generated",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["table_name"],
       "columns": [
         ["keyspace_name", "text"],
         ["table_name", "text"],
@@ -282,8 +344,11 @@
       ]
     },
     {
-      "keyspace": "system_virtual_schema", "name": "columns", "source": "generated",
-      "partition_key": ["keyspace_name"], "clustering": ["table_name", "column_name"],
+      "keyspace": "system_virtual_schema",
+      "name": "columns",
+      "source": "generated",
+      "partition_key": ["keyspace_name"],
+      "clustering": ["table_name", "column_name"],
       "columns": [
         ["keyspace_name", "text"],
         ["table_name", "text"],
@@ -295,5 +360,45 @@
         ["type", "text"]
       ]
     }
-  ]
+  ],
+  "table_options": {
+    "options": [
+      {"name": "additional_write_policy", "default": "99p"},
+      {"name": "allow_auto_snapshot", "default": true},
+      {"name": "bloom_filter_fp_chance", "default": 0.01, "above": 0, "max": 1},
+      {
+        "name": "caching",
+        "default": {"keys": "ALL", "rows_per_partition": "NONE"}
+      },
+      {"name": "cdc", "default": false},
+      {"name": "comment", "default": ""},
+      {
+        "name": "compaction",
+        "default": {"class": "org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy", "max_threshold": "32", "min_threshold": "4"},
+        "class_package": "org.apache.cassandra.db.compaction."
+      },
+      {
+        "name": "compression",
+        "default": {"chunk_length_in_kb": "16", "class": "org.apache.cassandra.io.compress.LZ4Compressor"},
+        "class_package": "org.apache.cassandra.io.compress."
+      },
+      {"name": "crc_check_chance", "default": 1.0, "min": 0, "max": 1},
+      {"name": "dclocal_read_repair_chance", "default": 0.0, "min": 0, "max": 1},
+      {"name": "default_time_to_live", "default": 0, "min": 0, "max": 630720000},
+      {
+        "name": "extensions",
+        "default": {}
+      },
+      {"name": "gc_grace_seconds", "default": 864000, "min": 0},
+      {"name": "incremental_backups", "default": true},
+      {"name": "max_index_interval", "default": 2048, "min": 1},
+      {"name": "memtable", "default": "default"},
+      {"name": "memtable_flush_period_in_ms", "default": 0, "min": 0},
+      {"name": "min_index_interval", "default": 128, "min": 1},
+      {"name": "read_repair", "default": "BLOCKING"},
+      {"name": "read_repair_chance", "default": 0.0, "min": 0, "max": 1},
+      {"name": "speculative_retry", "default": "99p"}
+    ],
+    "obsolete": ["default_validation", "key_validation", "row_cache_size", "key_cache_size", "index_interval", "replicate_on_write", "populate_io_cache_on_flush"]
+  }
 }
