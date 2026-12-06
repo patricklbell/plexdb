@@ -8,8 +8,7 @@ wrong, where, and the direction of the fix. Delete an entry once it is fixed.
 
 ### Statements are re-parsed on every EXECUTE
 `prepared::reparse` parses the stored query text again for each EXECUTE and BATCH child, and
-the engine plans it again. Store a bound plan in `PreparedStatement` instead (R1 in
-`cql-conformance-plan.md`).
+the engine plans it again. Store a bound plan in `PreparedStatement` instead.
 
 ## Process
 

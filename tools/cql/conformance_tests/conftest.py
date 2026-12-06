@@ -502,5 +502,32 @@ def random_seed():
 
 
 @pytest.fixture(scope="function")
+def new_to_cassandra_6(cql):
+    from util import is_cassandra_older_than
+
+    if is_cassandra_older_than(cql, (6, 0)):
+        pytest.skip("[env] Test needs Cassandra 6 or newer (server reports an older release_version)")
+
+
+@pytest.fixture(scope="function")
+def needs_vector_store():
+    pass
+
+
+@pytest.fixture(scope="function")
+def skip_on_scylla_vnodes():
+    pass
+
+
+@pytest.fixture(scope="function")
+def clock(cql):
+    from util import Clock
+
+    c = Clock(cql)
+    yield c
+    c._restore()
+
+
+@pytest.fixture(scope="function")
 def compact_storage():
     pytest.skip("Compact storage not supported")

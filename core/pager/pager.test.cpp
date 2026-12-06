@@ -1846,7 +1846,7 @@ PAGER_TEST_CASE("multiple sequential WAL transactions all persist", "[plexdb.pag
 }
 
 // ============================================================================
-// Concurrent transaction tests (Phase 0: awaitable queue)
+// Concurrent transaction tests
 // ============================================================================
 
 PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue", "[plexdb.pager.transaction]") {

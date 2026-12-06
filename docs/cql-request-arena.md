@@ -1,11 +1,9 @@
 ## Per-request arena allocation — performance follow-on
 
-Split out of [`cql-conformance-plan.md`](cql-conformance-plan.md). Nothing
-here retires a §H conformance hack or changes a single test result. This is
-a pure allocation-reduction proposal: cut the malloc/free traffic a query
-generates for scratch strings and coroutine promise frames. It is kept
-separate because it is *not* on the conformance critical path and must not
-block or be blocked by R1–R9.
+Nothing here changes a conformance test result. This is a pure
+allocation-reduction proposal: cut the malloc/free traffic a query generates
+for scratch strings and coroutine promise frames. It is independent of the
+redesigns in [`cql-conformance-plan.md`](cql-conformance-plan.md).
 
 **Gate — do not build any of this until a benchmark justifies it.** The
 premise is that per-query malloc traffic is a measurable cost. That is an
@@ -17,9 +15,8 @@ allocator, or the promise-allocator override:
    allocations-per-query and wall-time for a representative mix (warm
    prepared point-lookup, cold ad-hoc `SELECT`, INSERT, batch).
 2. Confirm the store is not already pager-I/O bound to the point where
-   allocator time is in the noise. The conformance plan states the store is
-   "pager-I/O bound" (`cql-conformance-plan.md`, R1 rationale) — if that is
-   true, this work moves nanoseconds and is not worth its complexity.
+   allocator time is in the noise. If the store is pager-I/O bound, this
+   work moves nanoseconds and is not worth its complexity.
 3. Only if malloc traffic is a real fraction of query latency, and only for
    the query classes where it is, proceed — and land the two pieces below in
    the order given, re-measuring after each. Stop as soon as the number

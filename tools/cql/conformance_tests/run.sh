@@ -42,7 +42,7 @@ PORT="${PORT:-9042}"
 # test content it was generated from, and upstream restructures these files
 # (e.g. porting.py later imports modules outside cassandra_tests/). Bump
 # deliberately and regenerate mustpass.txt in the same change.
-SCYLLA_REF="${SCYLLA_REF:-2bd2a9312ff79de63d6690aa277f7698de0efa93}"
+SCYLLA_REF="${SCYLLA_REF:-02c631fa03c816a9fd581bbee330259668e821c6}"
 PYTEST_K=""
 PYTEST_EXTRA=""
 LIST_ONLY=false
@@ -192,6 +192,7 @@ cp "$SCRIPT_DIR/conftest.py" "$TESTS_DIR/conftest.py"
 cp "$SCRIPT_DIR/../../conformance_common/server_crash.py" "$TESTS_DIR/server_crash.py"
 cp "$SCRIPT_DIR/util.py"     "$TESTS_DIR/util.py"
 cp "$SCRIPT_DIR/nodetool.py" "$TESTS_DIR/nodetool.py"
+cp "$SCRIPT_DIR/test_materialized_view.py" "$TESTS_DIR/test_materialized_view.py"
 if [ -f "$SKIPLIST_FILE" ]; then
     cp "$SKIPLIST_FILE" "$TESTS_DIR/skiplist.txt"
 fi
