@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/benchmark/catch_benchmark.hpp>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <vector>
 #include <numeric>
@@ -397,4 +398,49 @@ PAGER_TEST_CASE("truncate", "[plexdb.btree.in-memory]") {
         }
         REQUIRE(co_await size(t) == 64);
     }
+}
+
+namespace {
+    // @note ranks a key equal to every key it is a prefix of, like a clustering key prefix
+    struct PrefixComparator {
+        Ordering operator()(TArrayView<const U8, U16> a, TArrayView<const U8, U16> b) const noexcept {
+            U16 min_len = a.length < b.length ? a.length : b.length;
+            S32 res     = os::memory_compare(a.ptr, b.ptr, min_len);
+            return res < 0 ? Ordering::Less : res > 0 ? Ordering::Greater
+                                                      : Ordering::Equal;
+        }
+    };
+}
+
+PAGER_TEST_CASE("search by a key many keys compare equal to", "[plexdb.btree.in-memory]") {
+    using Keys = VarlenKeyPolicy<NumericLimits<U16>::max(), PrefixComparator>;
+    BTreeInMemory<Keys, FixedValuePolicy<sizeof(int)>> t(Keys{}, FixedValuePolicy<sizeof(int)>{}, 96u);
+
+    std::vector<std::array<U8, 3>> keys;
+    for (U8 group : {'a', 'b', 'c'}) {
+        for (U8 i = 0; i < 40; i++) {
+            keys.push_back({group, static_cast<U8>('0' + i / 10), static_cast<U8>('0' + i % 10)});
+        }
+    }
+    int value = 0;
+    for (const auto& key : keys) {
+        co_await tinsert(t, TArrayView<const U8, U16>{key.data(), 3}, value++);
+    }
+
+    U8   prefix_b = 'b';
+    auto prefix   = TArrayView<const U8, U16>{&prefix_b, 1};
+
+    auto first = co_await find_it<int, SearchStrategy::FirstGreaterEqual>(t, prefix);
+    REQUIRE(first != end<int>(t));
+    CHECK(*first == 40);
+    int count = 0;
+    while (first != end<int>(t) && PrefixComparator{}(first.key(), prefix) == Ordering::Equal) {
+        count++;
+        co_await first.advance();
+    }
+    CHECK(count == 40);
+
+    auto before = co_await find_it<int, SearchStrategy::LastLess>(t, prefix);
+    REQUIRE(before != end<int>(t));
+    CHECK(*before == 39);
 }

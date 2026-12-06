@@ -192,3 +192,10 @@ TEST_CASE("append_fmt writes directly to BufferedString8", "[plexdb.string][appe
         REQUIRE(String8{buf, 9} == "value=123");
     }
 }
+
+TEST_CASE("a C string equals a String8 only with the same length", "[plexdb.string]") {
+    const char* longer = "system_schema";
+    CHECK(longer == String8("system_schema"));
+    CHECK_FALSE(longer == String8("system"));
+    CHECK_FALSE("system" == String8("system_schema"));
+}
