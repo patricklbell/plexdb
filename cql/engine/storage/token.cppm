@@ -1,10 +1,13 @@
 export module cql.engine.storage.token;
 
-export import cql.engine.storage.token.wire;
-
 import plexdb.base;
 
+import cql.column_types.io;
+import cql.language.column_value;
+import cql.language.types;
+
 using namespace plexdb;
+using namespace cql::column_types;
 
 export namespace cql::token {
     // @note Cassandra reserves S64::min as MIN_TOKEN, so the partitioner remaps
@@ -37,4 +40,8 @@ export namespace cql::token {
         void update(const U8* data, U64 len);
         S64  finalize();
     };
+
+    // Writes one partition-key component as Cassandra's partitioner hashes it: the value's native
+    // body, framed by a big-endian U16 length and a 0x00 terminator when the key is composite.
+    void write_component(io::Writer w, const ColumnValue& cv, type::Basic dtype, bool is_composite);
 }

@@ -18,32 +18,13 @@ import cql.engine;
 import cql.prepared;
 import cql.log;
 import cql.native.protocol;
-import cql.native.wire;
+import cql.language.codec;
 
 import xxhash;
 
 using namespace cql::column_types;
 
 namespace cql::native {
-    static void append_unsigned_vint(DynamicArray<U8>& out, U64 value) {
-        U32 extra = 0;
-        while (extra < 8 && value >= (U64(1) << (7 * (extra + 1)))) {
-            extra++;
-        }
-        if (extra == 8) {
-            push_back(out, U8(0xFF));
-            for (int i = 7; i >= 0; i--) {
-                push_back(out, U8(value >> (8 * i)));
-            }
-            return;
-        }
-        U8 prefix = U8(~(0xFFu >> extra));
-        push_back(out, U8(prefix | U8(value >> (8 * extra))));
-        for (int i = int(extra) - 1; i >= 0; i--) {
-            push_back(out, U8(value >> (8 * i)));
-        }
-    }
-
     void append_byte(Frame& f, U8 v) {
         push_back(f.body, v);
     }
@@ -273,92 +254,9 @@ namespace cql::native {
         f.body.ptr[offset + 3] = U8(U32(v));
     }
 
-    static void append_cql_value_body(Frame& f, const ColumnValue& value, const type::Type& cdtype);
-
-    // [bytes]: [int] n + n bytes, or [int] -1 for null. The length is back-patched once the
-    // body is written so nested values need no separate sizing pass.
+    // [bytes]: [int] n + n bytes, or [int] -1 for null
     void append_cql_value(Frame& f, const ColumnValue& value, const type::Type& cdtype) {
-        if (type_matches_tag<Null>(value)) {
-            append_be_s32(f, -1);
-            return;
-        }
-        U64 length_offset = f.body.length;
-        append_be_s32(f, 0);
-        append_cql_value_body(f, value, cdtype);
-        patch_be_s32(f, length_offset, S32(f.body.length - length_offset - 4));
-    }
-
-    static void append_cql_basic_body(Frame& f, const type::Basic& dtype, const auto& v) {
-        auto sink = [&f](const U8* data, U64 n) {
-            append_bytes(f, data, n);
-        };
-        native::wire::write_native_basic_body(io::to_writer(sink), dtype, v);
-    }
-
-    // Vector elements carry no [int] length: fixed-width bodies are concatenated and
-    // variable-width bodies are prefixed with an unsigned vint length.
-    static void append_cql_vector_element(Frame& f, const ColumnValue& value, const type::Type& element_type) {
-        assert_true(!type_matches_tag<Null>(value), "vector elements cannot be null");
-        const bool fixed = type_matches_tag<type::Basic>(element_type.value) && basic_fixed_width(get<type::Basic>(element_type.value)) > 0;
-        if (fixed) {
-            append_cql_value_body(f, value, element_type);
-            return;
-        }
-        Frame tmp{.body = {}, .conn = f.conn, .op = f.op, .stream = f.stream};
-        append_cql_value_body(tmp, value, element_type);
-        DynamicArray<U8> len_prefix;
-        append_unsigned_vint(len_prefix, tmp.body.length);
-        append_bytes(f, len_prefix.ptr, len_prefix.length);
-        append_bytes(f, tmp.body.ptr, tmp.body.length);
-    }
-
-    static void append_cql_value_body(Frame& f, const ColumnValue& value, const type::Type& cdtype) {
-        visit(value, [&](const auto& v) {
-            using T = Decay<decltype(v)>;
-
-            if constexpr (SameAs<T, Null>) {
-                assert_true(false, "null has no value body; append_cql_value writes it as a -1 length");
-            } else if constexpr (IsInTypeList<T, ColumnValueBasicTypes>) {
-                append_cql_basic_body(f, get<type::Basic>(cdtype.value), v);
-            } else if constexpr (IsDynamicMap<T>) {
-                // @note sets and maps are hash containers; Cassandra returns them in key order
-                const auto& m = get<type::Map>(cdtype.value);
-                append_be_s32(f, S32(length(v)));
-                for (const auto* it : sorted_map_entries(v, m.key)) {
-                    append_cql_value(f, it->first.value, m.key);
-                    append_cql_value(f, it->second.value, m.value);
-                }
-            } else if constexpr (IsDynamicSet<T>) {
-                const auto& key_type = get<type::Set>(cdtype.value).key;
-                append_be_s32(f, S32(length(v)));
-                for (const auto* e : sorted_set_elements(v, key_type)) {
-                    append_cql_value(f, e->value, key_type);
-                }
-            } else if constexpr (IsDynamicArray<T>) {
-                if (type_matches_tag<type::List>(cdtype.value)) {
-                    const auto& element_type = get<type::List>(cdtype.value).element;
-                    append_be_s32(f, S32(v.length));
-                    for (const auto& e : v) {
-                        append_cql_value(f, e.value, element_type);
-                    }
-                } else if (type_matches_tag<type::Vector>(cdtype.value)) {
-                    const auto& element_type = get<type::Vector>(cdtype.value).element;
-                    for (const auto& e : v) {
-                        append_cql_vector_element(f, e.value, element_type);
-                    }
-                } else {
-                    // Tuple / UDT: one [bytes] per field, no count. A UDT value may carry fewer
-                    // fields than its type after ALTER TYPE ADD; trailing fields are then omitted.
-                    const bool        is_tuple    = type_matches_tag<type::Tuple>(cdtype.value);
-                    const type::Type* field_types = is_tuple ? get<type::Tuple>(cdtype.value).elements.ptr : get<type::UDT*>(cdtype.value)->field_types.ptr;
-                    for (U64 i = 0; i < v.length; i++) {
-                        append_cql_value(f, v[i].value, field_types[i]);
-                    }
-                }
-            } else {
-                static_assert(!SameAs<T, T>, "missing implementation for column value type");
-            }
-        });
+        codec::append_value(f.body, value, cdtype);
     }
 
     static S32 error_code(engine::FailureKind kind) {

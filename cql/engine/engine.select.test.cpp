@@ -173,3 +173,31 @@ TEST_CASE("select reads system tables", "[cql][engine][select]") {
     }
     CHECK(found);
 }
+
+TEST_CASE("select reads values that straddle page blocks", "[cql][engine][select]") {
+    Database d;
+    exec(d, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};");
+    exec(d, "CREATE TABLE ks.wide (k int, c int, a text, b text, n int, PRIMARY KEY (k, c));");
+    // Sweeping a's length moves b's length prefix, b and n across the first block boundary.
+    constexpr U64 first = 4000;
+    constexpr U64 count = 120;
+    for (U64 i = 0; i < count; i++) {
+        AutoString8 a{""};
+        for (U64 j = 0; j < first + i; j++) {
+            push_back(a, char('a' + j % 26));
+        }
+        exec(d, AutoString8(fmt("INSERT INTO ks.wide (k, c, a, b, n) VALUES (1, %llu, '%s', 'b%llu', %llu);", (unsigned long long)i, (const char*)a.c_str, (unsigned long long)i, (unsigned long long)i)));
+    }
+    reopen(d);
+
+    auto rows = select(d, "SELECT c, b, n FROM ks.wide WHERE k = 1;");
+    REQUIRE(rows.rows.length == count);
+    for (U64 i = 0; i < count; i++) {
+        CHECK(rows.rows[i] == AutoString8(fmt("%llu, b%llu, %llu", (unsigned long long)i, (unsigned long long)i, (unsigned long long)i)));
+    }
+    auto texts = select(d, "SELECT a FROM ks.wide WHERE k = 1;");
+    REQUIRE(texts.rows.length == count);
+    for (U64 i = 0; i < count; i++) {
+        CHECK(texts.rows[i].length == first + i);
+    }
+}

@@ -56,9 +56,7 @@ namespace {
     // column value in the same self-delimiting wire shape a real clustering key uses, so
     // these comparator tests can build raw key bytes without going through Evaluated.
     void encode_component(DynamicArray<U8>& out, const ColumnValue& cv, type::Basic dtype) {
-        auto       sink = io::sync_buffer_writer(out);
-        io::Writer w    = io::to_writer(sink);
-        io::write_column_value(w, cv, type::Type{dtype});
+        io::write_column_value(out, cv, type::Type{dtype});
     }
 
     DynamicArray<U8> ser_ck_single(const schema::Table& tbl, Evaluated v) {

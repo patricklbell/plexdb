@@ -7,7 +7,7 @@ import plexdb.dynamic.containers;
 import cql.language.types;
 import cql.language.column_value;
 import cql.language.statements;
-import cql.engine.storage.io.codec;
+import cql.language.codec;
 
 using namespace plexdb;
 using namespace cql::column_types;
@@ -19,10 +19,13 @@ namespace cql::clustering_compare {
             if (pos_a >= a.length || pos_b >= b.length) {
                 break;
             }
-            type::Basic dtype = this->columns[i].dtype;
-            ColumnValue va    = io::read_column_value_sync(a.ptr, a.length, &pos_a, dtype);
-            ColumnValue vb    = io::read_column_value_sync(b.ptr, b.length, &pos_b, dtype);
-            S32         cmp   = compare_column_value(va, vb, dtype);
+            type::Basic dtype  = this->columns[i].dtype;
+            U64         size_a = codec::stored_size(a.ptr + pos_a, dtype);
+            U64         size_b = codec::stored_size(b.ptr + pos_b, dtype);
+            assert_true(pos_a + size_a <= a.length && pos_b + size_b <= b.length, "key component exceeds the key");
+            S32 cmp = codec::compare_stored(a.ptr + pos_a, size_a, b.ptr + pos_b, size_b, dtype);
+            pos_a   = U16(pos_a + size_a);
+            pos_b   = U16(pos_b + size_b);
             if (this->columns[i].direction == Sort::DESC) {
                 cmp = -cmp;
             }

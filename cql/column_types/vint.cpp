@@ -50,22 +50,22 @@ namespace cql::vint {
         return unsigned_size(encode_zigzag64(value));
     }
 
-    void write(io::Writer w, S64 value) {
-        U64 zz     = encode_zigzag64(value);
-        U32 size   = unsigned_size(zz);
+    void write_unsigned(io::Writer w, U64 value) {
+        U32 size   = unsigned_size(value);
         U32 extra  = size - 1;
         U8  buf[9] = {};
-        U64 v      = zz;
         for (S32 i = S32(extra); i >= 0; i--) {
-            buf[i] = U8(v & 0xFF);
-            v >>= 8;
+            buf[i] = U8(value & 0xFF);
+            value >>= 8;
         }
         buf[0] = U8(buf[0] | (~(0xFFu >> extra) & 0xFFu));
         w(buf, size);
     }
 
-    S64 read(const U8*& p, const U8* end) {
-        assert_true(p < end, "truncated vint");
+    bool try_read_unsigned(const U8*& p, const U8* end, U64& out) {
+        if (p >= end) {
+            return false;
+        }
         U8  first = *p++;
         U32 extra = 0;
         U8  mask  = 0x80;
@@ -73,11 +73,25 @@ namespace cql::vint {
             extra++;
             mask = U8(mask >> 1);
         }
+        if (U64(end - p) < extra) {
+            return false;
+        }
         U64 value = U64(first & U8(0xFFu >> extra));
-        assert_true(p + extra <= end, "truncated vint continuation bytes");
         for (U32 i = 0; i < extra; i++) {
             value = (value << 8) | U64(*p++);
         }
+        out = value;
+        return true;
+    }
+
+    void write(io::Writer w, S64 value) {
+        write_unsigned(w, encode_zigzag64(value));
+    }
+
+    S64 read(const U8*& p, const U8* end) {
+        U64  value = 0;
+        bool ok    = try_read_unsigned(p, end, value);
+        assert_true(ok, "truncated vint");
         return decode_zigzag64(value);
     }
 }

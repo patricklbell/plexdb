@@ -13,6 +13,7 @@ import cql.language.types;
 import cql.language.statements;
 import cql.engine.execute.evaluator;
 import cql.engine.storage.io;
+import cql.language.codec;
 
 using namespace plexdb;
 using namespace cql;
@@ -23,47 +24,24 @@ struct Buffer {
     DynamicArray<U8> data{};
     U64              cursor = 0;
 
-    struct WriterCallable {
-        Buffer* self;
-        void    operator()(const U8* src, U64 size) {
-            for (U64 i = 0; i < size; i++) {
-                push_back(self->data, src[i]);
-            }
-        }
-    } _wc{nullptr};
-
-    struct ReaderCallable {
-        Buffer*               self;
-        coroutine::Task<void> operator()(U8* dst, U64 size) {
-            if (dst) {
-                for (U64 i = 0; i < size; i++) {
-                    dst[i] = self->data[self->cursor + i];
-                }
-            }
-            self->cursor += size;
-            co_return;
-        }
-    } _rc{nullptr};
-
-    Buffer()
-        : _wc{this}
-        , _rc{this} {
+    ColumnValue read(const type::Type& t) {
+        U64 size = codec::stored_size(data.ptr + cursor, t);
+        REQUIRE(cursor + size <= data.length);
+        ColumnValue v = codec::decode_stored(data.ptr + cursor, size, t);
+        cursor += size;
+        return v;
     }
-
-    Writer writer() {
-        return to_writer(_wc);
-    }
-    Reader reader() {
-        return to_reader(_rc);
+    ColumnValue read(type::Basic b) {
+        return read(type::Type{b});
     }
 };
 
-IO_TEST_CASE("io roundtrip - scalar types", "[cql.engine.storage.io]") {
+TEST_CASE("io roundtrip - scalar types", "[cql.engine.storage.io]") {
     SECTION("text") {
         Buffer      buf;
         ColumnValue in{AutoString8("hello world")};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::text));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::text);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::text));
+        auto out = buf.read(type::Basic::text);
         REQUIRE(type_matches_tag<AutoString8>(out));
         REQUIRE(get<AutoString8>(out) == "hello world");
     }
@@ -71,8 +49,8 @@ IO_TEST_CASE("io roundtrip - scalar types", "[cql.engine.storage.io]") {
     SECTION("empty text") {
         Buffer      buf;
         ColumnValue in{AutoString8("")};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::text));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::text);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::text));
+        auto out = buf.read(type::Basic::text);
         REQUIRE(type_matches_tag<AutoString8>(out));
         REQUIRE(get<AutoString8>(out).length == 0);
     }
@@ -80,8 +58,8 @@ IO_TEST_CASE("io roundtrip - scalar types", "[cql.engine.storage.io]") {
     SECTION("int") {
         Buffer      buf;
         ColumnValue in{S32(-42)};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::int_));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::int_);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::int_));
+        auto out = buf.read(type::Basic::int_);
         REQUIRE(type_matches_tag<S32>(out));
         REQUIRE(get<S32>(out) == -42);
     }
@@ -89,8 +67,8 @@ IO_TEST_CASE("io roundtrip - scalar types", "[cql.engine.storage.io]") {
     SECTION("bigint") {
         Buffer      buf;
         ColumnValue in{S64(9999999999LL)};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::bigint));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::bigint);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::bigint));
+        auto out = buf.read(type::Basic::bigint);
         REQUIRE(type_matches_tag<S64>(out));
         REQUIRE(get<S64>(out) == 9999999999LL);
     }
@@ -98,8 +76,8 @@ IO_TEST_CASE("io roundtrip - scalar types", "[cql.engine.storage.io]") {
     SECTION("smallint") {
         Buffer      buf;
         ColumnValue in{S16(-32000)};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::smallint));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::smallint);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::smallint));
+        auto out = buf.read(type::Basic::smallint);
         REQUIRE(type_matches_tag<S16>(out));
         REQUIRE(get<S16>(out) == -32000);
     }
@@ -107,23 +85,23 @@ IO_TEST_CASE("io roundtrip - scalar types", "[cql.engine.storage.io]") {
     SECTION("boolean") {
         Buffer      buf;
         ColumnValue in_t{U8(1)};
-        write_column_value(buf.writer(), in_t, type::create_basic(type::Basic::boolean));
-        auto out_t = co_await read_column_value(buf.reader(), type::Basic::boolean);
+        write_column_value(buf.data, in_t, type::create_basic(type::Basic::boolean));
+        auto out_t = buf.read(type::Basic::boolean);
         REQUIRE(type_matches_tag<U8>(out_t));
         REQUIRE(get<U8>(out_t) == 1);
 
         Buffer      buf2;
         ColumnValue in_f{U8(0)};
-        write_column_value(buf2.writer(), in_f, type::create_basic(type::Basic::boolean));
-        auto out_f = co_await read_column_value(buf2.reader(), type::Basic::boolean);
+        write_column_value(buf2.data, in_f, type::create_basic(type::Basic::boolean));
+        auto out_f = buf2.read(type::Basic::boolean);
         REQUIRE(get<U8>(out_f) == 0);
     }
 
     SECTION("float") {
         Buffer      buf;
         ColumnValue in{F32(3.14f)};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::float_));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::float_);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::float_));
+        auto out = buf.read(type::Basic::float_);
         REQUIRE(type_matches_tag<F32>(out));
         REQUIRE(get<F32>(out) == 3.14f);
     }
@@ -131,8 +109,8 @@ IO_TEST_CASE("io roundtrip - scalar types", "[cql.engine.storage.io]") {
     SECTION("double") {
         Buffer      buf;
         ColumnValue in{F64(-2.71828)};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::double_));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::double_);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::double_));
+        auto out = buf.read(type::Basic::double_);
         REQUIRE(type_matches_tag<F64>(out));
         REQUIRE(get<F64>(out) == -2.71828);
     }
@@ -144,14 +122,14 @@ IO_TEST_CASE("io roundtrip - scalar types", "[cql.engine.storage.io]") {
             id.value[i] = static_cast<U8>(i + 1);
         }
         ColumnValue in{id};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::uuid));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::uuid);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::uuid));
+        auto out = buf.read(type::Basic::uuid);
         REQUIRE(type_matches_tag<UUID>(out));
         REQUIRE(get<UUID>(out) == id);
     }
 }
 
-IO_TEST_CASE("io roundtrip - inet", "[cql.engine.storage.io]") {
+TEST_CASE("io roundtrip - inet", "[cql.engine.storage.io]") {
     SECTION("ipv4") {
         Buffer buf;
         Inet   addr;
@@ -161,8 +139,8 @@ IO_TEST_CASE("io roundtrip - inet", "[cql.engine.storage.io]") {
         addr.v4[2] = 1;
         addr.v4[3] = 42;
         ColumnValue in{addr};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::inet));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::inet);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::inet));
+        auto out = buf.read(type::Basic::inet);
         REQUIRE(type_matches_tag<Inet>(out));
         REQUIRE(get<Inet>(out) == addr);
     }
@@ -175,14 +153,14 @@ IO_TEST_CASE("io roundtrip - inet", "[cql.engine.storage.io]") {
             addr.v6[i] = static_cast<U8>(i * 0x11);
         }
         ColumnValue in{addr};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::inet));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::inet);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::inet));
+        auto out = buf.read(type::Basic::inet);
         REQUIRE(type_matches_tag<Inet>(out));
         REQUIRE(get<Inet>(out) == addr);
     }
 }
 
-IO_TEST_CASE("io roundtrip - varint", "[cql.engine.storage.io]") {
+TEST_CASE("io roundtrip - varint", "[cql.engine.storage.io]") {
     SECTION("positive") {
         Buffer buf;
         VarInt val;
@@ -190,8 +168,8 @@ IO_TEST_CASE("io roundtrip - varint", "[cql.engine.storage.io]") {
         push_back(val.magnitude, U8(0x01));
         push_back(val.magnitude, U8(0x00));
         ColumnValue in{val};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::varint));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::varint);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::varint));
+        auto out = buf.read(type::Basic::varint);
         REQUIRE(type_matches_tag<VarInt>(out));
         REQUIRE(get<VarInt>(out) == val);
     }
@@ -202,8 +180,8 @@ IO_TEST_CASE("io roundtrip - varint", "[cql.engine.storage.io]") {
         val.negative = true;
         push_back(val.magnitude, U8(0xFF));
         ColumnValue in{val};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::varint));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::varint);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::varint));
+        auto out = buf.read(type::Basic::varint);
         REQUIRE(type_matches_tag<VarInt>(out));
         REQUIRE(get<VarInt>(out) == val);
     }
@@ -213,14 +191,14 @@ IO_TEST_CASE("io roundtrip - varint", "[cql.engine.storage.io]") {
         VarInt val;
         val.negative = false;
         ColumnValue in{val};
-        write_column_value(buf.writer(), in, type::create_basic(type::Basic::varint));
-        auto out = co_await read_column_value(buf.reader(), type::Basic::varint);
+        write_column_value(buf.data, in, type::create_basic(type::Basic::varint));
+        auto out = buf.read(type::Basic::varint);
         REQUIRE(type_matches_tag<VarInt>(out));
         REQUIRE(get<VarInt>(out).magnitude.length == 0);
     }
 }
 
-IO_TEST_CASE("io roundtrip - decimal", "[cql.engine.storage.io]") {
+TEST_CASE("io roundtrip - decimal", "[cql.engine.storage.io]") {
     Buffer  buf;
     Decimal val;
     val.scale             = 3;
@@ -228,23 +206,23 @@ IO_TEST_CASE("io roundtrip - decimal", "[cql.engine.storage.io]") {
     push_back(val.unscaled.magnitude, U8(0x27));
     push_back(val.unscaled.magnitude, U8(0x0F));
     ColumnValue in{val};
-    write_column_value(buf.writer(), in, type::create_basic(type::Basic::decimal));
-    auto out = co_await read_column_value(buf.reader(), type::Basic::decimal);
+    write_column_value(buf.data, in, type::create_basic(type::Basic::decimal));
+    auto out = buf.read(type::Basic::decimal);
     REQUIRE(type_matches_tag<Decimal>(out));
     REQUIRE(get<Decimal>(out) == val);
 }
 
-IO_TEST_CASE("io roundtrip - duration", "[cql.engine.storage.io]") {
+TEST_CASE("io roundtrip - duration", "[cql.engine.storage.io]") {
     Buffer      buf;
     Duration    val{.months = 1, .days = 15, .nanoseconds = 3600000000000LL};
     ColumnValue in{val};
-    write_column_value(buf.writer(), in, type::create_basic(type::Basic::duration));
-    auto out = co_await read_column_value(buf.reader(), type::Basic::duration);
+    write_column_value(buf.data, in, type::create_basic(type::Basic::duration));
+    auto out = buf.read(type::Basic::duration);
     REQUIRE(type_matches_tag<Duration>(out));
     REQUIRE(get<Duration>(out) == val);
 }
 
-IO_TEST_CASE("io roundtrip - collections", "[cql.engine.storage.io]") {
+TEST_CASE("io roundtrip - collections", "[cql.engine.storage.io]") {
     SECTION("list<text>") {
         Buffer                          buf;
         type::Type                      t = type::create_list(type::Basic::text);
@@ -253,8 +231,8 @@ IO_TEST_CASE("io roundtrip - collections", "[cql.engine.storage.io]") {
         push_back(arr, NestedColumnValue{ColumnValue{AutoString8("beta")}});
         push_back(arr, NestedColumnValue{ColumnValue{AutoString8("gamma")}});
         ColumnValue in{move(arr)};
-        write_column_value(buf.writer(), in, t);
-        auto out = co_await read_column_value(buf.reader(), t);
+        write_column_value(buf.data, in, t);
+        auto out = buf.read(t);
         REQUIRE(type_matches_tag<DynamicArray<NestedColumnValue>>(out));
         auto& got = get<DynamicArray<NestedColumnValue>>(out);
         REQUIRE(got.length == 3);
@@ -271,8 +249,8 @@ IO_TEST_CASE("io roundtrip - collections", "[cql.engine.storage.io]") {
         push_back(arr, NestedColumnValue{ColumnValue{S32(-99)}});
         push_back(arr, NestedColumnValue{ColumnValue{S32(0)}});
         ColumnValue in{move(arr)};
-        write_column_value(buf.writer(), in, t);
-        auto out = co_await read_column_value(buf.reader(), t);
+        write_column_value(buf.data, in, t);
+        auto out = buf.read(t);
         REQUIRE(type_matches_tag<DynamicArray<NestedColumnValue>>(out));
         auto& got = get<DynamicArray<NestedColumnValue>>(out);
         REQUIRE(got.length == 3);
@@ -286,8 +264,8 @@ IO_TEST_CASE("io roundtrip - collections", "[cql.engine.storage.io]") {
         type::Type                      t = type::create_list(type::Basic::bigint);
         DynamicArray<NestedColumnValue> arr{};
         ColumnValue                     in{move(arr)};
-        write_column_value(buf.writer(), in, t);
-        auto out = co_await read_column_value(buf.reader(), t);
+        write_column_value(buf.data, in, t);
+        auto out = buf.read(t);
         REQUIRE(type_matches_tag<DynamicArray<NestedColumnValue>>(out));
         REQUIRE(get<DynamicArray<NestedColumnValue>>(out).length == 0);
     }
@@ -300,8 +278,8 @@ IO_TEST_CASE("io roundtrip - collections", "[cql.engine.storage.io]") {
         push_back(arr, NestedColumnValue{ColumnValue{F32(2.5f)}});
         push_back(arr, NestedColumnValue{ColumnValue{F32(-0.5f)}});
         ColumnValue in{move(arr)};
-        write_column_value(buf.writer(), in, t);
-        auto out = co_await read_column_value(buf.reader(), t);
+        write_column_value(buf.data, in, t);
+        auto out = buf.read(t);
         REQUIRE(type_matches_tag<DynamicArray<NestedColumnValue>>(out));
         auto& got = get<DynamicArray<NestedColumnValue>>(out);
         REQUIRE(got.length == 3);
@@ -318,8 +296,8 @@ IO_TEST_CASE("io roundtrip - collections", "[cql.engine.storage.io]") {
         insert(s, NestedColumnValue{ColumnValue{S64(200LL)}});
         insert(s, NestedColumnValue{ColumnValue{S64(300LL)}});
         ColumnValue in{move(s)};
-        write_column_value(buf.writer(), in, t);
-        auto out = co_await read_column_value(buf.reader(), t);
+        write_column_value(buf.data, in, t);
+        auto out = buf.read(t);
         REQUIRE(type_matches_tag<DynamicSet<NestedColumnValue>>(out));
         REQUIRE(length(get<DynamicSet<NestedColumnValue>>(out)) == 3);
     }
@@ -331,48 +309,10 @@ IO_TEST_CASE("io roundtrip - collections", "[cql.engine.storage.io]") {
         insert(m, NestedColumnValue{ColumnValue{AutoString8("key1")}}, NestedColumnValue{ColumnValue{S64(42LL)}});
         insert(m, NestedColumnValue{ColumnValue{AutoString8("key2")}}, NestedColumnValue{ColumnValue{S64(-1LL)}});
         ColumnValue in{move(m)};
-        write_column_value(buf.writer(), in, t);
-        auto out = co_await read_column_value(buf.reader(), t);
+        write_column_value(buf.data, in, t);
+        auto out = buf.read(t);
         REQUIRE(type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(out));
         REQUIRE(length(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(out)) == 2);
-    }
-}
-
-IO_TEST_CASE("io write_default_column_value", "[cql.engine.storage.io]") {
-    auto check_default = [](type::Basic dtype) -> coroutine::Task<void> {
-        Buffer buf;
-        write_default_column_value(buf.writer(), dtype);
-        co_await read_column_value(buf.reader(), dtype);
-        REQUIRE(buf.cursor == buf.data.length);
-    };
-
-    co_await check_default(type::Basic::text);
-    co_await check_default(type::Basic::int_);
-    co_await check_default(type::Basic::bigint);
-    co_await check_default(type::Basic::smallint);
-    co_await check_default(type::Basic::boolean);
-    co_await check_default(type::Basic::float_);
-    co_await check_default(type::Basic::double_);
-    co_await check_default(type::Basic::uuid);
-    co_await check_default(type::Basic::blob);
-    co_await check_default(type::Basic::inet);
-    co_await check_default(type::Basic::varint);
-    co_await check_default(type::Basic::decimal);
-    co_await check_default(type::Basic::duration);
-
-    SECTION("default int is zero") {
-        Buffer buf;
-        write_default_column_value(buf.writer(), type::Basic::int_);
-        auto out = co_await read_column_value(buf.reader(), type::Basic::int_);
-        REQUIRE(get<S32>(out) == 0);
-    }
-
-    SECTION("default inet is ipv4 zero") {
-        Buffer buf;
-        write_default_column_value(buf.writer(), type::Basic::inet);
-        auto out = co_await read_column_value(buf.reader(), type::Basic::inet);
-        REQUIRE(type_matches_tag<Inet>(out));
-        REQUIRE(get<Inet>(out).is_v6 == false);
     }
 }
 
@@ -430,9 +370,9 @@ TEST_CASE("resolve_literal_scalar matches cast_write storage bytes", "[cql.engin
         Optional<ColumnValue> rv = resolve_literal_scalar(lit, t);
         REQUIRE(rv.has_value());
         Buffer b1;
-        write_column_value(b1.writer(), *rv, t);
+        write_column_value(b1.data, *rv, t);
         Buffer b2;
-        write_evaluated_as_column_value(b2.writer(), Evaluated{lit}, t, EvalContext{});
+        write_evaluated_as_column_value(b2.data, Evaluated{lit}, t, EvalContext{});
         REQUIRE(b1.data.length == b2.data.length);
         for (U64 i = 0; i < b1.data.length; i++) {
             CHECK(b1.data[i] == b2.data[i]);

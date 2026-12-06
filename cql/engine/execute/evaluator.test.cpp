@@ -10,6 +10,7 @@ import plexdb.dynamic.tagged_union;
 import cql.language.column_value;
 import cql.engine.execute.evaluator;
 import cql.engine.storage.io;
+import cql.language.codec;
 import cql.language.statements;
 import cql.language.types;
 
@@ -19,43 +20,6 @@ using namespace cql::column_types;
 using namespace cql::io;
 
 namespace {
-    struct Buffer {
-        DynamicArray<U8> data{};
-        U64              cursor = 0;
-
-        struct WriterCallable {
-            Buffer* self;
-            void    operator()(const U8* src, U64 size) {
-                for (U64 i = 0; i < size; i++) {
-                    push_back(self->data, src[i]);
-                }
-            }
-        } _wc{nullptr};
-
-        struct ReaderCallable {
-            Buffer*               self;
-            coroutine::Task<void> operator()(U8* dst, U64 size) {
-                for (U64 i = 0; i < size; i++) {
-                    dst[i] = self->data[self->cursor + i];
-                }
-                self->cursor += size;
-                co_return;
-            }
-        } _rc{nullptr};
-
-        Buffer()
-            : _wc{this}
-            , _rc{this} {
-        }
-
-        Writer writer() {
-            return to_writer(_wc);
-        }
-        Reader reader() {
-            return to_reader(_rc);
-        }
-    };
-
     Term constant_s64(S64 value) {
         return Term{Literal{value}};
     }
@@ -221,7 +185,7 @@ TEST_CASE("evaluator - builtins", "[cql.engine.execute.evaluator]") {
     }
 }
 
-IO_TEST_CASE("evaluator - nested expression evaluation in collection writes", "[cql.engine.execute.evaluator]") {
+TEST_CASE("evaluator - nested expression evaluation in collection writes", "[cql.engine.execute.evaluator]") {
     DynamicArray<Literal> positional{};
     push_back(positional, Literal{S64(4)});
 
@@ -244,10 +208,12 @@ IO_TEST_CASE("evaluator - nested expression evaluation in collection writes", "[
     Term      term{move(list)};
     Evaluated evaluated = evaluate(term, ctx);
 
-    Buffer buf;
-    write_evaluated_as_column_value(buf.writer(), evaluated, type::create_list(type::Basic::bigint), ctx);
+    type::Type       list_type = type::create_list(type::Basic::bigint);
+    DynamicArray<U8> buf;
+    write_evaluated_as_column_value(buf, evaluated, list_type, ctx);
 
-    auto out = co_await read_column_value(buf.reader(), type::create_list(type::Basic::bigint));
+    REQUIRE(codec::stored_size(buf.ptr, list_type) == buf.length);
+    auto out = codec::decode_stored(buf.ptr, buf.length, list_type);
     REQUIRE(type_matches_tag<DynamicArray<NestedColumnValue>>(out));
     auto& arr = get<DynamicArray<NestedColumnValue>>(out);
     REQUIRE(arr.length == 3);
