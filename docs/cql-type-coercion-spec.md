@@ -105,7 +105,7 @@ after extraction (see §8).
 inside a collection or as a partition/clustering key component.
 
 Non-assignable literal→target ⇒ `CqlError::IncompatibleLiteral{col, from, to}`
-(R7), raised at plan time, before any storage mutation.
+(structured errors in `cql-conformance-plan.md`), raised at plan time, before any storage mutation.
 
 ---
 
