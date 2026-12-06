@@ -11,6 +11,8 @@ import plexdb.btree.types;
 import plexdb.os;
 import plexdb.pager.types;
 
+import cql.engine.schema.store;
+
 namespace cql::engine {
     // ========================================================================
     // schema versions
@@ -74,14 +76,10 @@ namespace cql::engine {
         }
     }
 
-    // @note under a write transaction: a loaded schema's blobs are written by DDL through it
-    coroutine::Task<SchemaPin> load_schema_version(pager::WriteHandle tx) {
-        U64 schema_page = 0;
-        os::memory_copy(&schema_page, co_await pager::rpage(tx, pager::ROOT_PAGE), sizeof(schema_page));
-        assert_true_always(schema_page != 0, "the database has no schema: it is damaged, or was never created");
-        SchemaPin next{new (os::allocate_zero(sizeof(SchemaVersion))) SchemaVersion{}};
-        co_await schema::load(next.version->schema, tx, schema_page);
-        co_return next;
+    SchemaPin make_version(schema::Schema schema) {
+        SchemaPin version{new (os::allocate_zero(sizeof(SchemaVersion))) SchemaVersion{}};
+        version.version->schema = move(schema);
+        return version;
     }
 
     void publish(SchemaVersions& versions, SchemaPin next, U64 commit_seq) {
@@ -93,17 +91,16 @@ namespace cql::engine {
     }
 
     coroutine::Task<void> load_schema(Database& database) {
-        // @note writes nothing, so its commit returns the seq of the state it read
-        pager::WriteTx tx     = co_await pager::begin_write(*database.pager);
-        SchemaPin      loaded = co_await load_schema_version(tx.handle);
-        U64            seq    = co_await pager::commit(move(tx));
+        pager::WriteTx tx = co_await pager::begin_write(*database.pager);
+        co_await schema::store::open(tx.handle);
+        SchemaPin loaded = make_version(co_await schema::store::load(tx.handle));
+        U64       seq    = co_await pager::commit(move(tx));
         publish(database.schemas, move(loaded), seq);
     }
 
     coroutine::Task<void> create_database(Pager& pager) {
-        pager::WriteTx tx          = co_await pager::begin_write(pager);
-        U64            schema_page = co_await schema::create_schema(tx.handle);
-        os::memory_copy(co_await pager::rwpage(tx.handle, pager::ROOT_PAGE), &schema_page, sizeof(schema_page));
+        pager::WriteTx tx = co_await pager::begin_write(pager);
+        co_await schema::store::open(tx.handle);
         co_await pager::commit(move(tx));
     }
 }

@@ -82,8 +82,10 @@ target_sources(plexdb_core
             coroutine/job.cppm
             coroutine/sync.cppm
             debug/debug.cppm
+            directory/directory.cppm
             dynamic/containers.cppm
             dynamic/function.cppm
+            dynamic/shared.cppm
             dynamic/tagged_union.cppm
             os/aio.cppm
             os/core.cppm
@@ -123,6 +125,7 @@ target_sources(plexdb_core
         blob/implementations/blob.paged.cpp
         blob/implementations/blob.paged.detail.cpp
         debug/debug.cpp
+        directory/directory.cpp
         os/aio.cpp
         os/core.cpp
         os/signal.cpp

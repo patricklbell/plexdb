@@ -48,8 +48,8 @@ export namespace cql::engine {
     // Drops versions no read transaction can see.
     void prune(SchemaVersions& versions, U64 oldest_snapshot);
 
-    // Loads the schema stored in the transaction's pager as an unpublished version.
-    coroutine::Task<SchemaPin> load_schema_version(pager::WriteHandle tx);
+    // An unpublished version holding `schema`.
+    SchemaPin make_version(schema::Schema schema);
     // Makes `next` the version new requests pin.
     // @note call before the commit, with the seq the commit takes; a published version is immutable
     void publish(SchemaVersions& versions, SchemaPin next, U64 commit_seq);
@@ -73,7 +73,7 @@ export namespace cql::engine {
     // change a crash could still lose.
     SchemaPin pin_durable(const Database& database);
 
-    // Writes an empty schema to a new pager.
+    // Creates the built-in tables in a new pager, or brings an existing database's up to date.
     coroutine::Task<void> create_database(Pager& pager);
     // Publishes the schema stored in `database.pager` as its first version.
     coroutine::Task<void> load_schema(Database& database);

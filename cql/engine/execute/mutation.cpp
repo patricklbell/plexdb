@@ -1123,7 +1123,7 @@ namespace cql::engine {
                 for (U64 ni = 0; ni < v.names.length; ni++) {
                     bool found = false;
                     for (const auto& col : tbl->cols) {
-                        if (!col.tombstone && col.name == v.names[ni].identifier) {
+                        if (!col.dropped && col.name == v.names[ni].identifier) {
                             found = true;
                             break;
                         }
@@ -1141,7 +1141,7 @@ namespace cql::engine {
                 for (const auto& col : tbl->cols) {
                     auto names_idx_opt = try_get_names_idx(col.name);
                     if (names_idx_opt) {
-                        if (col.tombstone) {
+                        if (col.dropped) {
                             continue; // shadowed by re-added column later in the list
                         }
                         const auto& eval = evaluate(v.values[*names_idx_opt], ctx);
@@ -1224,7 +1224,7 @@ namespace cql::engine {
                 auto             write_fn      = io::sync_buffer_writer(row_buffer);
                 auto             write         = io::to_writer(write_fn);
                 auto             row_is_active = [&](U64 col_idx) -> bool {
-                    if (tbl->cols[col_idx].tombstone || tbl->cols[col_idx].is_static || tbl->cols[col_idx].key_kind != schema::KeyKind::None) {
+                    if (tbl->cols[col_idx].dropped || tbl->cols[col_idx].is_static || tbl->cols[col_idx].key_kind != schema::KeyKind::None) {
                         return false;
                     }
                     auto ni = try_get_names_idx(tbl->cols[col_idx].name);
@@ -1269,7 +1269,7 @@ namespace cql::engine {
 
                 bool any_static_in_insert = false;
                 for (U64 si : tbl->static_col_indices) {
-                    if (!tbl->cols[si].tombstone && try_get_names_idx(tbl->cols[si].name)) {
+                    if (!tbl->cols[si].dropped && try_get_names_idx(tbl->cols[si].name)) {
                         any_static_in_insert = true;
                         break;
                     }
@@ -1343,7 +1343,7 @@ namespace cql::engine {
                         }
                         planner::MutationSpec static_spec;
                         for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-                            if (is_static_col(ci) && !tbl->cols[ci].tombstone) {
+                            if (is_static_col(ci) && !tbl->cols[ci].dropped) {
                                 auto ni = try_get_names_idx(tbl->cols[ci].name);
                                 if (ni) {
                                     push_back(static_spec.updates, planner::ColumnUpdate{ci, TaggedUnion<Evaluated, TermWithIdentifiers, planner::CollectionPatch>{evaluate(v.values[*ni])}});
@@ -1372,7 +1372,7 @@ namespace cql::engine {
 
                         planner::MutationSpec spec;
                         for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-                            if (tbl->cols[ci].tombstone || tbl->cols[ci].is_static || tbl->cols[ci].key_kind != schema::KeyKind::None) {
+                            if (tbl->cols[ci].dropped || tbl->cols[ci].is_static || tbl->cols[ci].key_kind != schema::KeyKind::None) {
                                 continue;
                             }
                             auto ni = try_get_names_idx(tbl->cols[ci].name);
@@ -1421,7 +1421,7 @@ namespace cql::engine {
                     } else {
                         planner::MutationSpec spec;
                         for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-                            if (tbl->cols[ci].tombstone || tbl->cols[ci].is_static || tbl->cols[ci].key_kind != schema::KeyKind::None) {
+                            if (tbl->cols[ci].dropped || tbl->cols[ci].is_static || tbl->cols[ci].key_kind != schema::KeyKind::None) {
                                 continue;
                             }
                             auto ni = try_get_names_idx(tbl->cols[ci].name);

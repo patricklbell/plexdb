@@ -56,19 +56,39 @@ namespace plexdb {
         });
     }
 
+    AutoString8 quote_identifier(String8 name) {
+        bool plain = name.length > 0 && name.data[0] >= 'a' && name.data[0] <= 'z';
+        for (U64 i = 0; i < name.length && plain; i++) {
+            char c = name.data[i];
+            plain  = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+        }
+        if (plain) {
+            return AutoString8(name);
+        }
+        AutoString8 quoted = "\""_as;
+        for (U64 i = 0; i < name.length; i++) {
+            quoted += name.data[i] == '"' ? String8("\"\"") : String8(&name.data[i], 1);
+        }
+        return quoted + "\"";
+    }
+
+    static AutoString8 frozen_if(bool frozen, AutoString8 text) {
+        return frozen ? "frozen<"_as + text + ">" : move(text);
+    }
+
     AutoString8 to_str(cql::type::Type cdtype) {
         return visit(cdtype.value, [](const auto& v) -> AutoString8 {
             using T = RemoveCVRef<decltype(v)>;
             if constexpr (SameAs<T, cql::type::Basic>) {
-                return AutoString8(to_str(v));
+                return AutoString8(v == cql::type::Basic::varchar ? String8("text") : to_str(v));
             } else if constexpr (SameAs<T, cql::type::List>) {
-                return "list<"_as + to_str(v.element) + ">";
+                return frozen_if(v.frozen, "list<"_as + to_str(v.element) + ">");
             } else if constexpr (SameAs<T, cql::type::Set>) {
-                return "set<"_as + to_str(v.key) + ">";
+                return frozen_if(v.frozen, "set<"_as + to_str(v.key) + ">");
             } else if constexpr (SameAs<T, cql::type::Map>) {
-                return "map<"_as + to_str(v.key) + ", " + to_str(v.value) + ">";
+                return frozen_if(v.frozen, "map<"_as + to_str(v.key) + ", " + to_str(v.value) + ">");
             } else if constexpr (SameAs<T, cql::type::Vector>) {
-                return "vector["_as + to_str(v.element) + "]";
+                return "vector<"_as + to_str(v.element) + ", " + to_str(v.count) + ">";
             } else if constexpr (SameAs<T, cql::type::Tuple>) {
                 AutoString8 result = "tuple<"_as;
                 for (U64 i = 0; i < v.elements.length; i++) {
@@ -77,17 +97,11 @@ namespace plexdb {
                     }
                     result += String8(to_str(v.elements[i]));
                 }
-                result += ">";
-                return result;
+                return frozen_if(true, result + ">");
             } else {
                 static_assert(SameAs<T, cql::type::UDT*>, "unhandled Type variant in to_str");
                 assert_true(v != nullptr, "resolved UDT pointer is null");
-                AutoString8 result;
-                if (v->keyspace.length > 0) {
-                    result = AutoString8(v->keyspace) + ".";
-                }
-                result += v->name;
-                return result;
+                return frozen_if(true, quote_identifier(v->name));
             }
         });
     }

@@ -20,67 +20,14 @@ import cql.engine.storage.key;
 import cql.engine.schema.name_resolution;
 import cql.engine.execute.planner;
 import cql.engine.storage.rows;
-import cql.engine.schema.system_tables;
+import cql.engine.execute.system_views;
+import cql.engine.storage.clustering_compare;
+import cql.engine.storage.row_store;
 import cql.language.types;
 
 using namespace cql::column_types;
 
 namespace cql::engine {
-    // ========================================================================
-    // system tables
-    // ========================================================================
-    // @note only text-column equality is applied; other predicate shapes pass through.
-    static void apply_system_where(SystemRows& vr, const WhereClause& where, const EvalContext& ctx) {
-        auto matches_row = [&](const SystemRow& row) -> bool {
-            for (const auto& rel : where.relations) {
-                bool ok = visit(rel.value, [&](const auto& r) -> bool {
-                    using RT = RemoveCVRef<decltype(r)>;
-                    if constexpr (SameAs<RT, WhereClause::ColumnExpressionRelation>) {
-                        if (r.operator_ != Operator::eq) {
-                            return true;
-                        }
-                        U64 col_idx = MAX_U64;
-                        for (U64 i = 0; i < vr.columns.length; i++) {
-                            if (vr.columns[i].name == String8(r.column.identifier.c_str, r.column.identifier.length)) {
-                                col_idx = i;
-                                break;
-                            }
-                        }
-                        if (col_idx == MAX_U64) {
-                            return true;
-                        }
-                        Evaluated eval = evaluate(r.value, ctx);
-                        if (!type_matches_tag<Literal>(eval.value)) {
-                            return true;
-                        }
-                        const auto& con = get<Literal>(eval.value);
-                        if (col_idx >= row.values.length) {
-                            return false;
-                        }
-                        const ColumnValue& cv = row.values[col_idx];
-                        if (type_matches_tag<AutoString8>(cv) && type_matches_tag<AutoString8>(con.value)) {
-                            return String8(get<AutoString8>(cv)) == String8(get<AutoString8>(con.value));
-                        }
-                        return true;
-                    } else {
-                        return true;
-                    }
-                });
-                if (!ok) {
-                    return false;
-                }
-            }
-            return true;
-        };
-        DynamicArray<SystemRow> kept;
-        for (auto& row : vr.rows) {
-            if (matches_row(row)) {
-                push_back(kept, move(row));
-            }
-        }
-        vr.rows = move(kept);
-    }
-
     // @note `decode_to_s32` distinguishes ColumnValue's storage tag for the integer-shaped
     // CQL types: int/date are tagged S32, the rest (incl. smallint/tinyint) tag as S64.
     struct IntConvType {
@@ -508,6 +455,98 @@ namespace cql::engine {
         }
     }
 
+    // Whether `key` lies within `bounds`; a partial bound compares equal to every key it starts.
+    static bool within(const planner::KeyBounds& bounds, TArrayView<const U8, U16> key, const clustering_compare::ClusteringKeyComparator& compare) {
+        auto view = [](const DynamicArray<U8>& bytes) {
+            return TArrayView<const U8, U16>(bytes.ptr, U16(bytes.length));
+        };
+        if (bounds.has_in || bounds.in_values.length > 0) {
+            for (const auto& value : bounds.in_values) {
+                if (compare(key, view(value)) == Ordering::Equal) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (bounds.has_begin) {
+            Ordering o = compare(key, view(bounds.begin));
+            if (o == Ordering::Less || (o == Ordering::Equal && !bounds.begin_inclusive && !bounds.is_equality)) {
+                return false;
+            }
+        }
+        if (bounds.has_end) {
+            Ordering o = compare(key, view(bounds.end));
+            if (o == Ordering::Greater || (o == Ordering::Equal && !bounds.end_inclusive)) {
+                return false;
+            }
+        }
+        return !bounds.is_equality || !bounds.has_begin || compare(key, view(bounds.begin)) == Ordering::Equal;
+    }
+
+    // Feeds a generated table's rows to the pipeline in the order a stored table's are read:
+    // partitions in token order, rows in clustering order.
+    static void scan_generated(DynamicArray<row_store::Row> rows, const planner::RowLocator& locator, bool distinct, SelectPipeline& p, StoredRow& row) {
+        const schema::Table& tbl = *p.table;
+        struct Keyed {
+            DynamicArray<U8> partition;
+            DynamicArray<U8> clustering;
+            U64              index;
+        };
+        DynamicArray<Keyed> keyed;
+        reserve(keyed, rows.length);
+        for (U64 i = 0; i < rows.length; i++) {
+            DynamicArray<Evaluated> clustering;
+            for (U64 ci : tbl.clustering_key_col_indices) {
+                push_back(clustering, Evaluated{rows[i][ci]});
+            }
+            push_back(keyed, Keyed{
+                                 .partition  = key::encode_partition_key(tbl, {rows[i].ptr, rows[i].length}),
+                                 .clustering = key::encode_clustering_prefix(tbl, {clustering.ptr, clustering.length}),
+                                 .index      = i,
+                             });
+        }
+        clustering_compare::ClusteringKeyComparator partition_compare{
+            {tbl.partition_key_specs.ptr, tbl.partition_key_specs.length}
+        };
+        clustering_compare::ClusteringKeyComparator clustering_compare{
+            {tbl.clustering_key_specs.ptr, tbl.clustering_key_specs.length}
+        };
+        auto view = [](const DynamicArray<U8>& bytes) {
+            return TArrayView<const U8, U16>(bytes.ptr, U16(bytes.length));
+        };
+        bool reverse = locator.reverse_clustering;
+        support::sort::sort<Keyed, U64>(keyed, [&](const Keyed& a, const Keyed& b) {
+            Ordering o = partition_compare(view(a.partition), view(b.partition));
+            if (o != Ordering::Equal) {
+                return o == Ordering::Less;
+            }
+            o = clustering_compare(view(a.clustering), view(b.clustering));
+            return reverse ? o == Ordering::Greater : o == Ordering::Less;
+        });
+
+        const DynamicArray<U8>* last_partition = nullptr;
+        for (const Keyed& k : keyed) {
+            if (!within(locator.pk, view(k.partition), partition_compare) || !within(locator.ck, view(k.clustering), clustering_compare)) {
+                continue;
+            }
+            if (distinct && last_partition != nullptr && partition_compare(view(*last_partition), view(k.partition)) == Ordering::Equal) {
+                continue;
+            }
+            last_partition = &k.partition;
+            row.values     = move(rows[k.index]);
+            resize(row.present, row.values.length);
+            for (U64 ci = 0; ci < row.values.length; ci++) {
+                row.present[ci] = !type_matches_tag<Null>(row.values[ci]);
+            }
+            clear(row.cell_meta);
+            resize(row.cell_meta, row.values.length);
+            row.clustering_key = k.clustering;
+            if (!accept_row(p, row)) {
+                return;
+            }
+        }
+    }
+
     // ── result columns ───────────────────────────────────────────────────────
     static AutoString8 selector_label(const schema::Table& tbl, const planner::SelectOp& op) {
         return visit(op.value, [&](const auto& o) -> AutoString8 {
@@ -570,85 +609,24 @@ namespace cql::engine {
         return columns;
     }
 
-    // ── system tables ────────────────────────────────────────────────────────
-    // @note a projection applies only when every clause names a column; otherwise the full row is
-    // returned
-    static ExecutionResult select_system_rows(SystemRows rows, const Select& stmt, const EvalContext& ctx, String8 keyspace, RowSink sink) {
-        if (stmt.where) {
-            apply_system_where(rows, *stmt.where, ctx);
-        }
-
-        DynamicArray<U64> kept;
-        for (const auto& clause : stmt.select.clauses) {
-            U64 hit = rows.columns.length;
-            if (type_matches_tag<ColumnName>(clause.column.value)) {
-                String8 name = get<ColumnName>(clause.column.value).identifier;
-                for (U64 ci = 0; ci < rows.columns.length && hit == rows.columns.length; ci++) {
-                    hit = rows.columns[ci].name == name ? ci : hit;
-                }
-            }
-            if (hit == rows.columns.length) {
-                clear(kept);
-                break;
-            }
-            push_back(kept, hit);
-        }
-        if (kept.length == 0) {
-            for (U64 ci = 0; ci < rows.columns.length; ci++) {
-                push_back(kept, ci);
-            }
-        }
-
-        DynamicArray<ResultColumn> columns;
-        for (U64 ci : kept) {
-            push_back(columns, ResultColumn{.name = AutoString8(rows.columns[ci].name), .type = rows.columns[ci].type});
-        }
-        sink.begin(sink.context, ResultSpec{
-                                     .keyspace = keyspace, .table = stmt.from.table_name, .columns = {columns.ptr, columns.length}
-        });
-
-        DynamicArray<ColumnValue> values;
-        resize(values, kept.length);
-        for (auto& row : rows.rows) {
-            for (U64 i = 0; i < kept.length; i++) {
-                values[i] = move(row.values[kept[i]]);
-            }
-            sink.row(sink.context, {values.ptr, values.length});
-        }
-        return Rows{.count = rows.rows.length};
-    }
-
     // ── statement ────────────────────────────────────────────────────────────
-    static schema::Index* find_live_index(schema::Table& tbl, U64 col_idx) {
-        for (auto& idx : tbl.indexes) {
-            if (!idx.tombstone && idx.col_idx == col_idx) {
+    static const schema::Index* find_index(const schema::Table& tbl, U64 col_idx) {
+        for (const auto& idx : tbl.indexes) {
+            if (idx.col_idx == col_idx) {
                 return &idx;
             }
         }
         return nullptr;
     }
 
-    coroutine::Task<ExecutionResult> execute_select(const LocalNode& node, schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink) {
+    coroutine::Task<ExecutionResult> execute_select(const LocalNode& node, const schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink) {
         ZoneScopedN("engine::select");
-        String8 ks_name = statement_keyspace(stmt.from.keyspace_name, current_keyspace);
-        if (ks_name.length == 0) {
-            co_return no_keyspace_specified();
+        ResolvedTable resolved = resolve_readable_table(schema, stmt.from, current_keyspace);
+        if (resolved.failure) {
+            co_return move(*resolved.failure);
         }
-        if (auto system_rows = read_system_table(node, schema, ks_name, stmt.from.table_name)) {
-            co_return select_system_rows(move(*system_rows), stmt, ctx, ks_name, sink);
-        }
-        // reading a system table that isn't implemented is a missing table, not a modification
-        if (is_system_keyspace(ks_name)) {
-            co_return table_not_found(ks_name, stmt.from.table_name);
-        }
-        auto ks = schema::read_keyspace(schema, ks_name).value;
-        if (ks == nullptr) {
-            co_return keyspace_not_found(ks_name);
-        }
-        auto tbl = schema::read_table(*ks, stmt.from.table_name).value;
-        if (tbl == nullptr) {
-            co_return table_not_found(ks_name, stmt.from.table_name);
-        }
+        String8        ks_name = resolved.keyspace_name;
+        schema::Table* tbl     = resolved.table;
 
         if (stmt.transform && *stmt.transform == Select::Transform::JSON) {
             co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("SELECT JSON is not supported")};
@@ -676,9 +654,9 @@ namespace cql::engine {
                 push_back(plan.projection.ops, planner::SelectOp{planner::SelectOp::ColumnRef{ci}, {}});
             }
         }
-        schema::Index* index = nullptr;
+        const schema::Index* index = nullptr;
         if (plan.locator.index_col_idx) {
-            index = find_live_index(*tbl, *plan.locator.index_col_idx);
+            index = find_index(*tbl, *plan.locator.index_col_idx);
             if (index == nullptr) {
                 co_return server_error("secondary index not found");
             }
@@ -723,7 +701,9 @@ namespace cql::engine {
         };
         bool      distinct = static_cast<bool>(stmt.transform);
         StoredRow row;
-        if (index != nullptr) {
+        if (tbl->generated) {
+            scan_generated(generate_rows(node, schema, *tbl), plan.locator, distinct, p, row);
+        } else if (index != nullptr) {
             co_await scan_index(tx, *index, plan.locator, p, row);
         } else if (by_partition) {
             co_await scan_partitions(tx, tbl, plan.locator, distinct, p, row);

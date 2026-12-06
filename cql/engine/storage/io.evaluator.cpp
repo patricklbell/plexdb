@@ -177,6 +177,9 @@ namespace cql::io {
                 if (type_matches_tag<type::List>(cdtype.value)) {
                     el_type = &get<type::List>(cdtype.value).element;
                 } else if (type_matches_tag<type::Vector>(cdtype.value)) {
+                    if (cv.elements.length != get<type::Vector>(cdtype.value).count) {
+                        return {};
+                    }
                     el_type = &get<type::Vector>(cdtype.value).element;
                 } else {
                     return {};

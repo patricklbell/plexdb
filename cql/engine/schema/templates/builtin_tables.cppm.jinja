@@ -1,0 +1,120 @@
+{{ header }}
+export module cql.engine.schema.builtin;
+
+import plexdb.base;
+
+using namespace plexdb;
+
+export namespace cql::schema::builtin {
+    enum class ColumnRole : U8 {
+        PartitionKey,
+        Clustering,
+        Regular,
+    };
+
+    struct ColumnSpec {
+        const char* name;
+        const char* type; // CQL type text
+        ColumnRole  role;
+        U16         position; // in the partition or clustering key
+        bool        descending;
+    };
+
+    struct TableSpec {
+        const char*       keyspace;
+        const char*       name;
+        bool              generated; // computed on each read rather than stored
+        Array<U8, 16>     id;
+        const ColumnSpec* columns; // in storage-slot order
+        U16               column_count;
+    };
+
+    struct KeyspaceSpec {
+        const char* name;
+        bool        is_virtual;        // listed in system_virtual_schema rather than system_schema
+        const char* replication_class; // empty for a virtual keyspace
+    };
+
+    inline constexpr KeyspaceSpec KEYSPACES[] = {
+{% for k in keyspaces %}
+        {"{{ k.name }}", {{ "true" if k.get("virtual") else "false" }}, "{{ k.get("replication", {}).get("class", "") }}"},
+{% endfor %}
+    };
+
+    inline constexpr const char* RESERVED_KEYSPACES[] = {
+{% for k in reserved_keyspaces %}
+        "{{ k }}",
+{% endfor %}
+    };
+
+{% for t in tables %}
+    inline constexpr ColumnSpec COLUMNS_{{ loop.index0 }}[] = {
+{% for c in t.columns %}
+        {"{{ c.name }}", "{{ c.type }}", ColumnRole::{{ c.role }}, {{ c.position }}, {{ "true" if c.descending else "false" }}},
+{% endfor %}
+    };
+{% endfor %}
+
+    inline constexpr TableSpec TABLES[] = {
+{% for t in tables %}
+        {"{{ t.keyspace }}", "{{ t.name }}", {{ "true" if t.generated else "false" }}, { {{ t.id | join(", ") }} }, COLUMNS_{{ loop.index0 }}, {{ t.columns | length }}},
+{% endfor %}
+    };
+
+    inline constexpr U16 TABLE_COUNT = {{ tables | length }};
+
+    // A WITH option of CREATE and ALTER TABLE: the system_schema.tables column it sets.
+    struct TableOptionSpec {
+        const char* name;
+        U16         column;
+        // The default, read as the column's type: text, a number (1 or 0 for a boolean), or a
+        // map of text given as its keys and values in turn.
+        const char*        default_text;
+        F64                default_number;
+        const char* const* default_pairs;
+        U16                default_pair_count;
+        bool               has_min;
+        bool               min_exclusive;
+        F64                min;
+        bool               has_max;
+        F64                max;
+        const char*        class_package; // prefixed to a class named without a package; empty if none
+    };
+
+{% for o in table_options %}
+{% if o.pairs %}
+    inline constexpr const char* TABLE_OPTION_DEFAULT_{{ loop.index0 }}[] = { {% for s in o.pairs %}"{{ s }}", {% endfor %} };
+{% endif %}
+{% endfor %}
+
+    inline constexpr TableOptionSpec TABLE_OPTIONS[] = {
+{% for o in table_options %}
+        {"{{ o.name }}", {{ o.column }}, "{{ o.text }}", {{ o.number }}, {{ ("TABLE_OPTION_DEFAULT_" ~ loop.index0) if o.pairs else "nullptr" }}, {{ o.pairs | length }}, {{ "true" if o.min is not none else "false" }}, {{ "true" if o.min_exclusive else "false" }}, {{ o.min if o.min is not none else 0 }}, {{ "true" if o.max is not none else "false" }}, {{ o.max if o.max is not none else 0 }}, "{{ o.class_package }}"},
+{% endfor %}
+    };
+
+    inline constexpr const char* OBSOLETE_TABLE_OPTIONS[] = {
+{% for o in obsolete_table_options %}
+        "{{ o }}",
+{% endfor %}
+    };
+
+    // One struct per table: TABLE is its index in TABLES, and each column's enumerator is its slot.
+{% for k in keyspaces %}
+{% if tables_by_keyspace[k.name] %}
+    namespace {{ k.name }} {
+{% for i, t in tables_by_keyspace[k.name] %}
+        struct {{ t.name }} {
+            static constexpr U16 TABLE = {{ i }};
+            enum Column : U16 {
+{% for c in t.columns %}
+                {{ c.name }},
+{% endfor %}
+                COLUMN_COUNT,
+            };
+        };
+{% endfor %}
+    }
+{% endif %}
+{% endfor %}
+}
