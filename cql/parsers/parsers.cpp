@@ -134,6 +134,7 @@ namespace cql::parsers {
         constexpr auto kw_list         = LEXY_LIT_CI("list");
         constexpr auto kw_map          = LEXY_LIT_CI("map");
         constexpr auto kw_tuple        = LEXY_LIT_CI("tuple");
+        constexpr auto kw_vector       = LEXY_LIT_CI("vector");
         constexpr auto kw_logged       = LEXY_LIT_CI("logged");
         constexpr auto kw_unset        = LEXY_LIT_CI("unset");
         constexpr auto kw_default      = LEXY_LIT_CI("default");
@@ -702,7 +703,7 @@ namespace cql::parsers {
         };
 
         struct frozen_type {
-            static constexpr auto rule  = kw_frozen >> dsl::p<ws> + dsl::lit_c<'<'> + dsl::p<ws> + (dsl::p<basic_type> | dsl::peek(kw_list) >> dsl::recurse<collection_type> | dsl::peek(kw_set) >> dsl::recurse<collection_type> | dsl::peek(kw_map) >> dsl::recurse<collection_type> | dsl::peek(kw_tuple) >> dsl::recurse<collection_type> | dsl::else_ >> dsl::p<udt_ref_type>)+dsl::p<ws> + dsl::lit_c<'>'>;
+            static constexpr auto rule  = kw_frozen >> dsl::p<ws> + dsl::lit_c<'<'> + dsl::p<ws> + (dsl::p<basic_type> | dsl::peek(kw_list) >> dsl::recurse<collection_type> | dsl::peek(kw_set) >> dsl::recurse<collection_type> | dsl::peek(kw_map) >> dsl::recurse<collection_type> | dsl::peek(kw_tuple) >> dsl::recurse<collection_type> | dsl::peek(kw_vector) >> dsl::recurse<collection_type> | dsl::else_ >> dsl::p<udt_ref_type>)+dsl::p<ws> + dsl::lit_c<'>'>;
             static constexpr auto value = lexy::callback<type::ast::Type>(
                 [](type::ast::Type fwd) {
                     visit(fwd.value, [](auto& v) {
@@ -718,7 +719,7 @@ namespace cql::parsers {
 
         struct collection_type {
             struct element_type {
-                static constexpr auto rule  = dsl::p<frozen_type> | dsl::p<basic_type> | dsl::peek(kw_list) >> dsl::recurse<collection_type> | dsl::peek(kw_set) >> dsl::recurse<collection_type> | dsl::peek(kw_map) >> dsl::recurse<collection_type> | dsl::peek(kw_tuple) >> dsl::recurse<collection_type> | dsl::else_ >> dsl::p<udt_ref_type>;
+                static constexpr auto rule  = dsl::p<frozen_type> | dsl::p<basic_type> | dsl::peek(kw_list) >> dsl::recurse<collection_type> | dsl::peek(kw_set) >> dsl::recurse<collection_type> | dsl::peek(kw_map) >> dsl::recurse<collection_type> | dsl::peek(kw_tuple) >> dsl::recurse<collection_type> | dsl::peek(kw_vector) >> dsl::recurse<collection_type> | dsl::else_ >> dsl::p<udt_ref_type>;
                 static constexpr auto value = lexy::forward<type::ast::Type>;
             };
             struct list_type {
@@ -749,12 +750,24 @@ namespace cql::parsers {
                     [](DynamicArray<type::ast::Type>&& elements) { return type::ast::create_tuple(move(elements)); }
                 );
             };
-            static constexpr auto rule  = dsl::p<list_type> | dsl::p<set_type> | dsl::p<map_type> | dsl::p<tuple_type>;
+            struct vector_type {
+                static constexpr auto rule  = kw_vector >> dsl::p<ws> + dsl::lit_c<'<'> + dsl::p<ws> + dsl::p<element_type> + dsl::p<ws> + dsl::lit_c<','> + dsl::p<ws> + dsl::integer<U64> + dsl::p<ws> + dsl::lit_c<'>'>;
+                static constexpr auto value = lexy::callback<type::ast::Type>(
+                    [](type::ast::Type el, U64 count) { return type::ast::create_vector(move(el), count); }
+                );
+            };
+            static constexpr auto rule  = dsl::p<list_type> | dsl::p<set_type> | dsl::p<map_type> | dsl::p<tuple_type> | dsl::p<vector_type>;
             static constexpr auto value = lexy::forward<type::ast::Type>;
         };
 
         struct data_type {
             static constexpr auto rule  = dsl::p<frozen_type> | dsl::p<collection_type> | dsl::p<basic_type> | dsl::else_ >> dsl::p<udt_ref_type>;
+            static constexpr auto value = lexy::forward<type::ast::Type>;
+        };
+
+        // A type alone, as system_schema stores it
+        struct standalone_type {
+            static constexpr auto rule  = dsl::p<ws> + dsl::p<data_type> + dsl::p<ws> + dsl::eof;
             static constexpr auto value = lexy::forward<type::ast::Type>;
         };
 
@@ -2206,5 +2219,15 @@ namespace cql::parsers {
             log::cql_parse_error(pr.err);
         }
         return pr;
+    }
+
+    Optional<type::ast::Type> parse_type(String8 text) {
+        auto        input = lexy::string_input<lexy::ascii_encoding>(text.data, text.length);
+        AutoString8 err;
+        auto        result = lexy::parse<grammar::standalone_type>(input, support::lexy::FirstErrorSink{&err});
+        if (!result.is_success()) {
+            return {};
+        }
+        return result.value();
     }
 }

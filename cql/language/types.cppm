@@ -275,5 +275,11 @@ export namespace plexdb {
     U64 hash(cql::type::UDT* t);
     U64 hash(const cql::type::Type& t);
 
+    // An identifier as CQL spells it: as is when lowercase, double-quoted otherwise.
+    AutoString8 quote_identifier(String8 name);
+
+    // The type as Cassandra spells it in system_schema and error messages: frozen collections and
+    // every tuple as frozen<...>, user types by their unqualified name.
+    // @note user types are always written frozen: a resolved type does not record whether it is
     AutoString8 to_str(cql::type::Type cdtype);
 }
