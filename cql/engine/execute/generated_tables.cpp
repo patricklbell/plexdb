@@ -1,6 +1,5 @@
-module cql.engine.execute.system_views;
+module cql.engine.execute.generated_tables;
 
-import plexdb.dynamic.shared;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
@@ -73,28 +72,28 @@ namespace cql::engine {
     // The virtual keyspaces, and their tables, as system_virtual_schema lists them.
     static void virtual_schema_rows(const schema::Schema& schema, const schema::Table& tbl, DynamicArray<Row>& out) {
         namespace vs = spec::system_virtual_schema;
-        for (const Shared<schema::Keyspace>& ks : schema.keyspaces) {
-            if (!ks->is_virtual) {
+        for (const schema::Keyspace& ks : schema.keyspaces) {
+            if (!ks.is_virtual) {
                 continue;
             }
             if (tbl.builtin == vs::keyspaces::TABLE) {
                 Row row                           = row_store::empty_row(tbl);
-                row[vs::keyspaces::keyspace_name] = text(ks->name);
+                row[vs::keyspaces::keyspace_name] = text(ks.name);
                 push_back(out, move(row));
                 continue;
             }
-            for (const Shared<schema::Table>& t : ks->tbls) {
+            for (const schema::Table& t : ks.tbls) {
                 if (tbl.builtin == vs::tables::TABLE) {
                     Row row                        = row_store::empty_row(tbl);
-                    row[vs::tables::keyspace_name] = text(ks->name);
-                    row[vs::tables::table_name]    = text(t->name);
+                    row[vs::tables::keyspace_name] = text(ks.name);
+                    row[vs::tables::table_name]    = text(t.name);
                     row[vs::tables::comment]       = text("");
                     push_back(out, move(row));
                     continue;
                 }
-                for (const schema::Column& col : t->cols) {
+                for (const schema::Column& col : t.cols) {
                     if (!col.dropped) {
-                        push_back(out, schema::store::describe_column(tbl, ks->name, t->name, col));
+                        push_back(out, schema::store::describe_column(tbl, ks.name, t.name, col));
                     }
                 }
             }

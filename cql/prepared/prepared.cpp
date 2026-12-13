@@ -11,7 +11,7 @@ import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
 import cql.column_types;
-import cql.engine.schema.name_resolution;
+import cql.engine.execute.name_resolution;
 import cql.engine.schema;
 import cql.engine.execute.planner;
 import cql.engine.schema.types;
@@ -174,11 +174,11 @@ namespace cql::prepared {
                     walk_term(v.elements[i], et, name);
                 }
             } else if constexpr (SameAs<T, UdtLiteral>) {
-                const bool is_udt = type_matches_tag<type::UDT*>(t.value);
+                const bool is_udt = type_matches_tag<type::UdtRef>(t.value);
                 for (auto& kv : v.identifier_values) {
                     type::Type ft = unknown();
                     if (is_udt) {
-                        const type::UDT* udt   = get<type::UDT*>(t.value);
+                        const type::UDT* udt   = get<type::UdtRef>(t.value).udt;
                         bool             known = false;
                         for (U64 i = 0; i < udt->field_names.length; i++) {
                             if (udt->field_names[i] == String8(kv.first)) {
@@ -300,8 +300,8 @@ namespace cql::prepared {
                 return element_type(col_t, false);
             }
             const auto& field = get<SimpleSelection::FieldAccess>(*sel.access).field;
-            if (type_matches_tag<type::UDT*>(col_t.value)) {
-                const type::UDT* udt = get<type::UDT*>(col_t.value);
+            if (type_matches_tag<type::UdtRef>(col_t.value)) {
+                const type::UDT* udt = get<type::UdtRef>(col_t.value).udt;
                 for (U64 i = 0; i < udt->field_names.length; i++) {
                     if (udt->field_names[i] == String8(field)) {
                         return udt->field_types[i];

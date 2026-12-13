@@ -141,56 +141,66 @@ namespace cql::schema::store {
         return *tbl;
     }
 
-    static Shared<Table> make_builtin_table(U16 index, U64 partition_page, const Shared<UserTypes>& types) {
-        const spec::TableSpec& t   = spec::TABLES[index];
-        Shared<Table>          tbl = make_shared<Table>();
-        tbl->name                  = AutoString8(cstr(t.name));
-        tbl->id                    = UUID{t.id};
-        tbl->builtin               = index;
-        tbl->generated             = t.generated;
-        tbl->partition_page        = partition_page;
-        tbl->types                 = types;
-        reserve(tbl->cols, U64(t.column_count));
+    static Table make_builtin_table(U16 index, U64 partition_page, const Shared<UserTypes>& types) {
+        const spec::TableSpec& t = spec::TABLES[index];
+        DynamicArray<Column>   cols;
+        reserve(cols, U64(t.column_count));
         for (U16 i = 0; i < t.column_count; i++) {
             const spec::ColumnSpec& c    = t.columns[i];
             Result<type::Type>      type = resolve_type_text(nullptr, cstr(t.keyspace), cstr(c.type));
             assert_true_always(type.error == Error::None, "a built-in column's type does not parse");
-            push_back(tbl->cols, Column{
-                                     .name             = AutoString8(cstr(c.name)),
-                                     .type             = move(type.value),
-                                     .key_kind         = c.role == spec::ColumnRole::PartitionKey ? KeyKind::PartitionKey : c.role == spec::ColumnRole::Clustering ? KeyKind::ClusteringKey
-                                                                                                                                                                   : KeyKind::None,
-                                     .key_position     = c.position,
-                                     .clustering_order = c.descending ? Sort::DESC : Sort::ASC,
-                                 });
+            push_back(cols, Column{
+                                .name             = AutoString8(cstr(c.name)),
+                                .type             = move(type.value),
+                                .key_kind         = c.role == spec::ColumnRole::PartitionKey ? KeyKind::PartitionKey : c.role == spec::ColumnRole::Clustering ? KeyKind::ClusteringKey
+                                                                                                                                                              : KeyKind::None,
+                                .key_position     = c.position,
+                                .clustering_order = c.descending ? Sort::DESC : Sort::ASC,
+                            });
         }
-        finish_table(*tbl);
-        return tbl;
+        return make_table(TableDescriptor{
+            .name           = AutoString8(cstr(t.name)),
+            .id             = UUID{t.id},
+            .builtin        = index,
+            .generated      = t.generated,
+            .cols           = move(cols),
+            .indexes        = {},
+            .partition_page = partition_page,
+            .options        = {},
+            .types          = types,
+        });
     }
 
     // The built-in keyspaces, their stored tables reading the pages `storage_rows` record.
     static Schema builtin_schema(U64 storage_page, const DynamicArray<Row>& storage_rows) {
         Schema schema;
         for (const spec::KeyspaceSpec& k : spec::KEYSPACES) {
-            Shared<Keyspace> ks   = make_shared<Keyspace>();
-            ks->name              = AutoString8(cstr(k.name));
-            ks->builtin           = true;
-            ks->is_virtual        = k.is_virtual;
-            ks->types             = make_shared<UserTypes>();
-            ks->types->keyspace   = AutoString8(cstr(k.name));
-            ks->replication_class = k.is_virtual ? ReplicationClass::Unknown : ReplicationClass::LocalStrategy;
-            ks->do_durable_writes = true;
-            put_keyspace(schema, move(ks));
-        }
-        for (U16 i = 0; i < spec::TABLE_COUNT; i++) {
-            U64 page = i == ss::plexdb_storage::TABLE ? storage_page : 0;
-            for (const Row& row : storage_rows) {
-                if (text_of(row[ss::plexdb_storage::kind]) == STORAGE_TABLE && text_of(row[ss::plexdb_storage::keyspace_name]) == cstr(spec::TABLES[i].keyspace) && text_of(row[ss::plexdb_storage::table_name]) == cstr(spec::TABLES[i].name)) {
-                    page = static_cast<U64>(bigint_of(row[ss::plexdb_storage::root_page]));
+            Shared<UserTypes> types = make_shared<UserTypes>();
+            types->keyspace         = AutoString8(cstr(k.name));
+            Keyspace ks{
+                .name               = AutoString8(cstr(k.name)),
+                .builtin            = true,
+                .is_virtual         = k.is_virtual,
+                .tbls               = {},
+                .tbls_by_name       = {},
+                .types              = move(types),
+                .replication_class  = k.is_virtual ? ReplicationClass::Unknown : ReplicationClass::LocalStrategy,
+                .replication_factor = 0,
+                .do_durable_writes  = true,
+            };
+            for (U16 i = 0; i < spec::TABLE_COUNT; i++) {
+                if (cstr(spec::TABLES[i].keyspace) != String8(ks.name)) {
+                    continue;
                 }
+                U64 page = i == ss::plexdb_storage::TABLE ? storage_page : 0;
+                for (const Row& row : storage_rows) {
+                    if (text_of(row[ss::plexdb_storage::kind]) == STORAGE_TABLE && text_of(row[ss::plexdb_storage::keyspace_name]) == cstr(spec::TABLES[i].keyspace) && text_of(row[ss::plexdb_storage::table_name]) == cstr(spec::TABLES[i].name)) {
+                        page = static_cast<U64>(bigint_of(row[ss::plexdb_storage::root_page]));
+                    }
+                }
+                put_table(ks, make_builtin_table(i, page, ks.types));
             }
-            Keyspace* ks = read_keyspace(schema, cstr(spec::TABLES[i].keyspace)).value;
-            put_table(*ks, make_builtin_table(i, page, ks->types));
+            put_keyspace(schema, move(ks));
         }
         return schema;
     }
@@ -210,8 +220,8 @@ namespace cql::schema::store {
     static coroutine::Task<Schema> load_builtin_schema(pager::ReadHandle tx) {
         Optional<U64> storage_page = co_await directory::find(tx, cstr(STORAGE_ENTRY));
         assert_true_always(storage_page.has_value(), "the database has no CQL schema: it is damaged, or was never created");
-        Shared<Table>     storage = make_builtin_table(ss::plexdb_storage::TABLE, *storage_page, make_shared<UserTypes>());
-        DynamicArray<Row> rows    = co_await read_builtin_storage_rows(tx, *storage);
+        Table             storage = make_builtin_table(ss::plexdb_storage::TABLE, *storage_page, make_shared<UserTypes>());
+        DynamicArray<Row> rows    = co_await read_builtin_storage_rows(tx, storage);
         co_return builtin_schema(*storage_page, rows);
     }
 
@@ -296,22 +306,19 @@ namespace cql::schema::store {
         }
     }
 
-    static Row column_row(const Table& columns, String8 keyspace, String8 table, String8 name, const type::Type& type, KeyKind key_kind, U16 key_position, Sort order, bool is_static) {
-        Row row                            = key_of(columns, keyspace, table, name);
-        row[ss::columns::clustering_order] = ColumnValue{AutoString8(key_kind != KeyKind::ClusteringKey ? String8("none") : order == Sort::DESC ? String8("desc")
-                                                                                                                                                : String8("asc"))};
+    Row describe_column(const Table& columns, String8 keyspace, String8 table, const Column& col) {
+        String8 name                       = col.name;
+        Row     row                        = key_of(columns, keyspace, table, name);
+        row[ss::columns::clustering_order] = ColumnValue{AutoString8(col.key_kind != KeyKind::ClusteringKey ? String8("none") : col.clustering_order == Sort::DESC ? String8("desc")
+                                                                                                                                                                   : String8("asc"))};
         Blob name_bytes;
         resize(name_bytes.value, name.length);
         os::memory_copy(name_bytes.value.ptr, name.data, name.length);
         row[ss::columns::column_name_bytes] = ColumnValue{move(name_bytes)};
-        row[ss::columns::kind]              = ColumnValue{AutoString8(kind_text(key_kind, is_static))};
-        row[ss::columns::position]          = ColumnValue{S32(key_kind == KeyKind::None ? -1 : S32(key_position))};
-        row[ss::columns::type]              = ColumnValue{to_str(type)};
+        row[ss::columns::kind]              = ColumnValue{AutoString8(kind_text(col.key_kind, col.is_static))};
+        row[ss::columns::position]          = ColumnValue{S32(col.key_kind == KeyKind::None ? -1 : S32(col.key_position))};
+        row[ss::columns::type]              = ColumnValue{to_str(col.type)};
         return row;
-    }
-
-    Row describe_column(const Table& columns, String8 keyspace, String8 table, const Column& col) {
-        return column_row(columns, keyspace, table, col.name, col.type, col.key_kind, col.key_position, col.clustering_order, col.is_static);
     }
 
     static Row storage_row(const Table& storage, String8 keyspace, String8 table, String8 kind, String8 name) {
@@ -360,7 +367,7 @@ namespace cql::schema::store {
             const Table& tbl = builtin_table(schema, i);
             co_await put_row(tx, tables, new_table_row(schema, cstr(t.keyspace), cstr(t.name), tbl.id));
             for (const Column& col : tbl.cols) {
-                co_await put_row(tx, columns, column_row(columns, cstr(t.keyspace), cstr(t.name), col.name, col.type, col.key_kind, col.key_position, col.clustering_order, col.is_static));
+                co_await put_row(tx, columns, describe_column(columns, cstr(t.keyspace), cstr(t.name), col));
             }
         }
     }
@@ -387,21 +394,20 @@ namespace cql::schema::store {
         }
 
         // @note a built-in table keeps its B-tree across builds; one this build adds gets a new one
-        Shared<Table>     storage = make_builtin_table(ss::plexdb_storage::TABLE, *storage_page, make_shared<UserTypes>());
-        DynamicArray<Row> rows    = co_await read_builtin_storage_rows(tx, *storage);
+        Table             storage = make_builtin_table(ss::plexdb_storage::TABLE, *storage_page, make_shared<UserTypes>());
+        DynamicArray<Row> rows    = co_await read_builtin_storage_rows(tx, storage);
         Schema            schema  = builtin_schema(*storage_page, rows);
         for (U16 i = 0; i < spec::TABLE_COUNT; i++) {
             const spec::TableSpec& t = spec::TABLES[i];
             if (t.generated) {
                 continue;
             }
-            Keyspace* ks  = read_keyspace(schema, cstr(t.keyspace)).value;
-            Table*    tbl = read_table(*ks, cstr(t.name)).value;
-            if (tbl->partition_page == 0) {
-                Shared<Table> created = make_builtin_table(i, co_await create_partition_btree(tx), ks->types);
-                put_table(*ks, created);
+            if (builtin_table(schema, i).partition_page == 0) {
+                Keyspace ks = *read_keyspace(schema, cstr(t.keyspace)).value;
+                put_table(ks, make_builtin_table(i, co_await create_partition_btree(tx), ks.types));
+                put_keyspace(schema, move(ks));
             }
-            co_await put_storage_page(tx, *storage, cstr(t.keyspace), cstr(t.name), STORAGE_TABLE, "", builtin_table(schema, i).partition_page);
+            co_await put_storage_page(tx, storage, cstr(t.keyspace), cstr(t.name), STORAGE_TABLE, "", builtin_table(schema, i).partition_page);
         }
         co_await write_builtin_rows(tx, schema);
         co_await directory::set(tx, cstr(BUILTIN_ENTRY), hash);
@@ -490,24 +496,16 @@ namespace cql::schema::store {
         DynamicArray<const Row*> storage;
     };
 
-    static Shared<Table> build_table(String8 keyspace, const TableRows& rows, const Shared<UserTypes>& types) {
-        Shared<Table> tbl = make_shared<Table>();
-        tbl->name         = AutoString8(text_of((*rows.table)[ss::tables::table_name]));
-        tbl->id           = get<UUID>((*rows.table)[ss::tables::id]);
-        tbl->types        = types;
-        tbl->options      = TableOptions{
-                 .default_ttl_ms   = S64(int_of((*rows.table)[ss::tables::default_time_to_live])) * 1000,
-                 .gc_grace_seconds = int_of((*rows.table)[ss::tables::gc_grace_seconds], 864000),
-        };
-
+    static Table build_table(String8 keyspace, const TableRows& rows, const Shared<UserTypes>& types) {
         DynamicMap<String8, U64> slots;
         DynamicMap<String8, U64> index_pages;
-        U64                      slot_count = 0;
+        U64                      slot_count     = 0;
+        U64                      partition_page = 0;
         for (const Row* row : rows.storage) {
             String8 kind = text_of((*row)[ss::plexdb_storage::kind]);
             String8 name = text_of((*row)[ss::plexdb_storage::name]);
             if (kind == STORAGE_TABLE) {
-                tbl->partition_page = static_cast<U64>(bigint_of((*row)[ss::plexdb_storage::root_page]));
+                partition_page = static_cast<U64>(bigint_of((*row)[ss::plexdb_storage::root_page]));
             } else if (kind == STORAGE_INDEX) {
                 insert(index_pages, name, static_cast<U64>(bigint_of((*row)[ss::plexdb_storage::root_page])));
             } else if (kind == STORAGE_COLUMN) {
@@ -516,11 +514,11 @@ namespace cql::schema::store {
                 slot_count = max(slot_count, slot + 1);
             }
         }
-        assert_true_always(tbl->partition_page != 0, "a stored table has no B-tree");
+        assert_true_always(partition_page != 0, "a stored table has no B-tree");
 
-        // @note a slot no live column holds is a dropped column's: none of its cells remain
-        resize(tbl->cols, slot_count);
-        for (Column& col : tbl->cols) {
+        DynamicArray<Column> cols;
+        resize(cols, slot_count);
+        for (Column& col : cols) {
             col = Column{.dropped = true, .name = {}, .type = type::create_basic(type::Basic::blob)};
         }
         for (const Row* row : rows.columns) {
@@ -529,54 +527,73 @@ namespace cql::schema::store {
             assert_true_always(slot != nullptr, "a stored column has no storage slot");
             Result<type::Type> type = resolve_type_text(&*types, keyspace, text_of((*row)[ss::columns::type]));
             assert_true_always(type.error == Error::None, "a stored column type does not resolve");
-            String8 kind     = text_of((*row)[ss::columns::kind]);
-            tbl->cols[*slot] = Column{
-                .is_static        = kind == "static",
-                .name             = AutoString8(name),
-                .type             = move(type.value),
-                .key_kind         = kind == "partition_key" ? KeyKind::PartitionKey : kind == "clustering" ? KeyKind::ClusteringKey
-                                                                                                           : KeyKind::None,
-                .key_position     = static_cast<U16>(max(int_of((*row)[ss::columns::position]), 0)),
-                .clustering_order = text_of((*row)[ss::columns::clustering_order]) == "desc" ? Sort::DESC : Sort::ASC,
+            String8 kind = text_of((*row)[ss::columns::kind]);
+            cols[*slot]  = Column{
+                 .is_static        = kind == "static",
+                 .name             = AutoString8(name),
+                 .type             = move(type.value),
+                 .key_kind         = kind == "partition_key" ? KeyKind::PartitionKey : kind == "clustering" ? KeyKind::ClusteringKey
+                                                                                                            : KeyKind::None,
+                 .key_position     = static_cast<U16>(max(int_of((*row)[ss::columns::position]), 0)),
+                 .clustering_order = text_of((*row)[ss::columns::clustering_order]) == "desc" ? Sort::DESC : Sort::ASC,
             };
         }
-        finish_table(*tbl);
 
+        DynamicArray<IndexDescriptor> indexes;
         for (const Row* row : rows.indexes) {
             String8       name = text_of((*row)[ss::indexes::index_name]);
             String8       target_column;
             IndexKind     kind = index_kind_of(text_map_get((*row)[ss::indexes::options], "target"), &target_column);
             AutoString8   unquoted;
-            Optional<U64> col  = find_column(*tbl, unquote(target_column, unquoted));
-            const U64*    page = find(index_pages, name);
+            String8       column = unquote(target_column, unquoted);
+            Optional<U64> col;
+            for (U64 ci = 0; ci < cols.length; ci++) {
+                if (!cols[ci].dropped && String8(cols[ci].name) == column) {
+                    col = ci;
+                }
+            }
+            const U64* page = find(index_pages, name);
             assert_true_always(col.has_value() && page != nullptr, "a stored index names no column or has no B-tree");
-            push_back(tbl->indexes, Index{
-                                        .name       = AutoString8(name),
-                                        .col_idx    = *col,
-                                        .kind       = kind,
-                                        .btree_page = *page,
-                                        .key_specs  = make_index_key_specs(*tbl, *col, kind),
-                                    });
+            push_back(indexes, IndexDescriptor{.name = AutoString8(name), .col_idx = *col, .kind = kind, .btree_page = *page});
         }
-        finish_table(*tbl);
-        return tbl;
+
+        const Row& table = *rows.table;
+        return make_table(TableDescriptor{
+            .name           = AutoString8(text_of(table[ss::tables::table_name])),
+            .id             = get<UUID>(table[ss::tables::id]),
+            .builtin        = NOT_BUILTIN,
+            .generated      = false,
+            .cols           = move(cols),
+            .indexes        = move(indexes),
+            .partition_page = partition_page,
+            .options        = TableOptions{
+                                           .default_ttl_ms   = S64(int_of(table[ss::tables::default_time_to_live])) * 1000,
+                                           .gc_grace_seconds = int_of(table[ss::tables::gc_grace_seconds], 864000),
+                                           },
+            .types = types,
+        });
     }
 
-    static coroutine::Task<Shared<Keyspace>> load_keyspace(pager::ReadHandle tx, const Schema& schema, String8 name) {
+    static coroutine::Task<Optional<Keyspace>> load_keyspace(pager::ReadHandle tx, const Schema& schema, String8 name) {
         const Table&      keyspaces = builtin_table(schema, ss::keyspaces::TABLE);
         DynamicArray<Row> ks_rows   = co_await read_rows(tx, keyspaces, key_of(keyspaces, name));
         if (ks_rows.length == 0) {
-            co_return Shared<Keyspace>{};
+            co_return Optional<Keyspace>{};
         }
-        const Row&       ks_row   = ks_rows[0];
-        Shared<Keyspace> ks       = make_shared<Keyspace>();
-        ks->name                  = AutoString8(name);
-        ks->do_durable_writes     = !type_matches_tag<U8>(ks_row[ss::keyspaces::durable_writes]) || get<U8>(ks_row[ss::keyspaces::durable_writes]) != 0;
-        String8 replication_class = text_map_get(ks_row[ss::keyspaces::replication], "class");
-        ks->replication_class     = replication_class == "org.apache.cassandra.locator.NetworkTopologyStrategy" ? ReplicationClass::NetworkTopologyStrategy : ReplicationClass::SimpleStrategy;
-        String8 factor            = text_map_get(ks_row[ss::keyspaces::replication], ks->replication_class == ReplicationClass::SimpleStrategy ? String8("replication_factor") : String8("datacenter1"));
-        ks->replication_factor    = static_cast<U64>(max(s64_from_str(factor), S64(1)));
-        ks->types                 = co_await load_types(tx, schema, name);
+        const Row&       ks_row            = ks_rows[0];
+        ReplicationClass replication_class = text_map_get(ks_row[ss::keyspaces::replication], "class") == "org.apache.cassandra.locator.NetworkTopologyStrategy" ? ReplicationClass::NetworkTopologyStrategy : ReplicationClass::SimpleStrategy;
+        String8          factor            = text_map_get(ks_row[ss::keyspaces::replication], replication_class == ReplicationClass::SimpleStrategy ? String8("replication_factor") : String8("datacenter1"));
+        Keyspace         ks{
+                    .name               = AutoString8(name),
+                    .builtin            = false,
+                    .is_virtual         = false,
+                    .tbls               = {},
+                    .tbls_by_name       = {},
+                    .types              = co_await load_types(tx, schema, name),
+                    .replication_class  = replication_class,
+                    .replication_factor = static_cast<U64>(max(s64_from_str(factor), S64(1))),
+                    .do_durable_writes  = !type_matches_tag<U8>(ks_row[ss::keyspaces::durable_writes]) || get<U8>(ks_row[ss::keyspaces::durable_writes]) != 0,
+        };
 
         const Table&      tables       = builtin_table(schema, ss::tables::TABLE);
         const Table&      columns      = builtin_table(schema, ss::columns::TABLE);
@@ -595,19 +612,19 @@ namespace cql::schema::store {
                 .indexes = rows_of_table(index_rows, ss::indexes::table_name, table),
                 .storage = rows_of_table(storage_rows, ss::plexdb_storage::table_name, table),
             };
-            put_table(*ks, build_table(name, rows, ks->types));
+            put_table(ks, build_table(name, rows, ks.types));
         }
-        co_return ks;
+        co_return move(ks);
     }
 
-    static coroutine::Task<Shared<Table>> load_table_of(pager::ReadHandle tx, const Schema& schema, String8 keyspace, const Shared<UserTypes>& types, String8 table) {
+    static coroutine::Task<Optional<Table>> load_table_of(pager::ReadHandle tx, const Schema& schema, String8 keyspace, const Shared<UserTypes>& types, String8 table) {
         const Table&      tables     = builtin_table(schema, ss::tables::TABLE);
         const Table&      columns    = builtin_table(schema, ss::columns::TABLE);
         const Table&      indexes    = builtin_table(schema, ss::indexes::TABLE);
         const Table&      storage    = builtin_table(schema, ss::plexdb_storage::TABLE);
         DynamicArray<Row> table_rows = co_await read_rows(tx, tables, key_of(tables, keyspace, table), 1);
         if (table_rows.length == 0) {
-            co_return Shared<Table>{};
+            co_return Optional<Table>{};
         }
         DynamicArray<Row> column_rows  = co_await read_rows(tx, columns, key_of(columns, keyspace, table), 1);
         DynamicArray<Row> index_rows   = co_await read_rows(tx, indexes, key_of(indexes, keyspace, table), 1);
@@ -621,48 +638,62 @@ namespace cql::schema::store {
         co_return build_table(keyspace, rows, types);
     }
 
+    struct Digest {
+        U64 h1 = 0xcbf29ce484222325ULL;
+        U64 h2 = 0x100000001b3ULL;
+    };
+
+    static void mix(Digest& d, String8 s) {
+        for (U64 i = 0; i < s.length; i++) {
+            d.h1 = (d.h1 ^ static_cast<U8>(s.data[i])) * 0x100000001b3ULL;
+            d.h2 = (d.h2 ^ (d.h1 >> 17)) * 0x9e3779b97f4a7c15ULL;
+        }
+        d.h1 = (d.h1 ^ 0xff) * 0x100000001b3ULL;
+    }
+
     // @note clients refresh their schema metadata when system.local's schema_version changes, so
-    // the digest covers every keyspace, table, column, index and type
+    // the digest covers every keyspace, table, column, index and type, in whatever order they are held
     static UUID schema_digest(const Schema& schema) {
-        U64  h1  = 0xcbf29ce484222325ULL;
-        U64  h2  = 0x100000001b3ULL;
-        auto mix = [&](String8 s) {
-            for (U64 i = 0; i < s.length; i++) {
-                h1 = (h1 ^ static_cast<U8>(s.data[i])) * 0x100000001b3ULL;
-                h2 = (h2 ^ (h1 >> 17)) * 0x9e3779b97f4a7c15ULL;
-            }
-            h1 = (h1 ^ 0xff) * 0x100000001b3ULL;
+        Digest sum{.h1 = 0, .h2 = 0};
+        auto   add = [&](const Digest& d) {
+            sum.h1 += d.h1;
+            sum.h2 += d.h2;
         };
-        for (const Shared<Keyspace>& ks : schema.keyspaces) {
-            mix(ks->name);
-            mix(ks->do_durable_writes ? "durable" : "");
-            mix(to_str(ks->replication_factor));
-            for (const UserType& t : ks->types->types) {
-                mix(t.name);
+        for (const Keyspace& ks : schema.keyspaces) {
+            Digest d;
+            mix(d, ks.name);
+            mix(d, ks.do_durable_writes ? "durable" : "");
+            mix(d, to_str(ks.replication_factor));
+            for (const UserType& t : ks.types->types) {
+                mix(d, t.name);
                 for (U64 i = 0; i < t.udt.field_names.length; i++) {
-                    mix(t.udt.field_names[i]);
-                    mix(to_str(t.udt.field_types[i]));
+                    mix(d, t.udt.field_names[i]);
+                    mix(d, to_str(t.udt.field_types[i]));
                 }
             }
-            for (const Shared<Table>& tbl : ks->tbls) {
-                mix(tbl->name);
-                mix(String8(reinterpret_cast<const char*>(&tbl->id.value[0]), UUID::length));
-                mix(to_str(tbl->options.default_ttl_ms));
-                mix(to_str(tbl->options.gc_grace_seconds));
-                for (const Column& col : tbl->cols) {
-                    mix(col.dropped ? String8("") : String8(col.name));
-                    mix(col.dropped ? AutoString8("") : to_str(col.type));
+            add(d);
+            for (const Table& tbl : ks.tbls) {
+                Digest t;
+                mix(t, ks.name);
+                mix(t, tbl.name);
+                mix(t, String8(reinterpret_cast<const char*>(&tbl.id.value[0]), UUID::length));
+                mix(t, to_str(tbl.options.default_ttl_ms));
+                mix(t, to_str(tbl.options.gc_grace_seconds));
+                for (const Column& col : tbl.cols) {
+                    mix(t, col.dropped ? String8("") : String8(col.name));
+                    mix(t, col.dropped ? AutoString8("") : to_str(col.type));
                 }
-                for (const Index& idx : tbl->indexes) {
-                    mix(idx.name);
-                    mix(tbl->cols[idx.col_idx].name);
+                for (const Index& idx : tbl.indexes) {
+                    mix(t, idx.name);
+                    mix(t, tbl.cols[idx.col_idx].name);
                 }
+                add(t);
             }
         }
         UUID out{};
         for (U64 i = 0; i < 8; i++) {
-            out.value[i]     = static_cast<U8>(h1 >> (i * 8));
-            out.value[i + 8] = static_cast<U8>(h2 >> (i * 8));
+            out.value[i]     = static_cast<U8>(sum.h1 >> (i * 8));
+            out.value[i + 8] = static_cast<U8>(sum.h2 >> (i * 8));
         }
         return out;
     }
@@ -674,7 +705,7 @@ namespace cql::schema::store {
         for (const Row& row : rows) {
             String8 name = text_of(row[ss::keyspaces::keyspace_name]);
             if (!is_builtin_keyspace(name)) {
-                put_keyspace(schema, co_await load_keyspace(tx, schema, name));
+                put_keyspace(schema, move(*co_await load_keyspace(tx, schema, name)));
             }
         }
         schema.digest = schema_digest(schema);
@@ -684,9 +715,9 @@ namespace cql::schema::store {
     coroutine::Task<Schema> refresh(pager::ReadHandle tx, const Schema& base, const Changes& changes) {
         Schema next = base;
         for (const AutoString8& name : changes.keyspaces) {
-            Shared<Keyspace> ks = co_await load_keyspace(tx, base, name);
-            if (ks) {
-                put_keyspace(next, move(ks));
+            Optional<Keyspace> ks = co_await load_keyspace(tx, base, name);
+            if (ks.has_value()) {
+                put_keyspace(next, move(*ks));
             } else {
                 remove_keyspace(next, name);
             }
@@ -700,12 +731,12 @@ namespace cql::schema::store {
             if (reloaded || current == nullptr) {
                 continue;
             }
-            Shared<Keyspace> ks     = make_shared<Keyspace>(*current);
-            Shared<Table>    loaded = co_await load_table_of(tx, base, keyspace, ks->types, table);
-            if (loaded) {
-                put_table(*ks, move(loaded));
+            Keyspace        ks     = *current;
+            Optional<Table> loaded = co_await load_table_of(tx, base, keyspace, ks.types, table);
+            if (loaded.has_value()) {
+                put_table(ks, move(*loaded));
             } else {
-                remove_table(*ks, table);
+                remove_table(ks, table);
             }
             put_keyspace(next, move(ks));
         }
@@ -713,10 +744,12 @@ namespace cql::schema::store {
         co_return next;
     }
 
-    coroutine::Task<Shared<Table>> load_table(pager::ReadHandle tx, const Schema& schema, String8 keyspace, String8 table) {
+    coroutine::Task<Table> load_table(pager::ReadHandle tx, const Schema& schema, String8 keyspace, String8 table) {
         Keyspace* ks = read_keyspace(schema, keyspace).value;
         assert_true(ks != nullptr, "load_table: unknown keyspace");
-        co_return co_await load_table_of(tx, schema, keyspace, ks->types, table);
+        Optional<Table> loaded = co_await load_table_of(tx, schema, keyspace, ks->types, table);
+        assert_true(loaded.has_value(), "load_table: unknown table");
+        co_return move(*loaded);
     }
 
     // ========================================================================
@@ -749,7 +782,7 @@ namespace cql::schema::store {
         co_await delete_rows(tx, index_info, key_of(index_info, name));
     }
 
-    coroutine::Task<void> create_table(pager::WriteHandle tx, const Schema& schema, const Row& table_row, const DynamicArray<NewColumn>& columns) {
+    coroutine::Task<void> create_table(pager::WriteHandle tx, const Schema& schema, const Row& table_row, const DynamicArray<Column>& columns) {
         const Table& tables       = builtin_table(schema, ss::tables::TABLE);
         const Table& column_table = builtin_table(schema, ss::columns::TABLE);
         const Table& storage      = builtin_table(schema, ss::plexdb_storage::TABLE);
@@ -757,9 +790,8 @@ namespace cql::schema::store {
         String8      name         = text_of(table_row[ss::tables::table_name]);
         co_await put_row(tx, tables, table_row);
         for (U64 slot = 0; slot < columns.length; slot++) {
-            const NewColumn& c = columns[slot];
-            co_await put_row(tx, column_table, column_row(column_table, keyspace, name, c.name, *c.type, c.key_kind, c.key_position, c.order, c.is_static));
-            co_await put_storage_slot(tx, storage, keyspace, name, c.name, slot);
+            co_await put_row(tx, column_table, describe_column(column_table, keyspace, name, columns[slot]));
+            co_await put_storage_slot(tx, storage, keyspace, name, columns[slot].name, slot);
         }
         co_await put_storage_page(tx, storage, keyspace, name, STORAGE_TABLE, "", co_await create_partition_btree(tx));
     }
@@ -788,9 +820,9 @@ namespace cql::schema::store {
         }
     }
 
-    coroutine::Task<void> add_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table, const NewColumn& column, U64 slot) {
+    coroutine::Task<void> add_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table, const Column& column, U64 slot) {
         const Table& columns = builtin_table(schema, ss::columns::TABLE);
-        co_await put_row(tx, columns, column_row(columns, keyspace, table, column.name, *column.type, column.key_kind, column.key_position, column.order, column.is_static));
+        co_await put_row(tx, columns, describe_column(columns, keyspace, table, column));
         co_await put_storage_slot(tx, builtin_table(schema, ss::plexdb_storage::TABLE), keyspace, table, column.name, slot);
     }
 
@@ -814,12 +846,13 @@ namespace cql::schema::store {
     }
 
     coroutine::Task<void> rename_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, const Table& table, U64 slot, String8 new_name) {
-        const Table&  columns = builtin_table(schema, ss::columns::TABLE);
-        const Table&  storage = builtin_table(schema, ss::plexdb_storage::TABLE);
-        const Column& col     = table.cols[slot];
-        co_await delete_rows(tx, columns, key_of(columns, keyspace, String8(table.name), String8(col.name)), 2);
-        co_await delete_rows(tx, storage, storage_row(storage, keyspace, table.name, STORAGE_COLUMN, col.name), 3);
-        co_await add_column(tx, schema, keyspace, table.name, NewColumn{.name = new_name, .type = &col.type, .key_kind = col.key_kind, .key_position = col.key_position, .order = col.clustering_order, .is_static = col.is_static}, slot);
+        const Table& columns = builtin_table(schema, ss::columns::TABLE);
+        const Table& storage = builtin_table(schema, ss::plexdb_storage::TABLE);
+        Column       renamed = table.cols[slot];
+        co_await delete_rows(tx, columns, key_of(columns, keyspace, String8(table.name), String8(renamed.name)), 2);
+        co_await delete_rows(tx, storage, storage_row(storage, keyspace, table.name, STORAGE_COLUMN, renamed.name), 3);
+        renamed.name = AutoString8(new_name);
+        co_await add_column(tx, schema, keyspace, table.name, renamed, slot);
     }
 
     static AutoString8 index_target(const Table& table, U64 col_idx, IndexKind kind) {

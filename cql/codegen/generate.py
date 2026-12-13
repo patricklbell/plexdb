@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Renders cql/engine/schema/templates/builtin_tables.cppm.jinja from cql/codegen/system_tables.json
-into cql/engine/schema/generated/builtin_tables.cppm: the built-in keyspaces and tables, with
+"""Renders cql/codegen/builtin.cppm.jinja from cql/codegen/builtin.json
+into cql/engine/schema/generated/builtin.cppm: the built-in keyspaces and tables, with
 Cassandra's table ids, and the table options with their defaults and bounds.
 
 Usage: python3 generate.py   (run from anywhere; paths are relative to this file)
 Requires: jinja2 (pip install -r requirements.txt). Not a build dependency: the output is checked
-in; re-run this script after editing system_tables.json or the template.
+in; re-run this script after editing builtin.json or the template.
 """
 import hashlib
 import json
@@ -18,9 +18,9 @@ from jinja2 import Environment, FileSystemLoader
 
 ROOT = Path(__file__).resolve().parent
 CQL_ROOT = ROOT.parent
-SYSTEM_TABLES_PATH = ROOT / "system_tables.json"
-TEMPLATE_PATH = CQL_ROOT / "engine" / "schema" / "templates" / "builtin_tables.cppm.jinja"
-OUTPUT_PATH = CQL_ROOT / "engine" / "schema" / "generated" / "builtin_tables.cppm"
+SPEC_PATH = ROOT / "builtin.json"
+TEMPLATE_PATH = ROOT / "builtin.cppm.jinja"
+OUTPUT_PATH = CQL_ROOT / "engine" / "schema" / "generated" / "builtin.cppm"
 
 GENERATED_HEADER = """\
 // GENERATED FILE — do not edit by hand.
@@ -107,8 +107,8 @@ def parse_table_option(raw: dict, tables_columns: list[BuiltinColumn]) -> TableO
     )
 
 
-def builtin_tables_context() -> dict:
-    spec = json.loads(SYSTEM_TABLES_PATH.read_text())
+def builtin_context() -> dict:
+    spec = json.loads(SPEC_PATH.read_text())
     tables = [parse_builtin_table(t) for t in spec["tables"]]
     keyspaces = spec["keyspaces"]
     known = {k["name"] for k in keyspaces}
@@ -131,7 +131,7 @@ def main() -> None:
         lstrip_blocks=True,
         keep_trailing_newline=True,
     )
-    context = dict(header=GENERATED_HEADER.format(spec=SYSTEM_TABLES_PATH.name), **builtin_tables_context())
+    context = dict(header=GENERATED_HEADER.format(spec=SPEC_PATH.name), **builtin_context())
     rendered = env.get_template(TEMPLATE_PATH.name).render(**context)
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT_PATH.write_text(rendered)

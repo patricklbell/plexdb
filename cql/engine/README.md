@@ -17,8 +17,8 @@ A request reaches the engine through `cql.prepared` (parse, type and bind the va
 | Folder      | Contents                                                                   |
 |-------------|----------------------------------------------------------------------------|
 | `.`         | `execute`, `Database`, results, the row sink                               |
-| `execute/`  | one executor per statement kind, the planner and expression evaluation     |
-| `schema/`   | the in-memory schema, its store in the system_schema tables, name resolution |
+| `execute/`  | one executor per statement kind, name resolution, the planner, expression evaluation and generated tables |
+| `schema/`   | the in-memory schema, its store in the system_schema tables, the built-in tables |
 | `storage/`  | key encoding, row records, B-tree iteration, indexes, whole-row access       |
 
 ## Publishing schema versions
@@ -36,18 +36,22 @@ The schema is rows in the `system_schema` tables (`keyspaces`, `tables`, `column
 page of each table and index, and the record slot of each column. Its key is
 `((keyspace_name), table_name, kind, name)`, so it can hold more per-object storage facts later.
 
-The built-in keyspaces and tables are generated from `cql/codegen/system_tables.json`, with
+The built-in keyspaces and tables are generated from `cql/codegen/builtin.json`, with
 Cassandra's table ids. Their roots are found through the directory entries `cql.storage`, `cql.format`
 (the stored layout, `schema::SCHEMA_FORMAT_VERSION`) and `cql.builtin` (a hash of the built-in
 spec; when it changes the built-in rows are rewritten on open).
 
 A built-in table is either *stored* (a B-tree, like any user table) or *generated*
 (`system.local`, `system_views.*`, `system_virtual_schema.*`): its rows are computed from the
-schema and node on each read by `execute/system_views`, then sorted and filtered by key like a
+schema and node on each read by `execute/generated_tables`, then sorted and filtered by key like a
 stored table's. No built-in keyspace accepts DDL or DML.
 
 ## Reloading what a DDL changed
 
 A DDL writes its rows and marks what it changed in `store::Changes`; `store::refresh` reloads only
-the marked tables, or the whole keyspace when a user type changed, and shares every untouched
-`Keyspace` and `Table` with the previous version through `Shared<T>`.
+the marked tables, or the whole keyspace when a user type changed. A schema holds its keyspaces,
+and a keyspace its tables, in a `SharedList`: a persistent list whose nodes are reference-counted
+allocations, so the next version shares the nodes after the one that changed and rebuilds those
+before it. A changed table or keyspace goes to the front, so the nodes rebuilt are those changed
+since. Versions are pinned and released in any order, so the nodes are reference counted; the
+engine runs on one thread, so the count is not atomic.

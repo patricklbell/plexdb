@@ -3,6 +3,7 @@ export module cql.engine.schema;
 import plexdb.base;
 import plexdb.dynamic.containers;
 import plexdb.dynamic.shared;
+import plexdb.dynamic.shared_list;
 import plexdb.pager;
 import plexdb.btree;
 import plexdb.tagged_union;
@@ -62,8 +63,6 @@ export namespace cql::schema {
 
 // ============================================================================
 // schema
-//   A published version is never changed, so versions share every keyspace, table and set of
-//   user types that a schema change left alone.
 // ============================================================================
 export namespace cql::schema {
     // The layout of stored keys, rows and schema rows.
@@ -103,11 +102,18 @@ export namespace cql::schema {
         Sort clustering_order = Sort::ASC;
     };
 
-    struct Index {
+    struct IndexDescriptor {
         AutoString8 name;
         U64         col_idx; // which column in tbl.cols is indexed
         IndexKind   kind;
         U64         btree_page = 0; // header page of the IndexBTree
+    };
+
+    struct Index {
+        AutoString8 name;
+        U64         col_idx;
+        IndexKind   kind;
+        U64         btree_page = 0;
         // see make_index_key_specs
         DynamicArray<clustering_compare::ClusteringColumnSpec> key_specs;
     };
@@ -133,12 +139,25 @@ export namespace cql::schema {
 
     constexpr U16 NOT_BUILTIN = MAX_U16;
 
-    struct Table {
+    // What defines a table; make_table derives the rest of its Table.
+    struct TableDescriptor {
         AutoString8 name;
         UUID        id;
         // Index of the built-in table's definition, or NOT_BUILTIN for a user table.
         U16 builtin = NOT_BUILTIN;
         // Rows are computed on each read rather than stored.
+        bool                          generated = false;
+        DynamicArray<Column>          cols;
+        DynamicArray<IndexDescriptor> indexes;
+        U64                           partition_page = 0; // header page of the PartitionBTree
+        TableOptions                  options;
+        Shared<UserTypes>             types; // the user types its column types point into
+    };
+
+    struct Table {
+        AutoString8          name;
+        UUID                 id;
+        U16                  builtin   = NOT_BUILTIN;
         bool                 generated = false;
         DynamicArray<Column> cols;
         DynamicArray<U64>    partition_key_col_indices;  // sorted by key_position
@@ -154,17 +173,17 @@ export namespace cql::schema {
         DynamicArray<Index>      indexes;
         DynamicMap<String8, U64> cols_by_name;
         DynamicMap<String8, U64> indexes_by_name;
-        U64                      partition_page = 0; // header page of the PartitionBTree
+        U64                      partition_page = 0;
         TableOptions             options;
-        Shared<UserTypes>        types; // the user types its column types point into
+        Shared<UserTypes>        types;
     };
 
     struct Keyspace {
         AutoString8                 name;
         bool                        builtin    = false;
         bool                        is_virtual = false;
-        DynamicArray<Shared<Table>> tbls;
-        DynamicMap<String8, U64>    tbls_by_name;
+        SharedList<Table>           tbls;
+        DynamicMap<String8, Table*> tbls_by_name;
         Shared<UserTypes>           types;
         ReplicationClass            replication_class  = ReplicationClass::Unknown;
         U64                         replication_factor = 0;
@@ -172,8 +191,8 @@ export namespace cql::schema {
     };
 
     struct Schema {
-        DynamicArray<Shared<Keyspace>> keyspaces;
-        DynamicMap<String8, U64>       keyspaces_by_name;
+        SharedList<Keyspace>           keyspaces;
+        DynamicMap<String8, Keyspace*> keyspaces_by_name;
         // @note in-memory schema epoch: monotonic counter bumped on every publish.
         U64 version = 0;
         // Changes with the stored schema; reported as Cassandra's schema version.
@@ -185,15 +204,14 @@ export namespace cql::schema {
     // A built-in keyspace, or a name Cassandra reserves for one; no user keyspace may take it.
     bool is_reserved_keyspace(String8 name);
 
-    // Derives a table's key, static, regular and SELECT * column lists, its key specs and its
-    // name maps from its columns and indexes.
-    void finish_table(Table& tbl);
+    Table           make_table(TableDescriptor desc);
+    TableDescriptor descriptor_of(const Table& tbl);
 
-    // Adds or replaces a keyspace and rebuilds the name map.
-    void put_keyspace(Schema& schema, Shared<Keyspace> keyspace);
+    // Adds or replaces a keyspace.
+    void put_keyspace(Schema& schema, Keyspace keyspace);
     void remove_keyspace(Schema& schema, String8 name);
-    // Adds or replaces a table and rebuilds the name map.
-    void put_table(Keyspace& keyspace, Shared<Table> table);
+    // Adds or replaces a table.
+    void put_table(Keyspace& keyspace, Table table);
     void remove_table(Keyspace& keyspace, String8 name);
 
     // the table's partition BTree accessed through `tx`

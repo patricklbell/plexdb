@@ -1,4 +1,4 @@
-export module cql.engine.execute.system_views;
+export module cql.engine.execute.generated_tables;
 
 import plexdb.base;
 import plexdb.dynamic.containers;

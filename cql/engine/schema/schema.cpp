@@ -38,13 +38,27 @@ namespace cql::schema {
         return is_builtin_keyspace(name);
     }
 
-    void finish_table(Table& tbl) {
-        clear(tbl.partition_key_col_indices);
-        clear(tbl.clustering_key_col_indices);
-        clear(tbl.static_col_indices);
-        clear(tbl.regular_col_indices);
-        clear(tbl.select_star_col_indices);
-        clear(tbl.cols_by_name);
+    Table make_table(TableDescriptor desc) {
+        Table tbl{
+            .name                       = move(desc.name),
+            .id                         = desc.id,
+            .builtin                    = desc.builtin,
+            .generated                  = desc.generated,
+            .cols                       = move(desc.cols),
+            .partition_key_col_indices  = {},
+            .clustering_key_col_indices = {},
+            .clustering_key_specs       = {},
+            .partition_key_specs        = {},
+            .static_col_indices         = {},
+            .regular_col_indices        = {},
+            .select_star_col_indices    = {},
+            .indexes                    = {},
+            .cols_by_name               = {},
+            .indexes_by_name            = {},
+            .partition_page             = desc.partition_page,
+            .options                    = desc.options,
+            .types                      = move(desc.types),
+        };
         for (U64 ci = 0; ci < tbl.cols.length; ci++) {
             const Column& col = tbl.cols[ci];
             if (col.dropped) {
@@ -78,13 +92,11 @@ namespace cql::schema {
 
         // @note non-Basic (frozen collection) CK types store a COUNT sentinel; the comparator
         // asserts on use, not here, matching today's behavior for these still-unsupported types.
-        clear(tbl.clustering_key_specs);
         for (U64 ci : tbl.clustering_key_col_indices) {
             const Column& col   = tbl.cols[ci];
             type::Basic   dtype = type_matches_tag<type::Basic>(col.type.value) ? get<type::Basic>(col.type.value) : type::Basic::COUNT;
             push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{dtype, col.clustering_order});
         }
-        clear(tbl.partition_key_specs);
         push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{type::Basic::bigint, Sort::ASC});
         for (U64 ci : tbl.partition_key_col_indices) {
             const Column& col   = tbl.cols[ci];
@@ -106,71 +118,83 @@ namespace cql::schema {
             push_back(tbl.select_star_col_indices, ci);
         }
 
-        clear(tbl.indexes_by_name);
+        for (IndexDescriptor& idx : desc.indexes) {
+            push_back(tbl.indexes, Index{
+                                       .name       = move(idx.name),
+                                       .col_idx    = idx.col_idx,
+                                       .kind       = idx.kind,
+                                       .btree_page = idx.btree_page,
+                                       .key_specs  = make_index_key_specs(tbl, idx.col_idx, idx.kind),
+                                   });
+        }
         for (U64 i = 0; i < tbl.indexes.length; i++) {
             insert(tbl.indexes_by_name, String8(tbl.indexes[i].name), i);
         }
+        return tbl;
     }
 
-    void put_keyspace(Schema& schema, Shared<Keyspace> keyspace) {
-        const U64* existing = find(schema.keyspaces_by_name, String8(keyspace->name));
-        if (existing != nullptr) {
-            schema.keyspaces[*existing] = move(keyspace);
-        } else {
-            push_back(schema.keyspaces, move(keyspace));
+    TableDescriptor descriptor_of(const Table& tbl) {
+        DynamicArray<IndexDescriptor> indexes;
+        for (const Index& idx : tbl.indexes) {
+            push_back(indexes, IndexDescriptor{.name = idx.name, .col_idx = idx.col_idx, .kind = idx.kind, .btree_page = idx.btree_page});
         }
+        return TableDescriptor{
+            .name           = tbl.name,
+            .id             = tbl.id,
+            .builtin        = tbl.builtin,
+            .generated      = tbl.generated,
+            .cols           = tbl.cols,
+            .indexes        = move(indexes),
+            .partition_page = tbl.partition_page,
+            .options        = tbl.options,
+            .types          = tbl.types,
+        };
+    }
+
+    // @note a Table's name maps view its own strings, so a copy is made again from its descriptor
+    static Table copy_table(const Table& tbl) {
+        return make_table(descriptor_of(tbl));
+    }
+
+    static Keyspace copy_keyspace(const Keyspace& ks) {
+        return ks;
+    }
+
+    static void index_keyspaces(Schema& schema) {
         clear(schema.keyspaces_by_name);
-        for (U64 i = 0; i < schema.keyspaces.length; i++) {
-            insert(schema.keyspaces_by_name, String8(schema.keyspaces[i]->name), i);
+        for (Keyspace& ks : schema.keyspaces) {
+            insert(schema.keyspaces_by_name, String8(ks.name), &ks);
         }
+    }
+
+    static void index_tables(Keyspace& keyspace) {
+        clear(keyspace.tbls_by_name);
+        for (Table& tbl : keyspace.tbls) {
+            insert(keyspace.tbls_by_name, String8(tbl.name), &tbl);
+        }
+    }
+
+    void put_keyspace(Schema& schema, Keyspace keyspace) {
+        remove_keyspace(schema, keyspace.name);
+        push_front(schema.keyspaces, move(keyspace));
+        insert(schema.keyspaces_by_name, String8(schema.keyspaces.begin()->name), &*schema.keyspaces.begin());
     }
 
     void remove_keyspace(Schema& schema, String8 name) {
-        const U64* existing = find(schema.keyspaces_by_name, name);
-        if (existing == nullptr) {
-            return;
-        }
-        DynamicArray<Shared<Keyspace>> kept;
-        for (U64 i = 0; i < schema.keyspaces.length; i++) {
-            if (i != *existing) {
-                push_back(kept, move(schema.keyspaces[i]));
-            }
-        }
-        schema.keyspaces = move(kept);
-        clear(schema.keyspaces_by_name);
-        for (U64 i = 0; i < schema.keyspaces.length; i++) {
-            insert(schema.keyspaces_by_name, String8(schema.keyspaces[i]->name), i);
+        if (remove_first(schema.keyspaces, [&](const Keyspace& ks) { return String8(ks.name) == name; }, copy_keyspace)) {
+            index_keyspaces(schema);
         }
     }
 
-    void put_table(Keyspace& keyspace, Shared<Table> table) {
-        const U64* existing = find(keyspace.tbls_by_name, String8(table->name));
-        if (existing != nullptr) {
-            keyspace.tbls[*existing] = move(table);
-        } else {
-            push_back(keyspace.tbls, move(table));
-        }
-        clear(keyspace.tbls_by_name);
-        for (U64 i = 0; i < keyspace.tbls.length; i++) {
-            insert(keyspace.tbls_by_name, String8(keyspace.tbls[i]->name), i);
-        }
+    void put_table(Keyspace& keyspace, Table table) {
+        remove_table(keyspace, table.name);
+        push_front(keyspace.tbls, move(table));
+        insert(keyspace.tbls_by_name, String8(keyspace.tbls.begin()->name), &*keyspace.tbls.begin());
     }
 
     void remove_table(Keyspace& keyspace, String8 name) {
-        const U64* existing = find(keyspace.tbls_by_name, name);
-        if (existing == nullptr) {
-            return;
-        }
-        DynamicArray<Shared<Table>> kept;
-        for (U64 i = 0; i < keyspace.tbls.length; i++) {
-            if (i != *existing) {
-                push_back(kept, move(keyspace.tbls[i]));
-            }
-        }
-        keyspace.tbls = move(kept);
-        clear(keyspace.tbls_by_name);
-        for (U64 i = 0; i < keyspace.tbls.length; i++) {
-            insert(keyspace.tbls_by_name, String8(keyspace.tbls[i]->name), i);
+        if (remove_first(keyspace.tbls, [&](const Table& tbl) { return String8(tbl.name) == name; }, copy_table)) {
+            index_tables(keyspace);
         }
     }
 }
@@ -285,18 +309,18 @@ namespace cql::schema {
 // ============================================================================
 namespace cql::schema {
     Result<Keyspace*> read_keyspace(const Schema& schema, String8 name) {
-        const U64* p = find(schema.keyspaces_by_name, name);
+        Keyspace* const* p = find(schema.keyspaces_by_name, name);
         if (p == nullptr) {
             return {nullptr, Error::MissingKeyspace};
         }
-        return {&*schema.keyspaces[*p]};
+        return {*p};
     }
     Result<Table*> read_table(const Keyspace& ks, String8 name) {
-        const U64* p = find(ks.tbls_by_name, name);
+        Table* const* p = find(ks.tbls_by_name, name);
         if (p == nullptr) {
             return {nullptr, Error::MissingTable};
         }
-        return {&*ks.tbls[*p]};
+        return {*p};
     }
     Result<Column*> read_column(Table& tbl, String8 name) {
         const U64* p = find(tbl.cols_by_name, name);
@@ -470,14 +494,11 @@ namespace cql::schema {
                 }
                 return false;
             } else {
-                static_assert(SameAs<T, type::UDT*>, "unhandled Type variant in type_references_udt");
-                if (v == target) {
+                static_assert(SameAs<T, type::UdtRef>, "unhandled Type variant in type_references_udt");
+                if (v.udt == target) {
                     return true;
                 }
-                if (v == nullptr) {
-                    return false;
-                }
-                for (const auto& ft : v->field_types) {
+                for (const auto& ft : v.udt->field_types) {
                     if (type_references_udt(ft, target)) {
                         return true;
                     }
@@ -494,14 +515,14 @@ namespace cql::schema {
             return out;
         }
         type::UDT* target = *target_p;
-        for (const auto& tbl : ks.tbls) {
-            for (const auto& col : tbl->cols) {
+        for (const Table& tbl : ks.tbls) {
+            for (const Column& col : tbl.cols) {
                 if (col.dropped) {
                     continue;
                 }
                 if (type_references_udt(col.type, target)) {
                     UdtDependent dep{};
-                    dep.description = AutoString8(tbl->name) + "." + AutoString8(col.name);
+                    dep.description = AutoString8(tbl.name) + "." + AutoString8(col.name);
                     push_back(out, move(dep));
                 }
             }

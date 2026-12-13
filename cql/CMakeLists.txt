@@ -59,7 +59,7 @@ target_sources(plexdb_cql
             engine/engine.cppm
             engine/execute/ddl.cppm
             engine/execute/mutation.cppm
-            engine/schema/name_resolution.cppm
+            engine/execute/name_resolution.cppm
             engine/storage/indexes.cppm
             prepared/prepared.cppm
             engine/result.cppm
@@ -75,8 +75,8 @@ target_sources(plexdb_cql
             engine/schema/schema.cppm
             engine/schema/schema.types.cppm
             engine/schema/store.cppm
-            engine/schema/generated/builtin_tables.cppm
-            engine/execute/system_views.cppm
+            engine/schema/generated/builtin.cppm
+            engine/execute/generated_tables.cppm
             engine/storage/row_store.cppm
             engine/storage/clustering_compare.cppm
             engine/storage/column_iterator.cppm
@@ -109,7 +109,7 @@ target_sources(plexdb_cql
         engine/engine.cpp
         engine/execute/ddl.cpp
         engine/execute/mutation.cpp
-        engine/schema/name_resolution.cpp
+        engine/execute/name_resolution.cpp
         engine/storage/indexes.cpp
         prepared/prepared.cpp
         engine/result.cpp
@@ -124,7 +124,7 @@ target_sources(plexdb_cql
         engine/schema/schema.cpp
         engine/schema/schema.types.cpp
         engine/schema/store.cpp
-        engine/execute/system_views.cpp
+        engine/execute/generated_tables.cpp
         engine/storage/row_store.cpp
         engine/storage/clustering_compare.cpp
         engine/storage/column_iterator.cpp

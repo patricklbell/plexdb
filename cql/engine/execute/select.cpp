@@ -17,10 +17,10 @@ import cql.column_types;
 import cql.engine.storage.io;
 import cql.engine.storage.column_iterator;
 import cql.engine.storage.key;
-import cql.engine.schema.name_resolution;
+import cql.engine.execute.name_resolution;
 import cql.engine.execute.planner;
 import cql.engine.storage.rows;
-import cql.engine.execute.system_views;
+import cql.engine.execute.generated_tables;
 import cql.engine.storage.clustering_compare;
 import cql.engine.storage.row_store;
 import cql.language.types;
@@ -621,7 +621,7 @@ namespace cql::engine {
 
     coroutine::Task<ExecutionResult> execute_select(const LocalNode& node, const schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink) {
         ZoneScopedN("engine::select");
-        ResolvedTable resolved = resolve_readable_table(schema, stmt.from, current_keyspace);
+        ResolvedTable resolved = resolve_table(schema, stmt.from, current_keyspace, Access::Read);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }

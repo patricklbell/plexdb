@@ -241,13 +241,10 @@ namespace cql::io {
                 }
                 return ColumnValue{move(arr)};
             } else if constexpr (SameAs<T, UdtLiteral>) {
-                if (!type_matches_tag<type::UDT*>(cdtype.value)) {
+                if (!type_matches_tag<type::UdtRef>(cdtype.value)) {
                     return {};
                 }
-                type::UDT* u = get<type::UDT*>(cdtype.value);
-                if (u == nullptr) {
-                    return {};
-                }
+                type::UDT*                      u = get<type::UdtRef>(cdtype.value).udt;
                 DynamicArray<NestedColumnValue> arr{};
                 for (U64 j = 0; j < u->field_types.length; j++) {
                     const Term* term = nullptr;

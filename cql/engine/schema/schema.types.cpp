@@ -7,35 +7,55 @@ import plexdb.dynamic.tagged_union;
 import cql.parsers;
 
 namespace cql::schema {
-    Result<type::Type> resolve_type_ast(const UserTypes* types, String8 keyspace, const type::ast::Type& ast) {
+    static bool is_unfrozen_udt(const type::Type& t) {
+        return type_matches_tag<type::UdtRef>(t.value) && !get<type::UdtRef>(t.value).frozen;
+    }
+
+    // Cassandra freezes every user type inside a frozen collection, a tuple or a vector, and rejects
+    // an unfrozen one inside an unfrozen collection.
+    static Result<type::Type> resolve(const UserTypes* types, String8 keyspace, const type::ast::Type& ast, bool in_frozen) {
+        thread_local AutoString8 message;
+        auto                     collection = [&](type::Type t, bool frozen, bool unfrozen_element) -> Result<type::Type> {
+            if (!frozen && unfrozen_element) {
+                message = "Non-frozen UDTs are not allowed inside collections: "_as + to_str(t);
+                return Result<type::Type>{{}, Error::InvalidOptions, String8(message)};
+            }
+            return Result<type::Type>{move(t)};
+        };
         return visit(ast.value, [&](const auto& v) -> Result<type::Type> {
             using T = RemoveCVRef<decltype(v)>;
             if constexpr (SameAs<T, type::Basic>) {
                 return Result<type::Type>{type::create_basic(v)};
             } else if constexpr (SameAs<T, type::ast::ListAst>) {
-                auto sub = resolve_type_ast(types, keyspace, v.element);
+                bool frozen = v.frozen || in_frozen;
+                auto sub    = resolve(types, keyspace, v.element, frozen);
                 if (sub.error != Error::None) {
                     return sub;
                 }
-                return Result<type::Type>{type::create_list(move(sub.value), v.frozen)};
+                bool unfrozen = is_unfrozen_udt(sub.value);
+                return collection(type::create_list(move(sub.value), v.frozen), frozen, unfrozen);
             } else if constexpr (SameAs<T, type::ast::SetAst>) {
-                auto sub = resolve_type_ast(types, keyspace, v.key);
+                bool frozen = v.frozen || in_frozen;
+                auto sub    = resolve(types, keyspace, v.key, frozen);
                 if (sub.error != Error::None) {
                     return sub;
                 }
-                return Result<type::Type>{type::create_set(move(sub.value), v.frozen)};
+                bool unfrozen = is_unfrozen_udt(sub.value);
+                return collection(type::create_set(move(sub.value), v.frozen), frozen, unfrozen);
             } else if constexpr (SameAs<T, type::ast::MapAst>) {
-                auto key = resolve_type_ast(types, keyspace, v.key);
+                bool frozen = v.frozen || in_frozen;
+                auto key    = resolve(types, keyspace, v.key, frozen);
                 if (key.error != Error::None) {
                     return key;
                 }
-                auto value = resolve_type_ast(types, keyspace, v.value);
+                auto value = resolve(types, keyspace, v.value, frozen);
                 if (value.error != Error::None) {
                     return value;
                 }
-                return Result<type::Type>{type::create_map(move(key.value), move(value.value), v.frozen)};
+                bool unfrozen = is_unfrozen_udt(key.value) || is_unfrozen_udt(value.value);
+                return collection(type::create_map(move(key.value), move(value.value), v.frozen), frozen, unfrozen);
             } else if constexpr (SameAs<T, type::ast::VectorAst>) {
-                auto sub = resolve_type_ast(types, keyspace, v.element);
+                auto sub = resolve(types, keyspace, v.element, true);
                 if (sub.error != Error::None) {
                     return sub;
                 }
@@ -44,7 +64,7 @@ namespace cql::schema {
                 DynamicArray<type::Type> elements;
                 reserve(elements, v.elements.length);
                 for (const auto& e : v.elements) {
-                    auto sub = resolve_type_ast(types, keyspace, e);
+                    auto sub = resolve(types, keyspace, e, true);
                     if (sub.error != Error::None) {
                         return sub;
                     }
@@ -53,8 +73,7 @@ namespace cql::schema {
                 return Result<type::Type>{type::create_tuple(move(elements), v.frozen)};
             } else {
                 static_assert(SameAs<T, type::ast::UdtRef>, "unhandled ast::Type variant in resolve_type_ast");
-                thread_local AutoString8 message;
-                String8                  named_keyspace = v.keyspace.length > 0 ? String8(v.keyspace) : keyspace;
+                String8 named_keyspace = v.keyspace.length > 0 ? String8(v.keyspace) : keyspace;
                 if (named_keyspace != keyspace) {
                     message = AutoString8("Statement on keyspace ") + keyspace + " cannot refer to a user type in keyspace " + named_keyspace + "; user types can only be used in the keyspace they are defined in";
                     return Result<type::Type>{{}, Error::InvalidOptions, String8(message)};
@@ -64,9 +83,13 @@ namespace cql::schema {
                     message = AutoString8("Unknown type ") + named_keyspace + "." + String8(v.name);
                     return Result<type::Type>{{}, Error::MissingType, String8(message)};
                 }
-                return Result<type::Type>{type::create_udt(*found)};
+                return Result<type::Type>{type::create_udt(*found, v.frozen || in_frozen)};
             }
         });
+    }
+
+    Result<type::Type> resolve_type_ast(const UserTypes* types, String8 keyspace, const type::ast::Type& ast) {
+        return resolve(types, keyspace, ast, false);
     }
 
     Result<type::Type> resolve_type_ast(const Schema& schema, String8 keyspace, const type::ast::Type& ast) {

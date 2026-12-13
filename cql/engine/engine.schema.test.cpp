@@ -186,6 +186,29 @@ TEST_CASE("Table definitions are checked as Cassandra checks them", "[cql][engin
     CHECK(compression.rows[0] == "{enabled: false}");
 }
 
+TEST_CASE("A user type is frozen where Cassandra freezes it", "[cql][engine][schema]") {
+    Database d;
+    exec(d, "CREATE KEYSPACE ks;");
+    exec(d, "CREATE TYPE ks.u (x int);");
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, a u, b frozen<u>, c list<frozen<u>>, d frozen<list<u>>, e tuple<u>);");
+    auto columns = select(d, "SELECT column_name, type FROM system_schema.columns WHERE keyspace_name = 'ks' AND table_name = 't';");
+    CHECK(has_row(columns, "a, u"));
+    CHECK(has_row(columns, "b, frozen<u>"));
+    CHECK(has_row(columns, "c, list<frozen<u>>"));
+    CHECK(has_row(columns, "d, frozen<list<frozen<u>>>"));
+    CHECK(has_row(columns, "e, frozen<tuple<frozen<u>>>"));
+    reopen(d);
+    CHECK(has_row(select(d, "SELECT column_name, type FROM system_schema.columns WHERE keyspace_name = 'ks' AND table_name = 't';"), "a, u"));
+    exec(d, "INSERT INTO ks.t (k, a) VALUES (1, {x: 2});");
+    CHECK(select(d, "SELECT a FROM ks.t WHERE k = 1;").rows[0] == "{x: 2}");
+
+    CHECK(fails(d, "CREATE TABLE ks.l (k int PRIMARY KEY, v list<u>);"));
+    CHECK(fails(d, "CREATE TABLE ks.m (k int PRIMARY KEY, v map<int, u>);"));
+    CHECK(fails(d, "CREATE TYPE ks.outer (inner u);"));
+    exec(d, "CREATE TYPE ks.outer (inner frozen<u>);");
+    CHECK(select(d, "SELECT field_types FROM system_schema.types WHERE keyspace_name = 'ks' AND type_name = 'outer';").rows[0] == "[frozen<u>]");
+}
+
 TEST_CASE("A vector literal must have the vector's dimension", "[cql][engine][schema]") {
     Database d;
     exec(d, "CREATE KEYSPACE ks;");

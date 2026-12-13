@@ -20,7 +20,7 @@ import cql.engine.storage.io;
 import cql.engine.storage.column_iterator;
 import cql.engine.storage.key;
 import cql.engine.execute.literal_widen;
-import cql.engine.schema.name_resolution;
+import cql.engine.execute.name_resolution;
 import cql.engine.execute.planner;
 import cql.engine.storage.rows;
 import cql.language.types;
@@ -1089,7 +1089,7 @@ namespace cql::engine {
         }
         assert_true(static_cast<bool>(stmt.insert_clause), "missing insert clause, this should never happen");
 
-        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }
@@ -1461,7 +1461,7 @@ namespace cql::engine {
             co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("UPDATE ... IF is not supported")};
         }
 
-        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }
@@ -1511,7 +1511,7 @@ namespace cql::engine {
             co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("DELETE ... IF is not supported")};
         }
 
-        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }

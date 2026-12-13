@@ -133,7 +133,7 @@ rejected cleanly today. The value-codec walk can produce JSON directly.
 
 ### System tables
 
-Built-in tables are generated from `cql/codegen/system_tables.json`. Stored ones are ordinary
+Built-in tables are generated from `cql/codegen/builtin.json`. Stored ones are ordinary
 B-trees; `system.local`, `system_views.*` and `system_virtual_schema.*` are computed on read.
 
 - `system_views.clients` and the rest of `settings` (`testImprovedMaxTTL`).

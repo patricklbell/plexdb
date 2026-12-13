@@ -46,8 +46,8 @@ namespace plexdb {
         return mix(plexdb::hash(t.keyspace), plexdb::hash(t.name));
     }
 
-    U64 hash(cql::type::UDT* t) {
-        return t == nullptr ? 0_u64 : hash(*t);
+    U64 hash(const cql::type::UdtRef& t) {
+        return mix(hash(*t.udt), static_cast<U64>(t.frozen));
     }
 
     U64 hash(const cql::type::Type& t) {
@@ -99,9 +99,8 @@ namespace plexdb {
                 }
                 return frozen_if(true, result + ">");
             } else {
-                static_assert(SameAs<T, cql::type::UDT*>, "unhandled Type variant in to_str");
-                assert_true(v != nullptr, "resolved UDT pointer is null");
-                return frozen_if(true, quote_identifier(v->name));
+                static_assert(SameAs<T, cql::type::UdtRef>, "unhandled Type variant in to_str");
+                return frozen_if(v.frozen, quote_identifier(v.udt->name));
             }
         });
     }

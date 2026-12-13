@@ -1,5 +1,5 @@
 // GENERATED FILE — do not edit by hand.
-// Produced by cql/codegen/generate.py from cql/codegen/system_tables.json.
+// Produced by cql/codegen/generate.py from cql/codegen/builtin.json.
 // Re-run that script after editing the spec; do not hand-patch this file.
 
 export module cql.engine.schema.builtin;

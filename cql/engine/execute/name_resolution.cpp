@@ -1,15 +1,15 @@
-module cql.engine.schema.name_resolution;
+module cql.engine.execute.name_resolution;
 
 namespace cql::engine {
     String8 statement_keyspace(const Optional<AutoString8>& qualifier, String8 session_keyspace) {
         return qualifier ? String8(*qualifier) : session_keyspace;
     }
 
-    static ResolvedKeyspace resolve(const schema::Schema& schema, String8 name, bool builtin) {
+    ResolvedKeyspace resolve_keyspace(const schema::Schema& schema, String8 name, Access access) {
         if (name.length == 0) {
             return {.keyspace = nullptr, .failure = no_keyspace_specified(), .not_found = false};
         }
-        if (!builtin && schema::is_reserved_keyspace(name)) {
+        if (access == Access::Write && schema::is_reserved_keyspace(name)) {
             return {.keyspace = nullptr, .failure = system_keyspace_invalid(), .not_found = false};
         }
         schema::Keyspace* keyspace = schema::read_keyspace(schema, name).value;
@@ -19,9 +19,9 @@ namespace cql::engine {
         return {.keyspace = keyspace, .failure = {}, .not_found = false};
     }
 
-    static ResolvedTable resolve_table(const schema::Schema& schema, const TableName& name, String8 session_keyspace, bool builtin) {
+    ResolvedTable resolve_table(const schema::Schema& schema, const TableName& name, String8 session_keyspace, Access access) {
         String8          keyspace_name = statement_keyspace(name.keyspace_name, session_keyspace);
-        ResolvedKeyspace keyspace      = resolve(schema, keyspace_name, builtin);
+        ResolvedKeyspace keyspace      = resolve_keyspace(schema, keyspace_name, access);
         if (keyspace.failure) {
             return {.keyspace_name = keyspace_name, .keyspace = nullptr, .table = nullptr, .failure = move(keyspace.failure), .not_found = keyspace.not_found};
         }
@@ -30,17 +30,5 @@ namespace cql::engine {
             return {.keyspace_name = keyspace_name, .keyspace = keyspace.keyspace, .table = nullptr, .failure = table_not_found(keyspace_name, name.table_name), .not_found = true};
         }
         return {.keyspace_name = keyspace_name, .keyspace = keyspace.keyspace, .table = table, .failure = {}, .not_found = false};
-    }
-
-    ResolvedKeyspace resolve_keyspace(const schema::Schema& schema, String8 name) {
-        return resolve(schema, name, false);
-    }
-
-    ResolvedTable resolve_table(const schema::Schema& schema, const TableName& name, String8 session_keyspace) {
-        return resolve_table(schema, name, session_keyspace, false);
-    }
-
-    ResolvedTable resolve_readable_table(const schema::Schema& schema, const TableName& name, String8 session_keyspace) {
-        return resolve_table(schema, name, session_keyspace, true);
     }
 }

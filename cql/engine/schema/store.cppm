@@ -39,8 +39,8 @@ export namespace cql::schema::store {
     coroutine::Task<Schema> load(pager::ReadHandle tx);
     // `base` with the changed parts read again.
     coroutine::Task<Schema> refresh(pager::ReadHandle tx, const Schema& base, const Changes& changes);
-    // The table as stored, or null when there is none.
-    coroutine::Task<Shared<Table>> load_table(pager::ReadHandle tx, const Schema& schema, String8 keyspace, String8 table);
+    // The table as stored.
+    coroutine::Task<Table> load_table(pager::ReadHandle tx, const Schema& schema, String8 keyspace, String8 table);
 
     // The built-in table defined at `index` of builtin::TABLES.
     const Table& builtin_table(const Schema& schema, U16 index);
@@ -56,24 +56,16 @@ export namespace cql::schema::store {
     // Removes the keyspace's rows from every schema table.
     coroutine::Task<void> drop_keyspace(pager::WriteHandle tx, const Schema& schema, String8 name);
 
-    struct NewColumn {
-        String8           name;
-        const type::Type* type;
-        KeyKind           key_kind     = KeyKind::None;
-        U16               key_position = 0;
-        Sort              order        = Sort::ASC;
-        bool              is_static    = false;
-    };
     // A system_schema.tables row for a new table: its key and id are set, and every option holds
     // its default.
     Row new_table_row(const Schema& schema, String8 keyspace, String8 name, const UUID& id);
     // Creates the table's B-tree and writes its rows; `columns` are given in slot order.
-    coroutine::Task<void> create_table(pager::WriteHandle tx, const Schema& schema, const Row& table_row, const DynamicArray<NewColumn>& columns);
+    coroutine::Task<void> create_table(pager::WriteHandle tx, const Schema& schema, const Row& table_row, const DynamicArray<Column>& columns);
     coroutine::Task<Row>  read_table_row(pager::ReadHandle tx, const Schema& schema, String8 keyspace, String8 table);
     coroutine::Task<void> put_table_row(pager::WriteHandle tx, const Schema& schema, const Row& table_row);
     coroutine::Task<void> drop_table(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table);
 
-    coroutine::Task<void> add_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table, const NewColumn& column, U64 slot);
+    coroutine::Task<void> add_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table, const Column& column, U64 slot);
     coroutine::Task<void> drop_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table, const Column& column, S64 dropped_time_us);
     // The previously dropped column of that name, as its system_schema.dropped_columns row.
     coroutine::Task<Optional<Row>> find_dropped_column(pager::ReadHandle tx, const Schema& schema, String8 keyspace, String8 table, String8 column);

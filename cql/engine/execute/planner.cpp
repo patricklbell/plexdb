@@ -326,7 +326,7 @@ namespace cql::planner {
                 }
                 return false;
             } else {
-                for (const auto& f : v->field_types) {
+                for (const auto& f : v.udt->field_types) {
                     if (type_contains_duration(f)) {
                         return true;
                     }

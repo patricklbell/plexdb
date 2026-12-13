@@ -35,10 +35,9 @@ namespace plexdb {
                     }
                     return result + ")";
                 }
-                if (type_matches_tag<cql::type::UDT*>(cdtype.value)) {
-                    cql::type::UDT* u = get<cql::type::UDT*>(cdtype.value);
-                    assert_true(u != nullptr, "UDT* column type is null");
-                    AutoString8 result = "{"_as;
+                if (type_matches_tag<cql::type::UdtRef>(cdtype.value)) {
+                    cql::type::UDT* u      = get<cql::type::UdtRef>(cdtype.value).udt;
+                    AutoString8     result = "{"_as;
                     for (U64 i = 0; i < v.length; i++) {
                         if (i > 0) {
                             result = result + ", ";
@@ -168,8 +167,8 @@ namespace cql {
                 return compare_sequences(get<DynamicArray<NestedColumnValue>>(a), get<DynamicArray<NestedColumnValue>>(b), [&](U64) -> const type::Type& { return t.element; });
             } else if constexpr (SameAs<T, type::Tuple>) {
                 return compare_sequences(get<DynamicArray<NestedColumnValue>>(a), get<DynamicArray<NestedColumnValue>>(b), [&](U64 i) -> const type::Type& { return t.elements[i]; });
-            } else if constexpr (SameAs<T, type::UDT*>) {
-                return compare_sequences(get<DynamicArray<NestedColumnValue>>(a), get<DynamicArray<NestedColumnValue>>(b), [&](U64 i) -> const type::Type& { return t->field_types[i]; });
+            } else if constexpr (SameAs<T, type::UdtRef>) {
+                return compare_sequences(get<DynamicArray<NestedColumnValue>>(a), get<DynamicArray<NestedColumnValue>>(b), [&](U64 i) -> const type::Type& { return t.udt->field_types[i]; });
             } else if constexpr (SameAs<T, type::Set>) {
                 auto ea = sorted_set_elements(get<DynamicSet<NestedColumnValue>>(a), t.key);
                 auto eb = sorted_set_elements(get<DynamicSet<NestedColumnValue>>(b), t.key);
