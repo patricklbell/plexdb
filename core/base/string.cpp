@@ -64,7 +64,7 @@ namespace plexdb {
                 return false;
             }
         }
-        return i == b.length;
+        return i == b.length && a[i] == '\0';
     }
 
     Optional<U64> find(const String8& str, char c) {

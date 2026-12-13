@@ -14,7 +14,7 @@ import cql.language;
 import cql.engine.execute.evaluator;
 import cql.engine.execute.mutation;
 import cql.engine.execute.select;
-import cql.engine.schema.system_tables;
+import cql.engine.schema.store;
 
 namespace cql::engine {
     // @note every statement type is in exactly one list; an unlisted type does not compile
@@ -48,8 +48,8 @@ namespace cql::engine {
         }
     }
 
-    static ExecutionResult execute_use(schema::Schema& schema, const UseKeyspace& stmt) {
-        if (!is_system_keyspace(stmt.keyspace) && schema::read_keyspace(schema, stmt.keyspace).value == nullptr) {
+    static ExecutionResult execute_use(const schema::Schema& schema, const UseKeyspace& stmt) {
+        if (schema::read_keyspace(schema, stmt.keyspace).value == nullptr) {
             return keyspace_not_found(stmt.keyspace);
         }
         return KeyspaceSet{.keyspace = AutoString8(stmt.keyspace)};
@@ -78,10 +78,10 @@ namespace cql::engine {
 
     template<typename T>
     static coroutine::Task<ExecutionResult> execute_schema_change(Database& database, const T& stmt, String8 keyspace) {
-        pager::WriteTx  tx     = co_await pager::begin_write(*database.pager);
-        SchemaPin       next   = co_await load_schema_version(tx.handle);
-        U64             loaded = next.version->schema.version;
-        ExecutionResult result = co_await execute_ddl(next.version->schema, tx.handle, keyspace, stmt);
+        pager::WriteTx         tx      = co_await pager::begin_write(*database.pager);
+        SchemaPin              current = pin(database.schemas);
+        schema::store::Changes changes;
+        ExecutionResult        result = co_await execute_ddl(current.version->schema, tx.handle, keyspace, changes, stmt);
         if (type_matches_tag<Failure>(result)) {
             co_await pager::abort(move(tx));
             co_return result;
@@ -89,7 +89,8 @@ namespace cql::engine {
         // @note published before the commit: readers pin it only once its commit is durable, and the
         // next writer begins after this commit. A changed schema always writes pages, so the commit
         // takes next_commit_seq.
-        if (next.version->schema.version != loaded) {
+        if (schema::store::any(changes)) {
+            SchemaPin next = make_version(co_await schema::store::refresh(tx.handle, current.version->schema, changes));
             publish(database.schemas, move(next), pager::next_commit_seq(tx));
         }
         co_await pager::commit(move(tx));

@@ -177,6 +177,9 @@ namespace cql::io {
                 if (type_matches_tag<type::List>(cdtype.value)) {
                     el_type = &get<type::List>(cdtype.value).element;
                 } else if (type_matches_tag<type::Vector>(cdtype.value)) {
+                    if (cv.elements.length != get<type::Vector>(cdtype.value).count) {
+                        return {};
+                    }
                     el_type = &get<type::Vector>(cdtype.value).element;
                 } else {
                     return {};
@@ -238,13 +241,10 @@ namespace cql::io {
                 }
                 return ColumnValue{move(arr)};
             } else if constexpr (SameAs<T, UdtLiteral>) {
-                if (!type_matches_tag<type::UDT*>(cdtype.value)) {
+                if (!type_matches_tag<type::UdtRef>(cdtype.value)) {
                     return {};
                 }
-                type::UDT* u = get<type::UDT*>(cdtype.value);
-                if (u == nullptr) {
-                    return {};
-                }
+                type::UDT*                      u = get<type::UdtRef>(cdtype.value).udt;
                 DynamicArray<NestedColumnValue> arr{};
                 for (U64 j = 0; j < u->field_types.length; j++) {
                     const Term* term = nullptr;

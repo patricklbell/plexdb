@@ -2330,3 +2330,36 @@ TEST_CASE("Conformance: Empty BATCH body", "[cql.conformance.parser]") {
         REQUIRE(batch.statements.length == 0);
     }
 }
+
+TEST_CASE("CQL vector type", "[cql.cql]") {
+    auto r = parse("CREATE TABLE ks.tbl (k int PRIMARY KEY, v vector<float, 3>);").statement;
+    REQUIRE(r.has_value());
+    auto& col = get<CreateTable>(r->value).column_definitions[1];
+    REQUIRE(type_matches_tag<type::ast::VectorAst>(col.type.value));
+    auto& vec = get<type::ast::VectorAst>(col.type.value);
+    REQUIRE(vec.count == 3);
+    REQUIRE(get<type::Basic>(vec.element.value) == type::Basic::float_);
+}
+
+TEST_CASE("CQL standalone types", "[cql.cql]") {
+    SECTION("nested collections") {
+        auto t = parse_type("frozen<map<text, list<frozen<tuple<int, text>>>>>");
+        REQUIRE(t.has_value());
+        REQUIRE(type_matches_tag<type::ast::MapAst>(t->value));
+        REQUIRE(get<type::ast::MapAst>(t->value).frozen);
+    }
+    SECTION("vector") {
+        auto t = parse_type("vector<frozen<list<int>>, 2>");
+        REQUIRE(t.has_value());
+        REQUIRE(get<type::ast::VectorAst>(t->value).count == 2);
+    }
+    SECTION("user type") {
+        auto t = parse_type("frozen<\"Address\">");
+        REQUIRE(t.has_value());
+        REQUIRE(get<type::ast::UdtRef>(t->value).name == "Address");
+    }
+    SECTION("a type followed by more input is rejected") {
+        REQUIRE_FALSE(parse_type("int int").has_value());
+        REQUIRE_FALSE(parse_type("").has_value());
+    }
+}

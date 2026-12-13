@@ -415,7 +415,7 @@ namespace cql::native {
                     return Term{.value = Literal{.value = Null{}}};
                 }
                 return Term{.value = move(lit)};
-            } else if constexpr (SameAs<T, type::Tuple> || SameAs<T, type::UDT*>) {
+            } else if constexpr (SameAs<T, type::Tuple> || SameAs<T, type::UdtRef>) {
                 constexpr bool    is_tuple    = SameAs<T, type::Tuple>;
                 const type::Type* field_types = nullptr;
                 U64               field_count = 0;
@@ -423,8 +423,8 @@ namespace cql::native {
                     field_types = v.elements.ptr;
                     field_count = v.elements.length;
                 } else {
-                    field_types = v->field_types.ptr;
-                    field_count = v->field_types.length;
+                    field_types = v.udt->field_types.ptr;
+                    field_count = v.udt->field_types.length;
                 }
                 Reader             cr{.p = data, .end = data + len};
                 DynamicArray<Term> fields;
@@ -445,7 +445,7 @@ namespace cql::native {
                 } else {
                     UdtLiteral lit{};
                     for (U64 i = 0; i < fields.length; i++) {
-                        push_back(lit.identifier_values, Pair<AutoString8, Term>{AutoString8(v->field_names[i]), move(fields[i])});
+                        push_back(lit.identifier_values, Pair<AutoString8, Term>{AutoString8(v.udt->field_names[i]), move(fields[i])});
                     }
                     return Term{.value = move(lit)};
                 }

@@ -282,6 +282,11 @@ export namespace plexdb::btree {
     }
 
     template<KeyPolicy KP>
+    CountType internal_bsearch_geq(const Node* node, U32 ns, KP kp, typename KP::key_type key) noexcept {
+        return internal_bsearch<BinarySearchPolicy::GreaterEqual>(node, ns, kp, key);
+    }
+
+    template<KeyPolicy KP>
     NodeRef* internal_children(Node* node, U32 ns, KP kp) noexcept {
         if constexpr (KP::is_fixed_size) {
             return children_raw(node, ns, KP::key_stride);

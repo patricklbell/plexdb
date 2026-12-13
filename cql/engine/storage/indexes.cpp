@@ -133,9 +133,6 @@ namespace cql::engine {
         }
 
         for (auto& idx : tbl->indexes) {
-            if (idx.tombstone) {
-                continue;
-            }
             U64               ci       = idx.col_idx;
             const type::Type& col_type = tbl->cols[ci].type;
             auto              idx_tree = schema::index_btree(idx, tx);

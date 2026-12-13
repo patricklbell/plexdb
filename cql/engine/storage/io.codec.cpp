@@ -88,7 +88,7 @@ namespace cql::io {
             if constexpr (IsInTypeList<T, ColumnValueBasicTypes>) {
                 return false;
             } else if constexpr (SameAs<T, DynamicArray<NestedColumnValue>>) {
-                return type_matches_tag<type::List>(cdtype.value) || type_matches_tag<type::Vector>(cdtype.value) || type_matches_tag<type::Tuple>(cdtype.value) || type_matches_tag<type::UDT*>(cdtype.value);
+                return type_matches_tag<type::List>(cdtype.value) || type_matches_tag<type::Vector>(cdtype.value) || type_matches_tag<type::Tuple>(cdtype.value) || type_matches_tag<type::UdtRef>(cdtype.value);
             } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
                 return type_matches_tag<type::Set>(cdtype.value);
             } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {

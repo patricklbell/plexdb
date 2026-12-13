@@ -70,5 +70,5 @@ export namespace cql::engine {
 
     // Removes a clustering table's partition once it has neither clustering rows nor live
     // static cells.
-    coroutine::Task<void> remove_partition_if_empty(pager::WriteHandle tx, schema::Table* tbl, TArrayView<const U8, U16> pk_bytes, const schema::PartitionEntry& entry);
+    coroutine::Task<void> remove_partition_if_empty(pager::WriteHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk_bytes, const schema::PartitionEntry& entry);
 }

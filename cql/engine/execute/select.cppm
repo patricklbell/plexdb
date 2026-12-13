@@ -19,5 +19,5 @@ using namespace plexdb;
 
 export namespace cql::engine {
     // Runs a SELECT, delivering its rows to `sink` within the read transaction `tx`.
-    coroutine::Task<ExecutionResult> execute_select(const LocalNode& node, schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink);
+    coroutine::Task<ExecutionResult> execute_select(const LocalNode& node, const schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink);
 }

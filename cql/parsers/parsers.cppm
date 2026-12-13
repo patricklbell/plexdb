@@ -17,4 +17,7 @@ export namespace cql::parsers {
     };
 
     ParseResult parse(String8 bytes);
+
+    // A CQL type such as `frozen<map<text, int>>`; empty when `text` is not one.
+    Optional<type::ast::Type> parse_type(String8 text);
 }

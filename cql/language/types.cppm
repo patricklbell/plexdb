@@ -21,12 +21,10 @@ export namespace cql {
         struct Vector;
         struct Tuple;
         struct UDT;
+        struct UdtRef;
 
-        // @note UDT is held by pointer so all columns referencing the same user-defined type share the
-        // canonical definition (Cassandra: ALTER TYPE ADD propagates to every column). Schema.udts owns
-        // the pointees with stable addresses across mutations.
         struct Type {
-            HybridTaggedUnion<TypeList<Basic>, TypeList<List, Set, Map, Vector, Tuple, UDT*>> value;
+            HybridTaggedUnion<TypeList<Basic>, TypeList<List, Set, Map, Vector, Tuple, UdtRef>> value;
         };
 
         struct List {
@@ -66,6 +64,13 @@ export namespace cql {
             DynamicArray<Type>    field_types;
         };
 
+        // @note by pointer so every column of a user type sees its one definition, as ALTER TYPE ADD
+        // requires
+        struct UdtRef {
+            UDT* udt;
+            bool frozen;
+        };
+
         bool operator==(const Type& a, const Type& b);
 
         inline bool operator==(const List& a, const List& b) {
@@ -93,6 +98,9 @@ export namespace cql {
         }
         inline bool operator==(const UDT& a, const UDT& b) {
             return a.keyspace == b.keyspace && a.name == b.name;
+        }
+        inline bool operator==(const UdtRef& a, const UdtRef& b) {
+            return a.udt == b.udt && a.frozen == b.frozen;
         }
 
         inline bool operator==(const Type& a, const Type& b) {
@@ -147,9 +155,11 @@ export namespace cql {
                 Tuple{move(elements), frozen}
             };
         }
-        inline Type create_udt(UDT* udt) {
+        inline Type create_udt(UDT* udt, bool frozen = false) {
             assert_true(udt != nullptr, "create_udt requires non-null pointer");
-            return Type{udt};
+            return Type{
+                UdtRef{udt, frozen}
+            };
         }
 
         // ====================================================================
@@ -272,8 +282,13 @@ export namespace plexdb {
     U64 hash(const cql::type::Vector& t);
     U64 hash(const cql::type::Tuple& t);
     U64 hash(const cql::type::UDT& t);
-    U64 hash(cql::type::UDT* t);
+    U64 hash(const cql::type::UdtRef& t);
     U64 hash(const cql::type::Type& t);
 
+    // An identifier as CQL spells it: as is when lowercase, double-quoted otherwise.
+    AutoString8 quote_identifier(String8 name);
+
+    // The type as Cassandra spells it in system_schema and error messages: frozen collections, user
+    // types and every tuple as frozen<...>, user types by their unqualified name.
     AutoString8 to_str(cql::type::Type cdtype);
 }

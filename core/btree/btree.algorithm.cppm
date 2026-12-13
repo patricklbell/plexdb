@@ -838,9 +838,12 @@ export namespace plexdb::btree {
         auto        vp    = value_policy(t);
         U32         ns    = node_size(t);
         NodeRef     n_ref = h.root;
+        // @note a comparator may rank many keys equal to the search key (a prefix), so a search for
+        // the first of them, or for the last key before them, descends left of an equal separator
+        constexpr bool descend_left = Strategy == SearchStrategy::FirstGreaterEqual || Strategy == SearchStrategy::LastLess;
         for (CountType depth = 0; depth < h.depth; depth++) {
             const Node* n   = co_await read_node(t, n_ref);
-            CountType   idx = internal_bsearch_gt(n, ns, kp, key);
+            CountType   idx = descend_left ? internal_bsearch_geq(n, ns, kp, key) : internal_bsearch_gt(n, ns, kp, key);
             n_ref           = internal_children(n, ns, kp)[idx];
         }
 

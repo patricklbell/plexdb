@@ -165,8 +165,8 @@ namespace cql::codec {
             // @note one [bytes] per field and no count; a UDT value written before ALTER TYPE ADD
             // carries fewer fields than its type
             const bool        is_tuple    = type_matches_tag<type::Tuple>(t.value);
-            const type::Type* field_types = is_tuple ? get<type::Tuple>(t.value).elements.ptr : get<type::UDT*>(t.value)->field_types.ptr;
-            U64               field_count = is_tuple ? get<type::Tuple>(t.value).elements.length : get<type::UDT*>(t.value)->field_types.length;
+            const type::Type* field_types = is_tuple ? get<type::Tuple>(t.value).elements.ptr : get<type::UdtRef>(t.value).udt->field_types.ptr;
+            U64               field_count = is_tuple ? get<type::Tuple>(t.value).elements.length : get<type::UdtRef>(t.value).udt->field_types.length;
             assert_true(v.length <= field_count, "tuple or UDT value has more fields than its type");
             for (U64 i = 0; i < v.length; i++) {
                 append_value(out, v[i].value, field_types[i]);
@@ -421,9 +421,8 @@ namespace cql::codec {
                 return ColumnValue{move(out)};
             } else if constexpr (SameAs<T, type::Tuple>) {
                 return ColumnValue{decode_fields(p, end, tv.elements.ptr, tv.elements.length)};
-            } else if constexpr (SameAs<T, type::UDT*>) {
-                assert_true(tv != nullptr, "UDT* column type is null");
-                return ColumnValue{decode_fields(p, end, tv->field_types.ptr, tv->field_types.length)};
+            } else if constexpr (SameAs<T, type::UdtRef>) {
+                return ColumnValue{decode_fields(p, end, tv.udt->field_types.ptr, tv.udt->field_types.length)};
             } else {
                 static_assert(!SameAs<T, T>, "missing body decoding");
             }

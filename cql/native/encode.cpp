@@ -173,16 +173,16 @@ namespace cql::native {
                     append_marshal_class(out, v.elements[i]);
                 }
                 push_back(out, ')');
-            } else if constexpr (SameAs<T, type::UDT*>) {
+            } else if constexpr (SameAs<T, type::UdtRef>) {
                 append(out, "UserType(");
-                append(out, v->keyspace);
+                append(out, v.udt->keyspace);
                 push_back(out, ',');
-                hex(v->name);
-                for (U64 i = 0; i < v->field_names.length; i++) {
+                hex(v.udt->name);
+                for (U64 i = 0; i < v.udt->field_names.length; i++) {
                     push_back(out, ',');
-                    hex(v->field_names[i]);
+                    hex(v.udt->field_names[i]);
                     push_back(out, ':');
-                    append_marshal_class(out, v->field_types[i]);
+                    append_marshal_class(out, v.udt->field_types[i]);
                 }
                 push_back(out, ')');
             } else if constexpr (SameAs<T, type::Vector>) {
@@ -230,14 +230,14 @@ namespace cql::native {
                 for (U64 i = 0; i < v.elements.length; i++) {
                     append_type_codes_option(f, v.elements[i]);
                 }
-            } else if constexpr (SameAs<T, type::UDT*>) {
+            } else if constexpr (SameAs<T, type::UdtRef>) {
                 append_be_u16(f, type_codes::Udt);
-                append_cql_string(f, v->keyspace);
-                append_cql_string(f, v->name);
-                append_be_u16(f, U16(v->field_names.length));
-                for (U64 i = 0; i < v->field_names.length; i++) {
-                    append_cql_string(f, v->field_names[i]);
-                    append_type_codes_option(f, v->field_types[i]);
+                append_cql_string(f, v.udt->keyspace);
+                append_cql_string(f, v.udt->name);
+                append_be_u16(f, U16(v.udt->field_names.length));
+                for (U64 i = 0; i < v.udt->field_names.length; i++) {
+                    append_cql_string(f, v.udt->field_names[i]);
+                    append_type_codes_option(f, v.udt->field_types[i]);
                 }
             } else if constexpr (SameAs<T, type::Vector>) {
                 append_custom_type(f, cdtype);

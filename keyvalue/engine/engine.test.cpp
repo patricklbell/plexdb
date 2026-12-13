@@ -1,9 +1,14 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <plexdb/test_macros/test_macros.h>
+
 import plexdb.base;
 import plexdb.btree;
 import plexdb.coroutine;
 import plexdb.dynamic.containers;
+import plexdb.os;
+import plexdb.pager;
+import plexdb.test.pager_helpers;
 
 import keyvalue.engine;
 
@@ -46,4 +51,23 @@ TEST_CASE("keys whose hashes collide stay separate", "[keyvalue.engine]") {
     CHECK(exec(e, Statement{move(del)}).integer == 1);
     CHECK(exec(e, get("a")).status == engine::ExecutionStatus::NotFound);
     CHECK(exec(e, Statement{DbSize{}}).integer == 1);
+}
+
+PAGER_TEST_CASE("a paged database outlives its pager", "[keyvalue.engine]") {
+    os::File file(os::file_tmp());
+    os::File wal{os::file_tmp()};
+    {
+        Pager pager;
+        co_await create_test_pager(pager, file, wal, 4096_u64);
+        engine::PagedEngine e{};
+        co_await engine::open(e, pager);
+        REQUIRE((co_await engine::execute(e, set("a", "1"))).status == engine::ExecutionStatus::Ok);
+        co_await close_test_pager(pager);
+    }
+    Pager pager;
+    co_await open_test_pager(pager, file, wal);
+    engine::PagedEngine e{};
+    co_await engine::open(e, pager);
+    REQUIRE((co_await engine::execute(e, get("a"))).str == "1");
+    co_await close_test_pager(pager);
 }
