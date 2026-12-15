@@ -281,12 +281,16 @@ export namespace plexdb::btree {
         assert_sorted_internal(parent, ns, kp);
     }
 
-    template<KeyPolicy KP, ValuePolicy VP>
-    void merge(Node* a, Node* b, Node* parent, CountType a_idx, U32 ns, KP kp, VP vp, bool is_leaf) noexcept {
+    template<BTree BT, KeyPolicy KP, ValuePolicy VP>
+    coroutine::Task<void> merge(BT& t, NodeRef a_ref, Node* a, Node* b, Node* parent, CountType a_idx, U32 ns, KP kp, VP vp, bool is_leaf) {
         assert_true(a_idx < parent->key_count, "merge requires a valid separator between a and b");
         CountType pre_parent_count = parent->key_count;
 
         a->next = b->next;
+        if (a->next != 0) {
+            (co_await update_node(t, a->next))->prev = a_ref;
+        }
+
         if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
             using KT          = typename KP::key_type;
             constexpr auto ks = KP::key_stride;
@@ -632,19 +636,11 @@ export namespace plexdb::btree {
             assert_true(left || right, "node must have at least one sibling.");
 
             if (left) {
-                merge(left, node, parent, static_cast<CountType>(item_idx - 1), ns, kp, vp, is_leaf);
+                co_await merge(t, left_ref, left, node, parent, static_cast<CountType>(item_idx - 1), ns, kp, vp, is_leaf);
                 co_await delete_node(t, node_ref);
-
-                if (left->next != 0) {
-                    (co_await update_node(t, left->next))->prev = left_ref;
-                }
             } else {
-                merge(node, right, parent, item_idx, ns, kp, vp, is_leaf);
+                co_await merge(t, node_ref, node, right, parent, item_idx, ns, kp, vp, is_leaf);
                 co_await delete_node(t, right_ref);
-
-                if (node->next != 0) {
-                    (co_await update_node(t, node->next))->prev = node_ref;
-                }
             }
 
             node_ref = parent_ref;
