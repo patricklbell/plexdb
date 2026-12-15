@@ -351,6 +351,7 @@ export namespace plexdb::btree {
         child->next      = prev->next;
         child->prev      = prev_ref;
         prev->next       = child_ref;
+
         if (child->next != 0) {
             (co_await update_node(t, child->next))->prev = child_ref;
         }
@@ -630,17 +631,20 @@ export namespace plexdb::btree {
 
             assert_true(left || right, "node must have at least one sibling.");
 
-            NodeRef survivor_ref = left ? left_ref : node_ref;
             if (left) {
                 merge(left, node, parent, static_cast<CountType>(item_idx - 1), ns, kp, vp, is_leaf);
                 co_await delete_node(t, node_ref);
+
+                if (left->next != 0) {
+                    (co_await update_node(t, left->next))->prev = left_ref;
+                }
             } else {
                 merge(node, right, parent, item_idx, ns, kp, vp, is_leaf);
                 co_await delete_node(t, right_ref);
-            }
-            NodeRef after = (left ? left : node)->next;
-            if (after != 0) {
-                (co_await update_node(t, after))->prev = survivor_ref;
+
+                if (node->next != 0) {
+                    (co_await update_node(t, node->next))->prev = node_ref;
+                }
             }
 
             node_ref = parent_ref;
