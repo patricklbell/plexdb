@@ -41,7 +41,8 @@ export namespace cql::cells {
         // Server time the cell is dead from: when a tombstone was deleted, or when an expiring cell
         // expires. Unused for a live cell without a TTL.
         S64 dead_from_ms = 0;
-        U8  flags        = 0;
+        // CellFlags. 0: a live cell without a TTL.
+        U8 flags = 0;
     };
 
     bool is_written(const CellHeader& c);
