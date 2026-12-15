@@ -41,8 +41,8 @@ export namespace cql {
         io::RowHeader static_header{};
 
         // Set by deref() to the cell it just read: a tombstone or an expired cell reads as Null
-        // but keeps its CellInfo here. Empty when the column has no stored cell.
-        cells::CellInfo current_cell{};
+        // but keeps its CellHeader here. Empty when the column has no stored cell.
+        cells::CellHeader current_cell{};
 
         const schema::Table* table = nullptr;
 

@@ -23,7 +23,7 @@ namespace cql::io {
     // row header and cells
     // ========================================================================
     bool row_is_expired(const RowHeader& h, S64 now_ms) {
-        return (h.flags & ROW_EXPIRES) != 0 && h.expires_ms <= now_ms;
+        return (h.flags & ROW_EXPIRES) != 0 && h.expiry_ms <= now_ms;
     }
 
     template<typename T>
@@ -39,18 +39,18 @@ namespace cql::io {
     }
 
     RowHeader make_row_header(const cells::Row& row, cells::Liveness liveness) {
-        RowHeader h{.flags = 0, .expires_ms = liveness.expires_ms, .marker = row.marker, .deletion = row.deletion};
-        h.flags |= liveness.live && liveness.expires_ms != 0 ? ROW_EXPIRES : 0;
-        h.flags |= cells::has_marker(row.marker) ? ROW_HAS_MARKER : 0;
-        h.flags |= cells::has_marker(row.marker) && row.marker.expiry_ms != 0 ? ROW_MARKER_EXPIRES : 0;
-        h.flags |= cells::is_deletion(row.deletion) ? ROW_HAS_DELETION : 0;
+        RowHeader h{.flags = 0, .expiry_ms = liveness.expiry_ms, .marker = row.marker, .deletion = row.deletion};
+        h.flags |= liveness.live && liveness.expiry_ms != 0 ? ROW_EXPIRES : 0;
+        h.flags |= cells::is_written(row.marker) ? ROW_HAS_MARKER : 0;
+        h.flags |= cells::is_written(row.marker) && row.marker.expiry_ms != 0 ? ROW_MARKER_EXPIRES : 0;
+        h.flags |= cells::is_written(row.deletion) ? ROW_HAS_DELETION : 0;
         return h;
     }
 
     void write_row_header(Writer w, const RowHeader& h) {
         put(w, h.flags);
         if ((h.flags & ROW_EXPIRES) != 0) {
-            put(w, h.expires_ms);
+            put(w, h.expiry_ms);
         }
         if ((h.flags & ROW_HAS_MARKER) != 0) {
             put(w, h.marker.ts_us);
@@ -60,7 +60,7 @@ namespace cql::io {
         }
         if ((h.flags & ROW_HAS_DELETION) != 0) {
             put(w, h.deletion.ts_us);
-            put(w, h.deletion.local_ms);
+            put(w, h.deletion.deleted_at_ms);
         }
     }
 
@@ -68,7 +68,7 @@ namespace cql::io {
         RowHeader h{};
         h.flags = co_await take<U8>(r);
         if ((h.flags & ROW_EXPIRES) != 0) {
-            h.expires_ms = co_await take<S64>(r);
+            h.expiry_ms = co_await take<S64>(r);
         }
         if ((h.flags & ROW_HAS_MARKER) != 0) {
             h.marker.ts_us = co_await take<S64>(r);
@@ -77,27 +77,27 @@ namespace cql::io {
             h.marker.expiry_ms = co_await take<S64>(r);
         }
         if ((h.flags & ROW_HAS_DELETION) != 0) {
-            h.deletion.ts_us    = co_await take<S64>(r);
-            h.deletion.local_ms = co_await take<S64>(r);
+            h.deletion.ts_us         = co_await take<S64>(r);
+            h.deletion.deleted_at_ms = co_await take<S64>(r);
         }
         co_return h;
     }
 
     // @note a cell that is neither a tombstone nor expiring stores no deletion time
-    void write_cell_info(Writer w, const cells::CellInfo& c) {
+    void write_cell_header(Writer w, const cells::CellHeader& c) {
         put(w, c.flags);
         put(w, c.ts_us);
         if (c.flags != 0) {
-            put(w, c.local_deletion_ms);
+            put(w, c.dead_from_ms);
         }
     }
 
-    coroutine::Task<cells::CellInfo> read_cell_info(Reader r) {
-        cells::CellInfo c{};
+    coroutine::Task<cells::CellHeader> read_cell_header(Reader r) {
+        cells::CellHeader c{};
         c.flags = co_await take<U8>(r);
         c.ts_us = co_await take<S64>(r);
         if (c.flags != 0) {
-            c.local_deletion_ms = co_await take<S64>(r);
+            c.dead_from_ms = co_await take<S64>(r);
         }
         co_return c;
     }

@@ -19,7 +19,7 @@ import cql.language.types;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    coroutine::Task<void> drain_columns(const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present, DynamicArray<cells::CellInfo>* out_cells) {
+    coroutine::Task<void> drain_columns(const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present, DynamicArray<cells::CellHeader>* out_cells) {
         resize(values, tbl->cols.length);
         resize(present, tbl->cols.length);
         if (out_cells != nullptr) {
@@ -50,7 +50,7 @@ namespace cql::engine {
     coroutine::Task<void> read_row_into(
         pager::ReadHandle tx, const schema::Table* tbl, U64 page_idx, U64 static_page_idx,
         DynamicArray<ColumnValue>& values, DynamicArray<bool>& present,
-        io::RowHeader* out_header, DynamicArray<cells::CellInfo>* out_cells,
+        io::RowHeader* out_header, DynamicArray<cells::CellHeader>* out_cells,
         TArrayView<const U8, U16> ck_bytes
     ) {
         resize(values, tbl->cols.length);
@@ -140,13 +140,13 @@ namespace cql::engine {
         auto write_fn  = io::sync_buffer_writer(out);
         auto write     = io::to_writer(write_fn);
         auto is_stored = [&](U64 idx) {
-            return idx < row.cells.length && cells::has_cell(row.cells[idx]) && stored(tbl, idx);
+            return idx < row.cells.length && cells::is_written(row.cells[idx]) && stored(tbl, idx);
         };
         io::write_row_header(write, header);
         io::write_column_mask(write, io::to_checker(is_stored), tbl->cols.length);
         for (U64 ci = 0; ci < tbl->cols.length; ci++) {
             if (is_stored(ci)) {
-                io::write_cell_info(write, row.cells[ci]);
+                io::write_cell_header(write, row.cells[ci]);
                 if (!cells::is_tombstone(row.cells[ci])) {
                     io::write_column_value(out, row.values[ci], tbl->cols[ci].type);
                 }
@@ -168,7 +168,7 @@ namespace cql::engine {
     coroutine::Task<void> rewrite_static(pager::WriteHandle tx, schema::PartitionEntry& entry, const schema::Table* tbl, const cells::Row& row) {
         bool any_static = false;
         for (U64 si = 0; si < row.cells.length && si < tbl->cols.length; si++) {
-            any_static = any_static || (cells::has_cell(row.cells[si]) && is_static_slot(tbl, si));
+            any_static = any_static || (cells::is_written(row.cells[si]) && is_static_slot(tbl, si));
         }
         DynamicArray<U8> buf;
         write_pk_preamble(buf, tbl, row.values);

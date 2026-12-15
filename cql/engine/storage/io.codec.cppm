@@ -25,9 +25,9 @@ export namespace cql::io {
     constexpr U64 MASK_BIT_COUNT          = MASK_BYTE_COUNT * 8_u64;
 
     // The header of every row and static blob. A row's cells follow its column mask, each as its
-    // CellInfo and then, unless it is a tombstone, its value.
+    // CellHeader and then, unless it is a tombstone, its value.
     enum RowFlags : U8 {
-        // The row is dead from expires_ms on: its marker and every live cell expire by then.
+        // Its marker and every live cell expire by expiry_ms.
         ROW_EXPIRES        = 0x01,
         ROW_HAS_MARKER     = 0x02,
         ROW_MARKER_EXPIRES = 0x04,
@@ -36,10 +36,13 @@ export namespace cql::io {
 
     // @note the stored fields follow `flags` only when a flag says so
     struct RowHeader {
-        U8                  flags      = 0;
-        S64                 expires_ms = 0;
-        cells::Marker       marker;
-        cells::DeletionTime deletion;
+        U8 flags = 0;
+        // Server time the row stops being live. Unused unless ROW_EXPIRES is set.
+        S64 expiry_ms = 0;
+        // Unwritten unless ROW_HAS_MARKER is set.
+        cells::RowMarker marker;
+        // Unwritten unless ROW_HAS_DELETION is set.
+        cells::Deletion deletion;
     };
 
     bool row_is_expired(const RowHeader& h, S64 now_ms);
@@ -50,8 +53,8 @@ export namespace cql::io {
     void                       write_row_header(Writer w, const RowHeader& h);
     coroutine::Task<RowHeader> read_row_header(Reader r);
 
-    void                             write_cell_info(Writer w, const cells::CellInfo& c);
-    coroutine::Task<cells::CellInfo> read_cell_info(Reader r);
+    void                               write_cell_header(Writer w, const cells::CellHeader& c);
+    coroutine::Task<cells::CellHeader> read_cell_header(Reader r);
 
     // Writes a ceil(column_count/MASK_BIT_COUNT)-word bitmask, one bit per column, set
     // whenever is_set(idx) is true; write_column_mask prefixes it with the column count.

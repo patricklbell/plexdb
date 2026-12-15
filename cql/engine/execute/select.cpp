@@ -187,10 +187,10 @@ namespace cql::engine {
 
     // A stored row, decoded. A source reuses one for every row it reads.
     struct StoredRow {
-        DynamicArray<ColumnValue>     values; // by table column
-        DynamicArray<bool>            present;
-        DynamicArray<cells::CellInfo> cells;
-        DynamicArray<U8>              clustering_key; // read for sorted output only
+        DynamicArray<ColumnValue>       values; // by table column
+        DynamicArray<bool>              present;
+        DynamicArray<cells::CellHeader> cells;
+        DynamicArray<U8>                clustering_key; // read for sorted output only
     };
 
     struct SortedRow {
@@ -257,14 +257,14 @@ namespace cql::engine {
                 }
                 return move_value ? move(row.values[o.col_idx]) : row.values[o.col_idx];
             } else if constexpr (SameAs<OT, planner::SelectOp::TtlOf>) {
-                const cells::CellInfo& cell = row.cells[o.col_idx];
+                const cells::CellHeader& cell = row.cells[o.col_idx];
                 if (!row.present[o.col_idx] || !cells::is_expiring(cell)) {
                     return Null{};
                 }
-                return S32(max(S64(0), (cell.local_deletion_ms - p.now_unix_ms) / 1000));
+                return S32(max(S64(0), (cell.dead_from_ms - p.now_unix_ms) / 1000));
             } else if constexpr (SameAs<OT, planner::SelectOp::WritetimeOf>) {
-                const cells::CellInfo& cell = row.cells[o.col_idx];
-                if (!row.present[o.col_idx] || !cells::has_cell(cell)) {
+                const cells::CellHeader& cell = row.cells[o.col_idx];
+                if (!row.present[o.col_idx] || !cells::is_written(cell)) {
                     return Null{};
                 }
                 return cell.ts_us;

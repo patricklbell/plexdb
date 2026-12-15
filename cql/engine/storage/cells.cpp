@@ -7,55 +7,55 @@ import plexdb.dynamic.tagged_union;
 import cql.language.codec;
 
 namespace cql::cells {
-    bool is_deletion(DeletionTime d) {
+    bool is_written(Deletion d) {
         return d.ts_us != NO_TIMESTAMP;
     }
 
-    bool shadows(DeletionTime d, S64 ts_us) {
+    bool deletion_shadows(Deletion d, S64 ts_us) {
         return ts_us <= d.ts_us;
     }
 
-    bool has_cell(const CellInfo& c) {
+    bool is_written(const CellHeader& c) {
         return c.ts_us != NO_TIMESTAMP;
     }
 
-    bool is_tombstone(const CellInfo& c) {
+    bool is_tombstone(const CellHeader& c) {
         return (c.flags & CELL_TOMBSTONE) != 0;
     }
 
-    bool is_expiring(const CellInfo& c) {
+    bool is_expiring(const CellHeader& c) {
         return (c.flags & CELL_EXPIRING) != 0;
     }
 
-    bool is_live(const CellInfo& c, S64 now_ms) {
-        return has_cell(c) && !is_tombstone(c) && (!is_expiring(c) || now_ms < c.local_deletion_ms);
+    bool is_live(const CellHeader& c, S64 now_ms) {
+        return is_written(c) && !is_tombstone(c) && (!is_expiring(c) || now_ms < c.dead_from_ms);
     }
 
-    bool has_marker(const Marker& m) {
+    bool is_written(const RowMarker& m) {
         return m.ts_us != NO_TIMESTAMP;
     }
 
-    bool is_live(const Marker& m, S64 now_ms) {
-        return has_marker(m) && (m.expiry_ms == 0 || now_ms < m.expiry_ms);
+    bool is_live(const RowMarker& m, S64 now_ms) {
+        return is_written(m) && (m.expiry_ms == 0 || now_ms < m.expiry_ms);
     }
 
-    bool is_empty(const PartitionDeletions& d) {
-        return !is_deletion(d.partition) && d.ranges.length == 0;
+    bool deletes_nothing(const PartitionDeletions& d) {
+        return !is_written(d.partition) && d.ranges.length == 0;
     }
 
-    DeletionTime later_deletion(DeletionTime a, DeletionTime b) {
+    Deletion later_deletion(Deletion a, Deletion b) {
         if (a.ts_us != b.ts_us) {
             return a.ts_us > b.ts_us ? a : b;
         }
-        return a.local_ms >= b.local_ms ? a : b;
+        return a.deleted_at_ms >= b.deleted_at_ms ? a : b;
     }
 
-    CellInfo live_cell(S64 ts_us, S64 expiry_ms) {
-        return CellInfo{.ts_us = ts_us, .local_deletion_ms = expiry_ms, .flags = U8(expiry_ms != 0 ? CELL_EXPIRING : 0)};
+    CellHeader live_cell(S64 ts_us, S64 expiry_ms) {
+        return CellHeader{.ts_us = ts_us, .dead_from_ms = expiry_ms, .flags = U8(expiry_ms != 0 ? CELL_EXPIRING : 0)};
     }
 
-    CellInfo tombstone_cell(S64 ts_us, S64 now_ms) {
-        return CellInfo{.ts_us = ts_us, .local_deletion_ms = now_ms, .flags = CELL_TOMBSTONE};
+    CellHeader tombstone_cell(S64 ts_us, S64 now_ms) {
+        return CellHeader{.ts_us = ts_us, .dead_from_ms = now_ms, .flags = CELL_TOMBSTONE};
     }
 
     Row empty_row(U64 column_count) {
@@ -92,11 +92,11 @@ namespace cql::cells {
     }
 
     // A live cell that never expires outlasts every expiring one.
-    static S64 expiry_rank(const CellInfo& c) {
-        return is_expiring(c) ? c.local_deletion_ms : MAX_S64;
+    static S64 expiry_rank(const CellHeader& c) {
+        return is_expiring(c) ? c.dead_from_ms : MAX_S64;
     }
 
-    bool cell_wins_reconciliation(const CellInfo& a, const ColumnValue& a_value, const CellInfo& b, const ColumnValue& b_value, const type::Type& type, S64 now_ms) {
+    bool cell_wins(const CellHeader& a, const ColumnValue& a_value, const CellHeader& b, const ColumnValue& b_value, const type::Type& type, S64 now_ms) {
         if (a.ts_us != b.ts_us) {
             return a.ts_us > b.ts_us;
         }
@@ -105,8 +105,8 @@ namespace cql::cells {
         if (a_live != b_live) {
             return !a_live;
         }
-        if (!a_live && a.local_deletion_ms != b.local_deletion_ms) {
-            return a.local_deletion_ms > b.local_deletion_ms;
+        if (!a_live && a.dead_from_ms != b.dead_from_ms) {
+            return a.dead_from_ms > b.dead_from_ms;
         }
         if (!a_live && a.flags != b.flags) {
             return is_tombstone(a);
@@ -118,7 +118,7 @@ namespace cql::cells {
         return expiry_rank(a) > expiry_rank(b);
     }
 
-    static S64 marker_rank(const Marker& m) {
+    static S64 marker_rank(const RowMarker& m) {
         return m.expiry_ms != 0 ? m.expiry_ms : MAX_S64;
     }
 
@@ -135,59 +135,59 @@ namespace cql::cells {
             // @note a counter update already holds the sum it read, so it replaces the stored
             // cell rather than reconciling with it
             bool counter_update = is_counter(*types[i]) && is_live(update.cells[i], now_ms);
-            if (has_cell(update.cells[i]) && (counter_update || cell_wins_reconciliation(update.cells[i], update.values[i], row.cells[i], row.values[i], *types[i], now_ms))) {
+            if (is_written(update.cells[i]) && (counter_update || cell_wins(update.cells[i], update.values[i], row.cells[i], row.values[i], *types[i], now_ms))) {
                 row.cells[i]  = update.cells[i];
                 row.values[i] = move(update.values[i]);
             }
         }
-        drop_shadowed(row, DeletionTime{});
+        drop_shadowed(row, Deletion{});
     }
 
     static void clear_slot(Row& row, U64 slot) {
-        row.cells[slot]  = CellInfo{};
+        row.cells[slot]  = CellHeader{};
         row.values[slot] = ColumnValue{Null{}};
     }
 
-    void drop_shadowed(Row& row, DeletionTime outer) {
-        DeletionTime effective = later_deletion(outer, row.deletion);
+    void drop_shadowed(Row& row, Deletion outer) {
+        Deletion effective = later_deletion(outer, row.deletion);
         if (row.deletion.ts_us <= outer.ts_us) {
-            row.deletion = DeletionTime{};
+            row.deletion = Deletion{};
         }
-        if (!is_deletion(effective)) {
+        if (!is_written(effective)) {
             return;
         }
-        if (shadows(effective, row.marker.ts_us)) {
-            row.marker = Marker{};
+        if (deletion_shadows(effective, row.marker.ts_us)) {
+            row.marker = RowMarker{};
         }
         for (U64 i = 0; i < row.cells.length; i++) {
-            if (has_cell(row.cells[i]) && shadows(effective, row.cells[i].ts_us)) {
+            if (is_written(row.cells[i]) && deletion_shadows(effective, row.cells[i].ts_us)) {
                 clear_slot(row, i);
             }
         }
     }
 
-    void drop_cells_until(Row& row, U64 slot, S64 dropped_at_us) {
-        if (slot < row.cells.length && has_cell(row.cells[slot]) && row.cells[slot].ts_us <= dropped_at_us) {
+    void drop_cells_written_until(Row& row, U64 slot, S64 dropped_at_us) {
+        if (slot < row.cells.length && is_written(row.cells[slot]) && row.cells[slot].ts_us <= dropped_at_us) {
             clear_slot(row, slot);
         }
     }
 
     void expire_and_purge(Row& row, S64 now_ms, S64 gc_before_ms) {
-        if (has_marker(row.marker) && !is_live(row.marker, now_ms)) {
-            row.marker = Marker{};
+        if (is_written(row.marker) && !is_live(row.marker, now_ms)) {
+            row.marker = RowMarker{};
         }
         for (U64 i = 0; i < row.cells.length; i++) {
-            CellInfo& c = row.cells[i];
-            if (is_expiring(c) && now_ms >= c.local_deletion_ms) {
+            CellHeader& c = row.cells[i];
+            if (is_expiring(c) && now_ms >= c.dead_from_ms) {
                 c.flags       = CELL_TOMBSTONE;
                 row.values[i] = ColumnValue{Null{}};
             }
-            if (is_tombstone(c) && c.local_deletion_ms < gc_before_ms) {
+            if (is_tombstone(c) && c.dead_from_ms < gc_before_ms) {
                 clear_slot(row, i);
             }
         }
-        if (is_deletion(row.deletion) && row.deletion.local_ms < gc_before_ms) {
-            row.deletion = DeletionTime{};
+        if (is_written(row.deletion) && row.deletion.deleted_at_ms < gc_before_ms) {
+            row.deletion = Deletion{};
         }
     }
 
@@ -196,20 +196,20 @@ namespace cql::cells {
         bool forever = live && row.marker.expiry_ms == 0;
         S64  expires = live ? row.marker.expiry_ms : 0;
         for (U64 slot : liveness_slots) {
-            const CellInfo& c = row.cells[slot];
+            const CellHeader& c = row.cells[slot];
             if (!is_live(c, now_ms)) {
                 continue;
             }
             live    = true;
             forever = forever || !is_expiring(c);
-            expires = is_expiring(c) ? max(expires, c.local_deletion_ms) : expires;
+            expires = is_expiring(c) ? max(expires, c.dead_from_ms) : expires;
         }
-        return Liveness{.live = live, .expires_ms = forever ? 0 : expires};
+        return Liveness{.live = live, .expiry_ms = forever ? 0 : expires};
     }
 
     bool has_tombstones(const Row& row) {
-        bool any = is_deletion(row.deletion);
-        for (const CellInfo& c : row.cells) {
+        bool any = is_written(row.deletion);
+        for (const CellHeader& c : row.cells) {
             any = any || is_tombstone(c);
         }
         return any;
@@ -220,7 +220,7 @@ namespace cql::cells {
     }
 
     void add_range_tombstone(PartitionDeletions& d, RangeTombstone rt) {
-        if (shadows(d.partition, rt.deletion.ts_us)) {
+        if (deletion_shadows(d.partition, rt.deletion.ts_us)) {
             return;
         }
         for (RangeTombstone& existing : d.ranges) {
@@ -233,12 +233,12 @@ namespace cql::cells {
     }
 
     void purge_deletions(PartitionDeletions& d, S64 gc_before_ms) {
-        if (is_deletion(d.partition) && d.partition.local_ms < gc_before_ms) {
-            d.partition = DeletionTime{};
+        if (is_written(d.partition) && d.partition.deleted_at_ms < gc_before_ms) {
+            d.partition = Deletion{};
         }
         DynamicArray<RangeTombstone> kept;
         for (RangeTombstone& rt : d.ranges) {
-            if (!shadows(d.partition, rt.deletion.ts_us) && rt.deletion.local_ms >= gc_before_ms) {
+            if (!deletion_shadows(d.partition, rt.deletion.ts_us) && rt.deletion.deleted_at_ms >= gc_before_ms) {
                 push_back(kept, move(rt));
             }
         }

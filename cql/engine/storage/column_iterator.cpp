@@ -183,7 +183,7 @@ namespace cql {
         auto              r_fn   = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
             co_await blob::read(cursor, dst, size);
         };
-        this->current_cell           = co_await io::read_cell_info(io::to_reader(r_fn));
+        this->current_cell           = co_await io::read_cell_header(io::to_reader(r_fn));
         this->current_value_consumed = true;
         if (cells::is_tombstone(this->current_cell)) {
             co_return ColumnValue{Null{}};
@@ -209,7 +209,7 @@ namespace cql {
             auto              r_fn   = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
                 co_await blob::read(cursor, dst, size);
             };
-            cells::CellInfo cell = co_await io::read_cell_info(io::to_reader(r_fn));
+            cells::CellHeader cell = co_await io::read_cell_header(io::to_reader(r_fn));
             if (!cells::is_tombstone(cell)) {
                 co_await skip_value(cursor, this->table->cols[this->current_column_idx].type);
             }

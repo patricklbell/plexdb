@@ -59,7 +59,7 @@ namespace cql::engine {
     constexpr U8 RECORD_HAS_STATIC        = 0x02;
 
     static bool is_empty(const StoredDeletions& d) {
-        return cells::is_empty(d.deletions) && !d.static_row && d.rows.length == 0;
+        return cells::deletes_nothing(d.deletions) && !d.static_row && d.rows.length == 0;
     }
 
     template<typename T>
@@ -85,19 +85,19 @@ namespace cql::engine {
     static DynamicArray<U8> encode_deletions_record(const schema::Table* tbl, const StoredDeletions& d) {
         DynamicArray<U8> out;
         U8               flags = 0;
-        flags |= cells::is_deletion(d.deletions.partition) ? RECORD_PARTITION_DELETED : 0;
+        flags |= cells::is_written(d.deletions.partition) ? RECORD_PARTITION_DELETED : 0;
         flags |= d.static_row ? RECORD_HAS_STATIC : 0;
         put(out, flags);
-        if (cells::is_deletion(d.deletions.partition)) {
+        if (cells::is_written(d.deletions.partition)) {
             put(out, d.deletions.partition.ts_us);
-            put(out, d.deletions.partition.local_ms);
+            put(out, d.deletions.partition.deleted_at_ms);
         }
         put(out, static_cast<U32>(d.deletions.ranges.length));
         for (const cells::RangeTombstone& rt : d.deletions.ranges) {
             put_bound(out, rt.start);
             put_bound(out, rt.end);
             put(out, rt.deletion.ts_us);
-            put(out, rt.deletion.local_ms);
+            put(out, rt.deletion.deleted_at_ms);
         }
         if (d.static_row) {
             write_row_cells(out, tbl, *d.static_row, io::RowHeader{}, is_static_slot);
@@ -154,7 +154,7 @@ namespace cql::engine {
             if ((word & (1_u64 << (ci % io::MASK_BIT_COUNT))) == 0) {
                 continue;
             }
-            cells::CellInfo cell = co_await io::read_cell_info(io::to_reader(r_fn));
+            cells::CellHeader cell = co_await io::read_cell_header(io::to_reader(r_fn));
             if (!cells::is_tombstone(cell)) {
                 U64 size = codec::stored_size(c.buf.ptr + c.off, tbl->cols[ci].type);
                 if (ci < row.values.length) {
@@ -174,16 +174,16 @@ namespace cql::engine {
         Cursor          c{.buf = buf};
         U8              flags = take<U8>(c);
         if ((flags & RECORD_PARTITION_DELETED) != 0) {
-            d.deletions.partition.ts_us    = take<S64>(c);
-            d.deletions.partition.local_ms = take<S64>(c);
+            d.deletions.partition.ts_us         = take<S64>(c);
+            d.deletions.partition.deleted_at_ms = take<S64>(c);
         }
         U32 range_count = take<U32>(c);
         for (U32 i = 0; i < range_count; i++) {
             cells::RangeTombstone rt;
-            rt.start             = take_bound(c);
-            rt.end               = take_bound(c);
-            rt.deletion.ts_us    = take<S64>(c);
-            rt.deletion.local_ms = take<S64>(c);
+            rt.start                  = take_bound(c);
+            rt.end                    = take_bound(c);
+            rt.deletion.ts_us         = take<S64>(c);
+            rt.deletion.deleted_at_ms = take<S64>(c);
             push_back(d.deletions.ranges, move(rt));
         }
         if ((flags & RECORD_HAS_STATIC) != 0) {
@@ -244,8 +244,8 @@ namespace cql::engine {
     }
 
     // The deletion that covers `ck`: the partition's, or a later range's.
-    static cells::DeletionTime covering_deletion(const PartitionState& p, KeyView ck) {
-        cells::DeletionTime out = p.deleted.deletions.partition;
+    static cells::Deletion covering_deletion(const PartitionState& p, KeyView ck) {
+        cells::Deletion out = p.deleted.deletions.partition;
         for (const cells::RangeTombstone& rt : p.deleted.deletions.ranges) {
             if (rt.deletion.ts_us > out.ts_us && range_covers(p.tbl, rt, ck)) {
                 out = rt.deletion;
@@ -260,11 +260,11 @@ namespace cql::engine {
 
     // Removes what the table's dropped columns shadow and what `outer` shadows, expires cells past
     // their TTL, and purges tombstones past gc_grace_seconds.
-    static void purge_row(const PartitionState& p, cells::Row& row, cells::DeletionTime outer) {
+    static void purge_row(const PartitionState& p, cells::Row& row, cells::Deletion outer) {
         cells::drop_shadowed(row, outer);
         for (U64 ci = 0; ci < p.tbl->cols.length; ci++) {
             if (p.tbl->cols[ci].dropped_at_us != MIN_S64) {
-                cells::drop_cells_until(row, ci, p.tbl->cols[ci].dropped_at_us);
+                cells::drop_cells_written_until(row, ci, p.tbl->cols[ci].dropped_at_us);
             }
         }
         cells::expire_and_purge(row, p.now_ms, p.gc_before_ms);
@@ -513,7 +513,7 @@ namespace cql::engine {
         const schema::Table* tbl  = p.tbl;
         auto                 tree = clustering_tree(p);
         auto                 end  = btree::end<U64>(tree);
-        if (all || cells::is_deletion(deletions.partition)) {
+        if (all || cells::is_written(deletions.partition)) {
             for (auto it = co_await btree::begin<U64>(tree); it != end; co_await it.advance()) {
                 push_back(keys, copy_key(it.key()));
             }
@@ -572,13 +572,13 @@ namespace cql::engine {
 
         // Deletions first: every later merge in this write sees them.
         cells::PartitionDeletions added;
-        if (cells::is_deletion(write.deletions.partition) && write.deletions.partition.ts_us > p.deleted.deletions.partition.ts_us) {
+        if (cells::is_written(write.deletions.partition) && write.deletions.partition.ts_us > p.deleted.deletions.partition.ts_us) {
             p.deleted.deletions.partition = write.deletions.partition;
             added.partition               = write.deletions.partition;
             p.deleted_dirty               = true;
         }
         for (const cells::RangeTombstone& rt : write.deletions.ranges) {
-            if (!cells::shadows(p.deleted.deletions.partition, rt.deletion.ts_us)) {
+            if (!cells::deletion_shadows(p.deleted.deletions.partition, rt.deletion.ts_us)) {
                 cells::add_range_tombstone(p.deleted.deletions, rt);
                 push_back(added.ranges, rt);
                 p.deleted_dirty = true;
@@ -590,7 +590,7 @@ namespace cql::engine {
         p.deleted_dirty = p.deleted_dirty || ranges_before != p.deleted.deletions.ranges.length;
 
         bool ck_less         = !schema::has_clustering_keys(*p.tbl);
-        bool deletions_added = !cells::is_empty(added);
+        bool deletions_added = !cells::deletes_nothing(added);
         if (deletions_added || rewrite_all) {
             purge_dead_rows(p);
             if (ck_less) {

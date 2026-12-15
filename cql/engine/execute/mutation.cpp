@@ -124,8 +124,8 @@ namespace cql::engine {
         };
     }
 
-    static cells::DeletionTime deletion_at(const CellStamp& stamp) {
-        return cells::DeletionTime{.ts_us = stamp.ts_us, .local_ms = stamp.now_ms};
+    static cells::Deletion deletion_at(const CellStamp& stamp) {
+        return cells::Deletion{.ts_us = stamp.ts_us, .deleted_at_ms = stamp.now_ms};
     }
 
     static Optional<Failure> validate_timestamp(const schema::Table& tbl, const DynamicArray<UpdateParameter>& params) {
@@ -778,7 +778,7 @@ namespace cql::engine {
         cells::Row out = cells::empty_row(tbl->cols.length);
         bool       any = false;
         for (U64 i = 0; i < tbl->cols.length; i++) {
-            if (keep(tbl, i) && cells::has_cell(row.cells[i])) {
+            if (keep(tbl, i) && cells::is_written(row.cells[i])) {
                 out.cells[i]  = row.cells[i];
                 out.values[i] = row.values[i];
                 any           = true;
@@ -813,7 +813,7 @@ namespace cql::engine {
         PartitionWrite write{.pk = locator.pk.begin, .key_values = key_values_of(tbl, locator), .deletions = {}, .static_row = {}, .rows = {}};
 
         if (spec.is_full_delete) {
-            cells::DeletionTime d = deletion_at(stamp);
+            cells::Deletion d = deletion_at(stamp);
             if (ck_less || (!locator.ck.is_equality && !locator.ck.has_begin && !locator.ck.has_end)) {
                 write.deletions.partition = d;
             } else if (locator.ck.is_equality) {
@@ -984,7 +984,7 @@ namespace cql::engine {
 
                 CellStamp  stamp = stamp_of(stmt.using_parameters, tbl->options.default_ttl_ms, time);
                 cells::Row row   = cells::empty_row(tbl->cols.length);
-                row.marker       = cells::Marker{.ts_us = stamp.ts_us, .expiry_ms = stamp.expiry_ms};
+                row.marker       = cells::RowMarker{.ts_us = stamp.ts_us, .expiry_ms = stamp.expiry_ms};
                 for (U64 ci = 0; ci < tbl->cols.length; ci++) {
                     const schema::Column& col = tbl->cols[ci];
                     Optional<U64>         ni  = try_get_names_idx(col.name);

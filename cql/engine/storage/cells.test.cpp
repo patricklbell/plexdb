@@ -31,10 +31,10 @@ namespace {
     cells::Row random_row(Random& r) {
         cells::Row row = cells::empty_row(SLOTS);
         if (r.next(3) == 0) {
-            row.marker = cells::Marker{.ts_us = S64(r.next(5)), .expiry_ms = r.next(4) == 0 ? S64(NOW_MS + 1 - S64(r.next(3))) : 0};
+            row.marker = cells::RowMarker{.ts_us = S64(r.next(5)), .expiry_ms = r.next(4) == 0 ? S64(NOW_MS + 1 - S64(r.next(3))) : 0};
         }
         if (r.next(4) == 0) {
-            row.deletion = cells::DeletionTime{.ts_us = S64(r.next(5)), .local_ms = S64(r.next(3))};
+            row.deletion = cells::Deletion{.ts_us = S64(r.next(5)), .deleted_at_ms = S64(r.next(3))};
         }
         for (U64 i = 0; i < SLOTS; i++) {
             switch (r.next(4)) {
@@ -61,10 +61,10 @@ namespace {
 
     bool same(const cells::Row& a, const cells::Row& b) {
         bool eq = a.marker.ts_us == b.marker.ts_us && a.marker.expiry_ms == b.marker.expiry_ms
-               && a.deletion.ts_us == b.deletion.ts_us && a.deletion.local_ms == b.deletion.local_ms;
+               && a.deletion.ts_us == b.deletion.ts_us && a.deletion.deleted_at_ms == b.deletion.deleted_at_ms;
         for (U64 i = 0; i < SLOTS; i++) {
             eq = eq && a.cells[i].ts_us == b.cells[i].ts_us && a.cells[i].flags == b.cells[i].flags
-              && a.cells[i].local_deletion_ms == b.cells[i].local_deletion_ms && same_value(a.values[i], b.values[i]);
+              && a.cells[i].dead_from_ms == b.cells[i].dead_from_ms && same_value(a.values[i], b.values[i]);
         }
         return eq;
     }
@@ -104,17 +104,17 @@ TEST_CASE("merging rows is commutative, associative and idempotent", "[cql][cell
 TEST_CASE("a deletion shadows writes at or before its timestamp", "[cql][cells]") {
     Reconciler reconcile;
     cells::Row row = cells::empty_row(SLOTS);
-    row.marker     = cells::Marker{.ts_us = 10, .expiry_ms = 0};
+    row.marker     = cells::RowMarker{.ts_us = 10, .expiry_ms = 0};
     row.cells[0]   = cells::live_cell(10);
     row.values[0]  = S32(1);
     row.cells[1]   = cells::live_cell(30);
     row.values[1]  = S32(2);
 
     cells::Row deletion = cells::empty_row(SLOTS);
-    deletion.deletion   = cells::DeletionTime{.ts_us = 20, .local_ms = 0};
+    deletion.deletion   = cells::Deletion{.ts_us = 20, .deleted_at_ms = 0};
     cells::Row merged   = reconcile(row, deletion);
-    CHECK(!cells::has_marker(merged.marker));
-    CHECK(!cells::has_cell(merged.cells[0]));
+    CHECK(!cells::is_written(merged.marker));
+    CHECK(!cells::is_written(merged.cells[0]));
     CHECK(get<S32>(merged.values[1]) == 2);
     CHECK(merged.deletion.ts_us == 20);
 }
@@ -133,5 +133,5 @@ TEST_CASE("an expired cell becomes a tombstone that still shadows older writes",
     CHECK(cells::is_tombstone(reconcile(row, older).cells[0]));
 
     cells::expire_and_purge(row, NOW_MS, NOW_MS);
-    CHECK(!cells::has_cell(row.cells[0]));
+    CHECK(!cells::is_written(row.cells[0]));
 }

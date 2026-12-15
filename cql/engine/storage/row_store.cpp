@@ -41,7 +41,7 @@ namespace cql::engine::row_store {
     // @note rows the engine writes itself carry timestamp 0 and never expire
     static cells::Row cells_of(const schema::Table& tbl, const Row& row) {
         cells::Row out = cells::empty_row(tbl.cols.length);
-        out.marker     = cells::Marker{.ts_us = 0, .expiry_ms = 0};
+        out.marker     = cells::RowMarker{.ts_us = 0, .expiry_ms = 0};
         out.values     = row;
         for (U64 i = 0; i < row.length; i++) {
             if (!type_matches_tag<Null>(row[i]) && is_regular_slot(&tbl, i)) {
@@ -71,7 +71,7 @@ namespace cql::engine::row_store {
     coroutine::Task<void> put_row(pager::WriteHandle tx, const schema::Table& tbl, const Row& row) {
         assert_true(tbl.indexes.length == 0, "row_store does not maintain secondary indexes");
         cells::Row                       stored     = cells_of(tbl, row);
-        io::RowHeader                    header     = io::make_row_header(stored, cells::Liveness{.live = true, .expires_ms = 0});
+        io::RowHeader                    header     = io::make_row_header(stored, cells::Liveness{.live = true, .expiry_ms = 0});
         DynamicArray<U8>                 pk_bytes   = key::encode_partition_key(tbl, {row.ptr, row.length});
         auto                             partitions = schema::partition_btree(tbl, tx);
         Optional<schema::PartitionEntry> entry      = co_await btree::tfind<schema::PartitionEntry>(partitions, view(pk_bytes));
