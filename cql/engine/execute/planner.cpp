@@ -922,7 +922,6 @@ namespace cql::planner {
             locator.pk.has_begin          = true;
             locator.pk.begin_inclusive    = true;
             locator.pk.is_equality        = true;
-            locator.pk_evals              = evals;
         } else if (all_positions_covered(pk, n_pk)) {
             locator.pk.has_in = true;
             build_cartesian_combos(pk, n_pk, serialize_pk, locator.pk.in_values);

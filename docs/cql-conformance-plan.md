@@ -15,7 +15,7 @@ Cassandra rejects) extend directly.
 | [Message spec](#message-spec) | Hand-written protocol encoders, v5 metadata id and flags |
 | [Structured errors](#structured-errors) | Error-wording mismatches |
 | [Frozen values in keys](#frozen-values-in-keys) | Server crashes on frozen collection, tuple or UDT key columns; element validation; `FULL()` index targets |
-| [Timestamps and tombstones](#timestamps-and-tombstones) | `USING TIMESTAMP`, dropped-column shadowing, range tombstones |
+| [Timestamps and tombstones](#timestamps-and-tombstones) (done) | `USING TIMESTAMP`, dropped-column shadowing, range tombstones |
 
 They are independent and can land in any order.
 
@@ -115,36 +115,32 @@ remove section (2) of `tools/cql/conformance_tests/skiplist.txt`.
 
 ### Timestamps and tombstones
 
-Rows already carry an INSERT row marker, so row liveness matches Cassandra. `USING TIMESTAMP` is
-rejected, and `CellMetadata`'s writetime is never consulted against a drop or a range delete.
-Everything here works on one node; multiple replicas make it mandatory (last write wins).
+Done. Every cell, row marker, row deletion, range deletion and partition deletion carries a write
+timestamp, and `cells::merge` reconciles them last-write-wins, as Cassandra does: the higher
+timestamp wins; at a tie a deletion beats a live cell, then the later deletion time, then the
+greater serialized value, then the later expiry. A deletion hides what it covers at an equal or
+lower timestamp. Counter cells are the exception: an update holds the sum it read and replaces
+the stored cell.
 
-**1. Dropped columns.** Add `Optional<S64> drop_timestamp` to `schema::Column`, set by
-`ALTER TABLE DROP` at its timestamp, and apply it on projection and mutation:
+- **Merge on write.** Each write reads the partition's stored state, merges, and stores the
+  result, so reads see only live data and never reconcile. Live rows stay in the partition and
+  clustering B-trees. Tombstones that still shadow something, and rows with nothing live, go to
+  the table's deletions B-tree (partition key → one record of partition deletion, range
+  tombstones, static and row tombstones), which only writes read.
+- **Timestamps.** `USING TIMESTAMP`, else the batch's, else the protocol default timestamp, else
+  `next_timestamp(database.clock)`, taken inside the write transaction so it follows commit order.
+- **Dropped columns** keep their slot and `dropped_at`. A drop removes the column's cells at or
+  below that timestamp (`purge_dropped_cells`), and every later write shadows them again; a re-add
+  of the same name and type reuses the slot.
+- **Expiry and GC.** An expired cell becomes a tombstone at its own timestamp. Tombstones older
+  than `gc_grace_seconds` are dropped the next time their partition is written.
 
-```
-visible(cell, column) =
-    column has no drop_timestamp
-    OR cell.writetime > column.drop_timestamp
-```
+Remaining:
 
-Populate `system_schema.dropped_columns` from the same field. Closes
-`testDrop{,Static,Multiple}WithTimestamp`.
-
-**2. Range tombstones.** A ranged `DELETE ... USING TIMESTAMP T WHERE i >= ? AND i <= ?` shadows
-exactly the cells in range with `writetime <= T`, for cells written before and after it, with
-or without a flush in between (`testReverseQueryWithRangeTombstoneOnMultipleBlocks`). This needs
-stored range-tombstone records (start, end, timestamp) reconciled at read time. Substantially
-larger than (1); not yet designed.
-
-**Invariants.** A cell is visible iff it is newer than its column's drop timestamp (if any) and
-no covering range tombstone has `writetime >= cell.writetime`. A row is visible iff it has a
-marker or a visible regular cell.
-
-**Verification.** For any interleaving of `INSERT ts=T_i` and `DROP ts=T_d`, `SELECT` returns
-exactly the cells with `T_i > T_d`, across a flush. `INSERT` of the key only, then dropping every
-other column, still returns the row; `UPDATE` of one column, then dropping it, returns none.
-Point writes around a ranged delete give the same result in any order and across a flush.
+- Collections are one cell: an element written at an older timestamp does not merge with newer
+  elements, and a collection overwrite is not a collection tombstone plus elements.
+- Tombstones are purged only by a later write to their partition. Range tombstones are
+  not coalesced, and a partition's dead rows share one record that is rewritten whole.
 
 ---
 

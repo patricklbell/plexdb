@@ -63,10 +63,19 @@ export namespace cql::engine {
         U16 native_port = 9042;
     };
 
+    // Hands out write timestamps, in microseconds, that never go backwards: with one writer at a
+    // time, timestamp order is commit order.
+    struct WriteClock {
+        S64 last_us = 0;
+    };
+
+    S64 next_timestamp(WriteClock& clock);
+
     struct Database {
         Pager*         pager = nullptr;
         SchemaVersions schemas;
         LocalNode      node;
+        WriteClock     clock;
     };
 
     // The version a read transaction begun now sees. Unlike `pin`, it never includes a schema

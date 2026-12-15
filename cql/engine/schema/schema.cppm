@@ -59,6 +59,11 @@ export namespace cql::schema {
     // using the identical wire encoding and comparator.
     template<pager::Handle H>
     using IndexBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(IndexEntry)>, H>;
+
+    // Deletions BTree: partition key → the page of a blob holding the partition's deletions, kept
+    // apart from its live rows so that reads never see them.
+    template<pager::Handle H>
+    using DeletionsBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>, H>;
 }
 
 // ============================================================================
@@ -66,7 +71,7 @@ export namespace cql::schema {
 // ============================================================================
 export namespace cql::schema {
     // The layout of stored keys, rows and schema rows.
-    constexpr U64 SCHEMA_FORMAT_VERSION = 3;
+    constexpr U64 SCHEMA_FORMAT_VERSION = 4;
 
     enum class KeyKind : U8 {
         None = 0,
@@ -90,10 +95,12 @@ export namespace cql::schema {
 
     // A table's columns are indexed by storage slot: a stored row holds its cells by slot.
     struct Column {
-        // A slot whose column was dropped. Its cells were removed from every row, and no new
-        // column takes the slot.
-        bool        dropped   = false;
-        bool        is_static = false;
+        // A slot whose column was dropped. Only a column re-added with the same name, type and
+        // kind takes the slot again.
+        bool dropped = false;
+        // When the column was last dropped: its cells written at or before it are gone.
+        S64         dropped_at_us = MIN_S64;
+        bool        is_static     = false;
         AutoString8 name;
         type::Type  type;
         KeyKind     key_kind     = KeyKind::None;
@@ -150,6 +157,7 @@ export namespace cql::schema {
         DynamicArray<Column>          cols;
         DynamicArray<IndexDescriptor> indexes;
         U64                           partition_page = 0; // header page of the PartitionBTree
+        U64                           deletions_page = 0; // header page of the DeletionsBTree, 0 when rows are only deleted physically
         TableOptions                  options;
         Shared<UserTypes>             types; // the user types its column types point into
     };
@@ -174,6 +182,7 @@ export namespace cql::schema {
         DynamicMap<String8, U64> cols_by_name;
         DynamicMap<String8, U64> indexes_by_name;
         U64                      partition_page = 0;
+        U64                      deletions_page = 0;
         TableOptions             options;
         Shared<UserTypes>        types;
     };
@@ -219,6 +228,8 @@ export namespace cql::schema {
     PartitionBTree<H> partition_btree(const Table& tbl, H tx);
     template<pager::Handle H>
     IndexBTree<H> index_btree(const Index& idx, H tx);
+    template<pager::Handle H>
+    DeletionsBTree<H> deletions_btree(const Table& tbl, H tx);
 
     bool                has_clustering_keys(const Table& tbl);
     ClusteringKeyPolicy make_clustering_key_policy(const Table& tbl);

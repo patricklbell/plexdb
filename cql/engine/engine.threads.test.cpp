@@ -79,7 +79,7 @@ namespace {
 
         // @note heap: the prepared cache is large for a thread stack
         auto*            cache = new (os::allocate_zero(sizeof(prepared::PreparedCache))) prepared::PreparedCache{};
-        engine::Database database{.pager = &p, .schemas = {}, .node = {}};
+        engine::Database database{.pager = &p, .schemas = {}, .node = {}, .clock = {}};
         aio::run(poll, engine::load_schema(database), consumer);
         aio::run(poll, workload(database, *cache, out), consumer);
 

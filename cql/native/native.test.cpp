@@ -672,7 +672,7 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
         Pager pager;
         run_test_task(create_test_pager(pager, db_file, db_file_wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .clock = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_schema(database));
 
@@ -688,7 +688,7 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
     {
         Pager pager;
         run_test_task(open_test_pager(pager, db_file, db_file_wal));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .clock = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_schema(database));
 
@@ -724,7 +724,7 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
         Pager  pager;
         run_test_task(create_test_pager(pager, db, wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .clock = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_schema(database));
 
@@ -744,7 +744,7 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
         Handle wal = file_open(wal_path);
         Pager  pager;
         run_test_task(open_test_pager(pager, db, wal));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .clock = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_schema(database));
 
@@ -786,7 +786,7 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
         Pager pager;
         run_test_task(create_test_pager(pager, db_file, wal_file, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .clock = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_schema(database));
 
@@ -803,7 +803,7 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
     Handle wal2 = file_open(wal_path);
     Pager  pager2;
     run_test_task(open_test_pager(pager2, db2, wal2));
-    engine::Database        database2{.pager = &pager2, .schemas = {}, .node = {}};
+    engine::Database        database2{.pager = &pager2, .schemas = {}, .node = {}, .clock = {}};
     prepared::PreparedCache cache2;
     run_test_task(engine::load_schema(database2));
 
@@ -858,7 +858,7 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
         Pager  pager;
         run_test_task(create_test_pager(pager, db, wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .clock = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_schema(database));
 
@@ -898,7 +898,7 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
     Handle wal = file_open(wal_path);
     Pager  pager;
     run_test_task(open_test_pager(pager, db, wal));
-    engine::Database        database2{.pager = &pager, .schemas = {}, .node = {}};
+    engine::Database        database2{.pager = &pager, .schemas = {}, .node = {}, .clock = {}};
     prepared::PreparedCache cache2;
     run_test_task(engine::load_schema(database2));
 

@@ -579,3 +579,38 @@ PAGER_TEST_CASE("truncate", "[plexdb.btree.paged]") {
         }
     }
 }
+
+PAGER_TEST_CASE("reverse iteration after splits and merges", "[plexdb.btree.paged]") {
+    os::File pfile(os::file_tmp());
+    os::File pfile_wal{os::file_tmp()};
+    Pager    pager;
+    co_await create_test_pager(pager, pfile, pfile_wal, 128_u64);
+    pager::WriteTx tx          = co_await pager::begin_write(pager);
+    U64            header_page = co_await btree::create_paged(tx.handle, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+    BTreePaged     t(tx.handle, header_page, FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{});
+
+    constexpr int KEYS = 400;
+    for (int key = 0; key < KEYS; key += 2) {
+        co_await tinsert(t, key, key);
+    }
+    for (int key = 1; key < KEYS; key += 2) {
+        co_await tinsert(t, key, key);
+    }
+    for (int key = KEYS / 4; key < 3 * KEYS / 4; key++) {
+        co_await remove(t, key);
+    }
+
+    std::vector<int> forward, backward;
+    for (auto it = co_await begin<int>(t); it != end<int>(t); co_await it.advance()) {
+        forward.push_back(*it);
+    }
+    for (auto it = co_await rbegin<int>(t); it != rend<int>(t); co_await it.advance()) {
+        backward.push_back(*it);
+    }
+    std::reverse(backward.begin(), backward.end());
+    CHECK(forward.size() == size_t(KEYS / 2));
+    CHECK(forward == backward);
+
+    co_await pager::commit(move(tx));
+    co_await close_test_pager(pager);
+}

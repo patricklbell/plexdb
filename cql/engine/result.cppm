@@ -13,6 +13,13 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 export namespace cql::engine {
+    // When a write happens: the timestamp its cells and deletions carry unless USING TIMESTAMP
+    // overrides it, and the server time its TTLs and deletion times count from.
+    struct WriteTime {
+        S64 timestamp_us = 0;
+        S64 now_ms       = 0;
+    };
+
     enum class FailureKind : U8 {
         ServerError,
         SyntaxError,

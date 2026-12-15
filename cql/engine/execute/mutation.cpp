@@ -5,9 +5,6 @@ module;
 
 module cql.engine.execute.mutation;
 
-import plexdb.blob;
-import plexdb.btree;
-import plexdb.btree.types;
 import plexdb.dynamic.tagged_union;
 import plexdb.os;
 import plexdb.tagged_union;
@@ -15,10 +12,9 @@ import plexdb.dynamic.containers;
 
 import cql.column_types;
 import cql.language.column_value;
-import cql.engine.storage.indexes;
 import cql.engine.storage.io;
-import cql.engine.storage.column_iterator;
 import cql.engine.storage.key;
+import cql.engine.storage.partition;
 import cql.engine.execute.literal_widen;
 import cql.engine.execute.name_resolution;
 import cql.engine.execute.planner;
@@ -94,35 +90,55 @@ namespace cql::engine {
         return {};
     }
 
-    // Writes are applied in arrival order: a write never compares its timestamp against the
-    // cells it replaces, and deletions leave no timestamped tombstones. An explicit client
-    // timestamp would be silently honoured only when it happens to agree with arrival order, so
-    // it is rejected rather than ignored.
-    // @todo per-cell timestamp reconciliation and timestamped (range) tombstones
-    static Optional<Failure> reject_using_timestamp(const DynamicArray<UpdateParameter>& params) {
+    static Optional<S64> using_timestamp(const DynamicArray<UpdateParameter>& params) {
         for (const auto& p : params) {
-            if (p.kind == UpdateParameter::Kind::TIMESTAMP) {
-                return Failure{.kind = FailureKind::Invalid, .message = AutoString8("USING TIMESTAMP is not supported: writes are ordered by arrival")};
+            if (p.kind == UpdateParameter::Kind::TIMESTAMP && type_matches_tag<S64>(p.value)) {
+                return get<S64>(p.value);
             }
         }
         return {};
     }
 
-    // Compute the per-cell metadata template stamped on every cell that an INSERT or UPDATE
-    // touches. WRITETIME is always present (USING TIMESTAMP or current wall clock);
-    // TTL is present only when USING TTL or default_ttl_ms resolves to a positive value.
-    static io::CellMetadata resolve_mutation_cell_meta(const DynamicArray<UpdateParameter>& params, S64 default_ttl_ms) {
-        S64              ttl_ms       = resolve_using_ttl_ms(params, default_ttl_ms);
-        S64              now_ms       = S64(os::unix_ms_now());
-        S64              writetime_us = os::unix_us_now();
-        io::CellMetadata cm{};
-        cm.flags |= io::CELL_FLAG_HAS_WRITETIME;
-        cm.writetime_us = writetime_us;
-        if (ttl_ms > 0) {
-            cm.flags |= io::CELL_FLAG_HAS_TTL;
-            cm.expiry_unix_ms = now_ms + ttl_ms;
+    static bool has_using_timestamp(const DynamicArray<UpdateParameter>& params) {
+        for (const auto& p : params) {
+            if (p.kind == UpdateParameter::Kind::TIMESTAMP) {
+                return true;
+            }
         }
-        return cm;
+        return false;
+    }
+
+    // What every cell a statement writes carries: its timestamp, and its expiry when it has a TTL.
+    struct CellStamp {
+        S64 ts_us     = 0;
+        S64 now_ms    = 0;
+        S64 expiry_ms = 0; // 0: never
+    };
+
+    static CellStamp stamp_of(const DynamicArray<UpdateParameter>& params, S64 default_ttl_ms, WriteTime time) {
+        S64           ttl_ms    = resolve_using_ttl_ms(params, default_ttl_ms);
+        Optional<S64> stated_ts = using_timestamp(params);
+        return CellStamp{
+            .ts_us     = stated_ts ? *stated_ts : time.timestamp_us,
+            .now_ms    = time.now_ms,
+            .expiry_ms = ttl_ms > 0 ? time.now_ms + ttl_ms : 0,
+        };
+    }
+
+    static cells::DeletionTime deletion_of(const CellStamp& stamp) {
+        return cells::DeletionTime{.ts_us = stamp.ts_us, .local_ms = stamp.now_ms};
+    }
+
+    static Optional<Failure> validate_timestamp(const schema::Table& tbl, const DynamicArray<UpdateParameter>& params) {
+        if (planner::table_has_counter(tbl) && has_using_timestamp(params)) {
+            return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot provide custom timestamp for counter updates")};
+        }
+        // @note MIN_S64 is reserved: it marks the absence of a timestamp
+        Optional<S64> stated = using_timestamp(params);
+        if (stated && *stated == MIN_S64) {
+            return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Out of bound timestamp, must be greater than -9223372036854775808")};
+        }
+        return {};
     }
 
     // ========================================================================
@@ -626,15 +642,12 @@ namespace cql::engine {
         }
     }
 
-    // @note an absent counter cell reads as 0 for `c = c + n` style RHS — primed
-    // here so the TWI evaluation under `row_values` sees a defined value.
-    // Updates the parallel `cell_meta` array so that any cell touched by an assignment,
-    // collection patch, or column delete records `new_cell_meta` (or is cleared when the cell
-    // becomes absent). Cells not in the spec keep their existing metadata — preserving USING TTL
-    // semantics across partial updates.
-    static coroutine::Task<void> apply_updates_to_row(const schema::Table* tbl, DynamicArray<ColumnValue>& col_values, DynamicArray<bool>& col_present, DynamicArray<Optional<io::CellMetadata>>& cell_meta, const io::CellMetadata& new_cell_meta, const planner::MutationSpec& spec, const EvalContext& ctx) {
+    // Applies a mutation's column updates to `col_values`, marking in `touched` every slot it
+    // writes or deletes.
+    // @note an absent counter cell reads as 0 for `c = c + n` style RHS
+    static coroutine::Task<void> apply_updates_to_row(const schema::Table* tbl, DynamicArray<ColumnValue>& col_values, DynamicArray<bool>& col_present, DynamicArray<bool>& touched, const planner::MutationSpec& spec, const EvalContext& ctx) {
         auto touch_cell = [&](U64 idx) {
-            cell_meta[idx] = col_present[idx] ? Optional<io::CellMetadata>{new_cell_meta} : Optional<io::CellMetadata>{};
+            touched[idx] = true;
         };
 
         // A column can appear more than once in spec.updates (e.g. `m[2] = 7, m[2] = 8`) —
@@ -725,365 +738,120 @@ namespace cql::engine {
     }
 
     // ========================================================================
-    // read-modify-write
+    // resolving writes
+    //   A statement's assignments resolve to cells before storage merges them. Only assignments
+    //   that read the column they write (collection operations, counters) read the stored row.
     // ========================================================================
-    // Materialize partition-key column values into col_values/col_present so rewrite_static
-    // can write the pk preamble for a brand-new partition (one that has no existing static
-    // page to inject pk values from). locator.pk_evals is populated by the planner alongside
-    // any partition-key equality restriction.
-    static coroutine::Task<void> inject_pk_values(const schema::Table* tbl, const planner::RowLocator& locator, const EvalContext& ctx, DynamicArray<ColumnValue>& col_values, DynamicArray<bool>& col_present) {
-        assert_true(locator.pk_evals.length == tbl->partition_key_col_indices.length, "pk_evals must match the partition key column count to create a new partition");
-        for (U64 i = 0; i < tbl->partition_key_col_indices.length; i++) {
-            U64 pk_ci          = tbl->partition_key_col_indices[i];
-            col_values[pk_ci]  = co_await materialize_as_column_value(locator.pk_evals[i], tbl->cols[pk_ci].type, ctx);
-            col_present[pk_ci] = true;
+    static bool reads_current(const planner::MutationSpec& spec) {
+        for (const auto& upd : spec.updates) {
+            if (!type_matches_tag<Evaluated>(upd.new_value)) {
+                return true;
+            }
         }
+        return false;
     }
 
-    // Reads a row and applies a mutation's column updates to it, keeping the columns the
-    // mutation does not touch (INSERT skips omitted and UNSET columns like UPDATE). `ck_bytes` is
-    // empty for a static-only row or a table without clustering keys. Row metadata, writing the
-    // blob and index maintenance are left to the statement.
-    // `pk_inject_locator` is non-null when a new partition's row needs its partition-key columns
-    // filled in before it is indexed, because its static page has no partition-key preamble yet.
-    struct RmwRowState {
-        DynamicArray<ColumnValue>                old_cv, col_values;
-        DynamicArray<bool>                       old_present, col_present;
-        DynamicArray<Optional<io::CellMetadata>> cell_meta;
-        io::RowMetadata                          old_meta    = {};
-        bool                                     row_existed = false;
-    };
-
-    static coroutine::Task<RmwRowState> rmw_row(
-        pager::WriteHandle tx, const schema::Table* tbl,
-        U64 existing_row_page, U64 static_page, TArrayView<const U8, U16> ck_bytes,
-        const planner::RowLocator*   pk_inject_locator,
-        const planner::MutationSpec& spec, const io::CellMetadata& new_cell_meta,
-        bool have_indexes, const EvalContext& ctx
-    ) {
-        RmwRowState st;
-        st.row_existed = existing_row_page != 0;
-        co_await read_row_into(tx, tbl, existing_row_page, static_page, st.col_values, st.col_present, &st.old_meta, &st.cell_meta, ck_bytes);
-        if (pk_inject_locator != nullptr) {
-            co_await inject_pk_values(tbl, *pk_inject_locator, ctx, st.col_values, st.col_present);
+    // The cells a mutation's updates write to a row whose live values are `current`: the touched
+    // slots, live where they hold a value and tombstones where they were cleared.
+    static coroutine::Task<cells::Row> resolve_updates(const schema::Table* tbl, cells::Row current, const planner::MutationSpec& spec, const CellStamp& stamp, const EvalContext& ctx) {
+        DynamicArray<bool> present, touched;
+        resize(present, tbl->cols.length);
+        resize(touched, tbl->cols.length);
+        for (U64 i = 0; i < tbl->cols.length; i++) {
+            present[i] = cells::has_value(current, i);
         }
-        st.old_cv      = have_indexes ? st.col_values : DynamicArray<ColumnValue>{};
-        st.old_present = have_indexes ? st.col_present : DynamicArray<bool>{};
-        co_await apply_updates_to_row(tbl, st.col_values, st.col_present, st.cell_meta, new_cell_meta, spec, ctx);
-        co_return st;
+        co_await apply_updates_to_row(tbl, current.values, present, touched, spec, ctx);
+        cells::Row out = cells::empty_row(tbl->cols.length);
+        for (U64 i = 0; i < tbl->cols.length; i++) {
+            if (!touched[i]) {
+                continue;
+            }
+            if (present[i]) {
+                out.cells[i]  = cells::live_cell(stamp.ts_us, stamp.expiry_ms);
+                out.values[i] = move(current.values[i]);
+            } else {
+                out.cells[i] = cells::tombstone_cell(stamp.ts_us, stamp.now_ms);
+            }
+        }
+        co_return out;
     }
 
-    // @note locator.pk.is_equality must be true. `new_cell_meta` is the per-cell metadata
-    // template stamped on every cell touched by this mutation (TTL+writetime, or empty for
-    // mutations without using-parameters); cells the spec doesn't touch keep their existing meta.
-    // @note ck_bytes supplies the clustering column values, which live in the key rather than
-    // the row blob; without them an index on a clustering column could not be cleared.
+    // The cells of `row` in the slots `keep` accepts, or empty when it has none there.
+    static Optional<cells::Row> slots_of(const schema::Table* tbl, const cells::Row& row, bool (*keep)(const schema::Table*, U64)) {
+        cells::Row out = cells::empty_row(tbl->cols.length);
+        bool       any = false;
+        for (U64 i = 0; i < tbl->cols.length; i++) {
+            if (keep(tbl, i) && cells::has_cell(row.cells[i])) {
+                out.cells[i]  = row.cells[i];
+                out.values[i] = row.values[i];
+                any           = true;
+            }
+        }
+        return any ? Optional<cells::Row>{move(out)} : Optional<cells::Row>{};
+    }
+
+    static DynamicArray<ColumnValue> key_values_of(const schema::Table* tbl, const planner::RowLocator& locator) {
+        DynamicArray<ColumnValue> values  = cells::empty_row(tbl->cols.length).values;
+        DynamicArray<ColumnValue> decoded = key::decode_partition_key(*tbl, {locator.pk.begin.ptr, U16(locator.pk.begin.length)});
+        for (U64 i = 0; i < decoded.length; i++) {
+            values[tbl->partition_key_col_indices[i]] = move(decoded[i]);
+        }
+        return values;
+    }
+
+    static cells::ClusteringBound bound_of(bool present, bool inclusive, const DynamicArray<U8>& key) {
+        return cells::ClusteringBound{.present = present, .inclusive = inclusive, .key = key};
+    }
+
+    // Applies an UPDATE or DELETE to the row (or rows) `locator` selects in one partition.
+    // @note locator.pk.is_equality must be true, and a full clustering key is an equality
     static coroutine::Task<void> apply_mutation(
         pager::WriteHandle tx, schema::Table* tbl,
         const planner::RowLocator&   locator,
         const planner::MutationSpec& spec,
-        const io::CellMetadata&      new_cell_meta,
+        const CellStamp&             stamp,
         const EvalContext&           ctx
     ) {
-        TArrayView<const U8, U16> pk_bytes     = locator.pk.begin;
-        bool                      have_indexes = tbl->indexes.length > 0;
-        auto                      partitions   = schema::partition_btree(*tbl, tx);
+        const bool     ck_less = !schema::has_clustering_keys(*tbl);
+        PartitionWrite write{.pk = locator.pk.begin, .key_values = key_values_of(tbl, locator), .deletions = {}, .static_row = {}, .rows = {}};
 
-        if (schema::has_clustering_keys(*tbl)) {
-            auto                    entry_opt = co_await btree::tfind<schema::PartitionEntry>(partitions, pk_bytes);
-            const DynamicArray<U8>& ck_bytes  = locator.ck.begin;
-
-            if (spec.is_full_delete) {
-                if (!entry_opt) {
-                    co_return;
-                }
-                auto                    entry = *entry_opt;
-                schema::ClusteringBTree ck_btree{
-                    tx, entry.data_page,
-                    schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
-                };
-
-                if (locator.ck.is_equality) {
-                    auto row_page_opt = co_await btree::tfind<U64>(ck_btree, ck_bytes);
-                    if (row_page_opt) {
-                        auto                      ck_v = TArrayView<const U8, U16>(ck_bytes.ptr, static_cast<U16>(ck_bytes.length));
-                        DynamicArray<ColumnValue> old_cv;
-                        DynamicArray<bool>        old_present;
-                        co_await read_old_row_for_reindex(tx, tbl, *row_page_opt, entry.static_page, ck_v, have_indexes, old_cv, old_present);
-                        blob::BlobDynamicPaged<pager::WriteHandle> row_blob;
-                        co_await blob::load(row_blob, tx, *row_page_opt);
-                        co_await blob::remove(row_blob);
-                        co_await btree::remove(ck_btree, ck_bytes);
-                        co_await clear_indexes_for_deleted_row(tx, tbl, pk_bytes, ck_v, have_indexes, old_cv, old_present);
-                    }
-                } else {
-                    // Range or full-partition delete: collect all matching (ck_key, page) pairs.
-                    struct CkEntry {
-                        DynamicArray<U8> key;
-                        U64              page;
-                    };
-                    DynamicArray<CkEntry> to_delete;
-
-                    auto key_has_prefix = [](TArrayView<const U8, U16> key, const DynamicArray<U8>& bound) -> bool {
-                        if (key.length < static_cast<U16>(bound.length)) {
-                            return false;
-                        }
-                        return bound.length == 0 || os::memory_compare(key.ptr, bound.ptr, bound.length) == 0;
-                    };
-
-                    auto collect_range = [&](auto&& it, const auto& end_it) -> coroutine::Task<void> {
-                        if (locator.ck.begin_is_partial && !locator.ck.begin_inclusive) {
-                            while (it != end_it && key_has_prefix(it.key(), locator.ck.begin)) {
-                                co_await it.advance();
-                            }
-                        }
-                        while (it != end_it) {
-                            auto key_view = it.key();
-                            if (locator.ck.has_end) {
-                                auto     end_view = TArrayView<const U8, U16>(locator.ck.end.ptr, static_cast<U16>(locator.ck.end.length));
-                                Ordering ord      = key::compare_clustering(*tbl, key_view, end_view);
-                                if (ord == Ordering::Greater || (ord == Ordering::Equal && !locator.ck.end_inclusive)) {
-                                    break;
-                                }
-                            }
-                            CkEntry e;
-                            e.page = *it;
-                            resize(e.key, U64(key_view.length));
-                            os::memory_copy(e.key.ptr, key_view.ptr, key_view.length);
-                            push_back(to_delete, move(e));
-                            co_await it.advance();
-                        }
-                    };
-
-                    auto end_it = btree::end<U64>(ck_btree);
-                    if (locator.ck.has_begin) {
-                        auto ck_begin_view = TArrayView<const U8, U16>(locator.ck.begin.ptr, static_cast<U16>(locator.ck.begin.length));
-                        if (locator.ck.begin_inclusive) {
-                            auto it = co_await btree::find_it<U64, btree::SearchStrategy::FirstGreaterEqual>(ck_btree, ck_begin_view);
-                            co_await collect_range(move(it), end_it);
-                        } else {
-                            auto it = co_await btree::find_it<U64, btree::SearchStrategy::FirstGreater>(ck_btree, ck_begin_view);
-                            co_await collect_range(move(it), end_it);
-                        }
-                    } else {
-                        auto it = co_await btree::begin<U64>(ck_btree);
-                        co_await collect_range(move(it), end_it);
-                    }
-
-                    for (auto& e : to_delete) {
-                        auto                      key_view = TArrayView<const U8, U16>(e.key.ptr, static_cast<U16>(e.key.length));
-                        DynamicArray<ColumnValue> old_cv;
-                        DynamicArray<bool>        old_present;
-                        co_await read_old_row_for_reindex(tx, tbl, e.page, entry.static_page, key_view, have_indexes, old_cv, old_present);
-                        blob::BlobDynamicPaged<pager::WriteHandle> row_blob;
-                        co_await blob::load(row_blob, tx, e.page);
-                        co_await blob::remove(row_blob);
-                        co_await btree::remove(ck_btree, key_view);
-                        co_await clear_indexes_for_deleted_row(tx, tbl, pk_bytes, key_view, have_indexes, old_cv, old_present);
-                    }
-                }
-
-                // A partition delete drops its static row too; a row or range delete leaves the
-                // partition (and its static cells) in place unless nothing remains.
-                const bool partition_delete = !locator.ck.is_equality && !locator.ck.has_begin && !locator.ck.has_end;
-                if (partition_delete) {
-                    auto ck_begin_it = co_await btree::begin<U64>(ck_btree);
-                    if (ck_begin_it == btree::end<U64>(ck_btree)) {
-                        if (entry.static_page != 0) {
-                            blob::BlobDynamicPaged<pager::WriteHandle> static_blob;
-                            co_await blob::load(static_blob, tx, entry.static_page);
-                            co_await blob::remove(static_blob);
-                        }
-                        co_await btree::remove(partitions, pk_bytes);
-                    }
-                } else {
-                    co_await remove_partition_if_empty(tx, tbl, pk_bytes, entry);
-                }
-            } else if (!locator.ck.is_equality) {
-                // Static-only UPDATE: all SET columns are static; no CK provided or required.
-                bool                   new_partition = !entry_opt;
-                schema::PartitionEntry entry;
-                if (entry_opt) {
-                    entry = *entry_opt;
-                } else {
-                    entry.data_page = co_await btree::create_paged(
-                        tx,
-                        schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
-                    );
-                    entry.static_page = 0;
-                }
-
-                RmwRowState st         = co_await rmw_row(tx, tbl, 0, entry.static_page, NO_CK_BYTES, new_partition ? &locator : nullptr, spec, new_cell_meta, have_indexes, ctx);
-                bool        any_static = co_await rewrite_static(tx, entry, tbl, st.col_values, st.col_present, st.cell_meta);
-                if (have_indexes) {
-                    co_await update_indexes(tx, tbl, pk_bytes, NO_CK_BYTES, schema::IndexEntry{entry.static_page, 0}, st.old_cv, st.old_present, st.col_values, st.col_present);
-                }
-
-                if (new_partition && any_static) {
-                    co_await btree::tinsert(partitions, pk_bytes, entry);
-                } else if (new_partition && !any_static) {
-                    // @note nothing to create — rewrite_static still allocated a static page
-                    // for the (unused) pk preamble; free it rather than leaking it.
-                    blob::BlobDynamicPaged<pager::WriteHandle> orphan;
-                    co_await blob::load(orphan, tx, entry.static_page);
-                    co_await blob::remove(orphan);
-                } else if (!new_partition && !any_static) {
-                    // entry.data_page/static_page are unchanged (rewrite_static reuses the
-                    // static page in place) — only remove the partition if it's now fully
-                    // empty of both static values and clustering rows.
-                    schema::ClusteringBTree ck_check{
-                        tx, entry.data_page,
-                        schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
-                    };
-                    auto ck_begin_it = co_await btree::begin<U64>(ck_check);
-                    if (ck_begin_it == btree::end<U64>(ck_check)) {
-                        co_await btree::remove(partitions, pk_bytes);
-                    }
-                }
-                // !new_partition && any_static: entry unchanged in place, nothing to persist.
+        if (spec.is_full_delete) {
+            cells::DeletionTime d = deletion_of(stamp);
+            if (ck_less || (!locator.ck.is_equality && !locator.ck.has_begin && !locator.ck.has_end)) {
+                write.deletions.partition = d;
+            } else if (locator.ck.is_equality) {
+                cells::Row row = cells::empty_row(tbl->cols.length);
+                row.deletion   = d;
+                push_back(write.rows, RowWrite{.ck = locator.ck.begin, .row = move(row)});
             } else {
-                // Read-modify-write: shared path for UPDATE and column-level DELETE.
-                bool                   new_partition = !entry_opt;
-                schema::PartitionEntry entry         = entry_opt ? *entry_opt : schema::PartitionEntry{0, 0};
-
-                Optional<U64> row_page_opt  = {};
-                U64           existing_page = 0;
-                if (!new_partition) {
-                    schema::ClusteringBTree existing_ck{
-                        tx, entry.data_page,
-                        schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
-                    };
-                    row_page_opt  = co_await btree::tfind<U64>(existing_ck, ck_bytes);
-                    existing_page = row_page_opt ? *row_page_opt : 0;
-                }
-
-                auto ck_v = TArrayView<const U8, U16>(ck_bytes.ptr, static_cast<U16>(ck_bytes.length));
-                // new_partition: the static page doesn't have the pk preamble yet (rewrite_static
-                // for it runs below, after this read), so backfill pk values into the row now —
-                // update_indexes needs them present to build the index key's pk component.
-                RmwRowState st = co_await rmw_row(tx, tbl, existing_page, entry.static_page, ck_v, new_partition ? &locator : nullptr, spec, new_cell_meta, have_indexes, ctx);
-
-                bool any_static_updated = false;
-                for (const auto& upd : spec.updates) {
-                    if (upd.col_idx < tbl->cols.length && tbl->cols[upd.col_idx].is_static) {
-                        any_static_updated = true;
-                        break;
-                    }
-                }
-
-                Optional<io::RowMetadata> row_meta    = recompute_row_metadata(tbl, st.col_present, st.cell_meta, existing_marker(st.old_meta, st.row_existed));
-                const bool                has_statics = any_static_cell(tbl, st.col_present);
-                if (new_partition && !row_meta && !has_statics) {
-                    // e.g. UPDATE ... SET v = null on a row that never existed: nothing to store.
-                    co_return;
-                }
-                if (new_partition) {
-                    entry.data_page = co_await btree::create_paged(
-                        tx,
-                        schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
-                    );
-                }
-                schema::ClusteringBTree ck_btree{
-                    tx, entry.data_page,
-                    schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
-                };
-
-                U64 new_row_page = 0;
-                if (row_meta) {
-                    new_row_page = co_await write_row_blob(tx, tbl, st.col_values, st.col_present, st.cell_meta, *row_meta, existing_page);
-                    if (!row_page_opt) {
-                        co_await btree::tinsert(ck_btree, ck_bytes, new_row_page);
-                    }
-                    // row_page_opt case: write_row_blob reused existing_page in place, so
-                    // new_row_page == existing_page and ck_btree already maps to it — no change.
-                } else if (row_page_opt) {
-                    // The row lost its last regular cell and has no marker: it no longer exists.
-                    blob::BlobDynamicPaged<pager::WriteHandle> row_blob;
-                    co_await blob::load(row_blob, tx, *row_page_opt);
-                    co_await blob::remove(row_blob);
-                    co_await btree::remove(ck_btree, ck_bytes);
-                }
-
-                // @note a brand-new partition always needs its static page written (at least
-                // the pk preamble), regardless of whether this particular mutation touches a
-                // static column.
-                if (new_partition || any_static_updated) {
-                    co_await rewrite_static(tx, entry, tbl, st.col_values, st.col_present, st.cell_meta);
-                }
-                if (new_partition) {
-                    co_await btree::tinsert(partitions, pk_bytes, entry);
-                } else if (!row_meta && !has_statics) {
-                    co_await remove_partition_if_empty(tx, tbl, pk_bytes, entry);
-                }
-                // !new_partition: entry.data_page/static_page unchanged in place, nothing to persist.
-
-                if (have_indexes) {
-                    if (row_meta) {
-                        co_await update_indexes(tx, tbl, pk_bytes, ck_v, schema::IndexEntry{entry.static_page, new_row_page}, st.old_cv, st.old_present, st.col_values, st.col_present);
-                    } else if (st.row_existed) {
-                        co_await clear_indexes_for_deleted_row(tx, tbl, pk_bytes, ck_v, have_indexes, st.old_cv, st.old_present);
-                    }
-                }
+                cells::add_range(write.deletions, cells::RangeTombstone{
+                                                      .start    = bound_of(locator.ck.has_begin, locator.ck.begin_inclusive, locator.ck.begin),
+                                                      .end      = bound_of(locator.ck.has_end, locator.ck.end_inclusive, locator.ck.end),
+                                                      .deletion = d,
+                                                  });
             }
-        } else {
-            // Non-clustering table: data_page is the row blob directly.
-            auto entry_opt = co_await btree::tfind<schema::PartitionEntry>(partitions, pk_bytes);
+            co_await apply(tx, tbl, write, stamp.now_ms);
+            co_return;
+        }
 
-            if (spec.is_full_delete) {
-                if (entry_opt) {
-                    DynamicArray<ColumnValue> old_cv;
-                    DynamicArray<bool>        old_present;
-                    co_await read_old_row_for_reindex(tx, tbl, entry_opt->data_page, entry_opt->static_page, NO_CK_BYTES, have_indexes, old_cv, old_present);
-                    // @note no clustering key means no separate static page — the pk preamble
-                    // lives in data_page's own blob (see write_row_blob), removed below with it.
-                    blob::BlobDynamicPaged<pager::WriteHandle> row_blob;
-                    co_await blob::load(row_blob, tx, entry_opt->data_page);
-                    co_await blob::remove(row_blob);
-                    co_await btree::remove(partitions, pk_bytes);
-                    co_await clear_indexes_for_deleted_row(tx, tbl, pk_bytes, NO_CK_BYTES, have_indexes, old_cv, old_present);
-                }
-            } else {
-                bool                   new_partition = !entry_opt;
-                schema::PartitionEntry entry         = entry_opt ? *entry_opt : schema::PartitionEntry{0, 0};
-
-                // @note this table has no clustering key, so a new partition's pk preamble is
-                // written by write_row_blob directly into the row blob below, not a static page.
-                RmwRowState st = co_await rmw_row(tx, tbl, entry.data_page, entry.static_page, NO_CK_BYTES, new_partition ? &locator : nullptr, spec, new_cell_meta, have_indexes, ctx);
-
-                Optional<io::RowMetadata> row_meta = recompute_row_metadata(tbl, st.col_present, st.cell_meta, existing_marker(st.old_meta, st.row_existed));
-                if (!row_meta) {
-                    // The row has no marker and no regular cell left: it no longer exists.
-                    if (!new_partition) {
-                        blob::BlobDynamicPaged<pager::WriteHandle> row_blob;
-                        co_await blob::load(row_blob, tx, entry.data_page);
-                        co_await blob::remove(row_blob);
-                        co_await btree::remove(partitions, pk_bytes);
-                        co_await clear_indexes_for_deleted_row(tx, tbl, pk_bytes, NO_CK_BYTES, have_indexes, st.old_cv, st.old_present);
-                    }
-                    co_return;
-                }
-                U64 new_row_page = co_await write_row_blob(tx, tbl, st.col_values, st.col_present, st.cell_meta, *row_meta, entry.data_page);
-                if (new_partition) {
-                    co_await btree::tinsert(partitions, pk_bytes, schema::PartitionEntry{new_row_page, entry.static_page});
-                }
-                // !new_partition: write_row_blob reused entry.data_page in place, so
-                // new_row_page == entry.data_page — nothing to persist.
-
-                if (have_indexes) {
-                    co_await update_indexes(tx, tbl, pk_bytes, NO_CK_BYTES, schema::IndexEntry{entry.static_page, new_row_page}, st.old_cv, st.old_present, st.col_values, st.col_present);
-                }
+        const bool                writes_row = ck_less || locator.ck.is_equality;
+        TArrayView<const U8, U16> ck         = writes_row && !ck_less ? TArrayView<const U8, U16>(locator.ck.begin.ptr, U16(locator.ck.begin.length)) : TArrayView<const U8, U16>(nullptr, 0);
+        cells::Row                current    = reads_current(spec) ? co_await read_live_row(tx, tbl, TArrayView<const U8, U16>(locator.pk.begin.ptr, U16(locator.pk.begin.length)), ck) : cells::empty_row(tbl->cols.length);
+        cells::Row                update     = co_await resolve_updates(tbl, move(current), spec, stamp, ctx);
+        write.static_row                     = slots_of(tbl, update, is_static_slot);
+        if (writes_row) {
+            if (Optional<cells::Row> regular = slots_of(tbl, update, is_regular_slot)) {
+                push_back(write.rows, RowWrite{.ck = ck_less ? DynamicArray<U8>{} : locator.ck.begin, .row = move(*regular)});
             }
         }
+        co_await apply(tx, tbl, write, stamp.now_ms);
     }
 
     // ========================================================================
     // statements
     // ========================================================================
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, String8 current_keyspace, const Insert& stmt) {
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Insert& stmt) {
         ZoneScopedN("engine::insert");
-        if (auto bad_ts = reject_using_timestamp(stmt.using_parameters)) {
-            co_return move(*bad_ts);
-        }
         if (auto bad_ttl = validate_using_ttl(stmt.using_parameters)) {
             co_return move(*bad_ttl);
         }
@@ -1103,7 +871,7 @@ namespace cql::engine {
             };
         }
 
-        co_return co_await visit(stmt.insert_clause, [tx, ks, tbl, &stmt, ctx](const auto& v) -> coroutine::Task<ExecutionResult> {
+        co_return co_await visit(stmt.insert_clause, [tx, ks, tbl, &stmt, ctx, time](const auto& v) -> coroutine::Task<ExecutionResult> {
             using T = Decay<decltype(v)>;
 
             if constexpr (SameAs<T, Insert::NamesValues>) {
@@ -1213,233 +981,52 @@ namespace cql::engine {
                 if (stmt.if_not_exists) {
                     co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("INSERT ... IF NOT EXISTS is not supported")};
                 }
-
-                io::CellMetadata insert_cell_meta = resolve_mutation_cell_meta(stmt.using_parameters, tbl->options.default_ttl_ms);
-                // @note every cell an INSERT writes shares the statement's TTL, as does its marker
-                const RowMarker marker   = io::cell_has_ttl(insert_cell_meta) ? RowMarker{.present = true, .expiry_unix_ms = insert_cell_meta.expiry_unix_ms} : RowMarker{.present = true};
-                io::RowMetadata row_meta = *recompute_row_metadata(tbl, {}, {}, marker);
-
-                // collect regular (non-key, non-static) row bytes into buffer (sync)
-                DynamicArray<U8> row_buffer;
-                auto             write_fn      = io::sync_buffer_writer(row_buffer);
-                auto             write         = io::to_writer(write_fn);
-                auto             row_is_active = [&](U64 col_idx) -> bool {
-                    if (tbl->cols[col_idx].dropped || tbl->cols[col_idx].is_static || tbl->cols[col_idx].key_kind != schema::KeyKind::None) {
-                        return false;
-                    }
-                    auto ni = try_get_names_idx(tbl->cols[col_idx].name);
-                    if (!ni) {
-                        return false;
-                    }
-                    // Treat null/unset as column-absent so the cell mask reflects reality.
-                    const Evaluated eval = evaluate(v.values[*ni], ctx);
-                    if (eval_is_null(eval)) {
-                        return false;
-                    }
-                    if (type_matches_tag<Literal>(eval.value) && type_matches_tag<Unset>(get<Literal>(eval.value).value)) {
-                        return false;
-                    }
-                    return true;
-                };
-                // @note a table without a clustering key keeps its partition key at the start
-                // of its single row blob, and has no static page
-                if (!schema::has_clustering_keys(*tbl)) {
-                    DynamicArray<ColumnValue> pk_col_values;
-                    DynamicArray<bool>        pk_col_present;
-                    resize(pk_col_values, tbl->cols.length);
-                    resize(pk_col_present, tbl->cols.length);
-                    for (U64 pk_ci : tbl->partition_key_col_indices) {
-                        Evaluated pk_eval     = evaluate(v.values[*try_get_names_idx(tbl->cols[pk_ci].name)], ctx);
-                        pk_col_values[pk_ci]  = co_await materialize_as_column_value(pk_eval, tbl->cols[pk_ci].type, ctx);
-                        pk_col_present[pk_ci] = true;
-                    }
-                    write_pk_preamble(row_buffer, tbl, pk_col_values, pk_col_present);
+                if (auto bad_ts = validate_timestamp(*tbl, stmt.using_parameters)) {
+                    co_return move(*bad_ts);
                 }
-                io::write_row_metadata(write, row_meta);
-                io::write_column_mask(write, io::to_checker(row_is_active), tbl->cols.length);
-                // INSERT stamps the same cell metadata on every written column.
-                io::write_mask_bits(write, io::to_checker(row_is_active), tbl->cols.length);
+
+                // @note every cell an INSERT writes shares the statement's timestamp and TTL, as does its marker
+                CellStamp  stamp = stamp_of(stmt.using_parameters, tbl->options.default_ttl_ms, time);
+                cells::Row row   = cells::empty_row(tbl->cols.length);
+                row.marker       = cells::Marker{.ts_us = stamp.ts_us, .expiry_ms = stamp.expiry_ms};
                 for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-                    if (row_is_active(ci)) {
-                        io::write_cell_metadata(write, insert_cell_meta);
-                        const auto& eval = evaluate(v.values[*try_get_names_idx(tbl->cols[ci].name)], ctx);
-                        io::write_evaluated_as_column_value(row_buffer, eval, tbl->cols[ci].type, ctx);
+                    const schema::Column& col = tbl->cols[ci];
+                    Optional<U64>         ni  = try_get_names_idx(col.name);
+                    if (col.dropped || col.key_kind != schema::KeyKind::None || !ni) {
+                        continue;
                     }
+                    Evaluated eval = evaluate(v.values[*ni], ctx);
+                    if (eval_is_unset(eval)) {
+                        continue;
+                    }
+                    if (eval_is_null(eval)) {
+                        row.cells[ci] = cells::tombstone_cell(stamp.ts_us, stamp.now_ms);
+                        continue;
+                    }
+                    row.values[ci] = co_await materialize_as_column_value(eval, col.type, ctx);
+                    row.cells[ci]  = cells::live_cell(stamp.ts_us, stamp.expiry_ms);
                 }
 
-                bool any_static_in_insert = false;
-                for (U64 si : tbl->static_col_indices) {
-                    if (!tbl->cols[si].dropped && try_get_names_idx(tbl->cols[si].name)) {
-                        any_static_in_insert = true;
-                        break;
-                    }
-                }
-
-                // build partition key and insert into btree(s)
                 DynamicArray<Evaluated> partition_evals;
                 for (U64 pk_ci : tbl->partition_key_col_indices) {
                     push_back(partition_evals, evaluate(v.values[*try_get_names_idx(tbl->cols[pk_ci].name)], ctx));
                 }
-                DynamicArray<U8> pk_bytes   = key::encode_partition_key_from_evals(*tbl, partition_evals);
-                auto             partitions = schema::partition_btree(*tbl, tx);
-
-                bool have_indexes = tbl->indexes.length > 0;
-
-                // @note Build a new_cv/new_present pair from the named insert values so
-                // the shared collection-aware update_indexes runs uniformly across both
-                // scalar and collection indexed columns.
-                auto build_new_cv = [&]() -> coroutine::Task<Pair<DynamicArray<ColumnValue>, DynamicArray<bool>>> {
-                    DynamicArray<ColumnValue> new_cv;
-                    DynamicArray<bool>        new_present;
-                    resize(new_cv, tbl->cols.length);
-                    resize(new_present, tbl->cols.length);
-                    for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-                        new_present[ci] = false;
-                        auto ni         = try_get_names_idx(tbl->cols[ci].name);
-                        if (!ni) {
-                            continue;
-                        }
-                        Evaluated e = evaluate(v.values[*ni], ctx);
-                        if (eval_is_null(e)) {
-                            continue;
-                        }
-                        new_cv[ci]      = co_await materialize_as_column_value(e, tbl->cols[ci].type, ctx);
-                        new_present[ci] = !type_matches_tag<Null>(new_cv[ci]);
-                    }
-                    co_return Pair<DynamicArray<ColumnValue>, DynamicArray<bool>>{move(new_cv), move(new_present)};
-                };
-
-                if (schema::has_clustering_keys(*tbl)) {
-                    // look up or create the partition entry
-                    auto                   entry_opt = co_await btree::tfind<schema::PartitionEntry>(partitions, pk_bytes);
-                    schema::PartitionEntry entry;
-                    bool                   new_partition;
-                    if (entry_opt) {
-                        entry         = *entry_opt;
-                        new_partition = false;
-                    } else {
-                        entry.data_page = co_await btree::create_paged(
-                            tx,
-                            schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
-                        );
-                        entry.static_page = 0;
-                        new_partition     = true;
-                    }
-
-                    // @note a brand-new partition always needs its static page written
-                    // (at least the pk preamble), regardless of whether this INSERT sets
-                    // any static column.
-                    if (any_static_in_insert || new_partition) {
-                        DynamicArray<ColumnValue>                sc_vals;
-                        DynamicArray<bool>                       sc_present;
-                        DynamicArray<Optional<io::CellMetadata>> sc_meta;
-                        co_await read_row_into(tx, tbl, 0, entry.static_page, sc_vals, sc_present, nullptr, &sc_meta);
-                        if (new_partition) {
-                            for (U64 i = 0; i < tbl->partition_key_col_indices.length; i++) {
-                                U64 pk_ci         = tbl->partition_key_col_indices[i];
-                                sc_vals[pk_ci]    = co_await materialize_as_column_value(partition_evals[i], tbl->cols[pk_ci].type, ctx);
-                                sc_present[pk_ci] = true;
-                            }
-                        }
-                        planner::MutationSpec static_spec;
-                        for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-                            if (is_static_col(ci) && !tbl->cols[ci].dropped) {
-                                auto ni = try_get_names_idx(tbl->cols[ci].name);
-                                if (ni) {
-                                    push_back(static_spec.updates, planner::ColumnUpdate{ci, TaggedUnion<Evaluated, TermWithIdentifiers, planner::CollectionPatch>{evaluate(v.values[*ni])}});
-                                }
-                            }
-                        }
-                        co_await apply_updates_to_row(tbl, sc_vals, sc_present, sc_meta, insert_cell_meta, static_spec, ctx);
-                        co_await rewrite_static(tx, entry, tbl, sc_vals, sc_present, sc_meta);
-                    }
-
-                    // persist the partition entry (new partitions only — an existing
-                    // entry's data_page/static_page are unchanged in place)
-                    if (new_partition) {
-                        co_await btree::tinsert(partitions, pk_bytes, entry);
-                    }
-
-                    if (needs_clustering_row) {
-                        schema::ClusteringBTree clustering_btree{
-                            tx, entry.data_page,
-                            schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
-                        };
-                        auto ck_v = TArrayView<const U8, U16>(ck_bytes.ptr, static_cast<U16>(ck_bytes.length));
-
-                        auto row_page_opt  = co_await btree::tfind<U64>(clustering_btree, ck_bytes);
-                        U64  existing_page = row_page_opt ? *row_page_opt : 0;
-
-                        planner::MutationSpec spec;
-                        for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-                            if (tbl->cols[ci].dropped || tbl->cols[ci].is_static || tbl->cols[ci].key_kind != schema::KeyKind::None) {
-                                continue;
-                            }
-                            auto ni = try_get_names_idx(tbl->cols[ci].name);
-                            if (!ni) {
-                                continue;
-                            }
-                            push_back(spec.updates, planner::ColumnUpdate{ci, TaggedUnion<Evaluated, TermWithIdentifiers, planner::CollectionPatch>{evaluate(v.values[*ni], ctx)}});
-                        }
-                        // Cassandra INSERT writes per cell: omitted or UNSET-bound columns
-                        // keep their existing values, so this reads-modifies-writes like
-                        // UPDATE rather than overwriting the row blob (read_row_into
-                        // tolerates existing_page == 0 for a brand-new clustering row).
-                        // No pk_inject_locator: unlike UPDATE, a brand-new partition's
-                        // static page (and pk preamble) was already written above,
-                        // before needs_clustering_row runs.
-                        RmwRowState st = co_await rmw_row(tx, tbl, existing_page, entry.static_page, ck_v, nullptr, spec, insert_cell_meta, have_indexes, ctx);
-
-                        // @note INSERT always writes a marker, so the row is never empty
-                        io::RowMetadata new_row_meta = *recompute_row_metadata(tbl, st.col_present, st.cell_meta, marker);
-                        U64             row_page     = co_await write_row_blob(tx, tbl, st.col_values, st.col_present, st.cell_meta, new_row_meta, existing_page);
-                        if (!row_page_opt) {
-                            co_await btree::tinsert(clustering_btree, ck_bytes, row_page);
-                        }
-
-                        if (have_indexes) {
-                            co_await update_indexes(tx, tbl, pk_bytes, ck_v, schema::IndexEntry{entry.static_page, row_page}, st.old_cv, st.old_present, st.col_values, st.col_present);
-                        }
-                    }
-                } else {
-                    // @note Cassandra INSERT writes per cell: omitted or UNSET-bound
-                    // columns keep their existing values, so existing partitions take
-                    // a read-modify-write path rather than overwriting the row blob.
-                    auto entry_opt = co_await btree::tfind<schema::PartitionEntry>(partitions, pk_bytes);
-                    if (!entry_opt) {
-                        // @note row_page's blob already carries the pk preamble (written
-                        // above alongside the row header) — no separate static page.
-                        U64 row_page = co_await write_blob_in_place(tx, 0, row_buffer.ptr, row_buffer.length);
-                        co_await btree::tinsert(partitions, pk_bytes, schema::PartitionEntry{row_page, 0});
-
-                        if (have_indexes) {
-                            DynamicArray<ColumnValue> old_cv;
-                            DynamicArray<bool>        old_present;
-                            auto                      built = co_await build_new_cv();
-                            co_await update_indexes(tx, tbl, pk_bytes, NO_CK_BYTES, schema::IndexEntry{0, row_page}, old_cv, old_present, built.first, built.second);
-                        }
-                    } else {
-                        planner::MutationSpec spec;
-                        for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-                            if (tbl->cols[ci].dropped || tbl->cols[ci].is_static || tbl->cols[ci].key_kind != schema::KeyKind::None) {
-                                continue;
-                            }
-                            auto ni = try_get_names_idx(tbl->cols[ci].name);
-                            if (!ni) {
-                                continue;
-                            }
-                            push_back(spec.updates, planner::ColumnUpdate{ci, TaggedUnion<Evaluated, TermWithIdentifiers, planner::CollectionPatch>{evaluate(v.values[*ni], ctx)}});
-                        }
-                        RmwRowState st = co_await rmw_row(tx, tbl, entry_opt->data_page, entry_opt->static_page, NO_CK_BYTES, nullptr, spec, insert_cell_meta, have_indexes, ctx);
-
-                        io::RowMetadata new_row_meta = *recompute_row_metadata(tbl, st.col_present, st.cell_meta, marker);
-                        U64             new_row_page = co_await write_row_blob(tx, tbl, st.col_values, st.col_present, st.cell_meta, new_row_meta, entry_opt->data_page);
-                        if (have_indexes) {
-                            co_await update_indexes(tx, tbl, pk_bytes, NO_CK_BYTES, schema::IndexEntry{entry_opt->static_page, new_row_page}, st.old_cv, st.old_present, st.col_values, st.col_present);
-                        }
-                    }
+                PartitionWrite write{.pk = key::encode_partition_key_from_evals(*tbl, partition_evals), .key_values = cells::empty_row(tbl->cols.length).values, .deletions = {}, .static_row = {}, .rows = {}};
+                for (U64 i = 0; i < tbl->partition_key_col_indices.length; i++) {
+                    U64 pk_ci               = tbl->partition_key_col_indices[i];
+                    write.key_values[pk_ci] = co_await materialize_as_column_value(partition_evals[i], tbl->cols[pk_ci].type, ctx);
                 }
-
+                write.static_row = slots_of(tbl, row, is_static_slot);
+                if (!schema::has_clustering_keys(*tbl) || needs_clustering_row) {
+                    for (U64 ci = 0; ci < tbl->cols.length; ci++) {
+                        if (!is_regular_slot(tbl, ci)) {
+                            row.cells[ci]  = {};
+                            row.values[ci] = ColumnValue{Null{}};
+                        }
+                    }
+                    push_back(write.rows, RowWrite{.ck = move(ck_bytes), .row = move(row)});
+                }
+                co_await apply(tx, tbl, write, stamp.now_ms);
                 co_return Done{};
             } else if constexpr (SameAs<T, Insert::JsonClause>) {
                 co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("INSERT ... JSON is not supported")};
@@ -1449,11 +1036,8 @@ namespace cql::engine {
         });
     }
 
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, String8 current_keyspace, const Update& stmt) {
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Update& stmt) {
         ZoneScopedN("engine::update");
-        if (auto bad_ts = reject_using_timestamp(stmt.using_parameters)) {
-            co_return move(*bad_ts);
-        }
         if (auto bad_ttl = validate_using_ttl(stmt.using_parameters)) {
             co_return move(*bad_ttl);
         }
@@ -1466,21 +1050,24 @@ namespace cql::engine {
             co_return move(*resolved.failure);
         }
         schema::Table* tbl = resolved.table;
+        if (auto bad_ts = validate_timestamp(*tbl, stmt.using_parameters)) {
+            co_return move(*bad_ts);
+        }
 
         planner::MutationPlan mp = planner::plan_update(stmt, *tbl, ctx);
         if (auto err = planner::plan_failure(mp.result)) {
             co_return move(*err);
         }
-        io::CellMetadata upd_cell_meta = resolve_mutation_cell_meta(stmt.using_parameters, tbl->options.default_ttl_ms);
-        auto             apply_for_ck  = [&](planner::MutationPlan& mp_ref) -> coroutine::Task<void> {
+        CellStamp stamp        = stamp_of(stmt.using_parameters, tbl->options.default_ttl_ms, time);
+        auto      apply_for_ck = [&](planner::MutationPlan& mp_ref) -> coroutine::Task<void> {
             if (mp_ref.locator.ck.in_values.length > 0) {
                 mp_ref.locator.ck.is_equality = true;
                 for (const auto& ck_bytes : mp_ref.locator.ck.in_values) {
                     mp_ref.locator.ck.begin = ck_bytes;
-                    co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, upd_cell_meta, ctx);
+                    co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx);
                 }
             } else if (!mp_ref.locator.ck.has_in) {
-                co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, upd_cell_meta, ctx);
+                co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx);
             }
             // else: empty CK IN → no-op
         };
@@ -1497,11 +1084,8 @@ namespace cql::engine {
         co_return Done{};
     }
 
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, String8 current_keyspace, const Delete& stmt) {
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Delete& stmt) {
         ZoneScopedN("engine::delete");
-        if (auto bad_ts = reject_using_timestamp(stmt.using_parameters)) {
-            co_return move(*bad_ts);
-        }
         for (const auto& param : stmt.using_parameters) {
             if (param.kind == UpdateParameter::Kind::TTL) {
                 co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("DELETE USING TTL is not implemented")};
@@ -1516,21 +1100,24 @@ namespace cql::engine {
             co_return move(*resolved.failure);
         }
         schema::Table* tbl = resolved.table;
+        if (auto bad_ts = validate_timestamp(*tbl, stmt.using_parameters)) {
+            co_return move(*bad_ts);
+        }
 
         planner::MutationPlan mp = planner::plan_delete(stmt, *tbl, ctx);
         if (auto err = planner::plan_failure(mp.result)) {
             co_return move(*err);
         }
-        io::CellMetadata del_cell_meta{}; // column-level DELETE clears metadata on the touched cells
-        auto             apply_for_ck_del = [&](planner::MutationPlan& mp_ref) -> coroutine::Task<void> {
+        CellStamp stamp            = stamp_of(stmt.using_parameters, 0, time);
+        auto      apply_for_ck_del = [&](planner::MutationPlan& mp_ref) -> coroutine::Task<void> {
             if (mp_ref.locator.ck.in_values.length > 0) {
                 mp_ref.locator.ck.is_equality = true;
                 for (const auto& ck_bytes : mp_ref.locator.ck.in_values) {
                     mp_ref.locator.ck.begin = ck_bytes;
-                    co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, del_cell_meta, ctx);
+                    co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx);
                 }
             } else if (!mp_ref.locator.ck.has_in) {
-                co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, del_cell_meta, ctx);
+                co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx);
             }
             // else: empty CK IN → no-op
         };
@@ -1547,14 +1134,24 @@ namespace cql::engine {
         co_return Done{};
     }
 
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, String8 current_keyspace, const Batch& stmt) {
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Batch& stmt) {
         ZoneScopedN("engine::batch");
-        // @note batch-level USING TIMESTAMP/TTL falls through to children that don't supply their own.
-        if (auto bad_ts = reject_using_timestamp(stmt.using_parameters)) {
-            co_return move(*bad_ts);
+        // @note batch-level USING TIMESTAMP/TTL falls through to children that don't supply their
+        // own; every child without a timestamp of its own shares the batch's.
+        bool batch_timestamp = has_using_timestamp(stmt.using_parameters);
+        for (const auto& mod : stmt.statements) {
+            bool child_timestamp = visit(mod.value, [](const auto& m) {
+                return has_using_timestamp(m.using_parameters);
+            });
+            if (batch_timestamp && child_timestamp) {
+                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Timestamp must be set either on BATCH or individual statements")};
+            }
+        }
+        if (batch_timestamp && stmt.kind == Batch::Kind::COUNTER) {
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot provide custom timestamp for counter BATCH")};
         }
 
-        auto run_child = [&schema, tx, &ctx, current_keyspace, &stmt](const auto& m) -> coroutine::Task<ExecutionResult> {
+        auto run_child = [&schema, tx, &ctx, time, current_keyspace, &stmt](const auto& m) -> coroutine::Task<ExecutionResult> {
             using M     = Decay<decltype(m)>;
             M child_mod = m;
             if (child_mod.using_parameters.length == 0) {
@@ -1574,7 +1171,7 @@ namespace cql::engine {
                     .message = AutoString8("Conditional statements (IF / IF NOT EXISTS) inside BATCH are not supported"),
                 };
             }
-            co_return co_await execute_mutation(schema, tx, ctx, current_keyspace, child_mod);
+            co_return co_await execute_mutation(schema, tx, ctx, time, current_keyspace, child_mod);
         };
 
         for (const auto& mod : stmt.statements) {

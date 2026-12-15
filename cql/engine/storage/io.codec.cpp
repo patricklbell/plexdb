@@ -20,49 +20,82 @@ using namespace cql::column_types;
 
 namespace cql::io {
     // ========================================================================
-    // row metadata
+    // row header and cells
     // ========================================================================
-    void write_row_metadata(Writer w, const RowMetadata& m) {
-        w(reinterpret_cast<const U8*>(&m.flags), sizeof(m.flags));
-        w(reinterpret_cast<const U8*>(&m.expiry_unix_ms), sizeof(m.expiry_unix_ms));
-        if ((m.flags & ROW_FLAG_MARKER_TTL) != 0) {
-            w(reinterpret_cast<const U8*>(&m.marker_expiry_unix_ms), sizeof(m.marker_expiry_unix_ms));
+    template<typename T>
+    static void put(Writer w, const T& v) {
+        w(reinterpret_cast<const U8*>(&v), sizeof(v));
+    }
+
+    template<typename T>
+    static coroutine::Task<T> take(Reader r) {
+        T v{};
+        co_await r(reinterpret_cast<U8*>(&v), sizeof(v));
+        co_return v;
+    }
+
+    RowHeader make_row_header(const cells::Row& row, cells::Liveness liveness) {
+        RowHeader h{.flags = 0, .expires_ms = liveness.expires_ms, .marker = row.marker, .deletion = row.deletion};
+        h.flags |= liveness.live && liveness.expires_ms != 0 ? ROW_EXPIRES : 0;
+        h.flags |= cells::has_marker(row.marker) ? ROW_HAS_MARKER : 0;
+        h.flags |= cells::has_marker(row.marker) && row.marker.expiry_ms != 0 ? ROW_MARKER_EXPIRES : 0;
+        h.flags |= cells::is_deletion(row.deletion) ? ROW_HAS_DELETION : 0;
+        return h;
+    }
+
+    void write_row_header(Writer w, const RowHeader& h) {
+        put(w, h.flags);
+        if ((h.flags & ROW_EXPIRES) != 0) {
+            put(w, h.expires_ms);
+        }
+        if ((h.flags & ROW_HAS_MARKER) != 0) {
+            put(w, h.marker.ts_us);
+        }
+        if ((h.flags & ROW_MARKER_EXPIRES) != 0) {
+            put(w, h.marker.expiry_ms);
+        }
+        if ((h.flags & ROW_HAS_DELETION) != 0) {
+            put(w, h.deletion.ts_us);
+            put(w, h.deletion.local_ms);
         }
     }
 
-    void write_cell_metadata(Writer w, const CellMetadata& m) {
-        w(reinterpret_cast<const U8*>(&m.flags), sizeof(m.flags));
-        if (cell_has_ttl(m)) {
-            w(reinterpret_cast<const U8*>(&m.expiry_unix_ms), sizeof(m.expiry_unix_ms));
+    coroutine::Task<RowHeader> read_row_header(Reader r) {
+        RowHeader h{};
+        h.flags = co_await take<U8>(r);
+        if ((h.flags & ROW_EXPIRES) != 0) {
+            h.expires_ms = co_await take<S64>(r);
         }
-        if (cell_has_writetime(m)) {
-            w(reinterpret_cast<const U8*>(&m.writetime_us), sizeof(m.writetime_us));
+        if ((h.flags & ROW_HAS_MARKER) != 0) {
+            h.marker.ts_us = co_await take<S64>(r);
+        }
+        if ((h.flags & ROW_MARKER_EXPIRES) != 0) {
+            h.marker.expiry_ms = co_await take<S64>(r);
+        }
+        if ((h.flags & ROW_HAS_DELETION) != 0) {
+            h.deletion.ts_us    = co_await take<S64>(r);
+            h.deletion.local_ms = co_await take<S64>(r);
+        }
+        co_return h;
+    }
+
+    // @note a cell that is neither a tombstone nor expiring stores no deletion time
+    void write_cell_info(Writer w, const cells::CellInfo& c) {
+        put(w, c.flags);
+        put(w, c.ts_us);
+        if (c.flags != 0) {
+            put(w, c.local_deletion_ms);
         }
     }
 
-    coroutine::Task<CellMetadata> read_cell_metadata(Reader r) {
-        CellMetadata m;
-        co_await r(reinterpret_cast<U8*>(&m.flags), sizeof(m.flags));
-        if (cell_has_ttl(m)) {
-            co_await r(reinterpret_cast<U8*>(&m.expiry_unix_ms), sizeof(m.expiry_unix_ms));
+    coroutine::Task<cells::CellInfo> read_cell_info(Reader r) {
+        cells::CellInfo c{};
+        c.flags = co_await take<U8>(r);
+        c.ts_us = co_await take<S64>(r);
+        if (c.flags != 0) {
+            c.local_deletion_ms = co_await take<S64>(r);
         }
-        if (cell_has_writetime(m)) {
-            co_await r(reinterpret_cast<U8*>(&m.writetime_us), sizeof(m.writetime_us));
-        }
-        co_return m;
-    }
-
-    coroutine::Task<void> skip_cell_metadata(Reader r, U8 flags) {
-        U64 to_skip = 0;
-        if ((flags & CELL_FLAG_HAS_TTL) != 0) {
-            to_skip += sizeof(S64);
-        }
-        if ((flags & CELL_FLAG_HAS_WRITETIME) != 0) {
-            to_skip += sizeof(S64);
-        }
-        if (to_skip > 0) {
-            co_await r(nullptr, to_skip);
-        }
+        co_return c;
     }
 
     void write_mask_bits(Writer w, ColumnActiveChecker is_set, U64 column_count) {

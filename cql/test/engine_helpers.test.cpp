@@ -52,7 +52,7 @@ namespace cql::test {
     }
 
     static void load(Database& d) {
-        d.database = engine::Database{.pager = &d.pager, .schemas = {}, .node = {}};
+        d.database = engine::Database{.pager = &d.pager, .schemas = {}, .node = {}, .clock = {}};
         run_test_task(engine::load_schema(d.database));
     }
 
