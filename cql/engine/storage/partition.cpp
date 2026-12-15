@@ -227,11 +227,31 @@ namespace cql::engine {
         return key::compare_clustering(*tbl, a, b);
     }
 
+    static bool range_covers(const schema::Table* tbl, const cells::RangeTombstone& rt, KeyView ck) {
+        if (rt.start.present) {
+            Ordering o = compare_ck(tbl, ck, key_view(rt.start.key));
+            if (o == Ordering::Less || (o == Ordering::Equal && !rt.start.inclusive)) {
+                return false;
+            }
+        }
+        if (rt.end.present) {
+            Ordering o = compare_ck(tbl, ck, key_view(rt.end.key));
+            if (o == Ordering::Greater || (o == Ordering::Equal && !rt.end.inclusive)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The deletion that covers `ck`: the partition's, or a later range's.
     static cells::DeletionTime covering_deletion(const PartitionState& p, KeyView ck) {
-        const schema::Table* tbl = p.tbl;
-        return cells::covering_deletion(p.deleted.deletions, ck, [tbl](KeyView a, KeyView b) {
-            return compare_ck(tbl, a, b);
-        });
+        cells::DeletionTime out = p.deleted.deletions.partition;
+        for (const cells::RangeTombstone& rt : p.deleted.deletions.ranges) {
+            if (rt.deletion.ts_us > out.ts_us && range_covers(p.tbl, rt, ck)) {
+                out = rt.deletion;
+            }
+        }
+        return out;
     }
 
     static schema::ClusteringBTree<pager::WriteHandle> clustering_tree(const PartitionState& p) {
@@ -493,9 +513,6 @@ namespace cql::engine {
         const schema::Table* tbl  = p.tbl;
         auto                 tree = clustering_tree(p);
         auto                 end  = btree::end<U64>(tree);
-        auto                 cmp  = [tbl](KeyView a, KeyView b) {
-            return compare_ck(tbl, a, b);
-        };
         if (all || cells::is_deletion(deletions.partition)) {
             for (auto it = co_await btree::begin<U64>(tree); it != end; co_await it.advance()) {
                 push_back(keys, copy_key(it.key()));
@@ -506,10 +523,10 @@ namespace cql::engine {
             auto it = rt.start.present ? co_await btree::find_it<U64, btree::SearchStrategy::FirstGreaterEqual>(tree, key_view(rt.start.key)) : co_await btree::begin<U64>(tree);
             for (; it != end; co_await it.advance()) {
                 KeyView k = it.key();
-                if (rt.end.present && cmp(k, key_view(rt.end.key)) == Ordering::Greater) {
+                if (rt.end.present && compare_ck(tbl, k, key_view(rt.end.key)) == Ordering::Greater) {
                     break;
                 }
-                if (cells::range_covers(rt, k, cmp)) {
+                if (range_covers(tbl, rt, k)) {
                     push_back(keys, copy_key(k));
                 }
             }

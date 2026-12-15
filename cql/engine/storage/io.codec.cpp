@@ -22,6 +22,10 @@ namespace cql::io {
     // ========================================================================
     // row header and cells
     // ========================================================================
+    bool row_is_expired(const RowHeader& h, S64 now_ms) {
+        return (h.flags & ROW_EXPIRES) != 0 && h.expires_ms <= now_ms;
+    }
+
     template<typename T>
     static void put(Writer w, const T& v) {
         w(reinterpret_cast<const U8*>(&v), sizeof(v));

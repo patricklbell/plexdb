@@ -23,13 +23,9 @@ export namespace cql::cells {
         S64 local_ms = 0;
     };
 
-    inline bool is_deletion(DeletionTime d) {
-        return d.ts_us != NO_TIMESTAMP;
-    }
+    bool is_deletion(DeletionTime d);
 
-    inline bool shadows(DeletionTime d, S64 ts_us) {
-        return ts_us <= d.ts_us;
-    }
+    bool shadows(DeletionTime d, S64 ts_us);
 
     DeletionTime later_deletion(DeletionTime a, DeletionTime b);
 
@@ -47,18 +43,10 @@ export namespace cql::cells {
         U8  flags             = 0;
     };
 
-    inline bool has_cell(const CellInfo& c) {
-        return c.ts_us != NO_TIMESTAMP;
-    }
-    inline bool is_tombstone(const CellInfo& c) {
-        return (c.flags & CELL_TOMBSTONE) != 0;
-    }
-    inline bool is_expiring(const CellInfo& c) {
-        return (c.flags & CELL_EXPIRING) != 0;
-    }
-    inline bool is_live(const CellInfo& c, S64 now_ms) {
-        return has_cell(c) && !is_tombstone(c) && (!is_expiring(c) || now_ms < c.local_deletion_ms);
-    }
+    bool has_cell(const CellInfo& c);
+    bool is_tombstone(const CellInfo& c);
+    bool is_expiring(const CellInfo& c);
+    bool is_live(const CellInfo& c, S64 now_ms);
 
     CellInfo live_cell(S64 ts_us, S64 expiry_ms = 0);
     CellInfo tombstone_cell(S64 ts_us, S64 now_ms);
@@ -69,12 +57,8 @@ export namespace cql::cells {
         S64 expiry_ms = 0; // 0: never expires
     };
 
-    inline bool has_marker(const Marker& m) {
-        return m.ts_us != NO_TIMESTAMP;
-    }
-    inline bool is_live(const Marker& m, S64 now_ms) {
-        return has_marker(m) && (m.expiry_ms == 0 || now_ms < m.expiry_ms);
-    }
+    bool has_marker(const Marker& m);
+    bool is_live(const Marker& m, S64 now_ms);
 
     // A row, or a partition's static row. `values` and `cells` have one slot per table column.
     // @note values[i] is a live value or Null: tombstones, and cells expired when the row was
@@ -132,44 +116,11 @@ export namespace cql::cells {
         DeletionTime    deletion;
     };
 
-    // `compare` orders clustering keys, a prefix comparing equal to the keys it starts.
-    template<typename Compare>
-    bool range_covers(const RangeTombstone& rt, TArrayView<const U8, U16> ck, const Compare& compare) {
-        auto view = [](const DynamicArray<U8>& k) {
-            return TArrayView<const U8, U16>(k.ptr, static_cast<U16>(k.length));
-        };
-        if (rt.start.present) {
-            Ordering o = compare(ck, view(rt.start.key));
-            if (o == Ordering::Less || (o == Ordering::Equal && !rt.start.inclusive)) {
-                return false;
-            }
-        }
-        if (rt.end.present) {
-            Ordering o = compare(ck, view(rt.end.key));
-            if (o == Ordering::Greater || (o == Ordering::Equal && !rt.end.inclusive)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     // The deletions a partition keeps apart from its live rows.
     struct PartitionDeletions {
         DeletionTime                 partition;
         DynamicArray<RangeTombstone> ranges;
     };
-
-    // The deletion that covers clustering key `ck`: the partition's, or a later range's.
-    template<typename Compare>
-    DeletionTime covering_deletion(const PartitionDeletions& d, TArrayView<const U8, U16> ck, const Compare& compare) {
-        DeletionTime out = d.partition;
-        for (const RangeTombstone& rt : d.ranges) {
-            if (rt.deletion.ts_us > out.ts_us && range_covers(rt, ck, compare)) {
-                out = rt.deletion;
-            }
-        }
-        return out;
-    }
 
     // Adds `rt` unless the partition deletion or an equal range with a later deletion covers it.
     // @profile ranges are not coalesced, so a partition's deletions grow with each range delete
@@ -180,7 +131,5 @@ export namespace cql::cells {
     // a partition deletion deleted before it.
     void purge_deletions(PartitionDeletions& d, S64 gc_before_ms);
 
-    inline bool is_empty(const PartitionDeletions& d) {
-        return !is_deletion(d.partition) && d.ranges.length == 0;
-    }
+    bool is_empty(const PartitionDeletions& d);
 }

@@ -42,9 +42,7 @@ export namespace cql::io {
         cells::DeletionTime deletion;
     };
 
-    inline bool row_is_expired(const RowHeader& h, S64 now_ms) {
-        return (h.flags & ROW_EXPIRES) != 0 && h.expires_ms <= now_ms;
-    }
+    bool row_is_expired(const RowHeader& h, S64 now_ms);
 
     // The header for `row`: its marker and deletion, and when it stops being live.
     RowHeader make_row_header(const cells::Row& row, cells::Liveness liveness);

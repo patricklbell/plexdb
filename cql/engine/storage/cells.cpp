@@ -7,6 +7,42 @@ import plexdb.dynamic.tagged_union;
 import cql.language.codec;
 
 namespace cql::cells {
+    bool is_deletion(DeletionTime d) {
+        return d.ts_us != NO_TIMESTAMP;
+    }
+
+    bool shadows(DeletionTime d, S64 ts_us) {
+        return ts_us <= d.ts_us;
+    }
+
+    bool has_cell(const CellInfo& c) {
+        return c.ts_us != NO_TIMESTAMP;
+    }
+
+    bool is_tombstone(const CellInfo& c) {
+        return (c.flags & CELL_TOMBSTONE) != 0;
+    }
+
+    bool is_expiring(const CellInfo& c) {
+        return (c.flags & CELL_EXPIRING) != 0;
+    }
+
+    bool is_live(const CellInfo& c, S64 now_ms) {
+        return has_cell(c) && !is_tombstone(c) && (!is_expiring(c) || now_ms < c.local_deletion_ms);
+    }
+
+    bool has_marker(const Marker& m) {
+        return m.ts_us != NO_TIMESTAMP;
+    }
+
+    bool is_live(const Marker& m, S64 now_ms) {
+        return has_marker(m) && (m.expiry_ms == 0 || now_ms < m.expiry_ms);
+    }
+
+    bool is_empty(const PartitionDeletions& d) {
+        return !is_deletion(d.partition) && d.ranges.length == 0;
+    }
+
     DeletionTime later_deletion(DeletionTime a, DeletionTime b) {
         if (a.ts_us != b.ts_us) {
             return a.ts_us > b.ts_us ? a : b;
