@@ -69,40 +69,40 @@ namespace {
         return eq;
     }
 
-    struct Merger {
+    struct Reconciler {
         type::Type                      int_type = type::create_basic(type::Basic::int_);
         DynamicArray<const type::Type*> types;
 
-        Merger() {
+        Reconciler() {
             for (U64 i = 0; i < SLOTS; i++) {
                 push_back(types, static_cast<const type::Type*>(&int_type));
             }
         }
 
         cells::Row operator()(cells::Row a, cells::Row b) const {
-            cells::merge(a, move(b), TArrayView<const type::Type* const, U64>(types.ptr, types.length), NOW_MS);
+            cells::reconcile_row(a, move(b), TArrayView<const type::Type* const, U64>(types.ptr, types.length), NOW_MS);
             return a;
         }
     };
 }
 
 TEST_CASE("merging rows is commutative, associative and idempotent", "[cql][cells]") {
-    Merger merge;
-    Random r{.state = 0x9e3779b97f4a7c15ULL};
+    Reconciler reconcile;
+    Random     r{.state = 0x9e3779b97f4a7c15ULL};
     for (int i = 0; i < 2000; i++) {
         cells::Row a = random_row(r);
         cells::Row b = random_row(r);
         cells::Row c = random_row(r);
-        CHECK(same(merge(a, b), merge(b, a)));
-        CHECK(same(merge(merge(a, b), c), merge(a, merge(b, c))));
-        cells::Row ab = merge(a, b);
-        CHECK(same(merge(ab, ab), ab));
-        CHECK(same(merge(ab, b), ab));
+        CHECK(same(reconcile(a, b), reconcile(b, a)));
+        CHECK(same(reconcile(reconcile(a, b), c), reconcile(a, reconcile(b, c))));
+        cells::Row ab = reconcile(a, b);
+        CHECK(same(reconcile(ab, ab), ab));
+        CHECK(same(reconcile(ab, b), ab));
     }
 }
 
 TEST_CASE("a deletion shadows writes at or before its timestamp", "[cql][cells]") {
-    Merger     merge;
+    Reconciler reconcile;
     cells::Row row = cells::empty_row(SLOTS);
     row.marker     = cells::Marker{.ts_us = 10, .expiry_ms = 0};
     row.cells[0]   = cells::live_cell(10);
@@ -112,7 +112,7 @@ TEST_CASE("a deletion shadows writes at or before its timestamp", "[cql][cells]"
 
     cells::Row deletion = cells::empty_row(SLOTS);
     deletion.deletion   = cells::DeletionTime{.ts_us = 20, .local_ms = 0};
-    cells::Row merged   = merge(row, deletion);
+    cells::Row merged   = reconcile(row, deletion);
     CHECK(!cells::has_marker(merged.marker));
     CHECK(!cells::has_cell(merged.cells[0]));
     CHECK(get<S32>(merged.values[1]) == 2);
@@ -120,18 +120,18 @@ TEST_CASE("a deletion shadows writes at or before its timestamp", "[cql][cells]"
 }
 
 TEST_CASE("an expired cell becomes a tombstone that still shadows older writes", "[cql][cells]") {
-    Merger     merge;
+    Reconciler reconcile;
     cells::Row row = cells::empty_row(SLOTS);
     row.cells[0]   = cells::live_cell(20, NOW_MS - 1);
     row.values[0]  = S32(1);
-    cells::settle(row, NOW_MS, 0);
+    cells::expire_and_purge(row, NOW_MS, 0);
     CHECK(cells::is_tombstone(row.cells[0]));
 
     cells::Row older = cells::empty_row(SLOTS);
     older.cells[0]   = cells::live_cell(10);
     older.values[0]  = S32(2);
-    CHECK(cells::is_tombstone(merge(row, older).cells[0]));
+    CHECK(cells::is_tombstone(reconcile(row, older).cells[0]));
 
-    cells::settle(row, NOW_MS, NOW_MS);
+    cells::expire_and_purge(row, NOW_MS, NOW_MS);
     CHECK(!cells::has_cell(row.cells[0]));
 }

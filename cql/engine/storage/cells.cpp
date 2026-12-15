@@ -7,7 +7,7 @@ import plexdb.dynamic.tagged_union;
 import cql.language.codec;
 
 namespace cql::cells {
-    DeletionTime later(DeletionTime a, DeletionTime b) {
+    DeletionTime later_deletion(DeletionTime a, DeletionTime b) {
         if (a.ts_us != b.ts_us) {
             return a.ts_us > b.ts_us ? a : b;
         }
@@ -60,7 +60,7 @@ namespace cql::cells {
         return is_expiring(c) ? c.local_deletion_ms : MAX_S64;
     }
 
-    bool supersedes(const CellInfo& a, const ColumnValue& a_value, const CellInfo& b, const ColumnValue& b_value, const type::Type& type, S64 now_ms) {
+    bool cell_wins_reconciliation(const CellInfo& a, const ColumnValue& a_value, const CellInfo& b, const ColumnValue& b_value, const type::Type& type, S64 now_ms) {
         if (a.ts_us != b.ts_us) {
             return a.ts_us > b.ts_us;
         }
@@ -90,21 +90,21 @@ namespace cql::cells {
         return type_matches_tag<type::Basic>(type.value) && get<type::Basic>(type.value) == type::Basic::counter;
     }
 
-    void merge(Row& row, Row update, TArrayView<const type::Type* const, U64> types, S64 now_ms) {
+    void reconcile_row(Row& row, Row update, TArrayView<const type::Type* const, U64> types, S64 now_ms) {
         if (update.marker.ts_us > row.marker.ts_us || (update.marker.ts_us == row.marker.ts_us && marker_rank(update.marker) > marker_rank(row.marker))) {
             row.marker = update.marker;
         }
-        row.deletion = later(row.deletion, update.deletion);
+        row.deletion = later_deletion(row.deletion, update.deletion);
         for (U64 i = 0; i < update.cells.length && i < row.cells.length; i++) {
             // @note a counter update already holds the sum it read, so it replaces the stored
             // cell rather than reconciling with it
             bool counter_update = is_counter(*types[i]) && is_live(update.cells[i], now_ms);
-            if (has_cell(update.cells[i]) && (counter_update || supersedes(update.cells[i], update.values[i], row.cells[i], row.values[i], *types[i], now_ms))) {
+            if (has_cell(update.cells[i]) && (counter_update || cell_wins_reconciliation(update.cells[i], update.values[i], row.cells[i], row.values[i], *types[i], now_ms))) {
                 row.cells[i]  = update.cells[i];
                 row.values[i] = move(update.values[i]);
             }
         }
-        shadow(row, DeletionTime{});
+        drop_shadowed(row, DeletionTime{});
     }
 
     static void clear_slot(Row& row, U64 slot) {
@@ -112,8 +112,8 @@ namespace cql::cells {
         row.values[slot] = ColumnValue{Null{}};
     }
 
-    void shadow(Row& row, DeletionTime outer) {
-        DeletionTime effective = later(outer, row.deletion);
+    void drop_shadowed(Row& row, DeletionTime outer) {
+        DeletionTime effective = later_deletion(outer, row.deletion);
         if (row.deletion.ts_us <= outer.ts_us) {
             row.deletion = DeletionTime{};
         }
@@ -130,13 +130,13 @@ namespace cql::cells {
         }
     }
 
-    void shadow_slot(Row& row, U64 slot, S64 dropped_at_us) {
+    void drop_cells_until(Row& row, U64 slot, S64 dropped_at_us) {
         if (slot < row.cells.length && has_cell(row.cells[slot]) && row.cells[slot].ts_us <= dropped_at_us) {
             clear_slot(row, slot);
         }
     }
 
-    void settle(Row& row, S64 now_ms, S64 gc_before_ms) {
+    void expire_and_purge(Row& row, S64 now_ms, S64 gc_before_ms) {
         if (has_marker(row.marker) && !is_live(row.marker, now_ms)) {
             row.marker = Marker{};
         }
@@ -155,7 +155,7 @@ namespace cql::cells {
         }
     }
 
-    Liveness liveness(const Row& row, TArrayView<const U64, U64> liveness_slots, S64 now_ms) {
+    Liveness row_liveness(const Row& row, TArrayView<const U64, U64> liveness_slots, S64 now_ms) {
         bool live    = is_live(row.marker, now_ms);
         bool forever = live && row.marker.expiry_ms == 0;
         S64  expires = live ? row.marker.expiry_ms : 0;
@@ -183,20 +183,20 @@ namespace cql::cells {
         return a.present == b.present && (!a.present || (a.inclusive == b.inclusive && a.key.length == b.key.length && os::memory_compare(a.key.ptr, b.key.ptr, a.key.length) == 0));
     }
 
-    void add_range(PartitionDeletions& d, RangeTombstone rt) {
+    void add_range_tombstone(PartitionDeletions& d, RangeTombstone rt) {
         if (shadows(d.partition, rt.deletion.ts_us)) {
             return;
         }
         for (RangeTombstone& existing : d.ranges) {
             if (same_bound(existing.start, rt.start) && same_bound(existing.end, rt.end)) {
-                existing.deletion = later(existing.deletion, rt.deletion);
+                existing.deletion = later_deletion(existing.deletion, rt.deletion);
                 return;
             }
         }
         push_back(d.ranges, move(rt));
     }
 
-    void settle(PartitionDeletions& d, S64 gc_before_ms) {
+    void purge_deletions(PartitionDeletions& d, S64 gc_before_ms) {
         if (is_deletion(d.partition) && d.partition.local_ms < gc_before_ms) {
             d.partition = DeletionTime{};
         }

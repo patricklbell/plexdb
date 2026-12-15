@@ -37,7 +37,7 @@ export namespace cql::engine {
     };
 
     // Merges `write` into the stored partition and maintains the table's secondary indexes.
-    coroutine::Task<void> apply(pager::WriteHandle tx, schema::Table* tbl, const PartitionWrite& write, S64 now_ms);
+    coroutine::Task<void> apply_partition_write(pager::WriteHandle tx, schema::Table* tbl, const PartitionWrite& write, S64 now_ms);
 
     // The live values of a row and its partition's static row, every slot filled; cells hold
     // their write metadata. An absent row reads as an empty one.

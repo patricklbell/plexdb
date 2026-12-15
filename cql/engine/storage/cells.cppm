@@ -32,7 +32,7 @@ export namespace cql::cells {
         return ts_us <= d.ts_us;
     }
 
-    DeletionTime later(DeletionTime a, DeletionTime b);
+    DeletionTime later_deletion(DeletionTime a, DeletionTime b);
 
     enum CellFlags : U8 {
         CELL_TOMBSTONE = 0x01,
@@ -90,31 +90,31 @@ export namespace cql::cells {
     Row  empty_row(U64 column_count);
     bool has_value(const Row& row, U64 slot);
 
-    // The cell that wins between two writes of one slot: the higher timestamp; at equal
-    // timestamps a tombstone, then the later deletion, then the greater value, then the later
-    // expiry. `type` is the slot's column type.
-    bool supersedes(const CellInfo& a, const ColumnValue& a_value, const CellInfo& b, const ColumnValue& b_value, const type::Type& type, S64 now_ms);
+    // Whether write `a` of a slot wins over write `b` under last-write-wins: the higher timestamp;
+    // at equal timestamps a tombstone, then the later deletion, then the greater value, then the
+    // later expiry. `type` is the slot's column type.
+    bool cell_wins_reconciliation(const CellInfo& a, const ColumnValue& a_value, const CellInfo& b, const ColumnValue& b_value, const type::Type& type, S64 now_ms);
 
-    // Merges `update` into `row` slot by slot. `types` has one entry per slot.
-    void merge(Row& row, Row update, TArrayView<const type::Type* const, U64> types, S64 now_ms);
+    // Reconciles `update` into `row` slot by slot, by last-write-wins. `types` has one entry per slot.
+    void reconcile_row(Row& row, Row update, TArrayView<const type::Type* const, U64> types, S64 now_ms);
 
     // Drops what `outer` (a partition or range deletion) or the row's own deletion shadows, and
     // the row's deletion when `outer` already covers it.
-    void shadow(Row& row, DeletionTime outer);
+    void drop_shadowed(Row& row, DeletionTime outer);
 
     // Drops the cells of `slot` written at or before `dropped_at_us`.
-    void shadow_slot(Row& row, U64 slot, S64 dropped_at_us);
+    void drop_cells_until(Row& row, U64 slot, S64 dropped_at_us);
 
     // Turns cells that expired by `now_ms` into tombstones, drops an expired marker, and drops
     // tombstones deleted before `gc_before_ms`.
-    void settle(Row& row, S64 now_ms, S64 gc_before_ms);
+    void expire_and_purge(Row& row, S64 now_ms, S64 gc_before_ms);
 
     // Until when a row is live, judged by its marker and the cells in `liveness_slots`.
     struct Liveness {
         bool live       = false;
         S64  expires_ms = 0; // 0: never, while live
     };
-    Liveness liveness(const Row& row, TArrayView<const U64, U64> liveness_slots, S64 now_ms);
+    Liveness row_liveness(const Row& row, TArrayView<const U64, U64> liveness_slots, S64 now_ms);
 
     // Whether the row records a deletion that must outlive its live data.
     bool has_tombstones(const Row& row);
@@ -135,7 +135,7 @@ export namespace cql::cells {
 
     // `compare` orders clustering keys, a prefix comparing equal to the keys it starts.
     template<typename Compare>
-    bool covers(const RangeTombstone& rt, TArrayView<const U8, U16> ck, const Compare& compare) {
+    bool range_covers(const RangeTombstone& rt, TArrayView<const U8, U16> ck, const Compare& compare) {
         auto view = [](const DynamicArray<U8>& k) {
             return TArrayView<const U8, U16>(k.ptr, static_cast<U16>(k.length));
         };
@@ -162,10 +162,10 @@ export namespace cql::cells {
 
     // The deletion that covers clustering key `ck`: the partition's, or a later range's.
     template<typename Compare>
-    DeletionTime covering(const PartitionDeletions& d, TArrayView<const U8, U16> ck, const Compare& compare) {
+    DeletionTime covering_deletion(const PartitionDeletions& d, TArrayView<const U8, U16> ck, const Compare& compare) {
         DeletionTime out = d.partition;
         for (const RangeTombstone& rt : d.ranges) {
-            if (rt.deletion.ts_us > out.ts_us && covers(rt, ck, compare)) {
+            if (rt.deletion.ts_us > out.ts_us && range_covers(rt, ck, compare)) {
                 out = rt.deletion;
             }
         }
@@ -175,11 +175,11 @@ export namespace cql::cells {
     // Adds `rt` unless the partition deletion or an equal range with a later deletion covers it.
     // @profile ranges are not coalesced, so a partition's deletions grow with each range delete
     // until they are purged.
-    void add_range(PartitionDeletions& d, RangeTombstone rt);
+    void add_range_tombstone(PartitionDeletions& d, RangeTombstone rt);
 
     // Drops ranges the partition deletion shadows or that were deleted before `gc_before_ms`, and
     // a partition deletion deleted before it.
-    void settle(PartitionDeletions& d, S64 gc_before_ms);
+    void purge_deletions(PartitionDeletions& d, S64 gc_before_ms);
 
     inline bool is_empty(const PartitionDeletions& d) {
         return !is_deletion(d.partition) && d.ranges.length == 0;

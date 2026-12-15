@@ -125,7 +125,7 @@ namespace cql::engine {
         };
     }
 
-    static cells::DeletionTime deletion_of(const CellStamp& stamp) {
+    static cells::DeletionTime deletion_at(const CellStamp& stamp) {
         return cells::DeletionTime{.ts_us = stamp.ts_us, .local_ms = stamp.now_ms};
     }
 
@@ -742,7 +742,7 @@ namespace cql::engine {
     //   A statement's assignments resolve to cells before storage merges them. Only assignments
     //   that read the column they write (collection operations, counters) read the stored row.
     // ========================================================================
-    static bool reads_current(const planner::MutationSpec& spec) {
+    static bool reads_stored_row(const planner::MutationSpec& spec) {
         for (const auto& upd : spec.updates) {
             if (!type_matches_tag<Evaluated>(upd.new_value)) {
                 return true;
@@ -753,7 +753,7 @@ namespace cql::engine {
 
     // The cells a mutation's updates write to a row whose live values are `current`: the touched
     // slots, live where they hold a value and tombstones where they were cleared.
-    static coroutine::Task<cells::Row> resolve_updates(const schema::Table* tbl, cells::Row current, const planner::MutationSpec& spec, const CellStamp& stamp, const EvalContext& ctx) {
+    static coroutine::Task<cells::Row> resolve_update_cells(const schema::Table* tbl, cells::Row current, const planner::MutationSpec& spec, const CellStamp& stamp, const EvalContext& ctx) {
         DynamicArray<bool> present, touched;
         resize(present, tbl->cols.length);
         resize(touched, tbl->cols.length);
@@ -777,7 +777,7 @@ namespace cql::engine {
     }
 
     // The cells of `row` in the slots `keep` accepts, or empty when it has none there.
-    static Optional<cells::Row> slots_of(const schema::Table* tbl, const cells::Row& row, bool (*keep)(const schema::Table*, U64)) {
+    static Optional<cells::Row> cells_in_slots(const schema::Table* tbl, const cells::Row& row, bool (*keep)(const schema::Table*, U64)) {
         cells::Row out = cells::empty_row(tbl->cols.length);
         bool       any = false;
         for (U64 i = 0; i < tbl->cols.length; i++) {
@@ -816,7 +816,7 @@ namespace cql::engine {
         PartitionWrite write{.pk = locator.pk.begin, .key_values = key_values_of(tbl, locator), .deletions = {}, .static_row = {}, .rows = {}};
 
         if (spec.is_full_delete) {
-            cells::DeletionTime d = deletion_of(stamp);
+            cells::DeletionTime d = deletion_at(stamp);
             if (ck_less || (!locator.ck.is_equality && !locator.ck.has_begin && !locator.ck.has_end)) {
                 write.deletions.partition = d;
             } else if (locator.ck.is_equality) {
@@ -824,27 +824,27 @@ namespace cql::engine {
                 row.deletion   = d;
                 push_back(write.rows, RowWrite{.ck = locator.ck.begin, .row = move(row)});
             } else {
-                cells::add_range(write.deletions, cells::RangeTombstone{
-                                                      .start    = bound_of(locator.ck.has_begin, locator.ck.begin_inclusive, locator.ck.begin),
-                                                      .end      = bound_of(locator.ck.has_end, locator.ck.end_inclusive, locator.ck.end),
-                                                      .deletion = d,
-                                                  });
+                cells::add_range_tombstone(write.deletions, cells::RangeTombstone{
+                                                                .start    = bound_of(locator.ck.has_begin, locator.ck.begin_inclusive, locator.ck.begin),
+                                                                .end      = bound_of(locator.ck.has_end, locator.ck.end_inclusive, locator.ck.end),
+                                                                .deletion = d,
+                                                            });
             }
-            co_await apply(tx, tbl, write, stamp.now_ms);
+            co_await apply_partition_write(tx, tbl, write, stamp.now_ms);
             co_return;
         }
 
         const bool                writes_row = ck_less || locator.ck.is_equality;
         TArrayView<const U8, U16> ck         = writes_row && !ck_less ? TArrayView<const U8, U16>(locator.ck.begin.ptr, U16(locator.ck.begin.length)) : TArrayView<const U8, U16>(nullptr, 0);
-        cells::Row                current    = reads_current(spec) ? co_await read_live_row(tx, tbl, TArrayView<const U8, U16>(locator.pk.begin.ptr, U16(locator.pk.begin.length)), ck) : cells::empty_row(tbl->cols.length);
-        cells::Row                update     = co_await resolve_updates(tbl, move(current), spec, stamp, ctx);
-        write.static_row                     = slots_of(tbl, update, is_static_slot);
+        cells::Row                current    = reads_stored_row(spec) ? co_await read_live_row(tx, tbl, TArrayView<const U8, U16>(locator.pk.begin.ptr, U16(locator.pk.begin.length)), ck) : cells::empty_row(tbl->cols.length);
+        cells::Row                update     = co_await resolve_update_cells(tbl, move(current), spec, stamp, ctx);
+        write.static_row                     = cells_in_slots(tbl, update, is_static_slot);
         if (writes_row) {
-            if (Optional<cells::Row> regular = slots_of(tbl, update, is_regular_slot)) {
+            if (Optional<cells::Row> regular = cells_in_slots(tbl, update, is_regular_slot)) {
                 push_back(write.rows, RowWrite{.ck = ck_less ? DynamicArray<U8>{} : locator.ck.begin, .row = move(*regular)});
             }
         }
-        co_await apply(tx, tbl, write, stamp.now_ms);
+        co_await apply_partition_write(tx, tbl, write, stamp.now_ms);
     }
 
     // ========================================================================
@@ -1016,7 +1016,7 @@ namespace cql::engine {
                     U64 pk_ci               = tbl->partition_key_col_indices[i];
                     write.key_values[pk_ci] = co_await materialize_as_column_value(partition_evals[i], tbl->cols[pk_ci].type, ctx);
                 }
-                write.static_row = slots_of(tbl, row, is_static_slot);
+                write.static_row = cells_in_slots(tbl, row, is_static_slot);
                 if (!schema::has_clustering_keys(*tbl) || needs_clustering_row) {
                     for (U64 ci = 0; ci < tbl->cols.length; ci++) {
                         if (!is_regular_slot(tbl, ci)) {
@@ -1026,7 +1026,7 @@ namespace cql::engine {
                     }
                     push_back(write.rows, RowWrite{.ck = move(ck_bytes), .row = move(row)});
                 }
-                co_await apply(tx, tbl, write, stamp.now_ms);
+                co_await apply_partition_write(tx, tbl, write, stamp.now_ms);
                 co_return Done{};
             } else if constexpr (SameAs<T, Insert::JsonClause>) {
                 co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("INSERT ... JSON is not supported")};
