@@ -565,8 +565,6 @@ namespace cql::engine {
         return schema::make_table(move(desc));
     }
 
-    // @note the cells a drop shadows are removed now, so a later re-add of the column shows only
-    // the cells written after the drop
     static coroutine::Task<ExecutionResult> drop_columns(const schema::Schema& schema, pager::WriteHandle tx, WriteTime time, String8 ks_name, const schema::Table& tbl, const AlterTable::DropColumnInstruction& instr, store::Changes& changes) {
         // Every column is checked before any is dropped, so a rejected statement changes nothing.
         DynamicArray<U64> doomed;

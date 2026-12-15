@@ -36,8 +36,7 @@ export namespace cql::engine {
     // values, static slots the static row's cells. 0 for a page reads nothing from it.
     coroutine::Task<cells::Row> read_row_cells(pager::ReadHandle tx, const schema::Table* tbl, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes = NO_CK_BYTES);
 
-    // The slots a clustering row or a static row stores. A dropped column keeps its slot, and its
-    // cells written after the drop.
+    // The slots a clustering row or a static row stores.
     bool is_regular_slot(const schema::Table* tbl, U64 slot);
     bool is_static_slot(const schema::Table* tbl, U64 slot);
     // The slots whose live cells keep a row alive: regular columns that are not dropped.

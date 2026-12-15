@@ -27,7 +27,6 @@ export namespace cql::cells {
         return d.ts_us != NO_TIMESTAMP;
     }
 
-    // Whether a write at `ts_us` is shadowed by `d`.
     inline bool shadows(DeletionTime d, S64 ts_us) {
         return ts_us <= d.ts_us;
     }

@@ -340,8 +340,7 @@ export namespace cql {
         struct DropColumnInstruction {
             bool                     if_exists;
             DynamicArray<ColumnName> columns;
-            // USING TIMESTAMP: the column's cells written at or before it are dropped
-            Optional<S64> timestamp_us;
+            Optional<S64>            timestamp_us;
         };
 
         struct RenameColumnInstruction {

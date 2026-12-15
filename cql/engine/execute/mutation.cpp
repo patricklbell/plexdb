@@ -108,7 +108,6 @@ namespace cql::engine {
         return false;
     }
 
-    // What every cell a statement writes carries: its timestamp, and its expiry when it has a TTL.
     struct CellStamp {
         S64 ts_us     = 0;
         S64 now_ms    = 0;
@@ -739,8 +738,6 @@ namespace cql::engine {
 
     // ========================================================================
     // resolving writes
-    //   A statement's assignments resolve to cells before storage merges them. Only assignments
-    //   that read the column they write (collection operations, counters) read the stored row.
     // ========================================================================
     static bool reads_stored_row(const planner::MutationSpec& spec) {
         for (const auto& upd : spec.updates) {
@@ -985,7 +982,6 @@ namespace cql::engine {
                     co_return move(*bad_ts);
                 }
 
-                // @note every cell an INSERT writes shares the statement's timestamp and TTL, as does its marker
                 CellStamp  stamp = stamp_of(stmt.using_parameters, tbl->options.default_ttl_ms, time);
                 cells::Row row   = cells::empty_row(tbl->cols.length);
                 row.marker       = cells::Marker{.ts_us = stamp.ts_us, .expiry_ms = stamp.expiry_ms};
@@ -1136,8 +1132,7 @@ namespace cql::engine {
 
     coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Batch& stmt) {
         ZoneScopedN("engine::batch");
-        // @note batch-level USING TIMESTAMP/TTL falls through to children that don't supply their
-        // own; every child without a timestamp of its own shares the batch's.
+        // @note batch-level USING TIMESTAMP/TTL falls through to children that don't supply their own.
         bool batch_timestamp = has_using_timestamp(stmt.using_parameters);
         for (const auto& mod : stmt.statements) {
             bool child_timestamp = visit(mod.value, [](const auto& m) {

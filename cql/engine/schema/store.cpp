@@ -531,8 +531,6 @@ namespace cql::schema::store {
             assert_true_always(type.error == Error::None, "a stored column type does not resolve");
             return move(type.value);
         };
-        // @note a dropped column keeps its slot, so the cells written after the drop stay readable
-        // when it is re-added
         for (const Row* row : rows.dropped) {
             String8    name = text_of((*row)[ss::dropped_columns::column_name]);
             const U64* slot = find(slots, name);

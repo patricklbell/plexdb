@@ -16,7 +16,6 @@ using namespace plexdb;
 
 export namespace cql::engine {
     struct RequestOptions {
-        // The client's write timestamp, in microseconds; the server's clock when empty.
         Optional<S64> timestamp_us;
     };
 

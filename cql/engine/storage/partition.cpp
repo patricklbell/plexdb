@@ -216,7 +216,7 @@ namespace cql::engine {
         U64                              deletions_page = 0; // 0: no record stored
         StoredDeletions                  deleted;
         bool                             deleted_dirty = false;
-        bool                             row_removed   = false; // a live row stopped being live
+        bool                             row_removed   = false;
     };
 
     static TArrayView<const type::Type* const, U64> slot_types(const PartitionState& p) {
@@ -250,7 +250,6 @@ namespace cql::engine {
         cells::expire_and_purge(row, p.now_ms, p.gc_before_ms);
     }
 
-    // Keeps the cells of the slots `keep` accepts.
     static void keep_slots(const schema::Table* tbl, cells::Row& row, bool (*keep)(const schema::Table*, U64)) {
         for (U64 ci = 0; ci < row.cells.length; ci++) {
             if (!keep(tbl, ci)) {

@@ -66,7 +66,7 @@ export namespace cql::schema::store {
     coroutine::Task<void> drop_table(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table);
 
     coroutine::Task<void> add_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table, const Column& column, U64 slot);
-    // @note the column keeps its slot; cells written at or before `dropped_time_us` stay hidden
+    // @note the column keeps its slot
     coroutine::Task<void> drop_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table, const Column& column, S64 dropped_time_us);
     coroutine::Task<void> rename_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, const Table& table, U64 slot, String8 new_name);
 

@@ -50,7 +50,6 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    // `timestamp_us` is the client's default write timestamp, when it sent one.
     static coroutine::Task<RequestOutcome> execute_and_respond(Connection& c, engine::Database& database, S16 stream, const Statement& stmt, String8 keyspace, Optional<S64> timestamp_us) {
         Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
         RowsFrame rows{.frame = &rows_frame};

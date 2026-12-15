@@ -97,9 +97,8 @@ export namespace cql::schema {
     struct Column {
         // A slot whose column was dropped. Only a column re-added with the same name, type and
         // kind takes the slot again.
-        bool dropped = false;
-        // When the column was last dropped: its cells written at or before it are gone.
-        S64         dropped_at_us = MIN_S64;
+        bool        dropped       = false;
+        S64         dropped_at_us = MIN_S64; // MIN_S64: never dropped
         bool        is_static     = false;
         AutoString8 name;
         type::Type  type;
