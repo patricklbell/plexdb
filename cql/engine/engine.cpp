@@ -69,7 +69,7 @@ namespace cql::engine {
         pager::WriteTx tx     = co_await pager::begin_write(*database.pager);
         SchemaPin      schema = pin(database.schemas);
         // @note taken once the transaction begins, so server timestamps follow commit order
-        WriteTime       time{.timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.clock), .now_ms = S64(os::unix_ms_now())};
+        WriteTime       time{.timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.timestamp_clock), .now_ms = S64(os::unix_ms_now())};
         ExecutionResult result = co_await execute_mutation(schema.version->schema, tx.handle, EvalContext{}, time, keyspace, stmt);
         if (type_matches_tag<Failure>(result)) {
             co_await pager::abort(move(tx));
@@ -84,7 +84,7 @@ namespace cql::engine {
         pager::WriteTx         tx      = co_await pager::begin_write(*database.pager);
         SchemaPin              current = pin(database.schemas);
         schema::store::Changes changes;
-        WriteTime              time{.timestamp_us = next_timestamp(database.clock), .now_ms = S64(os::unix_ms_now())};
+        WriteTime              time{.timestamp_us = next_timestamp(database.timestamp_clock), .now_ms = S64(os::unix_ms_now())};
         ExecutionResult        result = co_await execute_ddl(current.version->schema, tx.handle, time, keyspace, changes, stmt);
         if (type_matches_tag<Failure>(result)) {
             co_await pager::abort(move(tx));

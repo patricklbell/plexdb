@@ -64,7 +64,7 @@ namespace {
         os::File         db{os::file_tmp()};
         os::File         wal{os::file_tmp()};
         Pager            pager;
-        engine::Database database{.pager = &pager, .schemas = {}, .node = {}, .clock = {}};
+        engine::Database database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}};
 
         Database() {
             run_test_task(create_test_pager(pager, pager::PagerFiles{

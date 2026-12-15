@@ -146,7 +146,7 @@ int main(int argc, char* argv[]) {
             .page_cache_pages    = page_cache_pages,
             .wal_initial_bytes   = wal_initial_bytes,
         };
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {.native_port = port}, .clock = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .node = {.native_port = port}, .timestamp_clock = {}};
         prepared::PreparedCache prepared_statements;
 
         pager::PagerFiles files{

@@ -14,7 +14,7 @@ import plexdb.pager.types;
 import cql.engine.schema.store;
 
 namespace cql::engine {
-    S64 next_timestamp(WriteClock& clock) {
+    S64 next_timestamp(MonotonicTimestampClock& clock) {
         clock.last_us = max(S64(os::unix_us_now()), clock.last_us + 1);
         return clock.last_us;
     }

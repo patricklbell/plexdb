@@ -128,7 +128,7 @@ the stored cell.
   the table's deletions B-tree (partition key → one record of partition deletion, range
   tombstones, static and row tombstones), which only writes read.
 - **Timestamps.** `USING TIMESTAMP`, else the batch's, else the protocol default timestamp, else
-  `next_timestamp(database.clock)`, taken inside the write transaction so it follows commit order.
+  `next_timestamp(database.timestamp_clock)`, taken inside the write transaction so it follows commit order.
 - **Dropped columns** keep their slot and `dropped_at`. A drop removes the column's cells at or
   below that timestamp (`purge_dropped_cells`), and every later write shadows them again; a re-add
   of the same name and type reuses the slot.
