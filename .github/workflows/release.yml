@@ -22,6 +22,7 @@ jobs:
 
       - name: Install dependencies
         run: |
+          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
           sudo apt-get update
           sudo apt-get install -y ninja-build liburing-dev clang-19 clang-tools-19 \
             libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
