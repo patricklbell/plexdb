@@ -14,6 +14,7 @@ import cql.language.column_value;
 import cql.engine.storage.io.evaluator;
 import cql.engine.storage.key;
 import cql.engine.execute.literal_widen;
+import cql.engine.execute.functions;
 import cql.engine.schema;
 import cql.language.statements;
 import cql.language.types;
@@ -23,115 +24,6 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 namespace cql {
-    // ========================================================================
-    // internal types
-    // ========================================================================
-    struct FunctionEntry {
-        AutoString8 name;
-        Evaluated (*fn)(TArrayView<const Evaluated>, const EvalContext&);
-    };
-
-    // ========================================================================
-    // uuid / time helpers
-    // ========================================================================
-    static constexpr S64 UUID_EPOCH_OFFSET_100NS = 122192928000000000LL;
-    static constexpr S64 MS_PER_DAY              = 86400000LL;
-
-    static U64 unix_ms_to_uuid_timestamp_100ns(S64 unix_ms) {
-        return static_cast<U64>(unix_ms) * 10000_u64 + static_cast<U64>(UUID_EPOCH_OFFSET_100NS);
-    }
-
-    static S64 uuid_timestamp_100ns_to_unix_ms(U64 ts) {
-        return (static_cast<S64>(ts) - UUID_EPOCH_OFFSET_100NS) / 10000LL;
-    }
-
-    static UUID make_timeuuid_from_ts_100ns(U64 timestamp, U16 clock_seq, const Array<U8, 6>& node) {
-        UUID uuid{};
-        uuid.value[0] = static_cast<U8>((timestamp >> 24) & 0xff_u64);
-        uuid.value[1] = static_cast<U8>((timestamp >> 16) & 0xff_u64);
-        uuid.value[2] = static_cast<U8>((timestamp >> 8) & 0xff_u64);
-        uuid.value[3] = static_cast<U8>(timestamp & 0xff_u64);
-        uuid.value[4] = static_cast<U8>((timestamp >> 40) & 0xff_u64);
-        uuid.value[5] = static_cast<U8>((timestamp >> 32) & 0xff_u64);
-        uuid.value[6] = static_cast<U8>(0x10_u8 | static_cast<U8>((timestamp >> 56) & 0x0f_u64));
-        uuid.value[7] = static_cast<U8>((timestamp >> 48) & 0xff_u64);
-        uuid.value[8] = static_cast<U8>(0x80_u8 | static_cast<U8>((clock_seq >> 8) & 0x3f_u16));
-        uuid.value[9] = static_cast<U8>(clock_seq & 0xff_u16);
-        for (U64 i = 0; i < 6; i++) {
-            uuid.value[10 + i] = node.values[i];
-        }
-        return uuid;
-    }
-
-    static UUID make_timeuuid_from_unix_ms(S64 unix_ms, U16 clock_seq, const Array<U8, 6>& node) {
-        return make_timeuuid_from_ts_100ns(unix_ms_to_uuid_timestamp_100ns(unix_ms), clock_seq, node);
-    }
-
-    static S64 timeuuid_to_unix_ms(const UUID& uuid) {
-        U64 timestamp = 0;
-        timestamp |= static_cast<U64>(uuid.value[0]) << 24;
-        timestamp |= static_cast<U64>(uuid.value[1]) << 16;
-        timestamp |= static_cast<U64>(uuid.value[2]) << 8;
-        timestamp |= static_cast<U64>(uuid.value[3]);
-        timestamp |= static_cast<U64>(uuid.value[4]) << 40;
-        timestamp |= static_cast<U64>(uuid.value[5]) << 32;
-        timestamp |= static_cast<U64>(uuid.value[6] & 0x0f_u8) << 56;
-        timestamp |= static_cast<U64>(uuid.value[7]) << 48;
-        return uuid_timestamp_100ns_to_unix_ms(timestamp);
-    }
-
-    static UUID random_uuid_v4() {
-        UUID uuid{};
-        os::random_bytes(&uuid.value[0], UUID::length);
-        uuid.value[6] = static_cast<U8>((uuid.value[6] & 0x0f_u8) | 0x40_u8);
-        uuid.value[8] = static_cast<U8>((uuid.value[8] & 0x3f_u8) | 0x80_u8);
-        return uuid;
-    }
-
-    static UUID now_timeuuid() {
-        // Stable per-host node id (RFC 4122): every timeuuid this process emits shares it, so they
-        // are attributable to this node and collision-free against a peer's.
-        Array<U8, 6> node = os::get_node_id();
-
-        Array<U8, 2> cs_entropy{};
-        os::random_bytes(cs_entropy.values, 2);
-        U16 clock_seq = static_cast<U16>(
-                            static_cast<U16>(cs_entropy.values[0]) | (static_cast<U16>(cs_entropy.values[1]) << 8)
-                        )
-                      & 0x3fff_u16;
-        // Cassandra guarantees consecutive now() values are strictly increasing (UUIDGen's per-tick
-        // counter). Our clock is only millisecond-resolution, so two calls in the same millisecond
-        // would otherwise share a timestamp and be ordered by the random clock_seq — making
-        // `b < now()` a coin flip. Guard with a monotonic 100ns counter so each now() is strictly
-        // greater than the last.
-        //
-        // @warn Single-node ordering only. The node id above makes timeuuids globally attributable
-        // and collision-free, but strict cross-node *ordering* of now() would still need
-        // synchronised clocks or a coordinator — `last_ts_100ns` orders calls within THIS process
-        // only. Guard this the same way as USING TIMESTAMP (assert_true(engine.single_node, ...) in
-        // engine.cpp) once the single_node flag reaches the function-evaluation path.
-        static U64 last_ts_100ns = 0;
-        U64        ts_100ns      = unix_ms_to_uuid_timestamp_100ns(static_cast<S64>(os::unix_ms_now()));
-        if (ts_100ns <= last_ts_100ns) {
-            ts_100ns = last_ts_100ns + 1;
-        }
-        last_ts_100ns = ts_100ns;
-        return make_timeuuid_from_ts_100ns(ts_100ns, clock_seq, node);
-    }
-
-    static UUID min_timeuuid(S64 unix_ms) {
-        Array<U8, 6> node{};
-        return make_timeuuid_from_unix_ms(unix_ms, 0_u16, node);
-    }
-
-    static UUID max_timeuuid(S64 unix_ms) {
-        Array<U8, 6> node{};
-        for (U64 i = 0; i < 6; i++) {
-            node.values[i] = 0xff_u8;
-        }
-        return make_timeuuid_from_unix_ms(unix_ms, 0x3fff_u16, node);
-    }
-
     // ========================================================================
     // value extraction helpers
     // ========================================================================
@@ -167,229 +59,6 @@ namespace cql {
         }
         Optional<U64> ci = schema::find_column(*ctx.table, col_name);
         return ci ? Evaluated{ctx.row_values[*ci]} : Evaluated{Literal{Null{}}};
-    }
-
-    // ========================================================================
-    // function registry
-    // ========================================================================
-    static DynamicArray<FunctionEntry> build_function_registry() {
-        DynamicArray<FunctionEntry> registry{};
-
-        auto add = [&](AutoString8 name, Evaluated (*fn)(TArrayView<const Evaluated>, const EvalContext&)) {
-            push_back(registry, FunctionEntry{move(name), fn});
-        };
-
-        add("uuid"_as, [](TArrayView<const Evaluated>, const EvalContext&) -> Evaluated {
-            return Evaluated{Literal{random_uuid_v4()}};
-        });
-        add("now"_as, [](TArrayView<const Evaluated>, const EvalContext&) -> Evaluated {
-            return Evaluated{Literal{now_timeuuid()}};
-        });
-        add("currenttimeuuid"_as, [](TArrayView<const Evaluated>, const EvalContext&) -> Evaluated {
-            return Evaluated{Literal{now_timeuuid()}};
-        });
-        add("currenttimestamp"_as, [](TArrayView<const Evaluated>, const EvalContext&) -> Evaluated {
-            return Evaluated{Literal{static_cast<S64>(os::unix_ms_now())}};
-        });
-        add("currentdate"_as, [](TArrayView<const Evaluated>, const EvalContext&) -> Evaluated {
-            return Evaluated{Literal{os::unix_days_now()}};
-        });
-        add("currenttime"_as, [](TArrayView<const Evaluated>, const EvalContext&) -> Evaluated {
-            return Evaluated{Literal{os::unix_ns_since_midnight_now()}};
-        });
-        add("todate"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            if (const S64* ts = as_value<S64>(args[0])) {
-                return Evaluated{Literal{static_cast<S64>(*ts / MS_PER_DAY)}};
-            }
-            if (const UUID* uuid = as_value<UUID>(args[0])) {
-                return Evaluated{Literal{static_cast<S64>(timeuuid_to_unix_ms(*uuid) / MS_PER_DAY)}};
-            }
-            return Evaluated{Literal{Null{}}};
-        });
-        add("totimestamp"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            if (const S64* ts = as_value<S64>(args[0])) {
-                return Evaluated{Literal{*ts}};
-            }
-            if (const UUID* uuid = as_value<UUID>(args[0])) {
-                return Evaluated{Literal{timeuuid_to_unix_ms(*uuid)}};
-            }
-            return Evaluated{Literal{Null{}}};
-        });
-        add("tounixtimestamp"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            if (const S64* ts = as_value<S64>(args[0])) {
-                return Evaluated{Literal{*ts}};
-            }
-            if (const UUID* uuid = as_value<UUID>(args[0])) {
-                return Evaluated{Literal{timeuuid_to_unix_ms(*uuid)}};
-            }
-            return Evaluated{Literal{Null{}}};
-        });
-        add("mintimeuuid"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            const S64* ts = as_value<S64>(args[0]);
-            if (!ts) {
-                return Evaluated{Literal{Null{}}};
-            }
-            return Evaluated{Literal{min_timeuuid(*ts)}};
-        });
-        add("maxtimeuuid"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            const S64* ts = as_value<S64>(args[0]);
-            if (!ts) {
-                return Evaluated{Literal{Null{}}};
-            }
-            return Evaluated{Literal{max_timeuuid(*ts)}};
-        });
-        add("dateof"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            const UUID* uuid = as_value<UUID>(args[0]);
-            if (!uuid) {
-                return Evaluated{Literal{Null{}}};
-            }
-            return Evaluated{Literal{timeuuid_to_unix_ms(*uuid)}};
-        });
-        add("unixtimestampof"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            const UUID* uuid = as_value<UUID>(args[0]);
-            if (!uuid) {
-                return Evaluated{Literal{Null{}}};
-            }
-            return Evaluated{Literal{timeuuid_to_unix_ms(*uuid)}};
-        });
-
-        add("textasblob"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            const AutoString8* s = as_value<AutoString8>(args[0]);
-            if (!s) {
-                return Evaluated{Literal{Null{}}};
-            }
-            Blob b{};
-            resize(b.value, s->length);
-            if (s->length > 0) {
-                memcpy(b.value.ptr, s->c_str, s->length);
-            }
-            return Evaluated{Literal{move(b)}};
-        });
-        add("blobastext"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            if (const Blob* b = as_value<Blob>(args[0])) {
-                AutoString8 s(reinterpret_cast<const U8*>(b->value.ptr), b->value.length);
-                return Evaluated{Literal{move(s)}};
-            }
-            if (const Hex* h = as_value<Hex>(args[0])) {
-                AutoString8 s(reinterpret_cast<const U8*>(h->value.ptr), h->value.length);
-                return Evaluated{Literal{move(s)}};
-            }
-            return Evaluated{Literal{Null{}}};
-        });
-        add("intasblob"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            const S64* v = as_value<S64>(args[0]);
-            if (!v) {
-                return Evaluated{Literal{Null{}}};
-            }
-            Blob b{};
-            resize(b.value, 4_u64);
-            U32 be = __builtin_bswap32(static_cast<U32>(*v));
-            memcpy(b.value.ptr, &be, 4);
-            return Evaluated{Literal{move(b)}};
-        });
-        add("blobasint"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            const Blob* b = as_value<Blob>(args[0]);
-            if (!b || b->value.length != 4) {
-                return Evaluated{Literal{Null{}}};
-            }
-            U32 be;
-            memcpy(&be, b->value.ptr, 4);
-            return Evaluated{Literal{S64(static_cast<S32>(__builtin_bswap32(be)))}};
-        });
-        add("bigintasblob"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            const S64* v = as_value<S64>(args[0]);
-            if (!v) {
-                return Evaluated{Literal{Null{}}};
-            }
-            Blob b{};
-            resize(b.value, 8_u64);
-            U64 be = __builtin_bswap64(static_cast<U64>(*v));
-            memcpy(b.value.ptr, &be, 8);
-            return Evaluated{Literal{move(b)}};
-        });
-        add("blobasbigint"_as, [](TArrayView<const Evaluated> args, const EvalContext&) -> Evaluated {
-            if (args.length != 1) {
-                return Evaluated{Literal{Null{}}};
-            }
-            const Blob* b = as_value<Blob>(args[0]);
-            if (!b || b->value.length != 8) {
-                return Evaluated{Literal{Null{}}};
-            }
-            U64 be;
-            memcpy(&be, b->value.ptr, 8);
-            return Evaluated{Literal{S64(__builtin_bswap64(be))}};
-        });
-
-        add("token"_as, [](TArrayView<const Evaluated> args, const EvalContext& ctx) -> Evaluated {
-            if (!ctx.table || args.length != ctx.table->partition_key_col_indices.length) {
-                return Evaluated{Literal{Null{}}};
-            }
-            return Evaluated{Literal{key::compute_partition_token_from_evals(*ctx.table, args)}};
-        });
-
-        return registry;
-    }
-
-    // @note built once, even when first used from several threads at once; read-only afterwards
-    static DynamicArray<FunctionEntry>& builtin_function_registry() {
-        static DynamicArray<FunctionEntry> registry = build_function_registry();
-        return registry;
-    }
-
-    static FunctionEntry* find_function(const AutoString8& identifier) {
-        AutoString8 name = identifier;
-        to_lowercase_inplace(name);
-        auto& registry = builtin_function_registry();
-        for (U64 i = 0; i < registry.length; i++) {
-            if (registry[i].name == name && registry[i].fn != nullptr) {
-                return &registry[i];
-            }
-        }
-        return nullptr;
-    }
-
-    Evaluated call_registered_function(String8 name, TArrayView<const Evaluated> args, const EvalContext& ctx) {
-        FunctionEntry* fn = find_function(AutoString8(name));
-        if (fn == nullptr) {
-            return Evaluated{Literal{Null{}}};
-        }
-        return fn->fn(args, ctx);
     }
 
     template<typename T>
@@ -621,16 +290,67 @@ namespace cql {
         });
     }
 
+    // A call's value and its type; empty when the call does not resolve or an argument does not
+    // convert to its parameter's type.
+    struct TypedValue {
+        ColumnValue value;
+        type::Type  type;
+    };
+
+    static Optional<TypedValue> evaluate_typed_call(const FunctionCall& call, const EvalContext& ctx) {
+        U64                                n = call.arguments.length;
+        DynamicArray<Optional<TypedValue>> nested;
+        DynamicArray<Evaluated>            evaluated;
+        DynamicArray<functions::Argument>  args;
+        resize(nested, n);
+        reserve(evaluated, n);
+        for (U64 i = 0; i < n; i++) {
+            const Term& arg = call.arguments[i];
+            if (type_matches_tag<FunctionCall>(arg.value)) {
+                nested[i] = evaluate_typed_call(get<FunctionCall>(arg.value), ctx);
+                if (!nested[i]) {
+                    return {};
+                }
+                push_back(evaluated, Evaluated{Literal{Null{}}});
+                push_back(args, functions::Argument{.type = nested[i]->type, .literal = nullptr, .text = {}});
+                continue;
+            }
+            push_back(evaluated, evaluate_term(arg, ctx));
+            const Evaluated&      e      = evaluated[i];
+            Optional<type::Basic> hinted = outer_type_hint_basic(arg);
+            push_back(args, functions::Argument{
+                                .type    = hinted ? Optional<type::Type>{type::create_basic(*hinted)} : Optional<type::Type>{},
+                                .literal = type_matches_tag<Literal>(e.value) ? &get<Literal>(e.value) : nullptr,
+                                .text    = {},
+                            });
+        }
+        functions::Resolved resolved = functions::resolve(call.identifier, {args.ptr, args.length}, ctx.table);
+        if (!resolved.resolution) {
+            return {};
+        }
+        const functions::Resolution& r = *resolved.resolution;
+        DynamicArray<ColumnValue>    values;
+        for (U64 i = 0; i < n; i++) {
+            if (nested[i]) {
+                push_back(values, move(nested[i]->value));
+                continue;
+            }
+            Optional<ColumnValue> v = io::resolve_evaluated(evaluated[i], r.parameters[i], ctx);
+            if (!v) {
+                return {};
+            }
+            push_back(values, move(*v));
+        }
+        functions::CallResult result = functions::call(r.id, {
+                                                                 values.ptr, values.length
+        },
+                                                       functions::CallContext{.parameters = {r.parameters.ptr, r.parameters.length}, .table = ctx.table});
+        return TypedValue{.value = move(result.value), .type = r.return_type};
+    }
+
     static Evaluated evaluate_function_call(const FunctionCall& call, const EvalContext& ctx) {
-        DynamicArray<Evaluated> args{};
-        for (U64 i = 0; i < call.arguments.length; i++) {
-            push_back(args, evaluate_term(call.arguments[i], ctx));
-        }
-        FunctionEntry* fn = find_function(call.identifier);
-        if (fn == nullptr) {
-            return Evaluated{Literal{Null{}}};
-        }
-        return fn->fn(args, ctx);
+        Optional<TypedValue> v = evaluate_typed_call(call, ctx);
+        return v ? Evaluated{move(v->value)} : Evaluated{Literal{Null{}}};
     }
 
     static Evaluated evaluate_toi(const TermWithIdentifiers& twi, const EvalContext& ctx) {
@@ -865,6 +585,51 @@ namespace cql {
         });
     }
 
+    // The type CONTAINS (or CONTAINS KEY) searches a collection of type `t` for, or null when `t` is not one.
+    static const type::Type* contained_type(const type::Type& t, bool match_keys) {
+        if (type_matches_tag<type::List>(t.value) && !match_keys) {
+            return &get<type::List>(t.value).element;
+        }
+        if (type_matches_tag<type::Set>(t.value) && !match_keys) {
+            return &get<type::Set>(t.value).key;
+        }
+        if (type_matches_tag<type::Map>(t.value)) {
+            return match_keys ? &get<type::Map>(t.value).key : &get<type::Map>(t.value).value;
+        }
+        return nullptr;
+    }
+
+    // CONTAINS with the searched value resolved to the collection's element (or key) type.
+    static bool evaluate_typed_contains(const ColumnValue& collection, const Evaluated& rhs, const type::Type& searched, bool match_keys, const EvalContext& ctx) {
+        Optional<ColumnValue> wanted = io::resolve_evaluated(rhs, searched, ctx);
+        if (!wanted || type_matches_tag<Null>(*wanted)) {
+            return false;
+        }
+        auto matches = [&](const NestedColumnValue& e) {
+            return compare_typed_values(e.value, *wanted, searched) == 0;
+        };
+        return visit(collection, [&](const auto& col) -> bool {
+            using T = RemoveCVRef<decltype(col)>;
+            if constexpr (SameAs<T, DynamicArray<NestedColumnValue>> || SameAs<T, DynamicSet<NestedColumnValue>>) {
+                for (const auto& e : col) {
+                    if (matches(e)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+                for (const auto& kv : col) {
+                    if (matches(match_keys ? kv.first : kv.second)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else {
+                return false;
+            }
+        });
+    }
+
     // Composite (collection, tuple, UDT) columns: the right-hand side is materialized as the
     // column's own type and compared with Cassandra's ordering.
     static Optional<S32> compare_composite_relation(const ColumnValue& lhs, const Evaluated& rhs, const type::Type& col_type, const EvalContext& ctx) {
@@ -887,7 +652,11 @@ namespace cql {
             if (eval_is_null(rhs)) {
                 return false;
             }
-            return evaluate_contains(lhs, rhs, cer.operator_ == Operator::contains_key);
+            bool match_keys = cer.operator_ == Operator::contains_key;
+            if (const type::Type* searched = col_ci ? contained_type(ctx.table->cols[*col_ci].type, match_keys) : nullptr) {
+                return evaluate_typed_contains(get<ColumnValue>(lhs.value), rhs, *searched, match_keys, ctx);
+            }
+            return evaluate_contains(lhs, rhs, match_keys);
         }
 
         const bool composite_col = col_ci && !type_matches_tag<type::Basic>(ctx.table->cols[*col_ci].type.value);
@@ -901,14 +670,17 @@ namespace cql {
             bool      matched = visit(rhs.value, [&](const auto& list) -> bool {
                 using LT = RemoveCVRef<decltype(list)>;
                 if constexpr (SameAs<LT, TupleLiteral> || SameAs<LT, ListOrVectorLiteral>) {
+                    const bool typed = col_ci && type_matches_tag<ColumnValue>(lhs.value) && !type_matches_tag<Null>(get<ColumnValue>(lhs.value));
                     for (const Term& elem : list.elements) {
                         Evaluated elem_val = evaluate_term(elem, ctx);
-                        if (composite_col) {
+                        if (typed) {
                             Optional<S32> c = compare_composite_relation(get<ColumnValue>(lhs.value), elem_val, ctx.table->cols[*col_ci].type, ctx);
                             if (c && *c == 0) {
                                 return true;
                             }
-                            continue;
+                            if (c || composite_col) {
+                                continue;
+                            }
                         }
                         bool comparable;
                         S64  cmp = compare_evaluated(lhs, elem_val, comparable);

@@ -159,8 +159,11 @@ CQL_NATIVE_TEST_CASE("Bind markers are numbered in query-text order with schema 
         Frame unknown_col = send_prepare(s, "SELECT val FROM b.t WHERE nope = ?;");
         CHECK(result_kind(unknown_col) == ERR_INVALID);
         CHECK(body_contains(unknown_col, "nope"));
+        // A function argument takes its parameter's type.
         Frame fn_arg = send_prepare(s, "INSERT INTO b.t (pkey, val) VALUES (?, blobAsText(?));");
-        CHECK(result_kind(fn_arg) == ERR_INVALID);
+        CHECK(result_kind(fn_arg) == result::PREPARED);
+        Frame unknown_fn = send_prepare(s, "INSERT INTO b.t (pkey, val) VALUES (?, nofunction(?));");
+        CHECK(result_kind(unknown_fn) == ERR_INVALID);
         signal_notify_safe(interrupt);
     });
 }

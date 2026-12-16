@@ -1,6 +1,7 @@
 module cql.engine.execute.planner;
 
 import plexdb.base;
+import plexdb.os;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
@@ -17,99 +18,6 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 namespace cql::planner {
-    // @note parser lowercases identifiers (see unquoted_identifier), so all matches are lowercase-only.
-    struct ConversionTypeName {
-        const char* name;
-        type::Basic type;
-    };
-    static constexpr ConversionTypeName kConversionTypeNames[] = {
-        {      "int",      type::Basic::int_},
-        {   "bigint",    type::Basic::bigint},
-        { "smallint",  type::Basic::smallint},
-        {  "tinyint",   type::Basic::tinyint},
-        {  "counter",   type::Basic::counter},
-        {    "float",    type::Basic::float_},
-        {   "double",   type::Basic::double_},
-        {     "text",      type::Basic::text},
-        {    "ascii",     type::Basic::ascii},
-        {  "varchar",   type::Basic::varchar},
-        {"timestamp", type::Basic::timestamp},
-        {     "date",      type::Basic::date},
-        {     "time",      type::Basic::time},
-        {     "uuid",      type::Basic::uuid},
-        { "timeuuid",  type::Basic::timeuuid},
-        {  "boolean",   type::Basic::boolean},
-        {     "inet",      type::Basic::inet},
-        {     "blob",      type::Basic::blob},
-    };
-    static Optional<type::Basic> typed_conversion_type_from_token(String8 tok) {
-        for (const auto& e : kConversionTypeNames) {
-            if (e.name == tok) {
-                return e.type;
-            }
-        }
-        return {};
-    }
-
-    // Return types for the built-in scalar functions the term registry can
-    // dispatch. Used when a SELECT projection wraps such a function so the
-    // result frame can declare a static column type.
-    struct ScalarFunctionMeta {
-        const char* lower_name;
-        type::Basic return_type;
-    };
-    static constexpr ScalarFunctionMeta kScalarFunctionMeta[] = {
-        {            "uuid",      type::Basic::uuid},
-        {             "now",  type::Basic::timeuuid},
-        { "currenttimeuuid",  type::Basic::timeuuid},
-        {     "mintimeuuid",  type::Basic::timeuuid},
-        {     "maxtimeuuid",  type::Basic::timeuuid},
-        {"currenttimestamp", type::Basic::timestamp},
-        {     "totimestamp", type::Basic::timestamp},
-        {          "dateof", type::Basic::timestamp},
-        { "unixtimestampof",    type::Basic::bigint},
-        { "tounixtimestamp",    type::Basic::bigint},
-        {     "currentdate",      type::Basic::date},
-        {          "todate",      type::Basic::date},
-        {     "currenttime",      type::Basic::time},
-        {      "textasblob",      type::Basic::blob},
-        {       "intasblob",      type::Basic::blob},
-        {    "bigintasblob",      type::Basic::blob},
-        {      "blobastext",      type::Basic::text},
-        {       "blobasint",      type::Basic::int_},
-        {    "blobasbigint",    type::Basic::bigint},
-    };
-    static Optional<type::Basic> scalar_function_return_type(String8 lowercased_name) {
-        for (const auto& e : kScalarFunctionMeta) {
-            String8 candidate{e.lower_name};
-            if (candidate == lowercased_name) {
-                return e.return_type;
-            }
-        }
-        return {};
-    }
-
-    // Parse a function name like `bigintasblob` into (from, to) types — the `<T1>As<T2>` pattern.
-    static Optional<Pair<type::Basic, type::Basic>> parse_typed_conversion_name(String8 name) {
-        for (U64 i = 1; i + 2 < name.length; i++) {
-            if (name.data[i] != 'a' || name.data[i + 1] != 's') {
-                continue;
-            }
-            auto from = typed_conversion_type_from_token(String8{name.data, i});
-            auto to   = typed_conversion_type_from_token(String8{name.data + i + 2, name.length - i - 2});
-            if (from && to) {
-                return Pair<type::Basic, type::Basic>{*from, *to};
-            }
-        }
-        return {};
-    }
-
-    static void reverse_conversions_into(DynamicArray<SelectOp::Conversion>& dst, const DynamicArray<SelectOp::Conversion>& src) {
-        for (U64 i = src.length; i > 0; i--) {
-            push_back(dst, src[i - 1]);
-        }
-    }
-
     static Optional<U64> find_key_position(const schema::Table& tbl, const DynamicArray<U64>& key_col_indices, const AutoString8& col_name) {
         String8 name(col_name.c_str, col_name.length);
         for (U64 pos = 0; pos < key_col_indices.length; pos++) {
@@ -171,6 +79,12 @@ namespace cql::planner {
             }
         }
         return false;
+    }
+
+    static bool is_frozen_collection(const type::Type& t) {
+        return (type_matches_tag<type::List>(t.value) && get<type::List>(t.value).frozen)
+            || (type_matches_tag<type::Set>(t.value) && get<type::Set>(t.value).frozen)
+            || (type_matches_tag<type::Map>(t.value) && get<type::Map>(t.value).frozen);
     }
 
     static bool col_is_collection(const schema::Column& col) {
@@ -239,6 +153,13 @@ namespace cql::planner {
             } else if constexpr (SameAs<T, MapLiteral>) {
                 for (const auto& p : v.key_values) {
                     if (term_contains_unset_binding(p.first, ctx) || term_contains_unset_binding(p.second, ctx)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else if constexpr (SameAs<T, FunctionCall>) {
+                for (const auto& a : v.arguments) {
+                    if (term_contains_unset_binding(a, ctx)) {
                         return true;
                     }
                 }
@@ -374,6 +295,30 @@ namespace cql::planner {
         return AutoString8("Invalid value for \"") + AutoString8(col.name) + AutoString8("\" of type ") + to_str(col.type);
     }
 
+    static const char* relation_operator_text(Operator op) {
+        switch (op) {
+            case Operator::eq:
+                return "=";
+            case Operator::ne:
+                return "!=";
+            case Operator::lt:
+                return "<";
+            case Operator::le:
+                return "<=";
+            case Operator::gt:
+                return ">";
+            case Operator::ge:
+                return ">=";
+            case Operator::in:
+                return "IN";
+            case Operator::contains:
+                return "CONTAINS";
+            case Operator::contains_key:
+                return "CONTAINS KEY";
+        }
+        return "?";
+    }
+
     // A multi-column relation must name clustering columns consecutively, in key order.
     static bool tuple_columns_in_key_order(const WhereClause::TupleExpressionRelation& r, const schema::Table& tbl) {
         Optional<U64> previous{};
@@ -391,8 +336,97 @@ namespace cql::planner {
         return true;
     }
 
-    // A primary-key relation whose value the key column's type cannot hold, or whose columns are out of key order.
-    static Optional<AutoString8> where_key_type_error(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
+    // The restrictions WHERE places on one column, to reject contradictory or repeated ones.
+    struct ColumnRestrictions {
+        bool equality = false;
+        bool start    = false;
+        bool end      = false;
+    };
+
+    static Optional<AutoString8> add_restriction(ColumnRestrictions& seen, Operator op, String8 name) {
+        bool is_equality = op == Operator::eq || op == Operator::in;
+        bool is_start    = op == Operator::gt || op == Operator::ge;
+        bool is_end      = op == Operator::lt || op == Operator::le;
+        if (!is_equality && !is_start && !is_end) {
+            return {};
+        }
+        if ((is_equality && (seen.start || seen.end)) || ((is_start || is_end) && seen.equality)) {
+            return AutoString8("Column \"") + AutoString8(name) + AutoString8("\" cannot be restricted by both an equality and an inequality relation");
+        }
+        if (is_equality && seen.equality) {
+            return AutoString8(name) + AutoString8(" cannot be restricted by more than one relation if it includes an Equal");
+        }
+        if ((is_start && seen.start) || (is_end && seen.end)) {
+            return AutoString8("More than one restriction was found for the ") + AutoString8(is_start ? "start" : "end") + AutoString8(" bound on ") + AutoString8(name);
+        }
+        seen.equality |= is_equality;
+        seen.start |= is_start;
+        seen.end |= is_end;
+        return {};
+    }
+
+    // Rejects relations on unknown columns, multi-column relations on other than clustering
+    // columns, contradictory or repeated restrictions on a column, and multi-column slices that
+    // do not follow an equality-restricted clustering prefix.
+    static Optional<AutoString8> where_restriction_error(const WhereClause& where, const schema::Table& tbl) {
+        DynamicArray<ColumnRestrictions> seen;
+        resize(seen, tbl.cols.length);
+        auto undefined = [](const AutoString8& name) {
+            return AutoString8("Undefined column name ") + name;
+        };
+        for (const auto& rel : where.relations) {
+            if (type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
+                const auto&   r  = get<WhereClause::ColumnExpressionRelation>(rel.value);
+                Optional<U64> ci = schema::find_column(tbl, r.column.identifier);
+                if (!ci) {
+                    return undefined(r.column.identifier);
+                }
+                if (auto err = add_restriction(seen[*ci], r.operator_, tbl.cols[*ci].name)) {
+                    return err;
+                }
+            } else if (type_matches_tag<WhereClause::TupleExpressionRelation>(rel.value)) {
+                const auto& r = get<WhereClause::TupleExpressionRelation>(rel.value);
+                for (const auto& column : r.columns) {
+                    Optional<U64> ci = schema::find_column(tbl, column.identifier);
+                    if (!ci) {
+                        return undefined(column.identifier);
+                    }
+                    if (tbl.cols[*ci].key_kind != schema::KeyKind::ClusteringKey) {
+                        return AutoString8("Multi-column relations can only be applied to clustering columns but was applied to: ") + AutoString8(tbl.cols[*ci].name);
+                    }
+                }
+                if (r.columns.length > 0) {
+                    U64 first = *schema::find_column(tbl, r.columns[0].identifier);
+                    if (auto err = add_restriction(seen[first], r.operator_, tbl.cols[first].name)) {
+                        return err;
+                    }
+                }
+            }
+        }
+        for (const auto& rel : where.relations) {
+            if (!type_matches_tag<WhereClause::TupleExpressionRelation>(rel.value)) {
+                continue;
+            }
+            const auto& r = get<WhereClause::TupleExpressionRelation>(rel.value);
+            if (r.columns.length == 0 || r.operator_ == Operator::eq || r.operator_ == Operator::in) {
+                continue;
+            }
+            U64 position = *find_ck_position(tbl, r.columns[0].identifier);
+            for (U64 i = 0; i < position; i++) {
+                if (!seen[tbl.clustering_key_col_indices[i]].equality) {
+                    return AutoString8("Multi-column slice restrictions cannot be used for filtering.");
+                }
+            }
+        }
+        return {};
+    }
+
+    // A relation Cassandra rejects whatever the data: a primary-key value the key column's type
+    // cannot hold, multi-column relations out of key order, or IN on a non-frozen collection.
+    static Optional<AutoString8> where_relation_error(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
+        if (auto err = where_restriction_error(where, tbl)) {
+            return err;
+        }
         for (const auto& rel : where.relations) {
             if (type_matches_tag<WhereClause::TupleExpressionRelation>(rel.value) && !tuple_columns_in_key_order(get<WhereClause::TupleExpressionRelation>(rel.value), tbl)) {
                 return AutoString8("Clustering columns must appear in the PRIMARY KEY order in multi-column relations");
@@ -400,8 +434,12 @@ namespace cql::planner {
             if (!type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
                 continue;
             }
-            const auto&   r  = get<WhereClause::ColumnExpressionRelation>(rel.value);
-            Optional<U64> ci = schema::find_column(tbl, r.column.identifier);
+            const auto&   r                = get<WhereClause::ColumnExpressionRelation>(rel.value);
+            Optional<U64> ci               = schema::find_column(tbl, r.column.identifier);
+            bool          element_operator = r.operator_ == Operator::contains || r.operator_ == Operator::contains_key;
+            if (ci && !element_operator && col_is_collection(tbl.cols[*ci]) && !is_frozen_collection(tbl.cols[*ci].type)) {
+                return AutoString8("Collection column '") + AutoString8(tbl.cols[*ci].name) + AutoString8("' (") + to_str(tbl.cols[*ci].type) + AutoString8(") cannot be restricted by a '") + AutoString8(relation_operator_text(r.operator_)) + AutoString8("' relation");
+            }
             if (!ci || tbl.cols[*ci].key_kind == schema::KeyKind::None || r.operator_ == Operator::contains || r.operator_ == Operator::contains_key) {
                 continue;
             }
@@ -602,6 +640,10 @@ namespace cql::planner {
         return out;
     }
 
+    static bool same_bytes(const DynamicArray<U8>& a, const DynamicArray<U8>& b) {
+        return a.length == b.length && (a.length == 0 || os::memory_compare(a.ptr, b.ptr, a.length) == 0);
+    }
+
     template<typename Serialize, typename T>
     static void build_cartesian_combos(const KeyConstraints& kc, U64 n, Serialize&& serialize, DynamicArray<T>& out) {
         DynamicArray<U64> sizes;
@@ -619,7 +661,14 @@ namespace cql::planner {
                 U64 choice = (idx / stride) % sizes[i];
                 push_back(combo, kc.eq_vals[i] ? *kc.eq_vals[i] : kc.in_vals[i][choice]);
             }
-            push_back(out, serialize(combo));
+            auto key  = serialize(combo);
+            bool seen = false;
+            for (const auto& existing : out) {
+                seen |= same_bytes(existing, key);
+            }
+            if (!seen) {
+                push_back(out, move(key));
+            }
         }
     }
 
@@ -752,34 +801,6 @@ namespace cql::planner {
                             });
                             // Also add as filter predicate for SELECT (no ALLOW FILTERING needed for PK IN).
                             push_back(filter.predicates, rel);
-                        } else if (n_pk == 1 && *pk_pos == 0) {
-                            DynamicArray<U8> token = key::encode_token_prefix(key::compute_partition_token_from_evals(tbl, {&eval, 1}));
-                            switch (r.operator_) {
-                                case Operator::lt:
-                                    locator.pk.end           = move(token);
-                                    locator.pk.has_end       = true;
-                                    locator.pk.end_inclusive = false;
-                                    break;
-                                case Operator::le:
-                                    locator.pk.end           = move(token);
-                                    locator.pk.has_end       = true;
-                                    locator.pk.end_inclusive = true;
-                                    break;
-                                case Operator::gt:
-                                    locator.pk.begin           = move(token);
-                                    locator.pk.has_begin       = true;
-                                    locator.pk.begin_inclusive = false;
-                                    break;
-                                case Operator::ge:
-                                    locator.pk.begin           = move(token);
-                                    locator.pk.has_begin       = true;
-                                    locator.pk.begin_inclusive = true;
-                                    break;
-                                default:
-                                    push_back(filter.predicates, rel);
-                                    filter.needs_allow_filtering = true;
-                                    break;
-                            }
                         } else {
                             push_back(filter.predicates, rel);
                             filter.needs_allow_filtering = true;
@@ -866,7 +887,7 @@ namespace cql::planner {
                         for (U64 i = 0; i < r.columns.length && all_ck_in; i++) {
                             all_ck_in = static_cast<bool>(find_ck_position(tbl, r.columns[i].identifier));
                         }
-                        if (all_ck_in && r.columns.length > 1 && r.values.length == 1) {
+                        if (all_ck_in && r.columns.length > 1 && r.values.length == 1 && !r.values_bound_as_list) {
                             // A single-value multi-column tuple IN is equality:
                             // (b, c) IN ((1, 2)) === b = 1 AND c = 2. Feeding this through
                             // in_seen/ck_tuple_in_combos like a real IN would leave ck.eq_vals
@@ -1110,7 +1131,14 @@ namespace cql::planner {
                     }
                 }
                 if (all_covered) {
-                    push_back(locator.ck.in_values, key::encode_clustering(tbl, full_combo));
+                    DynamicArray<U8> encoded = key::encode_clustering(tbl, full_combo);
+                    bool             seen    = false;
+                    for (const auto& existing : locator.ck.in_values) {
+                        seen |= same_bytes(existing, encoded);
+                    }
+                    if (!seen) {
+                        push_back(locator.ck.in_values, move(encoded));
+                    }
                 }
             }
         }
@@ -1199,6 +1227,23 @@ namespace cql::planner {
             }
         }
 
+        // A partition key restricted in part names no partition, so the scan filters.
+        U64 pk_restricted = 0;
+        for (U64 i = 0; i < n_pk; i++) {
+            pk_restricted += static_cast<bool>(pk.eq_vals[i]) || pk.in_seen[i];
+        }
+        if (pk_restricted > 0 && pk_restricted < n_pk && !locator.index_col_idx) {
+            filter.needs_allow_filtering = true;
+        }
+
+        // A clustering restriction across partitions filters every partition it scans.
+        bool partition_fixed = locator.pk.is_equality || locator.pk.has_in || locator.pk.in_values.length > 0;
+        for (U64 i = 0; i < n_ck && !partition_fixed && !locator.index_col_idx; i++) {
+            if (static_cast<bool>(ck.eq_vals[i]) || ck.in_seen[i] || ck.range_seen[i]) {
+                filter.needs_allow_filtering = true;
+            }
+        }
+
         // @note prefer the partition lookup over the index when both are available.
         if (locator.index_col_idx && (locator.pk.is_equality || locator.pk.has_in)) {
             locator.index_col_idx    = {};
@@ -1223,6 +1268,433 @@ namespace cql::planner {
         return {move(locator), move(filter)};
     }
 
+    // SELECT DISTINCT returns one row per partition, so it selects only partition key and static
+    // columns, and every partition key column when it reads a range of partitions.
+    static Optional<AutoString8> distinct_selection_error(const Select::SelectClause& select, const schema::Table& tbl, bool key_range) {
+        if (select.clauses.length == 0) {
+            return {};
+        }
+        DynamicArray<bool> selected;
+        resize(selected, tbl.cols.length);
+        for (const auto& clause : select.clauses) {
+            if (!type_matches_tag<ColumnName>(clause.column.value)) {
+                continue;
+            }
+            const auto&   name = get<ColumnName>(clause.column.value);
+            Optional<U64> ci   = schema::find_column(tbl, name.identifier);
+            if (!ci) {
+                continue;
+            }
+            if (tbl.cols[*ci].key_kind != schema::KeyKind::PartitionKey && !tbl.cols[*ci].is_static) {
+                return AutoString8("SELECT DISTINCT queries must only request partition key columns and/or static columns (not ") + AutoString8(tbl.cols[*ci].name) + AutoString8(")");
+            }
+            selected[*ci] = true;
+        }
+        for (U64 ci : tbl.partition_key_col_indices) {
+            if (key_range && !selected[ci]) {
+                return AutoString8("SELECT DISTINCT queries must request all the partition key columns (missing ") + AutoString8(tbl.cols[ci].name) + AutoString8(")");
+            }
+        }
+        return {};
+    }
+
+    // ========================================================================
+    // selection
+    // ========================================================================
+    struct SelectionLowering {
+        const schema::Table& tbl;
+        const EvalContext&   ctx;
+        ProjectionPlan&      projection;
+        PlanResult&          result;
+    };
+
+    static Optional<U32> fail_selection(SelectionLowering& l, PlanError error, AutoString8 context) {
+        l.result.error   = error;
+        l.result.context = move(context);
+        return {};
+    }
+
+    static U32 push_node(SelectionLowering& l, SelectNode node) {
+        push_back(l.projection.nodes, move(node));
+        return U32(l.projection.nodes.length - 1);
+    }
+
+    static Optional<U32> lower_selector(SelectionLowering& l, const Select::Selector& sel, bool in_aggregate, AutoString8& label);
+
+    // A term takes the type of the parameter it is passed to; elsewhere its type hint's or its
+    // constant's.
+    static Optional<U32> lower_term(SelectionLowering& l, const Term& term, Optional<type::Type> type, AutoString8& label) {
+        Evaluated e = evaluate(term, l.ctx);
+        if (!type) {
+            if (Optional<type::Basic> hinted = outer_type_hint_basic(term)) {
+                type = type::create_basic(*hinted);
+            } else if (type_matches_tag<Literal>(e.value)) {
+                if (Optional<type::Basic> preferred = functions::preferred_type(get<Literal>(e.value))) {
+                    type = type::create_basic(*preferred);
+                }
+            }
+        }
+        if (!type) {
+            return fail_selection(l, PlanError::Invalid, AutoString8("Cannot infer type for term in selection clause (try using a cast to force a type)"));
+        }
+        Optional<ColumnValue> value = io::resolve_evaluated(e, *type, l.ctx);
+        if (!value) {
+            return fail_selection(l, PlanError::Invalid, AutoString8("Invalid term in selection clause for type ") + to_str(*type));
+        }
+        label = type_matches_tag<Null>(*value) ? AutoString8("null") : to_str(*value, *type);
+        return push_node(l, SelectNode{.value = SelectNode::Constant{move(*value)}, .type = move(*type)});
+    }
+
+    static Optional<U32> lower_column(SelectionLowering& l, const AutoString8& name, AutoString8& label) {
+        Optional<U64> ci = schema::find_column(l.tbl, name);
+        if (!ci) {
+            return fail_selection(l, PlanError::ColumnNotFound, AutoString8(name));
+        }
+        label = AutoString8(l.tbl.cols[*ci].name);
+        return push_node(l, SelectNode{.value = SelectNode::Column{*ci}, .type = l.tbl.cols[*ci].type});
+    }
+
+    static Optional<U32> lower_cell_meta(SelectionLowering& l, const Select::Function& fn, SelectNode::Meta meta, AutoString8& label) {
+        bool        is_ttl      = meta == SelectNode::Meta::Ttl;
+        PlanError   shape_error = is_ttl ? PlanError::InvalidTtlArgument : PlanError::InvalidWritetimeArgument;
+        const char* fn_label    = is_ttl ? "ttl" : "writetime";
+        if (fn.arguments.length != 1 || !type_matches_tag<ColumnName>(fn.arguments[0].value)) {
+            return fail_selection(l, shape_error, AutoString8(fn_label) + AutoString8(" requires a single column argument"));
+        }
+        const auto&   cn = get<ColumnName>(fn.arguments[0].value);
+        Optional<U64> ci = schema::find_column(l.tbl, cn.identifier);
+        if (!ci) {
+            return fail_selection(l, PlanError::ColumnNotFound, AutoString8(cn.identifier));
+        }
+        if (l.tbl.cols[*ci].key_kind != schema::KeyKind::None) {
+            return fail_selection(l, shape_error, AutoString8("Cannot use selection function ") + fn_label + " on PRIMARY KEY part " + AutoString8(cn.identifier));
+        }
+        if (col_is_collection(l.tbl.cols[*ci])) {
+            return fail_selection(l, shape_error, AutoString8("Cannot use selection function ") + fn_label + " on collection column " + AutoString8(cn.identifier));
+        }
+        label = AutoString8(fn_label) + "(" + AutoString8(l.tbl.cols[*ci].name) + ")";
+        return push_node(l, SelectNode{
+                                .value = SelectNode::CellMeta{.col_idx = *ci, .meta = meta},
+                                  .type = type::create_basic(is_ttl ? type::Basic::int_ : type::Basic::bigint)
+        });
+    }
+
+    // token(...) takes the partition key columns, in order.
+    static Optional<U32> lower_token(SelectionLowering& l, const Select::Function& fn, AutoString8& label) {
+        const U64 n_pk = l.tbl.partition_key_col_indices.length;
+        if (fn.arguments.length != n_pk) {
+            return fail_selection(l, PlanError::Invalid, fmt("Invalid number of arguments in call to function system.token: %llu required but %llu provided", (unsigned long long)n_pk, (unsigned long long)fn.arguments.length));
+        }
+        DynamicArray<U32>                 args;
+        DynamicArray<functions::Argument> resolution_args;
+        label = AutoString8("system.token(");
+        for (U64 ai = 0; ai < n_pk; ai++) {
+            if (!type_matches_tag<ColumnName>(fn.arguments[ai].value)) {
+                return fail_selection(l, PlanError::Invalid, AutoString8("Invalid arguments to function 'token': arguments must be partition key column references"));
+            }
+            const auto&   cn = get<ColumnName>(fn.arguments[ai].value);
+            U64           pk = l.tbl.partition_key_col_indices[ai];
+            Optional<U64> ci = schema::find_column(l.tbl, cn.identifier);
+            if (!ci) {
+                return fail_selection(l, PlanError::Invalid, AutoString8("Invalid arguments to function 'token': name ") + AutoString8(cn.identifier) + " doesn't exist");
+            }
+            if (*ci != pk) {
+                return fail_selection(l, PlanError::Invalid, AutoString8("Type error: ") + AutoString8(cn.identifier) + " cannot be passed as argument " + to_str(ai) + " of function system.token of type " + to_str(l.tbl.cols[pk].type));
+            }
+            AutoString8 arg_label;
+            push_back(args, *lower_column(l, cn.identifier, arg_label));
+            push_back(resolution_args, functions::Argument{.type = l.tbl.cols[pk].type, .literal = nullptr, .text = {}});
+            label = label + (ai > 0 ? ", " : "") + arg_label;
+        }
+        label                        = label + ")";
+        functions::Resolved resolved = functions::resolve("token", {resolution_args.ptr, resolution_args.length}, &l.tbl);
+        if (!resolved.resolution) {
+            return fail_selection(l, PlanError::Invalid, move(resolved.error));
+        }
+        return push_node(l, SelectNode{
+                                .value = SelectNode::Call{.function = resolved.resolution->id, .parameters = move(resolved.resolution->parameters), .args = move(args)},
+                                .type  = type::create_basic(type::Basic::bigint),
+        });
+    }
+
+    static bool is_constant_count_argument(const Select::Function& fn, const EvalContext& ctx) {
+        if (fn.arguments.length != 1 || !type_matches_tag<Term>(fn.arguments[0].value)) {
+            return false;
+        }
+        Evaluated e = evaluate(get<Term>(fn.arguments[0].value), ctx);
+        return type_matches_tag<Literal>(e.value) && !type_matches_tag<Null>(get<Literal>(e.value).value);
+    }
+
+    static Optional<U32> lower_function(SelectionLowering& l, const Select::Function& fn, bool in_aggregate, AutoString8& label) {
+        AutoString8 name = fn.function_name;
+        to_lowercase_inplace(name);
+        if (name == String8("ttl") || name == String8("writetime")) {
+            return lower_cell_meta(l, fn, name == String8("ttl") ? SelectNode::Meta::Ttl : SelectNode::Meta::Writetime, label);
+        }
+        if (name == String8("token")) {
+            return lower_token(l, fn, label);
+        }
+        bool aggregate = functions::is_aggregate(name);
+        if (aggregate && in_aggregate) {
+            return fail_selection(l, PlanError::Invalid, AutoString8("aggregate functions cannot be used as arguments of aggregate functions"));
+        }
+        if (name == String8("count") && is_constant_count_argument(fn, l.ctx)) {
+            label                     = AutoString8("count");
+            l.projection.is_aggregate = true;
+            return push_node(l, SelectNode{
+                                    .value = SelectNode::AggregateCall{.kind = functions::Aggregate::CountRows, .slot = l.projection.aggregate_slots++, .arg = {}},
+                                      .type = type::create_basic(type::Basic::bigint)
+            });
+        }
+        if (!functions::is_known(name)) {
+            return fail_selection(l, PlanError::Invalid, AutoString8("Unknown function ") + AutoString8(fn.function_name));
+        }
+
+        U64                               n = fn.arguments.length;
+        DynamicArray<Optional<U32>>       nodes;
+        DynamicArray<AutoString8>         labels;
+        DynamicArray<Evaluated>           constants;
+        DynamicArray<functions::Argument> args;
+        resize(nodes, n);
+        resize(labels, n);
+        reserve(constants, n);
+        for (U64 i = 0; i < n; i++) {
+            const Select::Selector& arg = fn.arguments[i];
+            if (type_matches_tag<Term>(arg.value)) {
+                const Term& term = get<Term>(arg.value);
+                push_back(constants, evaluate(term, l.ctx));
+                const Evaluated&      e      = constants[constants.length - 1];
+                Optional<type::Basic> hinted = outer_type_hint_basic(term);
+                push_back(args, functions::Argument{
+                                    .type    = hinted ? Optional<type::Type>{type::create_basic(*hinted)} : Optional<type::Type>{},
+                                    .literal = type_matches_tag<Literal>(e.value) ? &get<Literal>(e.value) : nullptr,
+                                    .text    = {},
+                                });
+                continue;
+            }
+            nodes[i] = lower_selector(l, arg, in_aggregate || aggregate, labels[i]);
+            if (!nodes[i]) {
+                return {};
+            }
+            push_back(args, functions::Argument{.type = l.projection.nodes[*nodes[i]].type, .literal = nullptr, .text = labels[i]});
+        }
+        functions::Resolved resolved = functions::resolve(name, {args.ptr, args.length}, &l.tbl);
+        if (!resolved.resolution) {
+            return fail_selection(l, PlanError::Invalid, move(resolved.error));
+        }
+        functions::Resolution& r = *resolved.resolution;
+        for (U64 i = 0; i < n; i++) {
+            if (!nodes[i]) {
+                nodes[i] = lower_term(l, get<Term>(fn.arguments[i].value), r.parameters[i], labels[i]);
+                if (!nodes[i]) {
+                    return {};
+                }
+            }
+        }
+        label = AutoString8("system.") + r.name + "(";
+        for (U64 i = 0; i < n; i++) {
+            label = label + (i > 0 ? ", " : "") + labels[i];
+        }
+        label = label + ")";
+        if (r.aggregate != functions::Aggregate::None) {
+            l.projection.is_aggregate = true;
+            return push_node(l, SelectNode{
+                                    .value = SelectNode::AggregateCall{.kind = r.aggregate, .slot = l.projection.aggregate_slots++, .arg = n > 0 ? nodes[0] : Optional<U32>{}},
+                                    .type  = move(r.return_type),
+            });
+        }
+        DynamicArray<U32> arg_nodes;
+        for (const auto& node : nodes) {
+            push_back(arg_nodes, *node);
+        }
+        return push_node(l, SelectNode{
+                                .value = SelectNode::Call{.function = r.id, .parameters = move(r.parameters), .args = move(arg_nodes)},
+                                .type  = move(r.return_type),
+        });
+    }
+
+    static Optional<U32> lower_cast(SelectionLowering& l, const Select::Cast& cast, bool in_aggregate, AutoString8& label) {
+        AutoString8   base_label;
+        Optional<U32> base = lower_selector(l, cast.column, in_aggregate, base_label);
+        if (!base) {
+            return {};
+        }
+        const type::Type& from_type = l.projection.nodes[*base].type;
+        if (!type_matches_tag<type::Basic>(from_type.value) || !type_matches_tag<type::Basic>(cast.to.value)) {
+            return fail_selection(l, PlanError::Invalid, base_label + " of type " + to_str(from_type) + " cannot be cast to a non-native type");
+        }
+        type::Basic from = get<type::Basic>(from_type.value);
+        type::Basic to   = get<type::Basic>(cast.to.value);
+        if (from == to) {
+            label = move(base_label);
+            return base;
+        }
+        if (!functions::can_cast(from, to)) {
+            return fail_selection(l, PlanError::Invalid, base_label + " of type " + to_str(from) + " cannot be cast to " + to_str(to));
+        }
+        label = AutoString8("cast(") + base_label + " as " + to_str(to) + ")";
+        return push_node(l, SelectNode{
+                                .value = SelectNode::Cast{.base = *base, .from = from, .to = to},
+                                  .type = type::create_basic(to)
+        });
+    }
+
+    static Optional<U32> lower_field(SelectionLowering& l, const Select::Field& field, bool in_aggregate, AutoString8& label) {
+        AutoString8   base_label;
+        Optional<U32> base = lower_selector(l, field.base, in_aggregate, base_label);
+        if (!base) {
+            return {};
+        }
+        const type::Type& base_type = l.projection.nodes[*base].type;
+        if (!type_matches_tag<type::UdtRef>(base_type.value)) {
+            return fail_selection(l, PlanError::Invalid, AutoString8("Invalid field selection: ") + base_label + " of type " + to_str(base_type) + " is not a user type");
+        }
+        const type::UDT& udt = *get<type::UdtRef>(base_type.value).udt;
+        for (U64 i = 0; i < udt.field_names.length; i++) {
+            if (udt.field_names[i] == String8(field.field)) {
+                label = base_label + "." + field.field;
+                return push_node(l, SelectNode{
+                                        .value = SelectNode::Field{.base = *base, .field = i},
+                                          .type = udt.field_types[i]
+                });
+            }
+        }
+        return fail_selection(l, PlanError::Invalid, base_label + " of type " + to_str(base_type) + " has no field " + field.field);
+    }
+
+    static Optional<U32> lower_element(SelectionLowering& l, const Select::Element& element, bool in_aggregate, AutoString8& label) {
+        AutoString8   base_label;
+        Optional<U32> base = lower_selector(l, element.base, in_aggregate, base_label);
+        if (!base) {
+            return {};
+        }
+        type::Type base_type = l.projection.nodes[*base].type;
+        type::Type key_type;
+        type::Type value_type;
+        if (type_matches_tag<type::Map>(base_type.value)) {
+            key_type   = get<type::Map>(base_type.value).key;
+            value_type = get<type::Map>(base_type.value).value;
+        } else if (type_matches_tag<type::Set>(base_type.value)) {
+            key_type   = get<type::Set>(base_type.value).key;
+            value_type = key_type;
+        } else if (type_matches_tag<type::List>(base_type.value)) {
+            return fail_selection(l, PlanError::Invalid, AutoString8("Element selection is only allowed on sets and maps, but ") + base_label + " is a list");
+        } else {
+            return fail_selection(l, PlanError::Invalid, AutoString8("Invalid element selection: ") + base_label + " is of type " + to_str(base_type) + " is not a collection");
+        }
+        Optional<U32> from;
+        Optional<U32> to;
+        AutoString8   from_label;
+        AutoString8   to_label;
+        if (element.from && !(from = lower_term(l, *element.from, key_type, from_label))) {
+            return {};
+        }
+        if (element.to && !(to = lower_term(l, *element.to, key_type, to_label))) {
+            return {};
+        }
+        label = base_label + "[" + from_label + (element.slice ? AutoString8("..") + to_label : AutoString8()) + "]";
+        return push_node(l, SelectNode{
+                                .value = SelectNode::Element{.base = *base, .from = from, .to = to, .slice = element.slice},
+                                .type  = element.slice ? base_type : value_type,
+        });
+    }
+
+    static Optional<U32> lower_selector(SelectionLowering& l, const Select::Selector& sel, bool in_aggregate, AutoString8& label) {
+        return visit(sel.value, [&](const auto& s) -> Optional<U32> {
+            using ST = RemoveCVRef<decltype(s)>;
+            if constexpr (SameAs<ST, ColumnName>) {
+                return lower_column(l, s.identifier, label);
+            } else if constexpr (SameAs<ST, Select::Count>) {
+                if (in_aggregate) {
+                    return fail_selection(l, PlanError::Invalid, AutoString8("aggregate functions cannot be used as arguments of aggregate functions"));
+                }
+                label                     = AutoString8("count");
+                l.projection.is_aggregate = true;
+                return push_node(l, SelectNode{
+                                        .value = SelectNode::AggregateCall{.kind = functions::Aggregate::CountRows, .slot = l.projection.aggregate_slots++, .arg = {}},
+                                          .type = type::create_basic(type::Basic::bigint)
+                });
+            } else if constexpr (SameAs<ST, Select::Function>) {
+                return lower_function(l, s, in_aggregate, label);
+            } else if constexpr (SameAs<ST, Term>) {
+                return lower_term(l, s, {}, label);
+            } else if constexpr (SameAs<ST, Select::Cast>) {
+                return lower_cast(l, s, in_aggregate, label);
+            } else if constexpr (SameAs<ST, Select::Field>) {
+                return lower_field(l, s, in_aggregate, label);
+            } else if constexpr (SameAs<ST, Select::Element>) {
+                return lower_element(l, s, in_aggregate, label);
+            } else {
+                static_assert(!SameAs<ST, ST>, "missing Select::Selector variant");
+                return {};
+            }
+        });
+    }
+
+    // GROUP BY names primary key columns in their declared order, from the first, skipping only
+    // columns WHERE fixes to one value, and covers the whole partition key.
+    static Optional<AutoString8> plan_group_by(const Select& stmt, const schema::Table& tbl, DynamicArray<U64>& group_by) {
+        DynamicArray<U64> key;
+        for (U64 ci : tbl.partition_key_col_indices) {
+            push_back(key, ci);
+        }
+        for (U64 ci : tbl.clustering_key_col_indices) {
+            push_back(key, ci);
+        }
+        auto names = [&](const AutoString8& name, U64 ci) {
+            Optional<U64> found = schema::find_column(tbl, name);
+            return found && *found == ci;
+        };
+        auto fixed = [&](U64 ci) {
+            if (!stmt.where) {
+                return false;
+            }
+            for (const auto& rel : stmt.where->relations) {
+                if (type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
+                    const auto& r = get<WhereClause::ColumnExpressionRelation>(rel.value);
+                    if (r.operator_ == Operator::eq && names(r.column.identifier, ci)) {
+                        return true;
+                    }
+                } else if (type_matches_tag<WhereClause::TupleExpressionRelation>(rel.value)) {
+                    const auto& r = get<WhereClause::TupleExpressionRelation>(rel.value);
+                    for (const auto& c : r.columns) {
+                        if (r.operator_ == Operator::eq && names(c.identifier, ci)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+        U64 next = 0;
+        for (const auto& column : stmt.group_by->columns) {
+            Optional<U64> ci = schema::find_column(tbl, column.identifier);
+            if (!ci) {
+                return AutoString8("Undefined column name ") + column.identifier;
+            }
+            if (tbl.cols[*ci].key_kind == schema::KeyKind::None) {
+                return AutoString8("Group by is currently only supported on the columns of the PRIMARY KEY, got ") + column.identifier;
+            }
+            while (next < key.length && key[next] != *ci && fixed(key[next])) {
+                next++;
+            }
+            if (next == key.length || key[next] != *ci) {
+                return AutoString8("Group by currently only support groups of columns following their declared order in the PRIMARY KEY");
+            }
+            next++;
+        }
+        if (next < tbl.partition_key_col_indices.length) {
+            return AutoString8("Group by is not supported on only a part of the partition key");
+        }
+        if (stmt.transform && *stmt.transform == Select::Transform::UNIQUE && next > tbl.partition_key_col_indices.length) {
+            return AutoString8("Grouping on clustering columns is not allowed for SELECT DISTINCT queries");
+        }
+        for (U64 i = 0; i < next; i++) {
+            push_back(group_by, key[i]);
+        }
+        return {};
+    }
+
     SelectPlan plan_select(const Select& stmt, const schema::Table& tbl, const EvalContext& ctx) {
         SelectPlan plan{};
 
@@ -1237,7 +1709,7 @@ namespace cql::planner {
                 plan.result.context = AutoString8("Invalid null value in condition for column ") + *col;
                 return plan;
             }
-            if (Optional<AutoString8> err = where_key_type_error(*stmt.where, tbl, ctx)) {
+            if (Optional<AutoString8> err = where_relation_error(*stmt.where, tbl, ctx)) {
                 plan.result.error   = PlanError::Invalid;
                 plan.result.context = move(*err);
                 return plan;
@@ -1293,6 +1765,15 @@ namespace cql::planner {
             }
         }
 
+        if (stmt.transform && *stmt.transform == Select::Transform::UNIQUE) {
+            bool key_range = !plan.locator.pk.is_equality && !plan.locator.pk.has_in && plan.locator.pk.in_values.length == 0;
+            if (Optional<AutoString8> err = distinct_selection_error(stmt.select, tbl, key_range)) {
+                plan.result.error   = PlanError::Invalid;
+                plan.result.context = move(*err);
+                return plan;
+            }
+        }
+
         if (!stmt.allow_filtering && plan.filter.chain_violation != PlanError::None) {
             plan.result.error   = plan.filter.chain_violation;
             plan.result.context = move(plan.filter.chain_violation_message);
@@ -1309,7 +1790,8 @@ namespace cql::planner {
             // the scan stays within partitions whose iteration we can deterministically
             // order.
             if (!plan.locator.pk.is_equality && !plan.locator.pk.has_in && plan.locator.pk.in_values.length == 0) {
-                plan.result.error = PlanError::OrderByOnNonClusteringColumn;
+                plan.result.error   = PlanError::Invalid;
+                plan.result.context = AutoString8("ORDER BY is only supported when the partition key is restricted by an EQ or an IN.");
                 return plan;
             }
             // @note ORDER BY column[0] may sit anywhere from CK[0] through the last
@@ -1353,261 +1835,23 @@ namespace cql::planner {
             plan.locator.reverse_clustering = opposite_decision.has_value() && *opposite_decision;
         }
 
-        // Lower a Function selector for `ttl(c)` or `writetime(c)` into the matching SelectOp.
-        // Returns false (with plan.result.error set) when the argument shape or column kind is invalid.
-        auto resolve_meta_selector = [&](const Select::Function& fn, bool is_ttl) -> bool {
-            PlanError   shape_error = is_ttl ? PlanError::InvalidTtlArgument : PlanError::InvalidWritetimeArgument;
-            const char* fn_label    = is_ttl ? "ttl" : "writetime";
-            if (fn.arguments.length != 1 || !type_matches_tag<ColumnName>(fn.arguments[0].value)) {
-                plan.result.error   = shape_error;
-                plan.result.context = AutoString8(fn_label) + AutoString8(" requires a single column argument");
-                return false;
-            }
-            const auto&   cn     = get<ColumnName>(fn.arguments[0].value);
-            Optional<U64> ci_opt = schema::find_column(tbl, cn.identifier);
-            if (!ci_opt) {
-                plan.result.error   = PlanError::ColumnNotFound;
-                plan.result.context = AutoString8(cn.identifier);
-                return false;
-            }
-            U64 ci = *ci_opt;
-            if (tbl.cols[ci].key_kind != schema::KeyKind::None) {
-                plan.result.error   = shape_error;
-                plan.result.context = AutoString8("Cannot use selection function ") + AutoString8(fn_label) + AutoString8(" on PRIMARY KEY part ") + AutoString8(cn.identifier);
-                return false;
-            }
-            if (col_is_collection(tbl.cols[ci])) {
-                plan.result.error   = shape_error;
-                plan.result.context = AutoString8("Cannot use selection function ") + AutoString8(fn_label) + AutoString8(" on collection column ") + AutoString8(cn.identifier);
-                return false;
-            }
-            push_back(plan.projection.ops, is_ttl ? SelectOp{SelectOp::TtlOf{ci}, {}} : SelectOp{SelectOp::WritetimeOf{ci}, {}});
-            return true;
-        };
-
-        for (const auto& sc : stmt.select.clauses) {
-            bool ok = visit(sc.column.value, [&](const auto& sel) -> bool {
-                using ST = RemoveCVRef<decltype(sel)>;
-                if constexpr (SameAs<ST, ColumnName>) {
-                    if (Optional<U64> ci = schema::find_column(tbl, sel.identifier); ci) {
-                        push_back(plan.projection.ops, SelectOp{SelectOp::ColumnRef{*ci}, {}});
-                    }
-                    return true;
-                } else if constexpr (SameAs<ST, Select::Count>) {
-                    push_back(plan.projection.ops, SelectOp{SelectOp::CountStar{}, {}});
-                    plan.projection.is_aggregate = true;
-                    return true;
-                } else if constexpr (SameAs<ST, Select::Function>) {
-                    String8 fname(sel.function_name.c_str, sel.function_name.length);
-                    if (fname == "ttl" || fname == "TTL") {
-                        return resolve_meta_selector(sel, true);
-                    }
-                    if (fname == "writetime" || fname == "WRITETIME") {
-                        return resolve_meta_selector(sel, false);
-                    }
-                    if (fname == "token") {
-                        const U64 n_pk = tbl.partition_key_col_indices.length;
-                        if (sel.arguments.length != n_pk) {
-                            plan.result.error   = PlanError::ColumnNotFound;
-                            plan.result.context = AutoString8("Invalid number of arguments in call to function system.token: ")
-                                                + to_str(n_pk) + AutoString8(" required but ")
-                                                + to_str(sel.arguments.length) + AutoString8(" provided");
-                            return false;
-                        }
-                        SelectOp::Token tok;
-                        for (U64 ai = 0; ai < sel.arguments.length; ai++) {
-                            if (!type_matches_tag<ColumnName>(sel.arguments[ai].value)) {
-                                plan.result.error   = PlanError::ColumnNotFound;
-                                plan.result.context = AutoString8("Invalid arguments to function 'token': arguments must be partition key column references");
-                                return false;
-                            }
-                            const auto&   cn           = get<ColumnName>(sel.arguments[ai].value);
-                            U64           pk_ci        = tbl.partition_key_col_indices[ai];
-                            Optional<U64> resolved_opt = schema::find_column(tbl, cn.identifier);
-                            if (!resolved_opt) {
-                                plan.result.error   = PlanError::ColumnNotFound;
-                                plan.result.context = AutoString8("Invalid arguments to function 'token': name ")
-                                                    + AutoString8(cn.identifier) + AutoString8(" doesn't exist");
-                                return false;
-                            }
-                            U64 resolved_ci = *resolved_opt;
-                            if (resolved_ci != pk_ci) {
-                                AutoString8 expected = type_matches_tag<type::Basic>(tbl.cols[pk_ci].type.value)
-                                                         ? AutoString8(to_str(get<type::Basic>(tbl.cols[pk_ci].type.value)))
-                                                         : AutoString8("unknown");
-                                plan.result.error    = PlanError::ColumnNotFound;
-                                plan.result.context  = AutoString8("Type error: ") + AutoString8(cn.identifier)
-                                                    + AutoString8(" cannot be passed as argument ") + to_str(ai)
-                                                    + AutoString8(" of function system.token of type ") + expected;
-                                return false;
-                            }
-                            push_back(tok.pk_col_indices, pk_ci);
-                        }
-                        push_back(plan.projection.ops, SelectOp{move(tok), {}});
-                        return true;
-                    }
-                    // @note Recursively unwraps nested `<T>As<U>` calls into a conversion stack; the
-                    // innermost argument is a ColumnName, ttl(c), or writetime(c).
-                    if (auto from_to = parse_typed_conversion_name(fname)) {
-                        DynamicArray<SelectOp::Conversion> conversions;
-                        const Select::Function*            inner_fn = &sel;
-                        type::Basic                        cur_from = from_to->first;
-                        type::Basic                        cur_to   = from_to->second;
-                        while (true) {
-                            push_back(conversions, SelectOp::Conversion{cur_from, cur_to});
-                            if (inner_fn->arguments.length != 1) {
-                                plan.result.error   = PlanError::ColumnNotFound;
-                                plan.result.context = AutoString8("Type conversion function requires a single argument");
-                                return false;
-                            }
-                            const Select::Selector& arg = inner_fn->arguments[0];
-                            if (type_matches_tag<ColumnName>(arg.value)) {
-                                const auto&   cn = get<ColumnName>(arg.value);
-                                Optional<U64> ci = schema::find_column(tbl, cn.identifier);
-                                if (!ci) {
-                                    plan.result.error   = PlanError::ColumnNotFound;
-                                    plan.result.context = AutoString8(cn.identifier);
-                                    return false;
-                                }
-                                if (!type_matches_tag<type::Basic>(tbl.cols[*ci].type.value)) {
-                                    plan.result.error   = PlanError::ColumnNotFound;
-                                    plan.result.context = AutoString8("Type conversion requires a basic-typed column");
-                                    return false;
-                                }
-                                if (get<type::Basic>(tbl.cols[*ci].type.value) != cur_from) {
-                                    plan.result.error   = PlanError::ColumnNotFound;
-                                    plan.result.context = AutoString8("Type conversion argument type does not match column type");
-                                    return false;
-                                }
-                                SelectOp op{SelectOp::ColumnRef{*ci}, {}};
-                                reverse_conversions_into(op.conversions, conversions);
-                                push_back(plan.projection.ops, move(op));
-                                return true;
-                            }
-                            if (type_matches_tag<Select::Function>(arg.value)) {
-                                const auto& fc = get<Select::Function>(arg.value);
-                                String8     inner_name(fc.function_name.c_str, fc.function_name.length);
-                                if (inner_name == "ttl" || inner_name == "writetime") {
-                                    bool        is_ttl_inner = inner_name == "ttl";
-                                    type::Basic meta_type    = is_ttl_inner ? type::Basic::int_ : type::Basic::bigint;
-                                    if (cur_from != meta_type) {
-                                        plan.result.error   = PlanError::ColumnNotFound;
-                                        plan.result.context = AutoString8("Type conversion argument type does not match inner function result type");
-                                        return false;
-                                    }
-                                    U64 ops_before = plan.projection.ops.length;
-                                    if (!resolve_meta_selector(fc, is_ttl_inner)) {
-                                        return false;
-                                    }
-                                    if (plan.projection.ops.length != ops_before + 1) {
-                                        plan.result.error = PlanError::ColumnNotFound;
-                                        return false;
-                                    }
-                                    auto& last_op = plan.projection.ops[plan.projection.ops.length - 1];
-                                    reverse_conversions_into(last_op.conversions, conversions);
-                                    return true;
-                                }
-                                if (auto nested = parse_typed_conversion_name(inner_name)) {
-                                    if (cur_from != nested->second) {
-                                        plan.result.error   = PlanError::ColumnNotFound;
-                                        plan.result.context = AutoString8("Type conversion argument type does not match inner conversion result type");
-                                        return false;
-                                    }
-                                    cur_from = nested->first;
-                                    cur_to   = nested->second;
-                                    inner_fn = &fc;
-                                    continue;
-                                }
-                            }
-                            plan.result.error   = PlanError::ColumnNotFound;
-                            plan.result.context = AutoString8("Unsupported argument for type conversion function");
-                            return false;
-                        }
-                    }
-                    AutoString8 lowered = sel.function_name;
-                    to_lowercase_inplace(lowered);
-                    Optional<type::Basic> ret_opt = scalar_function_return_type(String8(lowered.c_str, lowered.length));
-                    if (!ret_opt) {
-                        plan.result.error   = PlanError::ColumnNotFound;
-                        plan.result.context = AutoString8("Unknown function ") + AutoString8(sel.function_name);
-                        return false;
-                    }
-                    SelectOp::FuncCall fc;
-                    fc.name        = move(lowered);
-                    fc.return_type = *ret_opt;
-                    for (const auto& arg : sel.arguments) {
-                        SelectOp::FuncCallArg fca;
-                        bool                  resolved = visit(arg.value, [&](const auto& av) -> bool {
-                            using AT = RemoveCVRef<decltype(av)>;
-                            if constexpr (SameAs<AT, ColumnName>) {
-                                if (Optional<U64> ci = schema::find_column(tbl, av.identifier); ci) {
-                                    fca.value = *ci;
-                                    return true;
-                                }
-                                plan.result.error   = PlanError::ColumnNotFound;
-                                plan.result.context = AutoString8(av.identifier);
-                                return false;
-                            } else if constexpr (SameAs<AT, Term>) {
-                                Evaluated e = evaluate(av, ctx);
-                                if (!type_matches_tag<Literal>(e.value)) {
-                                    plan.result.error   = PlanError::ColumnNotFound;
-                                    plan.result.context = AutoString8("Function argument must be a column reference or a constant");
-                                    return false;
-                                }
-                                fca.value = get<Literal>(e.value);
-                                return true;
-                            } else {
-                                plan.result.error   = PlanError::ColumnNotFound;
-                                plan.result.context = AutoString8("Nested function/cast arguments are not yet supported");
-                                return false;
-                            }
-                        });
-                        if (!resolved) {
-                            return false;
-                        }
-                        push_back(fc.args, move(fca));
-                    }
-                    push_back(plan.projection.ops, SelectOp{move(fc), {}});
-                    return true;
-                } else if constexpr (SameAs<ST, Term>) {
-                    plan.result.error   = PlanError::ColumnNotFound;
-                    plan.result.context = AutoString8("Bare term expressions in SELECT clause are not supported");
-                    return false;
-                } else if constexpr (SameAs<ST, Select::Cast>) {
-                    if (!type_matches_tag<ColumnName>(sel.column.value)) {
-                        plan.result.error   = PlanError::ColumnNotFound;
-                        plan.result.context = AutoString8("CAST currently only supports a column reference as its argument");
-                        return false;
-                    }
-                    if (!type_matches_tag<type::Basic>(sel.to.value)) {
-                        plan.result.error   = PlanError::ColumnNotFound;
-                        plan.result.context = AutoString8("CAST target must be a basic type");
-                        return false;
-                    }
-                    const auto&   cn = get<ColumnName>(sel.column.value);
-                    Optional<U64> ci = schema::find_column(tbl, cn.identifier);
-                    if (!ci) {
-                        plan.result.error   = PlanError::ColumnNotFound;
-                        plan.result.context = AutoString8(cn.identifier);
-                        return false;
-                    }
-                    if (!type_matches_tag<type::Basic>(tbl.cols[*ci].type.value)) {
-                        plan.result.error   = PlanError::ColumnNotFound;
-                        plan.result.context = AutoString8("CAST argument must be a basic-typed column");
-                        return false;
-                    }
-                    SelectOp op{SelectOp::ColumnRef{*ci}, {}};
-                    push_back(op.conversions, SelectOp::Conversion{get<type::Basic>(tbl.cols[*ci].type.value), get<type::Basic>(sel.to.value)});
-                    push_back(plan.projection.ops, move(op));
-                    return true;
-                } else {
-                    static_assert(!SameAs<ST, ST>, "missing Select::Selector variant");
-                    return false;
-                }
-            });
-            if (!ok) {
+        if (stmt.group_by) {
+            if (auto err = plan_group_by(stmt, tbl, plan.group_by)) {
+                plan.result.error   = PlanError::Invalid;
+                plan.result.context = move(*err);
                 return plan;
             }
+        }
+
+        SelectionLowering lowering{.tbl = tbl, .ctx = ctx, .projection = plan.projection, .result = plan.result};
+        for (const auto& sc : stmt.select.clauses) {
+            AutoString8   label;
+            Optional<U32> node = lower_selector(lowering, sc.column, false, label);
+            if (!node) {
+                return plan;
+            }
+            push_back(plan.projection.outputs, *node);
+            push_back(plan.projection.labels, move(label));
         }
 
         auto add_needed = [&](U64 ci) {
@@ -1618,13 +1862,11 @@ namespace cql::planner {
             }
             push_back(plan.projection.needed_cols, ci);
         };
-        for (const auto& op : plan.projection.ops) {
-            if (type_matches_tag<SelectOp::ColumnRef>(op.value)) {
-                add_needed(get<SelectOp::ColumnRef>(op.value).col_idx);
-            } else if (type_matches_tag<SelectOp::TtlOf>(op.value)) {
-                add_needed(get<SelectOp::TtlOf>(op.value).col_idx);
-            } else if (type_matches_tag<SelectOp::WritetimeOf>(op.value)) {
-                add_needed(get<SelectOp::WritetimeOf>(op.value).col_idx);
+        for (const auto& node : plan.projection.nodes) {
+            if (type_matches_tag<SelectNode::Column>(node.value)) {
+                add_needed(get<SelectNode::Column>(node.value).col_idx);
+            } else if (type_matches_tag<SelectNode::CellMeta>(node.value)) {
+                add_needed(get<SelectNode::CellMeta>(node.value).col_idx);
             }
         }
         auto add_needed_by_name = [&](const AutoString8& ident) {
@@ -1699,12 +1941,6 @@ namespace cql::planner {
         return {PlanError::None, {}};
     }
 
-    static bool is_frozen_collection(const type::Type& t) {
-        return (type_matches_tag<type::List>(t.value) && get<type::List>(t.value).frozen)
-            || (type_matches_tag<type::Set>(t.value) && get<type::Set>(t.value).frozen)
-            || (type_matches_tag<type::Map>(t.value) && get<type::Map>(t.value).frozen);
-    }
-
     // A term as a statement spells it, for messages; only constants are spelled out.
     static AutoString8 term_text(const Term& term) {
         if (!type_matches_tag<Literal>(term.value)) {
@@ -1743,7 +1979,7 @@ namespace cql::planner {
             plan.result.context = AutoString8("Invalid null value in condition for column ") + *col;
             return plan;
         }
-        if (Optional<AutoString8> err = where_key_type_error(stmt.where, tbl, ctx)) {
+        if (Optional<AutoString8> err = where_relation_error(stmt.where, tbl, ctx)) {
             plan.result.error   = PlanError::Invalid;
             plan.result.context = move(*err);
             return plan;
@@ -1993,7 +2229,7 @@ namespace cql::planner {
             plan.result.context = AutoString8("Invalid null value in condition for column ") + *col;
             return plan;
         }
-        if (Optional<AutoString8> err = where_key_type_error(stmt.where, tbl, ctx)) {
+        if (Optional<AutoString8> err = where_relation_error(stmt.where, tbl, ctx)) {
             plan.result.error   = PlanError::Invalid;
             plan.result.context = move(*err);
             return plan;
@@ -2172,7 +2408,7 @@ namespace cql::planner {
                 return engine::invalid(move(message));
             }
             case PlanError::CounterOperationOnNonCounter: {
-                return engine::invalid("Cannot apply counter operations on non-counter column " + result.context);
+                return engine::invalid("Invalid operation for non counter column " + result.context);
             }
             case PlanError::CounterAssignmentNotIncrement: {
                 return engine::invalid("Invalid operation for counter column " + result.context);

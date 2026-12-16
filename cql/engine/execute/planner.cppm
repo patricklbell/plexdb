@@ -7,6 +7,7 @@ import plexdb.dynamic.tagged_union;
 
 import cql.language.column_value;
 import cql.engine.execute.evaluator;
+import cql.engine.execute.functions;
 import cql.engine.storage.key;
 import cql.engine.result;
 import cql.engine.schema;
@@ -96,43 +97,61 @@ export namespace cql::planner {
         AutoString8 chain_violation_message = {};
     };
 
-    struct SelectOp {
-        struct ColumnRef {
+    // A node of a SELECT clause's expression tree; a node's operands are nodes before it.
+    struct SelectNode {
+        struct Column {
             U64 col_idx;
         };
-        struct CountStar {};
+        struct Constant {
+            ColumnValue value;
+        };
+        enum class Meta : U8 {
+            Ttl,
+            Writetime,
+        };
         // @note column must be a non-key, non-static regular column.
-        struct TtlOf {
-            U64 col_idx;
+        struct CellMeta {
+            U64  col_idx;
+            Meta meta;
         };
-        struct WritetimeOf {
-            U64 col_idx;
+        struct Call {
+            functions::FunctionId    function;
+            DynamicArray<type::Type> parameters;
+            DynamicArray<U32>        args;
         };
-        struct Token {
-            DynamicArray<U64> pk_col_indices;
+        struct AggregateCall {
+            functions::Aggregate kind;
+            U32                  slot;
+            Optional<U32>        arg;
         };
-        // @note value is a column index or a pre-evaluated literal
-        struct FuncCallArg {
-            TaggedUnion<U64, Literal> value;
+        struct Field {
+            U32 base;
+            U64 field;
         };
-        struct FuncCall {
-            AutoString8               name; // lowercased
-            DynamicArray<FuncCallArg> args;
-            type::Basic               return_type;
+        // An element of a set or map, or with `slice` the elements between two bounds.
+        struct Element {
+            U32           base;
+            Optional<U32> from;
+            Optional<U32> to;
+            bool          slice;
         };
-        struct Conversion {
+        struct Cast {
+            U32         base;
             type::Basic from;
             type::Basic to;
         };
-        TaggedUnion<ColumnRef, CountStar, TtlOf, WritetimeOf, Token, FuncCall> value;
-        DynamicArray<Conversion>                                               conversions;
+        TaggedUnion<Column, Constant, CellMeta, Call, AggregateCall, Field, Element, Cast> value;
+        type::Type                                                                         type;
     };
 
     struct ProjectionPlan {
-        DynamicArray<SelectOp> ops;
+        DynamicArray<SelectNode>  nodes;
+        DynamicArray<U32>         outputs; // the root node of each result column
+        DynamicArray<AutoString8> labels;  // each result column's name, unless aliased
         // @note de-duplicated set of columns the executor must materialize per row
         DynamicArray<U64> needed_cols;
-        bool              is_aggregate = false;
+        U32               aggregate_slots = 0;
+        bool              is_aggregate    = false;
     };
 
     // @note `key` is the list index or map key for Subscript*; `value` is the
@@ -178,7 +197,9 @@ export namespace cql::planner {
         RowLocator     locator;
         FilterPlan     filter;
         ProjectionPlan projection;
-        PlanResult     result;
+        // GROUP BY's primary key prefix: rows with equal values in these columns form one group
+        DynamicArray<U64> group_by;
+        PlanResult        result;
     };
 
     struct MutationPlan {

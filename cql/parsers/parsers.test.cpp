@@ -1733,12 +1733,36 @@ TEST_CASE("Conformance: SELECT COUNT and aggregate functions", "[cql.conformance
         REQUIRE(type_matches_tag<Select::Count>(s.select.clauses[0].column.value));
         REQUIRE(s.where.has_value());
     }
-    SECTION("COUNT(1)") {
+    SECTION("COUNT(1) is a call of count with a constant") {
         auto r = parse("SELECT COUNT(1) FROM ks.t WHERE k IN ('ev1', 'ev2') AND time = 0;").statement;
         REQUIRE(r.has_value());
         auto& s = get<Select>(r->value);
-        REQUIRE(type_matches_tag<Select::Count>(s.select.clauses[0].column.value));
+        REQUIRE(type_matches_tag<Select::Function>(s.select.clauses[0].column.value));
+        const auto& fn = get<Select::Function>(s.select.clauses[0].column.value);
+        REQUIRE(fn.arguments.length == 1);
+        REQUIRE(type_matches_tag<Term>(fn.arguments[0].value));
         REQUIRE(s.where.has_value());
+    }
+    SECTION("count of a column") {
+        auto r = parse("SELECT count(v), max(v) FROM ks.t;").statement;
+        REQUIRE(r.has_value());
+        auto& s = get<Select>(r->value);
+        REQUIRE(type_matches_tag<Select::Function>(s.select.clauses[0].column.value));
+        REQUIRE(type_matches_tag<Select::Function>(s.select.clauses[1].column.value));
+    }
+    SECTION("field and element selectors") {
+        auto r = parse("SELECT u.x, m['a'], s[1..3], m[..'b'] FROM ks.t;").statement;
+        REQUIRE(r.has_value());
+        auto& s = get<Select>(r->value);
+        REQUIRE(s.select.clauses.length == 4);
+        REQUIRE(type_matches_tag<Select::Field>(s.select.clauses[0].column.value));
+        REQUIRE(get<Select::Field>(s.select.clauses[0].column.value).field == String8("x"));
+        const auto& element = get<Select::Element>(s.select.clauses[1].column.value);
+        REQUIRE((element.from.has_value() && !element.to.has_value() && !element.slice));
+        const auto& slice = get<Select::Element>(s.select.clauses[2].column.value);
+        REQUIRE((slice.from.has_value() && slice.to.has_value() && slice.slice));
+        const auto& upper = get<Select::Element>(s.select.clauses[3].column.value);
+        REQUIRE((!upper.from.has_value() && upper.to.has_value() && upper.slice));
     }
 }
 

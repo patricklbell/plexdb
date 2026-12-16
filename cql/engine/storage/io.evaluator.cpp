@@ -9,6 +9,7 @@ import cql.column_types;
 import cql.language.column_value;
 import cql.engine.execute.evaluator;
 import cql.engine.storage.io.codec;
+import cql.language.codec;
 import cql.engine.execute.literal_widen;
 import cql.language.types;
 import cql.language.statements;
@@ -218,11 +219,74 @@ namespace cql::io {
         });
     }
 
+    // The type whose values a ColumnValue arm holds, for a value whose own type is not known.
+    static Optional<type::Basic> representative_type(const ColumnValue& v) {
+        return visit(v, [](const auto& x) -> Optional<type::Basic> {
+            using X = Decay<decltype(x)>;
+            if constexpr (SameAs<X, S64>) {
+                return type::Basic::bigint;
+            } else if constexpr (SameAs<X, S32>) {
+                return type::Basic::int_;
+            } else if constexpr (SameAs<X, S16>) {
+                return type::Basic::smallint;
+            } else if constexpr (SameAs<X, U8>) {
+                return type::Basic::tinyint;
+            } else if constexpr (SameAs<X, F64>) {
+                return type::Basic::double_;
+            } else if constexpr (SameAs<X, F32>) {
+                return type::Basic::float_;
+            } else if constexpr (SameAs<X, AutoString8>) {
+                return type::Basic::text;
+            } else if constexpr (SameAs<X, UUID>) {
+                return type::Basic::uuid;
+            } else if constexpr (SameAs<X, Inet>) {
+                return type::Basic::inet;
+            } else if constexpr (SameAs<X, VarInt>) {
+                return type::Basic::varint;
+            } else if constexpr (SameAs<X, Decimal>) {
+                return type::Basic::decimal;
+            } else if constexpr (SameAs<X, Duration>) {
+                return type::Basic::duration;
+            } else {
+                return {};
+            }
+        });
+    }
+
+    // A function's result in the arm of a receiver whose values share its serialization: any value
+    // as a blob's bytes, an integer as another integer type.
+    static Optional<ColumnValue> in_receiver_arm(const ColumnValue& v, type::Basic to) {
+        if (to == type::Basic::blob) {
+            Optional<type::Basic> from = representative_type(v);
+            if (!from) {
+                return {};
+            }
+            Blob out{};
+            codec::append_body(out.value, v, type::create_basic(*from));
+            return ColumnValue{move(out)};
+        }
+        if (to == type::Basic::uuid && type_matches_tag<UUID>(v)) {
+            return v;
+        }
+        if (to == type::Basic::varint) {
+            Optional<type::Basic> from = representative_type(v);
+            if (from && (*from == type::Basic::bigint || *from == type::Basic::int_ || *from == type::Basic::smallint)) {
+                S64 i = type_matches_tag<S64>(v) ? get<S64>(v) : type_matches_tag<S32>(v) ? S64(get<S32>(v))
+                                                                                          : S64(get<S16>(v));
+                return ColumnValue{varint_from_s64(i)};
+            }
+        }
+        return {};
+    }
+
     Optional<ColumnValue> resolve_evaluated(const Evaluated& eval, const type::Type& cdtype, const EvalContext& ctx) {
         return visit(eval.value, [&](const auto& cv) -> Optional<ColumnValue> {
             using T = Decay<decltype(cv)>;
             if constexpr (SameAs<T, ColumnValue>) {
-                return cv;
+                if (!type_matches_tag<type::Basic>(cdtype.value) || type_matches_tag<Null>(cv) || codec::holds(cv, get<type::Basic>(cdtype.value))) {
+                    return cv;
+                }
+                return in_receiver_arm(cv, get<type::Basic>(cdtype.value));
             } else if constexpr (SameAs<T, Literal>) {
                 return resolve_literal_scalar(cv, cdtype);
             } else if constexpr (SameAs<T, ListOrVectorLiteral>) {

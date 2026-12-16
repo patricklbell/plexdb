@@ -368,7 +368,7 @@ namespace cql::parsers {
             static constexpr auto rule = [] {
                 auto sign           = dsl::opt(dsl::lit_c<'-'> / dsl::lit_c<'+'>);
                 auto exponent       = (dsl::lit_c<'e'> / dsl::lit_c<'E'>)+dsl::opt(dsl::lit_c<'-'> / dsl::lit_c<'+'>) + dsl::digits<>;
-                auto has_dot_or_exp = dsl::peek(sign + dsl::digits<> + (dsl::lit_c<'.'> | dsl::lit_c<'e'> | dsl::lit_c<'E'>));
+                auto has_dot_or_exp = dsl::peek(sign + dsl::digits<> + ((dsl::lit_c<'.'> >> dsl::peek_not(dsl::lit_c<'.'>)) | dsl::lit_c<'e'> | dsl::lit_c<'E'>));
                 auto fraction       = dsl::lit_c<'.'> >> dsl::while_(dsl::digit<>);
                 auto exp_opt        = dsl::opt(dsl::peek(dsl::lit_c<'e'> / dsl::lit_c<'E'>) >> exponent);
                 return has_dot_or_exp >> dsl::capture(dsl::token(sign + dsl::digits<> + dsl::opt(fraction) + exp_opt));
@@ -1293,14 +1293,14 @@ namespace cql::parsers {
             static constexpr auto value = lexy::callback<WhereClause::Relation>(
                 [](DynamicArray<ColumnName>&& cols, Operator op, DynamicArray<Term>&& vals) -> WhereClause::Relation {
                     return {
-                        .value = WhereClause::TupleExpressionRelation{move(cols), op, move(vals)}
+                        .value = WhereClause::TupleExpressionRelation{.columns = move(cols), .operator_ = op, .values = move(vals)}
                     };
                 },
                 [](DynamicArray<ColumnName>&& cols, Operator op, Term&& val) -> WhereClause::Relation {
                     DynamicArray<Term> vals;
                     push_back(vals, move(val));
                     return {
-                        .value = WhereClause::TupleExpressionRelation{move(cols), op, move(vals)}
+                        .value = WhereClause::TupleExpressionRelation{.columns = move(cols), .operator_ = op, .values = move(vals)}
                     };
                 }
             );
@@ -2090,7 +2090,10 @@ namespace cql::parsers {
         // ====================================================================
         struct selector_rule;
         struct count_selector {
-            static constexpr auto rule  = kw_count >> dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + (dsl::lit_c<'*'> | dsl::lit_c<'1'>)+dsl::p<ws> + dsl::lit_c<')'>;
+            static constexpr auto rule = [] {
+                auto star = kw_count + dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + dsl::lit_c<'*'>;
+                return dsl::peek(star) >> star + dsl::p<ws> + dsl::lit_c<')'>;
+            }();
             static constexpr auto value = lexy::callback<Select::Selector>(
                 []() -> Select::Selector { return {.value = Select::Count{}}; }
             );
@@ -2133,12 +2136,81 @@ namespace cql::parsers {
             static constexpr auto value = lexy::construct<Select::Selector>;
         };
         struct term_selector {
-            static constexpr auto rule  = dsl::p<term_expr>;
-            static constexpr auto value = lexy::construct<Select::Selector>;
+            static constexpr auto rule = [] {
+                auto bind  = dsl::p<bind_marker>;
+                auto curly = dsl::p<curly_literal>;
+                auto list  = dsl::p<list_literal>;
+                auto hint  = dsl::p<type_hint_term>;
+                auto paren = dsl::p<tuple_or_paren>;
+                auto cnst  = dsl::p<constant_term>;
+                return bind | curly | list | hint | paren | cnst;
+            }();
+            static constexpr auto value = lexy::callback<Select::Selector>(
+                [](Term&& t) -> Select::Selector { return {.value = move(t)}; }
+            );
+        };
+        struct selector_primary {
+            static constexpr auto rule  = dsl::p<count_selector> | dsl::p<cast_selector> | dsl::p<function_selector> | dsl::p<term_selector> | dsl::p<column_selector>;
+            static constexpr auto value = lexy::forward<Select::Selector>;
+        };
+        struct SelectorPostfix {
+            Optional<AutoString8> field;
+            Optional<Term>        from;
+            Optional<Term>        to;
+            bool                  slice = false;
+        };
+        struct selector_field {
+            static constexpr auto rule  = dsl::lit_c<'.'> >> dsl::p<ws> + dsl::p<identifier>;
+            static constexpr auto value = lexy::callback<SelectorPostfix>(
+                [](AutoString8&& name) -> SelectorPostfix { return {.field = move(name), .from = {}, .to = {}, .slice = false}; }
+            );
+        };
+        struct selector_slice_end {
+            static constexpr auto rule  = LEXY_LIT("..") >> dsl::p<ws> + dsl::opt(dsl::peek_not(dsl::lit_c<']'>) >> dsl::recurse<term_expr>);
+            static constexpr auto value = lexy::callback<Optional<Term>>(
+                [](lexy::nullopt) -> Optional<Term> { return {}; },
+                [](Term&& t) -> Optional<Term> { return move(t); }
+            );
+        };
+        struct selector_subscript {
+            static constexpr auto rule = [] {
+                auto from = dsl::opt(dsl::peek_not(LEXY_LIT("..")) >> dsl::recurse<term_expr>);
+                return dsl::lit_c<'['> >> dsl::p<ws> + from + dsl::p<ws> + dsl::opt(dsl::p<selector_slice_end>) + dsl::p<ws> + dsl::lit_c<']'>;
+            }();
+            static constexpr auto value = lexy::callback<SelectorPostfix>(
+                [](lexy::nullopt, lexy::nullopt) -> SelectorPostfix { return {.field = {}, .from = {}, .to = {}, .slice = true}; },
+                [](lexy::nullopt, Optional<Term>&& to) -> SelectorPostfix { return {.field = {}, .from = {}, .to = move(to), .slice = true}; },
+                [](Term&& from, lexy::nullopt) -> SelectorPostfix { return {.field = {}, .from = move(from), .to = {}, .slice = false}; },
+                [](Term&& from, Optional<Term>&& to) -> SelectorPostfix { return {.field = {}, .from = move(from), .to = move(to), .slice = true}; }
+            );
+        };
+        struct selector_postfix {
+            static constexpr auto rule  = dsl::p<selector_field> | dsl::p<selector_subscript>;
+            static constexpr auto value = lexy::forward<SelectorPostfix>;
+        };
+        struct selector_postfix_list {
+            static constexpr auto rule  = dsl::list(dsl::p<selector_postfix> >> dsl::p<ws>);
+            static constexpr auto value = as_dyn_arr<SelectorPostfix>;
         };
         struct selector_rule {
-            static constexpr auto rule  = dsl::p<count_selector> | dsl::p<cast_selector> | dsl::p<function_selector> | dsl::p<column_selector>;
-            static constexpr auto value = lexy::forward<Select::Selector>;
+            static constexpr auto rule  = dsl::p<selector_primary> + dsl::p<ws> + dsl::opt(dsl::peek(dsl::lit_c<'.'> / dsl::lit_c<'['>) >> dsl::p<selector_postfix_list>);
+            static constexpr auto value = lexy::callback<Select::Selector>(
+                [](Select::Selector&& sel, lexy::nullopt) -> Select::Selector { return move(sel); },
+                [](Select::Selector&& sel, DynamicArray<SelectorPostfix>&& postfixes) -> Select::Selector {
+                    for (auto& p : postfixes) {
+                        if (p.field) {
+                            sel = Select::Selector{
+                                .value = Select::Field{.base = move(sel), .field = move(*p.field)}
+                            };
+                        } else {
+                            sel = Select::Selector{
+                                .value = Select::Element{.base = move(sel), .from = move(p.from), .to = move(p.to), .slice = p.slice}
+                            };
+                        }
+                    }
+                    return move(sel);
+                }
+            );
         };
         struct select_column {
             static constexpr auto rule = [] {

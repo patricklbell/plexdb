@@ -14,6 +14,7 @@ import cql.column_types;
 import cql.engine.execute.name_resolution;
 import cql.engine.schema;
 import cql.engine.execute.planner;
+import cql.engine.execute.functions;
 import cql.engine.schema.types;
 import cql.language;
 import cql.parsers;
@@ -80,12 +81,49 @@ namespace cql::prepared {
             emit(slot, t, m.identifier.length ? String8(m.identifier) : name);
         }
 
+        static AutoString8 normalized_function_name(const AutoString8& name) {
+            AutoString8 lowered = name;
+            to_lowercase_inplace(lowered);
+            return lowered;
+        }
+
+        // Resolves a call from its arguments' types, which a bind marker then takes from its
+        // parameter; its return type is empty when the call does not resolve.
+        Optional<type::Type> resolve_call(const FunctionCall& call, DynamicArray<type::Type>& parameters) {
+            DynamicArray<functions::Argument> args;
+            for (const Term& arg : call.arguments) {
+                functions::Argument a{.type = {}, .literal = nullptr, .text = {}};
+                if (type_matches_tag<FunctionCall>(arg.value)) {
+                    DynamicArray<type::Type> nested;
+                    a.type = resolve_call(get<FunctionCall>(arg.value), nested);
+                    if (!a.type) {
+                        return {};
+                    }
+                } else if (type_matches_tag<TypeHint>(arg.value)) {
+                    auto r = schema::resolve_type_ast(*schema, keyspace, get<TypeHint>(arg.value).type);
+                    if (r.error == schema::Error::None) {
+                        a.type = r.value;
+                    }
+                } else if (type_matches_tag<Literal>(arg.value)) {
+                    a.literal = &get<Literal>(arg.value);
+                }
+                push_back(args, move(a));
+            }
+            functions::Resolved resolved = functions::resolve(call.identifier, {args.ptr, args.length}, tbl);
+            if (!resolved.resolution) {
+                fail(move(resolved.error));
+                return {};
+            }
+            parameters = move(resolved.resolution->parameters);
+            return resolved.resolution->return_type;
+        }
+
         // A marker whose type cannot be inferred is rejected rather than guessed.
         void reject_markers_in(Term& term, String8 where) {
             bool has_marker = false;
             visit_markers_untyped(term, has_marker);
             if (has_marker) {
-                fail(AutoString8("Cannot infer the type of a bind marker in ") + where);
+                fail(AutoString8("Cannot infer type for term ? in ") + where + " (try using a cast to force a type)");
             }
         }
 
@@ -195,8 +233,19 @@ namespace cql::prepared {
                     walk_term(kv.second, ft, name);
                 }
             } else if constexpr (SameAs<T, FunctionCall>) {
-                for (auto& a : v.arguments) {
-                    resolving() ? reject_markers_in(a, "a function argument") : walk_term(a, unknown(), name);
+                DynamicArray<type::Type> parameters;
+                if (resolving()) {
+                    Optional<type::Type> returned = resolve_call(v, parameters);
+                    if (!returned) {
+                        return;
+                    }
+                    if (!functions::value_compatible(t, *returned)) {
+                        fail(AutoString8("Type error: cannot assign result of function system.") + normalized_function_name(v.identifier) + " (type " + plexdb::to_str(*returned) + ") to " + name + " (type " + plexdb::to_str(t) + ")");
+                        return;
+                    }
+                }
+                for (U64 i = 0; i < v.arguments.length; i++) {
+                    walk_term(v.arguments[i], resolving() ? parameters[i] : unknown(), name);
                 }
             } else if constexpr (SameAs<T, ArithmeticOperation>) {
                 visit(v.value, [&](auto& op) {
@@ -389,7 +438,7 @@ namespace cql::prepared {
                                 if (resolving() && tbl != nullptr && ai < tbl->partition_key_col_indices.length) {
                                     at = tbl->cols[tbl->partition_key_col_indices[ai]].type;
                                 } else if (resolving()) {
-                                    fail(AutoString8("Invalid number of arguments to token()"));
+                                    fail(fmt("Invalid number of arguments in call to function system.token: %llu required but %llu provided", (unsigned long long)tbl->partition_key_col_indices.length, (unsigned long long)call.arguments.length));
                                 }
                                 walk_term(call.arguments[ai], at, "partition key token");
                             }
@@ -496,13 +545,27 @@ namespace cql::prepared {
             visit(sel.value, [&](auto& v) {
                 using V = RemoveCVRef<decltype(v)>;
                 if constexpr (SameAs<V, Term>) {
-                    resolving() ? reject_markers_in(v, "the select clause") : walk_term(v, unknown(), "");
+                    resolving() ? reject_markers_in(v, "selection clause") : walk_term(v, unknown(), "");
                 } else if constexpr (SameAs<V, Select::Function>) {
                     for (auto& a : v.arguments) {
                         walk_selector(a);
                     }
                 } else if constexpr (SameAs<V, Select::Cast>) {
                     walk_selector(v.column);
+                } else if constexpr (SameAs<V, Select::Field>) {
+                    walk_selector(v.base);
+                } else if constexpr (SameAs<V, Select::Element>) {
+                    walk_selector(v.base);
+                    type::Type key = unknown();
+                    if (resolving() && type_matches_tag<ColumnName>(v.base.value)) {
+                        key = element_type(column_type(String8(get<ColumnName>(v.base.value).identifier)), true);
+                    }
+                    if (v.from) {
+                        walk_term(*v.from, key, "element");
+                    }
+                    if (v.to) {
+                        walk_term(*v.to, key, "element");
+                    }
                 }
             });
         }
@@ -603,6 +666,7 @@ namespace cql::prepared {
             }
             DynamicArray<Term> tuples = move(get<ListOrVectorLiteral>(r.values[0].value).elements);
             r.values                  = move(tuples);
+            r.values_bound_as_list    = true;
         }
     }
 

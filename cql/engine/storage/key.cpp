@@ -31,9 +31,6 @@ namespace cql::key {
 
     // @note bind markers are substituted before execution, so a literal needs no bindings to resolve
     static ColumnValue eval_to_cv(const Evaluated& eval, const type::Type& type) {
-        if (type_matches_tag<ColumnValue>(eval.value)) {
-            return get<ColumnValue>(eval.value);
-        }
         Optional<ColumnValue> resolved = io::resolve_evaluated(eval, type, EvalContext{});
         assert_true(resolved.has_value(), "key value does not resolve to its column type");
         return move(*resolved);

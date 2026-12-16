@@ -34,13 +34,13 @@ are not listed here.
 | [`system_schema` metadata](#system_schema-metadata) | Fix now | — | ~2 |
 | [Literals and grammar](#literals-and-grammar) | Fix now | ~50 | ~25 |
 | [Lightweight transactions](#lightweight-transactions) | Fix now | 68 | 7 |
-| [Functions and aggregates](#functions-and-aggregates) | Fix now | ~60 | — |
+| [Functions and aggregates](#functions-and-aggregates) | Fix now | ~5 | — |
 | [JSON](#json) | Fix now | 24 | 1 |
 | [System tables](#system-tables) | Fix now | ≤ 11 | — |
 | [Secondary indexes](#secondary-indexes) | Fix now | 36 | 1 |
 | [Validation and error wording](#validation-and-error-wording) | Fix now; wording as a class is a redesign | ~75 | ~10 |
 | [Native protocol](#native-protocol-and-observability) | Fix now | ~4 | ~25 |
-| [Query planning](#query-planning) (`GROUP BY`, `PER PARTITION LIMIT`, empty restrictions) | Fix now | ~20 | — |
+| [Query planning](#query-planning) (empty restrictions) | Fix now | ~10 | — |
 | [User-defined functions](#user-defined-functions-and-aggregates) | New subsystem | 62 | ~15 |
 | [Roles and permissions](#roles-and-permissions) | New subsystem | 15 + setup errors | — |
 | [Multiple nodes](#multiple-nodes) | Distributed database | — | ~10 |
@@ -88,8 +88,7 @@ wrote, with Cassandra's table options and defaults.
   exponent form in `testFloatWithExponent`.
 - **`vector<T, N>`** parses in DDL. Remaining vector failures are in functions, literals of
   nested vectors and validation.
-- UDT field selection `SELECT v.a` (`testFieldSelectionOrderSingleClustering`,
-  `testUserDefinedTypes`, `testNullsIn*UDT`); non-frozen UDT field update and delete
+- Non-frozen UDT field update and delete
   (`SET v.a = …`, `DELETE v.a`); nested frozen literals inside map and set
   (`testFrozenMapInSet`, `testFrozenSetInMap`); `ALTER TYPE … ADD` with existing data
   (`testAddUDTField*`, `testAlterUDT`).
@@ -113,20 +112,12 @@ Closes most of `insert_update_if_condition*` (59) and the conditional-BATCH test
 
 ### Functions and aggregates
 
-- **Aggregates.** Only `COUNT(*)` exists (`execute_select_aggregate`). Add `min`, `max`, `sum`,
-  `avg` and `count(col)` with Cassandra's overflow and precision rules (`aggregation_test`: 44).
-  `count(col)` currently fails to parse in `count_selector`.
-- **Native functions** are a hard-coded list (`evaluator.cpp`: 20 names, `*AsBlob` only for
-  int, bigint and text). Needed:
-  - `typeAsBlob`/`blobAsType` for every native type.
-  - Cassandra 5 snake_case aliases (`to_timestamp`, `blob_as_text`, …).
-  - Collection functions (`map_keys`, `collection_count`, …; 12 xfail).
-  - Arithmetic functions (13 xfail).
-- **`CAST`.** The result column is named after the argument (`i`) instead of
-  `cast(i as text)`, and numeric, time and decimal casts disagree with Cassandra
-  (`cast_fcts_test`: 7 fail, 6 xfail).
-- Function calls in term positions (`testPreparedFunctionArgs`, `testInsertUpdateDelete` in
-  `term_selection_test`).
+Selection is lowered to typed nodes (`plan_select`) and calls resolve against the native
+function library in `functions.cpp`, which overloads by argument type.
+- Collection functions (`map_keys`, `collection_count`, …; 12 xfail).
+- Arithmetic operators and functions (13 xfail).
+- `writetime`/`maxwritetime` of collections and UDT fields.
+- `testInfinity` in `cast_fcts_test`.
 
 ### JSON
 
@@ -155,8 +146,7 @@ B-trees; `system.local`, `system_views.*` and `system_virtual_schema.*` are comp
 ### Validation and error wording
 
 - **Statements Cassandra rejects but plexdb accepts** (`DID NOT RAISE`, 44):
-  - Planner shapes: the `ALLOW FILTERING` gate, `DISTINCT` and slices on composite keys,
-    `token()` misuse, partition-key slices, `CONTAINS` on durations.
+  - Planner shapes: `token()` misuse, `IS NOT NULL`.
   - Counter and non-counter BATCH mixing, oversized batches.
   - UDT definitions (circular references, non-frozen nesting).
   - Table options (`bloom_filter_fp_chance`, `default_time_to_live` ≤ max TTL, table `id`).
@@ -172,13 +162,10 @@ B-trees; `system.local`, `system_views.*` and `system_virtual_schema.*` are comp
 ### Query planning
 
 Extensions to the SELECT pipeline (source → filter → output):
-- `GROUP BY` (`select_group_by_test`) and `PER PARTITION LIMIT` (`select_limit_test`), both
-  rejected today.
 - `IN` with `ORDER BY`: re-check `testOrderByForInClause*`, `testInOrderByWithoutSelecting` and
   `testINWithDuplicateValue` now that sorted IN merges partitions.
 - Empty restriction values (`testEmptyRestrictionValue*`, 4) and filtering on durations
   (`testFilteringOnDurationColumn`, `…TupleContainingDurations`), which return wrong rows.
-- Function calls in `WHERE` and key positions.
 - Shapes that reach the "planner should have rejected" `assert_not_implemented` backstops in
   `engine.cpp` and `evaluator.cpp`: reject them in the planner.
 

@@ -208,9 +208,18 @@ namespace cql::column_types {
                 return compare_varint(get<VarInt>(a), get<VarInt>(b));
             case Basic::decimal:
                 return compare_decimal(get<Decimal>(a), get<Decimal>(b));
-            case Basic::duration:
-                assert_true(false, "duration has no total order defined (not usable as a clustering/index key column)");
-                return 0;
+            case Basic::duration: {
+                // @note durations have no meaningful order; this one only makes equal durations compare equal
+                const Duration& da = get<Duration>(a);
+                const Duration& db = get<Duration>(b);
+                if (da.months != db.months) {
+                    return da.months < db.months ? -1 : 1;
+                }
+                if (da.days != db.days) {
+                    return da.days < db.days ? -1 : 1;
+                }
+                return da.nanoseconds < db.nanoseconds ? -1 : (da.nanoseconds > db.nanoseconds ? 1 : 0);
+            }
             case Basic::COUNT:
                 break;
         }

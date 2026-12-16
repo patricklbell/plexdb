@@ -246,6 +246,8 @@ export namespace cql {
             DynamicArray<ColumnName> columns;
             Operator                 operator_;
             DynamicArray<Term>       values;
+            // `IN ?`: the values came from one bound list, so their number is not part of the query
+            bool values_bound_as_list = false;
         };
         struct TokenRelation {
             DynamicArray<ColumnName> columns;
@@ -482,14 +484,28 @@ export namespace cql {
             DynamicArray<Selector> arguments;
         };
         struct Count {};
+        struct Field;
+        struct Element;
         // Static types (ColumnName, Term, Function, Count) are stored inline.
-        // Cast is dynamic: it directly embeds Selector, so its size depends on Selector's size.
+        // Cast, Field and Element embed Selector, so they are stored out of line.
         struct Selector {
-            HybridTaggedUnion<TypeList<ColumnName, Term, Function, Count>, TypeList<Cast>> value;
+            HybridTaggedUnion<TypeList<ColumnName, Term, Function, Count>, TypeList<Cast, Field, Element>> value;
         };
         struct Cast {
             Selector        column;
             type::ast::Type to;
+        };
+        // `base.field` of a UDT
+        struct Field {
+            Selector    base;
+            AutoString8 field;
+        };
+        // `base[from]` of a collection, or the slice `base[from..to]` with either bound optional
+        struct Element {
+            Selector       base;
+            Optional<Term> from;
+            Optional<Term> to;
+            bool           slice = false;
         };
         struct SelectColumn {
             Selector              column;

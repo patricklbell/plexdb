@@ -374,7 +374,7 @@ CQL_NATIVE_TEST_CASE("Native protocol PREPARE and EXECUTE", "[cql.native]") {
         // Evaluator coverage: constant-folding expressions via QUERY
         CHECK(send_query(client, "CREATE TABLE prep_ks.expr_values (val bigint PRIMARY KEY, tag text);").opcode == op::RESULT);
         CHECK(send_query(client, "CREATE TABLE prep_ks.expr_texts (tag text PRIMARY KEY, note text);").opcode == op::RESULT);
-        CHECK(send_query(client, "CREATE TABLE prep_ks.expr_now (tag text PRIMARY KEY, val bigint);").opcode == op::RESULT);
+        CHECK(send_query(client, "CREATE TABLE prep_ks.expr_now (tag text PRIMARY KEY, val bigint, d date, t time);").opcode == op::RESULT);
 
         struct NumericCase {
             const char* query;
@@ -388,7 +388,6 @@ CQL_NATIVE_TEST_CASE("Native protocol PREPARE and EXECUTE", "[cql.native]") {
             {                            "INSERT INTO prep_ks.expr_values (val, tag) VALUES (20 / 5 / 2, 'left_div');",          2,       "left_div"},
             {                                 "INSERT INTO prep_ks.expr_values (val, tag) VALUES (20 % 6 % 4, 'mod');",          2,            "mod"},
             {                                         "INSERT INTO prep_ks.expr_values (val, tag) VALUES (-7, 'neg');",         -7,            "neg"},
-            {                          "INSERT INTO prep_ks.expr_values (val, tag) VALUES (toDate(86400000), 'date');",          1,           "date"},
             {     "INSERT INTO prep_ks.expr_values (val, tag) VALUES (toTimestamp(minTimeuuid(1234567890)), 'mints');", 1234567890,          "mints"},
             {     "INSERT INTO prep_ks.expr_values (val, tag) VALUES (toTimestamp(maxTimeuuid(1234567891)), 'maxts');", 1234567891,          "maxts"},
             {"INSERT INTO prep_ks.expr_values (val, tag) VALUES (toUnixTimestamp(minTimeuuid(1234567892)), 'unixts');", 1234567892,         "unixts"},
@@ -409,8 +408,9 @@ CQL_NATIVE_TEST_CASE("Native protocol PREPARE and EXECUTE", "[cql.native]") {
 
         const char* now_inserts[] = {
             "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('currentTimestamp', currentTimestamp());",
-            "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('currentDate', currentDate());",
-            "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('currentTime', currentTime());",
+            "INSERT INTO prep_ks.expr_now (tag, d) VALUES ('currentDate', currentDate());",
+            "INSERT INTO prep_ks.expr_now (tag, t) VALUES ('currentTime', currentTime());",
+            "INSERT INTO prep_ks.expr_now (tag, d) VALUES ('toDate', toDate(86400000));",
             "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('toTimestampNow', toTimestamp(now()));",
             "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('toUnixTimestampNow', toUnixTimestamp(now()));",
         };
@@ -424,6 +424,12 @@ CQL_NATIVE_TEST_CASE("Native protocol PREPARE and EXECUTE", "[cql.native]") {
         CHECK(body_contains(now_sel, "currentDate"));
         CHECK(body_contains(now_sel, "currentTime"));
         CHECK(body_contains(now_sel, "toTimestampNow"));
+        CHECK(body_contains(now_sel, "toDate"));
+
+        // A call's result must suit its receiver.
+        Frame date_into_bigint = send_query(client, "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('x', currentDate());");
+        CHECK(date_into_bigint.opcode == op::ERROR);
+        CHECK(body_contains(date_into_bigint, "cannot assign result of function system.currentdate"));
         CHECK(body_contains(now_sel, "toUnixTimestampNow"));
 
         // Bind marker in prepared statement (bigint)

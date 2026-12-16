@@ -69,6 +69,7 @@ target_sources(plexdb_cql
             language/codec.cppm
             language/column_value.cppm
             engine/execute/evaluator.cppm
+            engine/execute/functions.cppm
             engine/execute/literal_widen.cppm
             language/statements.cppm
             language/types.cppm
@@ -120,6 +121,7 @@ target_sources(plexdb_cql
         language/codec.cpp
         language/column_value.cpp
         engine/execute/evaluator.cpp
+        engine/execute/functions.cpp
         engine/execute/literal_widen.cpp
         language/statements.cpp
         language/types.cpp
