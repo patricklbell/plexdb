@@ -41,7 +41,6 @@ are not listed here.
 | [Validation and error wording](#validation-and-error-wording) | Fix now; wording as a class is a redesign | ~75 | ~10 |
 | [Native protocol](#native-protocol-and-observability) | Fix now | ~4 | ~25 |
 | [Query planning](#query-planning) (`GROUP BY`, `PER PARTITION LIMIT`, empty restrictions) | Fix now | ~20 | — |
-| [User-defined functions](#user-defined-functions-and-aggregates) | New subsystem | 62 | ~15 |
 | [Roles and permissions](#roles-and-permissions) | New subsystem | 15 + setup errors | — |
 | [Multiple nodes](#multiple-nodes) | Distributed database | — | ~10 |
 
@@ -72,7 +71,6 @@ These affect every driver, not only the tests. The schema is rows in the `system
 so `keyspaces`, `tables`, `columns`, `indexes`, `types` and `dropped_columns` read back what DDL
 wrote, with Cassandra's table options and defaults.
 
-- `test_refresh_schema_metadata` reaches `CREATE FUNCTION` ([user-defined functions](#user-defined-functions-and-aggregates)).
 - `test_collection_indexes`: `keys()`/`entries()` index targets on a map are rejected.
 
 ### Literals and grammar
@@ -209,19 +207,9 @@ Described in [`cql-conformance-plan.md`](cql-conformance-plan.md).
 | [Structured errors](cql-conformance-plan.md#structured-errors) | The 18 wording mismatches |
 | [Frozen values in keys](cql-conformance-plan.md#frozen-values-in-keys) | The 31 key crashes, element validation, `FULL()` index targets |
 
-### User-defined functions and aggregates
-
-62 conformance tests, ~15 driver metadata tests.
-- `CREATE/DROP FUNCTION|AGGREGATE` and `CREATE OR REPLACE`.
-- `system_schema.functions` and `aggregates`.
-- Overload resolution against the built-in functions.
-- A sandboxed language runtime. ScyllaDB uses Lua and WASM; most upstream bodies are
-  `LANGUAGE java` and stay xfail on ScyllaDB, as they would here.
-
 ### Roles and permissions
 
-`auth/*`, `role_syntax_test`, and `uf_auth_test` setup: 15 fail, plus most of the 35 setup
-errors.
+`auth/*` and `role_syntax_test`: 15 fail, plus most of the 35 setup errors.
 - `CREATE/ALTER/DROP ROLE|USER`, `GRANT`/`REVOKE`, `LIST ROLES/PERMISSIONS`.
 - `system_auth` tables and a permission check per statement.
 
@@ -294,24 +282,44 @@ Beyond those, Cassandra and ScyllaDB parity needs:
 Not being worked on. Their tests are skipped in both suites, so they do not appear as failures.
 To pick one up, delete its skip, then fix the tests that fail.
 
+plexdb tells clients each one is unsupported: its statements fail with `InvalidRequest` and a
+message that names the feature, not a syntax error, and `system_views.settings` reports the
+Cassandra switch for it as `false` where one exists. Cassandra 6 features are the exception:
+`system.local.release_version` is `5.0.8`, and like Cassandra 5 plexdb rejects their syntax.
+
 | Feature | Skipped tests | How they are skipped |
 |---------|---------------|----------------------|
 | [Materialized views](#materialized-views) | 121 conformance, 11 driver | `view_*` files in the conformance skiplist; `MaterializedView*`, `test_refresh_metadata_for_mv` and `test_table_extensions` in the driver skiplist |
+| [User-defined functions and aggregates](#user-defined-functions-and-aggregates) | 110 conformance, 14 driver | `uf_*` files and the tests that create functions or aggregates in both skiplists |
 | [Vector search](#vector-search) | 66 conformance | Search tests in `vector_*_test` and `vector_fcts_test` in the conformance skiplist. `vector` type tests still run. |
 | [Cassandra 6 features](#cassandra-6-features) | 225 conformance | `conftest.py` skips every test that requests upstream's `new_to_cassandra_6` fixture |
 
 ### Materialized views
 
-`CREATE/ALTER/DROP MATERIALIZED VIEW`, view build, `system_schema.views`, and
-`view_build_status` for drivers. On one shard the view write can go in the base row's
-transaction. Route it through a mutation path that can later target another shard (see
-[Multiple shards](#multiple-shards)), so the feature survives the move to multiple shards
+`CREATE/ALTER/DROP MATERIALIZED VIEW` fail with `InvalidRequest`, and
+`materialized_views_enabled` is `false`. Supporting them needs view build,
+`system_schema.views`, and `view_build_status` for drivers. On one shard the view write can go in
+the base row's transaction. Route it through a mutation path that can later target another shard
+(see [Multiple shards](#multiple-shards)), so the feature survives the move to multiple shards
 unchanged. The porting shim also lacks `nodetool.no_autocompaction_context` (1 test).
+
+### User-defined functions and aggregates
+
+`CREATE [OR REPLACE] FUNCTION|AGGREGATE` and `DROP FUNCTION|AGGREGATE` fail with
+`InvalidRequest`, and `user_defined_functions_enabled` and
+`scripted_user_defined_functions_enabled` are `false`. Supporting them needs:
+- `CREATE/DROP FUNCTION|AGGREGATE` and `CREATE OR REPLACE`.
+- `system_schema.functions` and `aggregates`.
+- Overload resolution against the built-in functions.
+- A sandboxed language runtime. ScyllaDB uses Lua and WASM; most upstream bodies are
+  `LANGUAGE java` and stay xfail on ScyllaDB, as they would here.
+- `createFunctionOverload` in the porting shim (3 tests).
 
 ### Vector search
 
-An ANN index (`CREATE CUSTOM INDEX … USING 'StorageAttachedIndex'`), `ORDER BY v ANN OF …`, and
-the `similarity_*` functions.
+`CREATE CUSTOM INDEX`, `CREATE INDEX … USING '…'`, `ORDER BY v ANN OF …` and calls to
+`similarity_*` fail with `InvalidRequest`. Supporting them needs an ANN index
+(`StorageAttachedIndex`), ANN ordering, and the `similarity_*` functions.
 
 ### Cassandra 6 features
 
@@ -337,4 +345,3 @@ These fail tests without saying anything about the server.
 - The driver suite runs one server without credentials, so the 11 `test_authentication*` tests
   that expect `PasswordAuthenticator` to reject bad credentials cannot pass. Needs a second
   server configured with credentials.
-- `createFunctionOverload` is missing from the porting shim (3 tests, UDFs).

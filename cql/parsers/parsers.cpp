@@ -1,5 +1,6 @@
 module;
 #include <plexdb/support/tracy/tracy.hpp>
+#include <lexy/action/match.hpp>
 #include <lexy/action/parse.hpp>
 #include <lexy/callback.hpp>
 #include <lexy/dsl.hpp>
@@ -148,6 +149,15 @@ namespace cql::parsers {
         constexpr auto kw_type         = LEXY_LIT_CI("type");
         constexpr auto kw_on           = LEXY_LIT_CI("on");
         constexpr auto kw_custom       = LEXY_LIT_CI("custom");
+        constexpr auto kw_or           = LEXY_LIT_CI("or");
+        constexpr auto kw_replace      = LEXY_LIT_CI("replace");
+        constexpr auto kw_function     = LEXY_LIT_CI("function");
+        constexpr auto kw_aggregate    = LEXY_LIT_CI("aggregate");
+        constexpr auto kw_materialized = LEXY_LIT_CI("materialized");
+        constexpr auto kw_view         = LEXY_LIT_CI("view");
+        constexpr auto kw_ann          = LEXY_LIT_CI("ann");
+        constexpr auto kw_of           = LEXY_LIT_CI("of");
+        constexpr auto kw_similarity_  = LEXY_LIT_CI("similarity_");
 
         struct ws {
             static constexpr auto rule  = dsl::whitespace(dsl::ascii::space / dsl::ascii::newline);
@@ -2202,10 +2212,76 @@ namespace cql::parsers {
             );
         };
 
+        // Recognisers for statements plexdb does not support. Each matches only enough of the
+        // statement to name the feature; the rest is not parsed.
+        constexpr auto word_end = dsl::peek_not(dsl::ascii::alnum / dsl::lit_c<'_'>);
+
+        // Skips code points until `rule` matches, then consumes it; fails at the end of input.
+        constexpr auto skip_to(auto rule) {
+            return dsl::loop(dsl::peek(rule) >> rule + dsl::break_ | dsl::else_ >> dsl::code_point);
+        }
+
+        struct user_function_stmt {
+            static constexpr auto rule = [] {
+                auto kind    = (kw_function | kw_aggregate) + word_end;
+                auto replace = dsl::opt(dsl::peek(kw_or) >> kw_or + dsl::p<ws> + kw_replace + dsl::p<ws>);
+                auto create  = dsl::peek(kw_create) >> kw_create + dsl::p<ws> + replace + kind;
+                auto drop    = dsl::peek(kw_drop) >> kw_drop + dsl::p<ws> + kind;
+                return dsl::p<ws> + (create | drop);
+            }();
+            static constexpr auto value = lexy::noop;
+        };
+
+        struct materialized_view_stmt {
+            static constexpr auto rule = [] {
+                auto verb = kw_create | kw_alter | kw_drop;
+                return dsl::p<ws> + verb + dsl::p<ws> + kw_materialized + dsl::p<ws> + kw_view + word_end;
+            }();
+            static constexpr auto value = lexy::noop;
+        };
+
+        // `CREATE CUSTOM INDEX`, or `CREATE INDEX ... USING 'class'` (storage-attached indexes)
+        struct custom_index_stmt {
+            static constexpr auto rule = [] {
+                auto custom = dsl::peek(kw_custom) >> kw_custom + dsl::p<ws> + kw_index;
+                auto using_ = dsl::peek(kw_index) >> kw_index + skip_to(dsl::ascii::space + kw_using + dsl::p<ws> + dsl::lit_c<'\''>);
+                return dsl::p<ws> + kw_create + dsl::p<ws> + (custom | using_);
+            }();
+            static constexpr auto value = lexy::noop;
+        };
+
+        // `ORDER BY ... ANN OF`, or a call to a `similarity_*` function
+        struct vector_search_stmt {
+            static constexpr auto rule = [] {
+                auto ann_of     = dsl::ascii::space + kw_ann + dsl::p<ws> + kw_of + word_end;
+                auto separator  = dsl::ascii::space / dsl::lit_c<','> / dsl::lit_c<'('>;
+                auto similarity = separator + kw_similarity_;
+                return dsl::p<ws> + kw_select + skip_to(dsl::peek(ann_of) >> ann_of | dsl::peek(similarity) >> similarity);
+            }();
+            static constexpr auto value = lexy::noop;
+        };
+
         struct query_complete_scanner {
             static constexpr auto rule  = dsl::until(dsl::lit_c<';'>);
             static constexpr auto value = lexy::noop;
         };
+    }
+
+    template<typename Input>
+    static const char* unsupported_feature(const Input& input) {
+        if (lexy::match<grammar::user_function_stmt>(input)) {
+            return UNSUPPORTED_USER_FUNCTIONS;
+        }
+        if (lexy::match<grammar::materialized_view_stmt>(input)) {
+            return UNSUPPORTED_MATERIALIZED_VIEWS;
+        }
+        if (lexy::match<grammar::custom_index_stmt>(input)) {
+            return UNSUPPORTED_CUSTOM_INDEXES;
+        }
+        if (lexy::match<grammar::vector_search_stmt>(input)) {
+            return UNSUPPORTED_VECTOR_SEARCH;
+        }
+        return nullptr;
     }
 
     ParseResult parse(String8 bytes) {
@@ -2218,6 +2294,11 @@ namespace cql::parsers {
         auto        result = lexy::parse<grammar::statement>(input, support::lexy::FirstErrorSink{&pr.err});
         if (result.is_success()) {
             pr.statement = result.value();
+            return pr;
+        }
+        if (const char* unsupported = unsupported_feature(input)) {
+            pr.err         = AutoString8(unsupported);
+            pr.unsupported = true;
             return pr;
         }
         if (pr.err.length > 0) {

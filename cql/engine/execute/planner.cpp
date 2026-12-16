@@ -1391,8 +1391,10 @@ namespace cql::planner {
                     to_lowercase_inplace(lowered);
                     Optional<type::Basic> ret_opt = scalar_function_return_type(String8(lowered.c_str, lowered.length));
                     if (!ret_opt) {
-                        plan.result.error   = PlanError::ColumnNotFound;
-                        plan.result.context = AutoString8("Unknown function ") + AutoString8(sel.function_name);
+                        const String8 similarity = "similarity_";
+                        bool          is_vector  = lowered.length >= similarity.length && String8(lowered.c_str, similarity.length) == similarity;
+                        plan.result.error        = is_vector ? PlanError::Unsupported : PlanError::ColumnNotFound;
+                        plan.result.context      = is_vector ? AutoString8(UNSUPPORTED_VECTOR_SEARCH) : AutoString8("Unknown function ") + AutoString8(sel.function_name);
                         return false;
                     }
                     SelectOp::FuncCall fc;
@@ -1920,7 +1922,8 @@ namespace cql::planner {
                     .message = AutoString8("Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to execute this query despite the performance unpredictability, use ALLOW FILTERING"),
                 };
             case PlanError::ClusteringRestrictedAfterNonEq:
-            case PlanError::ClusteringRestrictedWithoutPrefix: {
+            case PlanError::ClusteringRestrictedWithoutPrefix:
+            case PlanError::Unsupported: {
                 return engine::invalid(AutoString8(result.context));
             }
             case PlanError::MissingPartitionKey: {
