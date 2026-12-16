@@ -2363,3 +2363,44 @@ TEST_CASE("CQL standalone types", "[cql.cql]") {
         REQUIRE_FALSE(parse_type("").has_value());
     }
 }
+
+TEST_CASE("Statements of unsupported features are recognised and rejected", "[cql.cql]") {
+    struct Case {
+        const char* cql;
+        const char* err;
+    };
+    const Case cases[] = {
+        {                       "CREATE FUNCTION ks.f (a int) CALLED ON NULL INPUT RETURNS int LANGUAGE lua AS 'return a';",     UNSUPPORTED_USER_FUNCTIONS},
+        {"create or replace function ks.f (a int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java AS $$ return a; $$;",     UNSUPPORTED_USER_FUNCTIONS},
+        {                                                                  "CREATE AGGREGATE ks.a (int) SFUNC f STYPE int;",     UNSUPPORTED_USER_FUNCTIONS},
+        {                                                                                 "  DROP FUNCTION IF EXISTS ks.f;",     UNSUPPORTED_USER_FUNCTIONS},
+        {                                                                                      "DROP AGGREGATE ks.a (int);",     UNSUPPORTED_USER_FUNCTIONS},
+        {                       "CREATE MATERIALIZED VIEW ks.mv AS SELECT * FROM ks.t WHERE k IS NOT NULL PRIMARY KEY (k);", UNSUPPORTED_MATERIALIZED_VIEWS},
+        {                                                               "alter materialized view ks.mv WITH comment = 'x';", UNSUPPORTED_MATERIALIZED_VIEWS},
+        {                                                                         "DROP MATERIALIZED VIEW IF EXISTS ks.mv;", UNSUPPORTED_MATERIALIZED_VIEWS},
+        {                                                   "CREATE CUSTOM INDEX ON ks.t (v) USING 'StorageAttachedIndex';",     UNSUPPORTED_CUSTOM_INDEXES},
+        {                                                                       "CREATE INDEX idx ON ks.t (v) USING 'sai';",     UNSUPPORTED_CUSTOM_INDEXES},
+        {                                                        "SELECT * FROM ks.t ORDER BY v ANN OF [1.0, 2.0] LIMIT 3;",      UNSUPPORTED_VECTOR_SEARCH},
+        {                                                           "SELECT k, similarity_cosine(v, [1.0, 2.0]) FROM ks.t;",      UNSUPPORTED_VECTOR_SEARCH},
+    };
+    for (const Case& c : cases) {
+        INFO(c.cql);
+        auto r = parse(c.cql);
+        CHECK_FALSE(r.statement.has_value());
+        CHECK(r.unsupported);
+        CHECK(String8(r.err) == String8(c.err));
+    }
+
+    const char* syntax_errors[] = {
+        "CREATE FUNCTIONAL ks.f;",
+        "CREATE TABLEX ks.t;",
+        "CREATE MATERIALIZED VIEWS ks.mv;",
+        "SELECT * FROM ks.t ORDER BY channel OF;",
+    };
+    for (const char* cql : syntax_errors) {
+        INFO(cql);
+        auto r = parse(cql);
+        CHECK_FALSE(r.statement.has_value());
+        CHECK_FALSE(r.unsupported);
+    }
+}

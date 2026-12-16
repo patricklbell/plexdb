@@ -532,6 +532,16 @@ export namespace cql {
     // ========================================================================
     // statement
     // ========================================================================
+    // Failure messages for statements plexdb recognises but does not support.
+    inline constexpr const char* UNSUPPORTED_USER_FUNCTIONS =
+        "User-defined functions and aggregates are not supported (user_defined_functions_enabled is false)";
+    inline constexpr const char* UNSUPPORTED_MATERIALIZED_VIEWS =
+        "Materialized views are not supported (materialized_views_enabled is false)";
+    inline constexpr const char* UNSUPPORTED_CUSTOM_INDEXES =
+        "Custom and storage-attached indexes, including vector indexes, are not supported";
+    inline constexpr const char* UNSUPPORTED_VECTOR_SEARCH =
+        "Vector search (ORDER BY ... ANN OF and similarity_* functions) is not supported";
+
     struct Statement {
         TaggedUnion<
             CreateKeyspace,

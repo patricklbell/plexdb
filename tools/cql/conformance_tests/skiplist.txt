@@ -1,7 +1,8 @@
-# Skiplist — upstream conformance tests deselected for one of two reasons.
+# Skiplist — upstream conformance tests deselected for one of three reasons.
 #
-# Format: one pytest nodeid substring per line (matched with `in item.nodeid`),
-# optionally followed by `# reason`. Blank lines and `#` comments are ignored.
+# Format: one pytest nodeid substring per line (matched with `in item.nodeid`;
+# a trailing `$` matches only at the end of the nodeid), optionally followed by
+# `# reason`. Blank lines and `#` comments are ignored.
 #
 # (1) Permissive parser: plexdb's parser intentionally accepts a shape Cassandra
 #     rejects with SyntaxException, and bespoke rejection logic is not justified.
@@ -15,8 +16,9 @@
 #     on unrelated tests). Skiplisted so the suite is deterministic. @todo make
 #     these paths return InvalidRequest instead of aborting, then re-enable.
 #
-# (3) Deferred subsystem: materialized views and vector search (ANN indexes,
-#     `ORDER BY ... ANN OF`, `similarity_*`) are not implemented yet, so their
+# (3) Deferred subsystem: materialized views, user-defined functions and
+#     aggregates, and vector search (ANN indexes, `ORDER BY ... ANN OF`,
+#     `similarity_*`) are not implemented yet, so their
 #     tests are deselected rather than counted as failures. Tests of the
 #     `vector` type itself still run. @todo re-enable each when it lands.
 #     Cassandra 6 features are deferred too, but are skipped in conftest.py by
@@ -60,3 +62,29 @@ vector_invalid_query_test.py::test_ann_ordering_not_allowed_without_index_where_
 vector_invalid_query_test.py::test_cannot_post_filter_on_non_indexed_column_with_ann_ordering    # ANN query validation
 vector_invalid_query_test.py::test_cannot_have_per_partition_limit_with_ann_ordering    # ANN query validation
 vector_invalid_query_test.py::test_cannot_create_index_on_non_float_vector    # ANN query validation
+
+# (3) deferred subsystem: user-defined functions and aggregates
+validation/entities/uf_                                        # uf_test, uf_java_test, uf_types_test, uf_auth_test
+operations/aggregation_test.py::testAggregateWithFunctions     # creates functions
+operations/aggregation_test.py::testNestedFunctions            # creates functions
+operations/aggregation_test.py::testSchemaChange               # creates functions and aggregates
+operations/aggregation_test.py::testDropStatements             # creates functions and aggregates
+operations/aggregation_test.py::testDropReferenced             # creates functions and aggregates
+operations/aggregation_test.py::testJavaAggregate              # all testJavaAggregate*
+operations/aggregation_test.py::testAggregatesReferencedInAggregates  # creates aggregates
+operations/aggregation_test.py::testCalledOnNullInput          # creates functions and aggregates
+operations/aggregation_test.py::testWrongStateType             # creates functions and aggregates
+operations/aggregation_test.py::testWrongKeyspace              # creates functions and aggregates
+operations/aggregation_test.py::testFunctionWithFrozen         # all testFunctionWithFrozen*Type
+operations/aggregation_test.py::testEmptyValues                # creates functions and aggregates
+operations/aggregation_test.py::testEmptyListAndNullInitcond   # creates functions and aggregates
+operations/aggregation_test.py::testOrReplaceOptionals         # creates functions and aggregates
+operations/aggregation_test.py::testRejectInvalidAggregateNamesOnCreation  # creates aggregates
+operations/select_test.py::testCreatingUDFWithSameNameAsBuiltin  # all four variants
+entities/collections_test.py::testMapOperation$                # creates functions
+entities/collections_test.py::testMapOperationWithIntKey       # creates functions
+selection/term_selection_test.py::testConstantFunctionArgs     # also covers ...Timeuuid
+selection/term_selection_test.py::testPreparedFunctionArgs     # creates functions
+selection/term_selection_test.py::testInsertUpdateDelete       # creates functions
+miscellaneous/pg_string_test.py::testPgStyleFunction           # creates a function
+miscellaneous/pg_string_test.py::testMarkerPgFail              # parses a function body

@@ -640,10 +640,10 @@ namespace cql::prepared {
         });
     }
 
-    static engine::Failure syntax_failure(AutoString8& parse_error) {
+    static engine::Failure parse_failure(parsers::ParseResult& parsed) {
         return engine::Failure{
-            .kind    = engine::FailureKind::SyntaxError,
-            .message = parse_error.length > 0 ? move(parse_error) : AutoString8("Failed to parse CQL"),
+            .kind    = parsed.unsupported ? engine::FailureKind::Invalid : engine::FailureKind::SyntaxError,
+            .message = parsed.err.length > 0 ? move(parsed.err) : AutoString8("Failed to parse CQL"),
         };
     }
 
@@ -702,7 +702,7 @@ namespace cql::prepared {
 
         auto pr = parsers::parse(query);
         if (!pr.statement) {
-            return syntax_failure(pr.err);
+            return parse_failure(pr);
         }
 
         BindCollection binds = collect_bind_variables(schema, *pr.statement, keyspace);
@@ -775,7 +775,7 @@ namespace cql::prepared {
     ParseResult parse(engine::Database& database, String8 query, String8 keyspace) {
         auto parsed = parsers::parse(query);
         if (!parsed.statement) {
-            return syntax_failure(parsed.err);
+            return parse_failure(parsed);
         }
         SchemaPin      schema = pin_durable(database);
         BindCollection binds  = collect_bind_variables(schema.version->schema, *parsed.statement, keyspace);

@@ -57,9 +57,12 @@ namespace cql::engine {
     static void settings_rows(const LocalNode& node, const schema::Table& tbl, DynamicArray<Row>& out) {
         using S                                     = spec::system_views::settings;
         const Pair<String8, AutoString8> settings[] = {
-            {         "cluster_name",                                         AutoString8("cql")},
-            {          "partitioner", AutoString8("org.apache.cassandra.dht.Murmur3Partitioner")},
-            {"native_transport_port",                              to_str(U64(node.native_port))},
+            {                           "cluster_name",                                         AutoString8("cql")},
+            {                            "partitioner", AutoString8("org.apache.cassandra.dht.Murmur3Partitioner")},
+            {                  "native_transport_port",                              to_str(U64(node.native_port))},
+            {         "user_defined_functions_enabled",                                       AutoString8("false")},
+            {"scripted_user_defined_functions_enabled",                                       AutoString8("false")},
+            {             "materialized_views_enabled",                                       AutoString8("false")},
         };
         for (const auto& [name, value] : settings) {
             Row row       = row_store::empty_row(tbl);
