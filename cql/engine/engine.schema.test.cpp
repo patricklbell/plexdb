@@ -170,7 +170,8 @@ TEST_CASE("Table definitions are checked as Cassandra checks them", "[cql][engin
     exec(d, "CREATE KEYSPACE other;");
     exec(d, "CREATE TYPE other.u (x int);");
     CHECK(fails(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v frozen<other.u>);"));
-    CHECK(fails(d, "CREATE TABLE ks.t (k frozen<list<int>> PRIMARY KEY);"));
+    CHECK(fails(d, "CREATE TABLE ks.t (k list<int> PRIMARY KEY);"));
+    CHECK(fails(d, "CREATE TABLE ks.t (k int, c set<int>, PRIMARY KEY (k, c));"));
     CHECK(fails(d, "CREATE TABLE ks.t (k int PRIMARY KEY) WITH gc_grace_seconds = -1;"));
     CHECK(fails(d, "CREATE TABLE ks.t (k int PRIMARY KEY) WITH replicate_on_write = true;"));
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int) WITH default_time_to_live = 100;");

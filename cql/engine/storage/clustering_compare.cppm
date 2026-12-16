@@ -15,8 +15,8 @@ using namespace cql::column_types;
 
 export namespace cql::clustering_compare {
     struct ClusteringColumnSpec {
-        type::Basic dtype;
-        Sort        direction;
+        type::Type type;
+        Sort       direction;
     };
 
     struct ClusteringKeyComparator {

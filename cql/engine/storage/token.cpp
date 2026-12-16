@@ -219,11 +219,11 @@ namespace cql::token {
         return static_cast<S64>(bits ^ 0x8000000000000000ULL);
     }
 
-    void write_component(io::Writer w, const ColumnValue& cv, type::Basic dtype, bool is_composite) {
-        assert_true(dtype != type::Basic::duration, "duration cannot be a partition key component");
-        assert_true(codec::holds(cv, dtype), "partition key component does not match column type");
+    void write_component(io::Writer w, const ColumnValue& cv, const type::Type& type, bool is_composite) {
+        assert_true(!(type == type::Type{type::Basic::duration}), "duration cannot be a partition key component");
+        assert_true(!type_matches_tag<type::Basic>(type.value) || codec::holds(cv, get<type::Basic>(type.value)), "partition key component does not match column type");
         DynamicArray<U8> body;
-        codec::append_body(body, cv, type::Type{dtype});
+        codec::append_body(body, cv, type);
         if (is_composite) {
             assert_true(body.length <= MAX_U16, "composite partition key component longer than 65535 bytes");
             U8 length[2];

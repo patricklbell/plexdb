@@ -138,3 +138,25 @@ TEST_CASE("Batches keep counter and regular writes apart", "[cql][engine][batch]
     exec(d, "BEGIN UNLOGGED BATCH UPDATE ks.counts SET n = n + 1 WHERE k = 0; APPLY BATCH;");
     CHECK(rows_of(d, "SELECT n FROM ks.counts WHERE k = 0;") == "1");
 }
+
+TEST_CASE("List element writes need an element at the index", "[cql][engine][collections]") {
+    Database d;
+    create(d, "CREATE TABLE ks.t (k int, c int, l list<int>, PRIMARY KEY (k, c));");
+    exec(d, "INSERT INTO ks.t (k, c, l) VALUES (0, 0, [1, 2]);");
+
+    CHECK(failure_of(d, "UPDATE ks.t SET l[2] = 3 WHERE k = 0 AND c = 0;") == "List index 2 out of bound, list has size 2");
+    CHECK(failure_of(d, "UPDATE ks.t SET l[0] = 3 WHERE k = 0 AND c = 1;") == "Attempted to set an element on a list which is null");
+    CHECK(failure_of(d, "DELETE l[0] FROM ks.t WHERE k = 0 AND c = 1;") == "Attempted to delete an element from a list which is null");
+    // a failing row fails the whole statement
+    CHECK(failure_of(d, "UPDATE ks.t SET l[0] = 9 WHERE k = 0 AND c IN (0, 1);") == "Attempted to set an element on a list which is null");
+    CHECK(rows_of(d, "SELECT l FROM ks.t WHERE k = 0 AND c = 0;") == "[1, 2]");
+    exec(d, "UPDATE ks.t SET l[1] = 5 WHERE k = 0 AND c = 0;");
+    CHECK(rows_of(d, "SELECT l FROM ks.t WHERE k = 0 AND c = 0;") == "[1, 5]");
+}
+
+TEST_CASE("Multi-column relations name clustering columns in key order", "[cql][engine]") {
+    Database d;
+    create(d, "CREATE TABLE ks.t (k int, a int, b int, c int, PRIMARY KEY (k, a, b, c));");
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE k = 0 AND (a, c) > (1, 0);") == "Clustering columns must appear in the PRIMARY KEY order in multi-column relations");
+    CHECK(rows_of(d, "SELECT * FROM ks.t WHERE k = 0 AND (a, b) > (1, 0);") == "");
+}

@@ -236,7 +236,11 @@ namespace cql::engine {
         });
     }
 
-    static coroutine::Task<bool> apply_collection_patch(
+    static AutoString8 list_index_out_of_bound(S64 index, U64 size) {
+        return AutoString8("List index ") + plexdb::to_str(index) + AutoString8(" out of bound, list has size ") + plexdb::to_str(S64(size));
+    }
+
+    static coroutine::Task<Optional<AutoString8>> apply_collection_patch(
         const schema::Table*            tbl,
         U64                             idx,
         DynamicArray<ColumnValue>&      col_values,
@@ -315,13 +319,16 @@ namespace cql::engine {
                         col_values[idx]  = ColumnValue{move(out)};
                         col_present[idx] = true;
                     }
-                    co_return true;
+                    co_return Optional<AutoString8>{};
                 }
                 case Op::SubscriptSet: {
                     auto          cur   = current_list();
                     Optional<S64> i_opt = evaluated_to_s64(patch.key);
+                    if (cur.length == 0) {
+                        co_return AutoString8("Attempted to set an element on a list which is null");
+                    }
                     if (!i_opt || *i_opt < 0 || U64(*i_opt) >= cur.length) {
-                        co_return false;
+                        co_return list_index_out_of_bound(i_opt ? *i_opt : -1, cur.length);
                     }
                     S64 i = *i_opt;
                     if (eval_is_null(patch.value)) {
@@ -337,19 +344,22 @@ namespace cql::engine {
                             col_values[idx]  = ColumnValue{move(out)};
                             col_present[idx] = true;
                         }
-                        co_return true;
+                        co_return Optional<AutoString8>{};
                     }
                     ColumnValue el_cv = co_await materialize_as_column_value(patch.value, el_type, ctx);
                     cur[U64(i)]       = NestedColumnValue{move(el_cv)};
                     col_values[idx]   = ColumnValue{move(cur)};
                     col_present[idx]  = true;
-                    co_return true;
+                    co_return Optional<AutoString8>{};
                 }
                 case Op::SubscriptDelete: {
                     auto          cur   = current_list();
                     Optional<S64> i_opt = evaluated_to_s64(patch.key);
+                    if (cur.length == 0) {
+                        co_return AutoString8("Attempted to delete an element from a list which is null");
+                    }
                     if (!i_opt || *i_opt < 0 || U64(*i_opt) >= cur.length) {
-                        co_return false;
+                        co_return list_index_out_of_bound(i_opt ? *i_opt : -1, cur.length);
                     }
                     S64                             i = *i_opt;
                     DynamicArray<NestedColumnValue> out{};
@@ -364,7 +374,7 @@ namespace cql::engine {
                         col_values[idx]  = ColumnValue{move(out)};
                         col_present[idx] = true;
                     }
-                    co_return true;
+                    co_return Optional<AutoString8>{};
                 }
             }
         }
@@ -382,7 +392,7 @@ namespace cql::engine {
                     }
                     col_values[idx]  = ColumnValue{move(cur)};
                     col_present[idx] = length(get<DynamicSet<NestedColumnValue>>(col_values[idx])) > 0;
-                    co_return true;
+                    co_return Optional<AutoString8>{};
                 }
                 case Op::Subtract: {
                     ColumnValue rhs_cv = co_await materialize_as_column_value(patch.value, col_type, ctx);
@@ -401,7 +411,7 @@ namespace cql::engine {
                         col_values[idx]  = ColumnValue{move(out)};
                         col_present[idx] = true;
                     }
-                    co_return true;
+                    co_return Optional<AutoString8>{};
                 }
                 case Op::SubscriptDelete: {
                     ColumnValue                   el_cv = co_await materialize_as_column_value(patch.key, key_type, ctx);
@@ -419,12 +429,12 @@ namespace cql::engine {
                         col_values[idx]  = ColumnValue{move(out)};
                         col_present[idx] = true;
                     }
-                    co_return true;
+                    co_return Optional<AutoString8>{};
                 }
                 case Op::Prepend:
                 case Op::SubscriptSet:
                     assert_not_implemented("set columns do not support prepend or subscript-set; planner should have rejected");
-                    co_return false;
+                    co_return Optional<AutoString8>{};
             }
         }
 
@@ -449,7 +459,7 @@ namespace cql::engine {
                     }
                     col_values[idx]  = ColumnValue{move(cur)};
                     col_present[idx] = length(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(col_values[idx])) > 0;
-                    co_return true;
+                    co_return Optional<AutoString8>{};
                 }
                 case Op::Subtract: {
                     type::Type  keys_type = type::create_set(key_t);
@@ -466,7 +476,7 @@ namespace cql::engine {
                         col_values[idx]  = ColumnValue{move(cur)};
                         col_present[idx] = true;
                     }
-                    co_return true;
+                    co_return Optional<AutoString8>{};
                 }
                 case Op::SubscriptSet: {
                     ColumnValue       k_cv = co_await materialize_as_column_value(patch.key, key_t, ctx);
@@ -480,7 +490,7 @@ namespace cql::engine {
                             col_values[idx]  = ColumnValue{move(cur)};
                             col_present[idx] = true;
                         }
-                        co_return true;
+                        co_return Optional<AutoString8>{};
                     }
                     ColumnValue       v_cv = co_await materialize_as_column_value(patch.value, val_t, ctx);
                     NestedColumnValue v{move(v_cv)};
@@ -491,7 +501,7 @@ namespace cql::engine {
                     }
                     col_values[idx]  = ColumnValue{move(cur)};
                     col_present[idx] = true;
-                    co_return true;
+                    co_return Optional<AutoString8>{};
                 }
                 case Op::SubscriptDelete: {
                     ColumnValue       k_cv = co_await materialize_as_column_value(patch.key, key_t, ctx);
@@ -504,16 +514,16 @@ namespace cql::engine {
                         col_values[idx]  = ColumnValue{move(cur)};
                         col_present[idx] = true;
                     }
-                    co_return true;
+                    co_return Optional<AutoString8>{};
                 }
                 case Op::Prepend:
                     assert_not_implemented("map columns do not support prepend; planner should have rejected");
-                    co_return false;
+                    co_return Optional<AutoString8>{};
             }
         }
 
         assert_not_implemented("CollectionPatch on non-collection column; planner should have rejected");
-        co_return false;
+        co_return Optional<AutoString8>{};
     }
 
     // Multiple operations on the same set/map column within one statement don't apply
@@ -679,7 +689,7 @@ namespace cql::engine {
     // Applies a mutation's column updates to `col_values`, marking in `touched` every slot it
     // writes or deletes.
     // @note an absent counter cell reads as 0 for `c = c + n` style RHS
-    static coroutine::Task<void> apply_updates_to_row(const schema::Table* tbl, DynamicArray<ColumnValue>& col_values, DynamicArray<bool>& col_present, DynamicArray<bool>& touched, const planner::MutationSpec& spec, const EvalContext& ctx) {
+    static coroutine::Task<Optional<AutoString8>> apply_updates_to_row(const schema::Table* tbl, DynamicArray<ColumnValue>& col_values, DynamicArray<bool>& col_present, DynamicArray<bool>& touched, const planner::MutationSpec& spec, const EvalContext& ctx) {
         auto touch_cell = [&](U64 idx) {
             touched[idx] = true;
         };
@@ -721,14 +731,18 @@ namespace cql::engine {
                         // suite only exercises distinct-index patches in one statement, which
                         // sequential application already resolves correctly.
                         for (const auto& p : patches) {
-                            co_await apply_collection_patch(tbl, idx, col_values, col_present, p, ctx);
+                            if (auto error = co_await apply_collection_patch(tbl, idx, col_values, col_present, p, ctx)) {
+                                co_return error;
+                            }
                         }
                     }
                     merged_col[idx] = true;
                     touch_cell(idx);
                     continue;
                 }
-                co_await apply_collection_patch(tbl, idx, col_values, col_present, get<planner::CollectionPatch>(upd.new_value), ctx);
+                if (auto error = co_await apply_collection_patch(tbl, idx, col_values, col_present, get<planner::CollectionPatch>(upd.new_value), ctx)) {
+                    co_return error;
+                }
                 touch_cell(idx);
                 continue;
             }
@@ -769,6 +783,7 @@ namespace cql::engine {
                 touch_cell(idx);
             }
         }
+        co_return Optional<AutoString8>{};
     }
 
     // ========================================================================
@@ -785,14 +800,14 @@ namespace cql::engine {
 
     // The cells a mutation's updates write to a row whose live values are `current`: the touched
     // slots, live where they hold a value and tombstones where they were cleared.
-    static coroutine::Task<cells::Row> resolve_update_cells(const schema::Table* tbl, cells::Row current, const planner::MutationSpec& spec, const CellStamp& stamp, const EvalContext& ctx) {
+    static coroutine::Task<cells::Row> resolve_update_cells(const schema::Table* tbl, cells::Row current, const planner::MutationSpec& spec, const CellStamp& stamp, const EvalContext& ctx, Optional<AutoString8>& error) {
         DynamicArray<bool> present, touched;
         resize(present, tbl->cols.length);
         resize(touched, tbl->cols.length);
         for (U64 i = 0; i < tbl->cols.length; i++) {
             present[i] = cells::has_value(current, i);
         }
-        co_await apply_updates_to_row(tbl, current.values, present, touched, spec, ctx);
+        error          = co_await apply_updates_to_row(tbl, current.values, present, touched, spec, ctx);
         cells::Row out = cells::empty_row(tbl->cols.length);
         for (U64 i = 0; i < tbl->cols.length; i++) {
             if (!touched[i]) {
@@ -837,7 +852,7 @@ namespace cql::engine {
 
     // Applies an UPDATE or DELETE to the row (or rows) `locator` selects in one partition.
     // @note locator.pk.is_equality must be true, and a full clustering key is an equality
-    static coroutine::Task<void> apply_mutation(
+    static coroutine::Task<Optional<Failure>> apply_mutation(
         pager::WriteHandle tx, schema::Table* tbl,
         const planner::RowLocator&   locator,
         const planner::MutationSpec& spec,
@@ -863,20 +878,25 @@ namespace cql::engine {
                                                             });
             }
             co_await apply_partition_write(tx, tbl, write, stamp.now_ms);
-            co_return;
+            co_return Optional<Failure>{};
         }
 
         const bool                writes_row = ck_less || locator.ck.is_equality;
         TArrayView<const U8, U16> ck         = writes_row && !ck_less ? TArrayView<const U8, U16>(locator.ck.begin.ptr, U16(locator.ck.begin.length)) : TArrayView<const U8, U16>(nullptr, 0);
         cells::Row                current    = reads_stored_row(spec) ? co_await read_live_row(tx, tbl, TArrayView<const U8, U16>(locator.pk.begin.ptr, U16(locator.pk.begin.length)), ck) : cells::empty_row(tbl->cols.length);
-        cells::Row                update     = co_await resolve_update_cells(tbl, move(current), spec, stamp, ctx);
-        write.static_row                     = cells_in_slots(tbl, update, is_static_slot);
+        Optional<AutoString8>     error;
+        cells::Row                update = co_await resolve_update_cells(tbl, move(current), spec, stamp, ctx, error);
+        if (error) {
+            co_return invalid(move(*error));
+        }
+        write.static_row = cells_in_slots(tbl, update, is_static_slot);
         if (writes_row) {
             if (Optional<cells::Row> regular = cells_in_slots(tbl, update, is_regular_slot)) {
                 push_back(write.rows, RowWrite{.ck = ck_less ? DynamicArray<U8>{} : locator.ck.begin, .row = move(*regular)});
             }
         }
         co_await apply_partition_write(tx, tbl, write, stamp.now_ms);
+        co_return Optional<Failure>{};
     }
 
     // ========================================================================
@@ -1143,26 +1163,32 @@ namespace cql::engine {
             co_return Done{};
         }
         CellStamp stamp        = stamp_of(stmt.using_parameters, tbl->options.default_ttl_ms, time);
-        auto      apply_for_ck = [&](planner::MutationPlan& mp_ref) -> coroutine::Task<void> {
+        auto      apply_for_ck = [&](planner::MutationPlan& mp_ref) -> coroutine::Task<Optional<Failure>> {
             if (mp_ref.locator.ck.in_values.length > 0) {
                 mp_ref.locator.ck.is_equality = true;
                 for (const auto& ck_bytes : mp_ref.locator.ck.in_values) {
                     mp_ref.locator.ck.begin = ck_bytes;
-                    co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx);
+                    if (auto failure = co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx)) {
+                        co_return failure;
+                    }
                 }
             } else if (!mp_ref.locator.ck.has_in) {
-                co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx);
+                co_return co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx);
             }
-            // else: empty CK IN → no-op
+            co_return Optional<Failure>{};
         };
         if (mp.locator.pk.in_values.length > 0) {
             mp.locator.pk.is_equality = true;
             for (const auto& pk_bytes : mp.locator.pk.in_values) {
                 mp.locator.pk.begin = pk_bytes;
-                co_await apply_for_ck(mp);
+                if (auto failure = co_await apply_for_ck(mp)) {
+                    co_return move(*failure);
+                }
             }
         } else if (!mp.locator.pk.has_in) {
-            co_await apply_for_ck(mp);
+            if (auto failure = co_await apply_for_ck(mp)) {
+                co_return move(*failure);
+            }
         }
         // else: empty PK IN → no-op
         co_return Done{};
@@ -1203,26 +1229,32 @@ namespace cql::engine {
             co_return Done{};
         }
         CellStamp stamp            = stamp_of(stmt.using_parameters, 0, time);
-        auto      apply_for_ck_del = [&](planner::MutationPlan& mp_ref) -> coroutine::Task<void> {
+        auto      apply_for_ck_del = [&](planner::MutationPlan& mp_ref) -> coroutine::Task<Optional<Failure>> {
             if (mp_ref.locator.ck.in_values.length > 0) {
                 mp_ref.locator.ck.is_equality = true;
                 for (const auto& ck_bytes : mp_ref.locator.ck.in_values) {
                     mp_ref.locator.ck.begin = ck_bytes;
-                    co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx);
+                    if (auto failure = co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx)) {
+                        co_return failure;
+                    }
                 }
             } else if (!mp_ref.locator.ck.has_in) {
-                co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx);
+                co_return co_await apply_mutation(tx, tbl, mp_ref.locator, mp_ref.spec, stamp, ctx);
             }
-            // else: empty CK IN → no-op
+            co_return Optional<Failure>{};
         };
         if (mp.locator.pk.in_values.length > 0) {
             mp.locator.pk.is_equality = true;
             for (const auto& pk_bytes : mp.locator.pk.in_values) {
                 mp.locator.pk.begin = pk_bytes;
-                co_await apply_for_ck_del(mp);
+                if (auto failure = co_await apply_for_ck_del(mp)) {
+                    co_return move(*failure);
+                }
             }
         } else if (!mp.locator.pk.has_in) {
-            co_await apply_for_ck_del(mp);
+            if (auto failure = co_await apply_for_ck_del(mp)) {
+                co_return move(*failure);
+            }
         }
         // else: empty PK IN → no-op
         co_return Done{};

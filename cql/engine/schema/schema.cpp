@@ -91,18 +91,12 @@ namespace cql::schema {
         support::sort::small_sort<U64, U64>(tbl.static_col_indices, by_name);
         support::sort::sort<U64, U64>(tbl.regular_col_indices, by_name);
 
-        // @note non-Basic (frozen collection) CK types store a COUNT sentinel; the comparator
-        // asserts on use, not here, matching today's behavior for these still-unsupported types.
         for (U64 ci : tbl.clustering_key_col_indices) {
-            const Column& col   = tbl.cols[ci];
-            type::Basic   dtype = type_matches_tag<type::Basic>(col.type.value) ? get<type::Basic>(col.type.value) : type::Basic::COUNT;
-            push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{dtype, col.clustering_order});
+            push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{.type = tbl.cols[ci].type, .direction = tbl.cols[ci].clustering_order});
         }
-        push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{type::Basic::bigint, Sort::ASC});
+        push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{.type = {type::Basic::bigint}, .direction = Sort::ASC});
         for (U64 ci : tbl.partition_key_col_indices) {
-            const Column& col   = tbl.cols[ci];
-            type::Basic   dtype = type_matches_tag<type::Basic>(col.type.value) ? get<type::Basic>(col.type.value) : type::Basic::COUNT;
-            push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{dtype, Sort::ASC});
+            push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{.type = tbl.cols[ci].type, .direction = Sort::ASC});
         }
 
         reserve(tbl.select_star_col_indices, tbl.partition_key_col_indices.length + tbl.clustering_key_col_indices.length + tbl.static_col_indices.length + tbl.regular_col_indices.length);
@@ -221,7 +215,7 @@ namespace cql::schema {
         DynamicArray<clustering_compare::ClusteringColumnSpec> specs;
         const type::Type&                                      col_type = tbl.cols[col_idx].type;
         auto                                                   push     = [&](type::Basic b) {
-            push_back(specs, clustering_compare::ClusteringColumnSpec{b, Sort::ASC});
+            push_back(specs, clustering_compare::ClusteringColumnSpec{.type = {b}, .direction = Sort::ASC});
         };
 
         visit(col_type.value, [&](const auto& v) {

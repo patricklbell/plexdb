@@ -919,29 +919,65 @@ namespace cql::parsers {
             static constexpr auto rule  = dsl::list(dsl::p<udt_entry> + dsl::p<ws>, dsl::sep(dsl::lit_c<','> >> dsl::p<ws>));
             static constexpr auto value = as_dyn_arr<Pair<AutoString8, Term>>;
         };
+        struct map_literal_tail {
+            static constexpr auto rule  = dsl::lit_c<':'> >> dsl::p<ws> + dsl::recurse<term_expr> + dsl::p<ws> + dsl::opt(dsl::lit_c<','> >> dsl::p<ws> + dsl::p<map_literal_inner>);
+            static constexpr auto value = lexy::callback<Pair<Term, Optional<DynamicArray<Pair<Term, Term>>>>>(
+                [](Term&& v, lexy::nullopt) -> Pair<Term, Optional<DynamicArray<Pair<Term, Term>>>> { return {move(v), {}}; },
+                [](Term&& v, DynamicArray<Pair<Term, Term>>&& rest) -> Pair<Term, Optional<DynamicArray<Pair<Term, Term>>>> { return {move(v), move(rest)}; }
+            );
+        };
+
+        struct set_literal_tail {
+            static constexpr auto rule  = dsl::opt(dsl::lit_c<','> >> dsl::p<ws> + dsl::p<set_literal_inner>);
+            static constexpr auto value = lexy::callback<DynamicArray<Term>>(
+                [](lexy::nullopt) -> DynamicArray<Term> { return {}; },
+                [](DynamicArray<Term>&& rest) -> DynamicArray<Term> { return move(rest); }
+            );
+        };
+
+        // A map or set literal, told apart by whether a ':' follows its first element.
+        struct map_or_set_literal_inner {
+            static constexpr auto rule  = dsl::recurse<term_expr> + dsl::p<ws> + (dsl::p<map_literal_tail> | dsl::else_ >> dsl::p<set_literal_tail>);
+            static constexpr auto value = lexy::callback<Term>(
+                [](Term&& key, Pair<Term, Optional<DynamicArray<Pair<Term, Term>>>>&& tail) -> Term {
+                    DynamicArray<Pair<Term, Term>> entries;
+                    push_back(entries, Pair<Term, Term>{move(key), move(tail.first)});
+                    if (tail.second.has_value()) {
+                        for (auto& e : *tail.second) {
+                            push_back(entries, move(e));
+                        }
+                    }
+                    return Term{.value = MapLiteral{.key_values = move(entries)}};
+                },
+                [](Term&& first, DynamicArray<Term>&& rest) -> Term {
+                    DynamicArray<Term> elements;
+                    push_back(elements, move(first));
+                    for (auto& e : rest) {
+                        push_back(elements, move(e));
+                    }
+                    return Term{.value = SetLiteral{.keys = move(elements)}};
+                }
+            );
+        };
+
         struct curly_literal {
             static constexpr auto rule = [] {
                 auto is_udt  = dsl::peek(dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<':'>);
-                auto is_map  = dsl::lookahead(LEXY_LIT(":"), LEXY_LIT("}"));
                 auto is_set  = dsl::peek_not(dsl::lit_c<'}'>);
-                auto content = is_udt >> dsl::p<udt_literal_inner> | is_map >> dsl::p<map_literal_inner> | is_set >> dsl::p<set_literal_inner>;
+                auto content = is_udt >> dsl::p<udt_literal_inner> | is_set >> dsl::p<map_or_set_literal_inner>;
                 return dsl::lit_c<'{'> >> dsl::p<ws> + dsl::opt(content) + dsl::p<ws> + dsl::lit_c<'}'>;
             }();
             static constexpr auto value = lexy::callback<Term>(
                 [](lexy::nullopt) -> Term { return Term{.value = SetLiteral{}}; },
                 [](DynamicArray<Pair<AutoString8, Term>>&& entries) -> Term { return Term{.value = UdtLiteral{.identifier_values = move(entries)}}; },
-                [](DynamicArray<Pair<Term, Term>>&& entries) -> Term { return Term{.value = MapLiteral{.key_values = move(entries)}}; },
-                [](DynamicArray<Term>&& entries) -> Term { return Term{.value = SetLiteral{.keys = move(entries)}}; }
+                [](Term&& literal) -> Term { return literal; }
             );
         };
 
+        // A tuple literal has at least one element, so `()` is not a term.
         struct tuple_or_paren {
-            static constexpr auto rule = [] {
-                auto elems = dsl::opt(dsl::peek_not(dsl::lit_c<')'>) >> dsl::p<term_args_list>);
-                return dsl::lit_c<'('> >> dsl::p<ws> + elems + dsl::p<ws> + dsl::lit_c<')'>;
-            }();
+            static constexpr auto rule  = dsl::lit_c<'('> >> dsl::p<ws> + dsl::p<term_args_list> + dsl::p<ws> + dsl::lit_c<')'>;
             static constexpr auto value = lexy::callback<Term>(
-                [](lexy::nullopt) -> Term { return Term{.value = TupleLiteral{}}; },
                 [](DynamicArray<Term>&& elems) -> Term {
                     if (elems.length == 1) {
                         return move(elems[0]);

@@ -381,6 +381,21 @@ namespace cql::engine {
         return {};
     }
 
+    static bool ast_is_non_frozen_collection(const type::ast::Type& t) {
+        return visit(t.value, [](const auto& v) {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, type::ast::ListAst> || SameAs<T, type::ast::SetAst> || SameAs<T, type::ast::MapAst>) {
+                return !v.frozen;
+            } else {
+                return false;
+            }
+        });
+    }
+
+    static bool ast_is_non_frozen_udt(const type::ast::Type& t) {
+        return type_matches_tag<type::ast::UdtRef>(t.value) && !get<type::ast::UdtRef>(t.value).frozen;
+    }
+
     // Rejects a key, counter or static column Cassandra rejects, or one the engine cannot store.
     static Optional<Failure> check_columns(const CreateTable& create, const PrimaryKeyDefs& keys) {
         bool any_counter = false, any_non_counter = false;
@@ -393,8 +408,11 @@ namespace cql::engine {
             if (is_key && ast_is_basic(def.type, type::Basic::duration)) {
                 return invalid("duration type is not supported for PRIMARY KEY");
             }
-            if (is_key && !type_matches_tag<type::Basic>(def.type.value)) {
-                return invalid(AutoString8("Invalid type for PRIMARY KEY component ") + String8(def.name.identifier) + ": only scalar types are supported");
+            if (is_key && ast_is_non_frozen_collection(def.type)) {
+                return invalid(AutoString8("Invalid non-frozen collection type for PRIMARY KEY component ") + String8(def.name.identifier));
+            }
+            if (is_key && ast_is_non_frozen_udt(def.type)) {
+                return invalid(AutoString8("Invalid non-frozen user-defined type for PRIMARY KEY component ") + String8(def.name.identifier));
             }
             if (!ast_is_basic(def.type, type::Basic::counter) && ast_contains_counter(def.type)) {
                 return invalid("counter type is not allowed inside collections");
@@ -746,7 +764,7 @@ namespace cql::engine {
             co_return invalid("Cannot create index on column of this type");
         }
         if (tbl.cols[*col_idx].key_kind == schema::KeyKind::PartitionKey && tbl.partition_key_col_indices.length == 1) {
-            co_return invalid("cannot create secondary index on the only partition key column");
+            co_return invalid("Cannot create secondary index on the only partition key column");
         }
         if (!schema::index_key_kind_supported(tbl.cols[*col_idx].type, kind)) {
             co_return invalid("Indexing this column type is not supported");

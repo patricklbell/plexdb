@@ -591,6 +591,43 @@ namespace cql::prepared {
         return AutoString8("");
     }
 
+    // A bound `(a, b) IN ?` holds one list of tuples; the relation lists the tuples themselves.
+    static void expand_bound_tuple_in_lists(WhereClause& where) {
+        for (auto& rel : where.relations) {
+            if (!type_matches_tag<WhereClause::TupleExpressionRelation>(rel.value)) {
+                continue;
+            }
+            auto& r = get<WhereClause::TupleExpressionRelation>(rel.value);
+            if (r.operator_ != Operator::in || r.values.length != 1 || !type_matches_tag<ListOrVectorLiteral>(r.values[0].value)) {
+                continue;
+            }
+            DynamicArray<Term> tuples = move(get<ListOrVectorLiteral>(r.values[0].value).elements);
+            r.values                  = move(tuples);
+        }
+    }
+
+    static void expand_bound_tuple_in_lists(Statement& stmt) {
+        visit(stmt.value, [](auto& s) {
+            using S = RemoveCVRef<decltype(s)>;
+            if constexpr (SameAs<S, Select>) {
+                if (s.where) {
+                    expand_bound_tuple_in_lists(*s.where);
+                }
+            } else if constexpr (SameAs<S, Update> || SameAs<S, Delete>) {
+                expand_bound_tuple_in_lists(s.where);
+            } else if constexpr (SameAs<S, Batch>) {
+                for (auto& mod : s.statements) {
+                    visit(mod.value, [](auto& m) {
+                        using M = RemoveCVRef<decltype(m)>;
+                        if constexpr (SameAs<M, Update> || SameAs<M, Delete>) {
+                            expand_bound_tuple_in_lists(m.where);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
     static AutoString8 bind_values_to_statement(Statement& stmt, DynamicArray<Term>& bound_values) {
         U64         idx = 0;
         AutoString8 error{""};
@@ -633,6 +670,7 @@ namespace cql::prepared {
         };
         BindWalker<decltype(emit)> walker{.schema = nullptr, .keyspace = {}, .emit = emit};
         walker.walk(stmt);
+        expand_bound_tuple_in_lists(stmt);
         if (error.length == 0 && idx != bound_values.length) {
             error = fmt("Invalid amount of bind variables: expected %llu, got %llu", (unsigned long long)idx, (unsigned long long)bound_values.length);
         }

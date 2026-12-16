@@ -374,9 +374,29 @@ namespace cql::planner {
         return AutoString8("Invalid value for \"") + AutoString8(col.name) + AutoString8("\" of type ") + to_str(col.type);
     }
 
-    // A primary-key relation whose value the key column's type cannot hold.
+    // A multi-column relation must name clustering columns consecutively, in key order.
+    static bool tuple_columns_in_key_order(const WhereClause::TupleExpressionRelation& r, const schema::Table& tbl) {
+        Optional<U64> previous{};
+        for (const auto& column : r.columns) {
+            Optional<U64> ci = schema::find_column(tbl, column.identifier);
+            if (!ci || tbl.cols[*ci].key_kind != schema::KeyKind::ClusteringKey) {
+                return true;
+            }
+            U64 position = *find_ck_position(tbl, column.identifier);
+            if (previous && position != *previous + 1) {
+                return false;
+            }
+            previous = position;
+        }
+        return true;
+    }
+
+    // A primary-key relation whose value the key column's type cannot hold, or whose columns are out of key order.
     static Optional<AutoString8> where_key_type_error(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
         for (const auto& rel : where.relations) {
+            if (type_matches_tag<WhereClause::TupleExpressionRelation>(rel.value) && !tuple_columns_in_key_order(get<WhereClause::TupleExpressionRelation>(rel.value), tbl)) {
+                return AutoString8("Clustering columns must appear in the PRIMARY KEY order in multi-column relations");
+            }
             if (!type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
                 continue;
             }
@@ -796,6 +816,9 @@ namespace cql::planner {
                                 }
                             });
                             push_back(filter.predicates, rel);
+                        } else if (r.operator_ == Operator::contains || r.operator_ == Operator::contains_key) {
+                            push_back(filter.predicates, rel);
+                            filter.needs_allow_filtering = true;
                         } else if (*ck_pos == 0) {
                             Sort dir = tbl.cols[tbl.clustering_key_col_indices[0]].clustering_order;
                             apply_range_bound(locator.ck, r.operator_, dir, key::encode_clustering_single(tbl, eval), n_ck > 1);
@@ -1852,6 +1875,11 @@ namespace cql::planner {
                 if (!is_collection) {
                     plan.result.error   = PlanError::CounterOperationOnNonCounter;
                     plan.result.context = AutoString8(col.name);
+                    return plan;
+                }
+                if (is_frozen_collection(col.type)) {
+                    plan.result.error   = PlanError::Invalid;
+                    plan.result.context = AutoString8("Invalid operation for frozen collection column ") + AutoString8(col.name);
                     return plan;
                 }
                 bool            is_list = type_matches_tag<type::List>(col.type.value);

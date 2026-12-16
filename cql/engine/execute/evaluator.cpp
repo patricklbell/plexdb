@@ -965,6 +965,23 @@ namespace cql {
         return apply_operator(cmp, cer.operator_);
     }
 
+    // Compares the named column of the current row with `rhs`, resolving `rhs` to the column's type
+    // when that type is a collection, tuple or UDT.
+    static S64 compare_row_column(const AutoString8& col_name, const Evaluated& rhs, const EvalContext& ctx, bool& comparable) {
+        Optional<U64> ci = ctx.table ? schema::find_column(*ctx.table, col_name) : Optional<U64>{};
+        if (ci && ctx.row_values && !type_matches_tag<type::Basic>(ctx.table->cols[*ci].type.value)) {
+            const ColumnValue& cv = ctx.row_values[*ci];
+            if (type_matches_tag<Null>(cv)) {
+                comparable = false;
+                return 0;
+            }
+            Optional<S32> c = compare_composite_relation(cv, rhs, ctx.table->cols[*ci].type, ctx);
+            comparable      = c.has_value();
+            return c ? *c : 0;
+        }
+        return compare_evaluated(lookup_column_value(col_name, ctx), rhs, comparable);
+    }
+
     bool evaluate_where(TArrayView<const WhereClause::Relation> predicates, const EvalContext& ctx) {
         for (U64 i = 0; i < predicates.length; i++) {
             bool passes = visit(predicates[i].value, [&](const auto& value) -> bool {
@@ -980,10 +997,8 @@ namespace cql {
                                 using VT = RemoveCVRef<decltype(v)>;
                                 if constexpr (SameAs<VT, TupleLiteral>) {
                                     for (U64 ci = 0; ci < v.elements.length && ci < value.columns.length; ci++) {
-                                        Evaluated lhs  = lookup_column_value(value.columns[ci].identifier, ctx);
-                                        Evaluated rhs  = evaluate_term(v.elements[ci], ctx);
-                                        bool      comp = false;
-                                        if (compare_evaluated(lhs, rhs, comp) != 0 || !comp) {
+                                        bool comp = false;
+                                        if (compare_row_column(value.columns[ci].identifier, evaluate_term(v.elements[ci], ctx), ctx, comp) != 0 || !comp) {
                                             return false;
                                         }
                                     }
@@ -992,10 +1007,8 @@ namespace cql {
                                     if (value.columns.length == 0) {
                                         return false;
                                     }
-                                    Evaluated lhs  = lookup_column_value(value.columns[0].identifier, ctx);
-                                    Evaluated rhs  = evaluate_term(val_term, ctx);
-                                    bool      comp = false;
-                                    return compare_evaluated(lhs, rhs, comp) == 0 && comp;
+                                    bool comp = false;
+                                    return compare_row_column(value.columns[0].identifier, evaluate_term(val_term, ctx), ctx, comp) == 0 && comp;
                                 }
                             });
                             if (tuple_matches) {
@@ -1009,10 +1022,8 @@ namespace cql {
                     }
                     if (value.operator_ == Operator::eq) {
                         for (U64 ci = 0; ci < value.columns.length; ci++) {
-                            Evaluated lhs  = lookup_column_value(value.columns[ci].identifier, ctx);
-                            Evaluated rhs  = evaluate_term(tuple_value_at(value, ci), ctx);
-                            bool      comp = false;
-                            if (compare_evaluated(lhs, rhs, comp) != 0 || !comp) {
+                            bool comp = false;
+                            if (compare_row_column(value.columns[ci].identifier, evaluate_term(tuple_value_at(value, ci), ctx), ctx, comp) != 0 || !comp) {
                                 return false;
                             }
                         }
@@ -1020,10 +1031,8 @@ namespace cql {
                     }
                     if (is_inequality(value.operator_)) {
                         for (U64 ci = 0; ci < value.columns.length; ci++) {
-                            Evaluated lhs        = lookup_column_value(value.columns[ci].identifier, ctx);
-                            Evaluated rhs        = evaluate_term(tuple_value_at(value, ci), ctx);
-                            bool      comparable = false;
-                            S64       cmp        = compare_evaluated(lhs, rhs, comparable);
+                            bool comparable = false;
+                            S64  cmp        = compare_row_column(value.columns[ci].identifier, evaluate_term(tuple_value_at(value, ci), ctx), ctx, comparable);
                             if (!comparable) {
                                 return false;
                             }

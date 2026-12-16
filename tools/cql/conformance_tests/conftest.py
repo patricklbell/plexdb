@@ -228,12 +228,19 @@ class ServerManager:
         except subprocess.TimeoutExpired:
             return None
 
+    def _remove_db_files(self):
+        # The server keeps its WAL beside the database as <db>.wal and <db>.wal2.
+        if not self._db:
+            return
+        for path in (self._db, self._db + ".wal", self._db + ".wal2"):
+            if os.path.exists(path):
+                os.remove(path)
+
     def restart(self):
         if self._proc is not None:
             self._proc.kill()
             self._proc.wait()
-        if self._db and os.path.exists(self._db):
-            os.remove(self._db)
+        self._remove_db_files()
         self._spawn()
 
     def stop(self):
@@ -241,9 +248,8 @@ class ServerManager:
             self._proc.kill()
             self._proc.wait()
             self._proc = None
-        if self._db and os.path.exists(self._db):
-            os.remove(self._db)
-            self._db = None
+        self._remove_db_files()
+        self._db = None
         if self._log_file is not None:
             self._log_file.close()
             self._log_file = None

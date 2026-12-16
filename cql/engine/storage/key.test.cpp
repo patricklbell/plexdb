@@ -36,7 +36,7 @@ namespace {
         schema::Table tbl;
         push_back(tbl.cols, make_ck_col("c", dtype, order));
         push_back(tbl.clustering_key_col_indices, 0_u64);
-        push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{dtype, order});
+        push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{.type = {dtype}, .direction = order});
         return tbl;
     }
 
@@ -47,8 +47,8 @@ namespace {
         tbl.cols[1].key_position = 1;
         push_back(tbl.clustering_key_col_indices, 0_u64);
         push_back(tbl.clustering_key_col_indices, 1_u64);
-        push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{d1, o1});
-        push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{d2, o2});
+        push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{.type = {d1}, .direction = o1});
+        push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{.type = {d2}, .direction = o2});
         return tbl;
     }
 
@@ -420,8 +420,8 @@ TEST_CASE("compute_partition_token_from_evals accepts a ColumnValue-arm Evaluate
 
 TEST_CASE("partition keys sharing a token stay distinct and order by token, then key", "[cql.key]") {
     auto tbl = make_single_pk_table(type::Basic::text);
-    push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{type::Basic::bigint, Sort::ASC});
-    push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{type::Basic::text, Sort::ASC});
+    push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{.type = {type::Basic::bigint}, .direction = Sort::ASC});
+    push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{.type = {type::Basic::text}, .direction = Sort::ASC});
     clustering_compare::ClusteringKeyComparator cmp{
         TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.partition_key_specs.ptr, tbl.partition_key_specs.length)
     };

@@ -247,6 +247,9 @@ namespace cql::io {
                 }
                 return ColumnValue{move(arr)};
             } else if constexpr (SameAs<T, SetLiteral>) {
+                if (cv.keys.length == 0 && type_matches_tag<type::Map>(cdtype.value)) {
+                    return ColumnValue{DynamicMap<NestedColumnValue, NestedColumnValue>{}};
+                }
                 if (!type_matches_tag<type::Set>(cdtype.value)) {
                     return {};
                 }

@@ -2365,6 +2365,13 @@ TEST_CASE("CQL standalone types", "[cql.cql]") {
 }
 
 namespace {
+    Term inserted_term(String8 value_text) {
+        AutoString8 query = AutoString8("INSERT INTO t (k, v) VALUES (0, ") + AutoString8(value_text) + AutoString8(");");
+        auto        r     = parse(query).statement;
+        REQUIRE(r.has_value());
+        return get<Insert::NamesValues>(get<Insert>(r->value).insert_clause).values[1];
+    }
+
     Literal inserted_literal(String8 value_text) {
         AutoString8 query = AutoString8("INSERT INTO t (k, v) VALUES (0, ") + AutoString8(value_text) + AutoString8(");");
         auto        r     = parse(query).statement;
@@ -2424,5 +2431,27 @@ TEST_CASE("CQL IF conditions", "[cql.cql]") {
     }
     SECTION("a map literal may have null keys and values") {
         CHECK(parse("UPDATE t SET v = 1 WHERE k = 0 IF m = {null: null};").statement.has_value());
+    }
+}
+
+TEST_CASE("CQL nested collection literals", "[cql.cql]") {
+    SECTION("a map keyed by sets") {
+        Term t = inserted_term("{{1, 2} : 1, {}: 2}");
+        REQUIRE(type_matches_tag<MapLiteral>(t.value));
+        const auto& m = get<MapLiteral>(t.value);
+        REQUIRE(m.key_values.length == 2);
+        CHECK(type_matches_tag<SetLiteral>(m.key_values[0].first.value));
+    }
+    SECTION("a set of maps and of user-type values") {
+        Term t = inserted_term("{{1 : 1, 2 : 2}, {}}");
+        REQUIRE(type_matches_tag<SetLiteral>(t.value));
+        CHECK(get<SetLiteral>(t.value).keys.length == 2);
+        CHECK(type_matches_tag<MapLiteral>(get<SetLiteral>(t.value).keys[0].value));
+        Term u = inserted_term("{ { k: 1 } }");
+        REQUIRE(type_matches_tag<SetLiteral>(u.value));
+        CHECK(type_matches_tag<UdtLiteral>(get<SetLiteral>(u.value).keys[0].value));
+    }
+    SECTION("an empty tuple is not a term") {
+        CHECK_FALSE(parse("INSERT INTO t (k, v) VALUES (0, ());").statement.has_value());
     }
 }
