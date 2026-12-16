@@ -86,6 +86,16 @@ namespace cql::key {
         return encode_index_prefix_from_cv(eval_to_cv(val, dtype), dtype);
     }
 
+    DynamicArray<U8> encode_index_prefix_from_cv(const ColumnValue& cv, const type::Type& type) {
+        DynamicArray<U8> out;
+        append_component(out, cv, type);
+        return out;
+    }
+
+    DynamicArray<U8> encode_index_prefix(const Evaluated& val, const type::Type& type) {
+        return encode_index_prefix_from_cv(eval_to_cv(val, type), type);
+    }
+
     DynamicArray<U8> encode_index_prefix_entries(const Evaluated& key_val, type::Basic key_dtype, const Evaluated& val_val, type::Basic val_dtype) {
         DynamicArray<U8> out;
         append_component(out, eval_to_cv(key_val, key_dtype), key_dtype);

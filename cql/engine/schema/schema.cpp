@@ -214,32 +214,31 @@ namespace cql::schema {
     DynamicArray<clustering_compare::ClusteringColumnSpec> make_index_key_specs(const Table& tbl, U64 col_idx, IndexKind kind) {
         DynamicArray<clustering_compare::ClusteringColumnSpec> specs;
         const type::Type&                                      col_type = tbl.cols[col_idx].type;
-        auto                                                   push     = [&](type::Basic b) {
-            push_back(specs, clustering_compare::ClusteringColumnSpec{.type = {b}, .direction = Sort::ASC});
+        auto                                                   push     = [&](const type::Type& t) {
+            push_back(specs, clustering_compare::ClusteringColumnSpec{.type = t, .direction = Sort::ASC});
         };
 
         visit(col_type.value, [&](const auto& v) {
             using T = RemoveCVRef<decltype(v)>;
-            if constexpr (SameAs<T, type::Basic>) {
-                push(v);
+            if (indexes_whole_value(col_type, kind)) {
+                push(col_type);
             } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
-                push(get<type::Basic>(v.element.value));
+                push(v.element);
             } else if constexpr (SameAs<T, type::Set>) {
-                push(get<type::Basic>(v.key.value));
+                push(v.key);
             } else if constexpr (SameAs<T, type::Map>) {
                 switch (kind) {
                     case IndexKind::Values:
-                        push(get<type::Basic>(v.value.value));
+                        push(v.value);
                         break;
                     case IndexKind::Keys:
-                        push(get<type::Basic>(v.key.value));
+                        push(v.key);
                         break;
                     case IndexKind::Entries:
-                        push(get<type::Basic>(v.key.value));
-                        push(get<type::Basic>(v.value.value));
+                        push(v.key);
+                        push(v.value);
                         break;
                     case IndexKind::Full:
-                        assert_not_implemented("Full map index lookup");
                         break;
                 }
             } else {
@@ -301,14 +300,16 @@ namespace cql::schema {
     bool index_key_kind_supported(const type::Type& col_type, IndexKind kind) {
         return visit(col_type.value, [&](const auto& v) -> bool {
             using T = RemoveCVRef<decltype(v)>;
-            if constexpr (SameAs<T, type::Basic> || SameAs<T, type::List> || SameAs<T, type::Vector> || SameAs<T, type::Set>) {
-                return true;
-            } else if constexpr (SameAs<T, type::Map>) {
-                return kind != IndexKind::Full;
+            if constexpr (SameAs<T, type::Basic> || SameAs<T, type::Tuple> || SameAs<T, type::UdtRef>) {
+                return kind == IndexKind::Values;
             } else {
-                return false;
+                return true;
             }
         });
+    }
+
+    bool indexes_whole_value(const type::Type& col_type, IndexKind kind) {
+        return kind == IndexKind::Full || type_matches_tag<type::Basic>(col_type.value) || type_matches_tag<type::Tuple>(col_type.value) || type_matches_tag<type::UdtRef>(col_type.value);
     }
 }
 

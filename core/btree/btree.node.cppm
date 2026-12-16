@@ -153,6 +153,20 @@ export namespace plexdb::btree {
         return leaf_page(const_cast<Node*>(node), node_size, kp, vp);
     }
 
+    // The largest varlen key a node of `node_size` bytes holds with room to split: an internal
+    // node keeps 3 keys and space for one more, and a leaf 4 entries of `max_value_bytes` values.
+    // @todo store the children of an internal node beside their keys instead of in a region
+    // sized for 1-byte keys, which leaves most of the page to children
+    inline U16 max_varlen_key_bytes(U32 node_size, U16 max_value_bytes) noexcept {
+        U64 page_cap        = node_size - sizeof(Node);
+        U64 max_children    = page_cap / (sizeof(SlotEntry<true, false>) + 1 + sizeof(NodeRef)) + 1;
+        U64 internal_usable = page_cap - max_children * sizeof(NodeRef);
+        U64 internal_key    = max(internal_usable / 4, U64(sizeof(SlotEntry<true, false>))) - sizeof(SlotEntry<true, false>);
+        U64 leaf_entry      = page_cap / 4;
+        U64 leaf_key        = max(leaf_entry, U64(sizeof(SlotEntry<true, true>) + max_value_bytes)) - sizeof(SlotEntry<true, true>) - max_value_bytes;
+        return static_cast<U16>(min(min(internal_key, leaf_key), U64(NumericLimits<U16>::max())));
+    }
+
     // Varlen internal page
     template<KeyPolicy KP>
         requires(!KP::is_fixed_size)

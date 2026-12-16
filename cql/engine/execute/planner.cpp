@@ -281,18 +281,22 @@ namespace cql::planner {
         });
     }
 
-    static Optional<AutoString8> key_value_type_error(const Evaluated& eval, const schema::Column& col, const EvalContext& ctx) {
+    static Optional<AutoString8> value_type_error(const Evaluated& eval, String8 name, const type::Type& type, const EvalContext& ctx) {
         if (is_null_eval(eval) || (type_matches_tag<Literal>(eval.value) && type_matches_tag<Unset>(get<Literal>(eval.value).value))) {
             return {};
         }
-        if (io::can_write_evaluated_as_column_value(eval, col.type, ctx)) {
+        if (io::can_write_evaluated_as_column_value(eval, type, ctx)) {
             return {};
         }
         if (type_matches_tag<Literal>(eval.value)) {
             const Literal& lit = get<Literal>(eval.value);
-            return AutoString8("Invalid ") + AutoString8(constant_kind(lit)) + AutoString8(" constant (") + constant_text(lit) + AutoString8(") for \"") + AutoString8(col.name) + AutoString8("\" of type ") + to_str(col.type);
+            return AutoString8("Invalid ") + AutoString8(constant_kind(lit)) + AutoString8(" constant (") + constant_text(lit) + AutoString8(") for \"") + AutoString8(name) + AutoString8("\" of type ") + to_str(type);
         }
-        return AutoString8("Invalid value for \"") + AutoString8(col.name) + AutoString8("\" of type ") + to_str(col.type);
+        return AutoString8("Invalid value for \"") + AutoString8(name) + AutoString8("\" of type ") + to_str(type);
+    }
+
+    static Optional<AutoString8> key_value_type_error(const Evaluated& eval, const schema::Column& col, const EvalContext& ctx) {
+        return value_type_error(eval, col.name, col.type, ctx);
     }
 
     static const char* relation_operator_text(Operator op) {
@@ -315,6 +319,10 @@ namespace cql::planner {
                 return "CONTAINS";
             case Operator::contains_key:
                 return "CONTAINS KEY";
+            case Operator::is_not:
+                return "IS NOT";
+            case Operator::like:
+                return "LIKE";
         }
         return "?";
     }
@@ -431,12 +439,43 @@ namespace cql::planner {
             if (type_matches_tag<WhereClause::TupleExpressionRelation>(rel.value) && !tuple_columns_in_key_order(get<WhereClause::TupleExpressionRelation>(rel.value), tbl)) {
                 return AutoString8("Clustering columns must appear in the PRIMARY KEY order in multi-column relations");
             }
+            if (type_matches_tag<WhereClause::SubscriptedRelation>(rel.value)) {
+                const auto&   r  = get<WhereClause::SubscriptedRelation>(rel.value);
+                Optional<U64> ci = schema::find_column(tbl, r.column.identifier);
+                if (ci && type_matches_tag<type::Map>(tbl.cols[*ci].type.value) && get<type::Map>(tbl.cols[*ci].type.value).frozen) {
+                    return AutoString8("Map-entry equality predicates on frozen map column ") + tbl.cols[*ci].name + " are not supported";
+                }
+                if (ci && type_matches_tag<type::Map>(tbl.cols[*ci].type.value)) {
+                    const auto& m        = get<type::Map>(tbl.cols[*ci].type.value);
+                    AutoString8 key_of   = AutoString8("key(") + tbl.cols[*ci].name + ")";
+                    AutoString8 value_of = AutoString8("value(") + tbl.cols[*ci].name + ")";
+                    if (auto err = value_type_error(evaluate(r.subscript, ctx), key_of, m.key, ctx)) {
+                        return err;
+                    }
+                    if (auto err = value_type_error(evaluate(r.value, ctx), value_of, m.value, ctx)) {
+                        return err;
+                    }
+                }
+                continue;
+            }
             if (!type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
                 continue;
             }
             const auto&   r                = get<WhereClause::ColumnExpressionRelation>(rel.value);
             Optional<U64> ci               = schema::find_column(tbl, r.column.identifier);
             bool          element_operator = r.operator_ == Operator::contains || r.operator_ == Operator::contains_key;
+            if (ci && r.operator_ == Operator::is_not) {
+                return AutoString8(tbl.cols[*ci].name) + " IS NOT NULL is only supported in materialized view creation";
+            }
+            if (ci && r.operator_ == Operator::like) {
+                return AutoString8("LIKE restriction is only supported on properly indexed columns. ") + tbl.cols[*ci].name + " LIKE ? is not valid.";
+            }
+            if (ci && r.operator_ == Operator::contains_key && !type_matches_tag<type::Map>(tbl.cols[*ci].type.value)) {
+                return AutoString8("Cannot use CONTAINS KEY on non-map column ") + tbl.cols[*ci].name;
+            }
+            if (ci && r.operator_ == Operator::contains && !col_is_collection(tbl.cols[*ci]) && !type_matches_tag<type::Vector>(tbl.cols[*ci].type.value)) {
+                return AutoString8("Cannot use CONTAINS on non-collection column ") + tbl.cols[*ci].name;
+            }
             if (ci && !element_operator && col_is_collection(tbl.cols[*ci]) && !is_frozen_collection(tbl.cols[*ci].type)) {
                 return AutoString8("Collection column '") + AutoString8(tbl.cols[*ci].name) + AutoString8("' (") + to_str(tbl.cols[*ci].type) + AutoString8(") cannot be restricted by a '") + AutoString8(relation_operator_text(r.operator_)) + AutoString8("' relation");
             }
@@ -679,32 +718,29 @@ namespace cql::planner {
         if (locator.index_col_idx) {
             return false;
         }
-        const auto&           col_type = tbl.cols[ci].type;
-        schema::IndexKind     want_kind;
-        Optional<type::Basic> elem_basic;
+        const auto&                 col_type  = tbl.cols[ci].type;
+        schema::IndexKind           want_kind = schema::IndexKind::Values;
+        Optional<const type::Type*> element;
         visit(col_type.value, [&](const auto& v) {
             using T = RemoveCVRef<decltype(v)>;
             if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
-                if (op == Operator::contains && type_matches_tag<type::Basic>(v.element.value)) {
-                    want_kind  = schema::IndexKind::Values;
-                    elem_basic = get<type::Basic>(v.element.value);
+                if (op == Operator::contains) {
+                    element = &v.element;
                 }
             } else if constexpr (SameAs<T, type::Set>) {
-                if (op == Operator::contains && type_matches_tag<type::Basic>(v.key.value)) {
-                    want_kind  = schema::IndexKind::Values;
-                    elem_basic = get<type::Basic>(v.key.value);
+                if (op == Operator::contains) {
+                    element = &v.key;
                 }
             } else if constexpr (SameAs<T, type::Map>) {
-                if (op == Operator::contains && type_matches_tag<type::Basic>(v.value.value)) {
-                    want_kind  = schema::IndexKind::Values;
-                    elem_basic = get<type::Basic>(v.value.value);
-                } else if (op == Operator::contains_key && type_matches_tag<type::Basic>(v.key.value)) {
-                    want_kind  = schema::IndexKind::Keys;
-                    elem_basic = get<type::Basic>(v.key.value);
+                if (op == Operator::contains) {
+                    element = &v.value;
+                } else if (op == Operator::contains_key) {
+                    want_kind = schema::IndexKind::Keys;
+                    element   = &v.key;
                 }
             }
         });
-        if (!elem_basic) {
+        if (!element) {
             return false;
         }
         const schema::Index* matched = nullptr;
@@ -718,8 +754,35 @@ namespace cql::planner {
             return false;
         }
         locator.index_col_idx    = ci;
-        locator.index_key_prefix = key::encode_index_prefix(eval, *elem_basic);
+        locator.index_kind       = want_kind;
+        locator.index_key_prefix = key::encode_index_prefix(eval, **element);
         return true;
+    }
+
+    static U64 longest_bound(const KeyBounds& b) {
+        U64 longest = max(b.begin.length, b.end.length);
+        for (const auto& v : b.in_values) {
+            longest = max(longest, v.length);
+        }
+        return longest;
+    }
+
+    // @note stored keys are addressed with 16-bit lengths, so a longer lookup key cannot be searched
+    static Optional<AutoString8> oversized_lookup_error(const RowLocator& locator, const schema::Table& tbl) {
+        constexpr U64 limit      = io::MAX_CQL_KEY_VALUE_BYTES;
+        bool          ck_indexed = false;
+        for (const schema::Index& idx : tbl.indexes) {
+            ck_indexed = ck_indexed || tbl.cols[idx.col_idx].key_kind == schema::KeyKind::ClusteringKey;
+        }
+        U64 pk_length = longest_bound(locator.pk);
+        U64 ck_length = longest_bound(locator.ck);
+        if (locator.index_key_prefix.length > limit || (ck_length > limit && ck_indexed)) {
+            return AutoString8("Index expression values may not be larger than 64K");
+        }
+        if (max(pk_length, ck_length) > limit) {
+            return AutoString8("Key length of ") + plexdb::to_str(S64(max(pk_length, ck_length))) + " is longer than maximum of " + plexdb::to_str(S64(limit));
+        }
+        return {};
     }
 
     Pair<RowLocator, FilterPlan> build_row_locator(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
@@ -730,11 +793,8 @@ namespace cql::planner {
         U64 n_ck = tbl.clustering_key_col_indices.length;
 
         auto col_is_indexed = [&](U64 ci) -> bool {
-            if (!type_matches_tag<type::Basic>(tbl.cols[ci].type.value)) {
-                return false;
-            }
             for (const auto& idx : tbl.indexes) {
-                if (idx.col_idx == ci) {
+                if (idx.col_idx == ci && schema::indexes_whole_value(tbl.cols[ci].type, idx.kind)) {
                     return true;
                 }
             }
@@ -750,10 +810,13 @@ namespace cql::planner {
             if (!col_is_indexed(ci)) {
                 return;
             }
+            for (const auto& idx : tbl.indexes) {
+                if (idx.col_idx == ci && schema::indexes_whole_value(tbl.cols[ci].type, idx.kind)) {
+                    locator.index_kind = idx.kind;
+                }
+            }
             locator.index_col_idx    = ci;
-            locator.index_key_prefix = key::encode_index_prefix(
-                eval, get<type::Basic>(tbl.cols[ci].type.value)
-            );
+            locator.index_key_prefix = key::encode_index_prefix(eval, tbl.cols[ci].type);
         };
 
         KeyConstraints pk;
@@ -1036,6 +1099,7 @@ namespace cql::planner {
                                 for (const auto& idx : tbl.indexes) {
                                     if (idx.col_idx == ci && idx.kind == schema::IndexKind::Entries && !locator.index_col_idx) {
                                         locator.index_col_idx    = ci;
+                                        locator.index_kind       = schema::IndexKind::Entries;
                                         locator.index_key_prefix = key::encode_index_prefix_entries(key_eval, get<type::Basic>(m.key.value), val_eval, get<type::Basic>(m.value.value));
                                         covered_by_index         = true;
                                         break;
@@ -1179,7 +1243,13 @@ namespace cql::planner {
         // position N requires a contiguous EQ/IN prefix at positions 0..N-1.
         // A non-EQ (range) at a preceding position, or no restriction at all on
         // a preceding position, are both rejected with specific wording.
-        if (n_ck > 0 && !locator.ck.is_equality) {
+        // An equality on an indexed clustering column is answered by its index, so it needs no
+        // restricted prefix; the clustering equalities are then filtered after the lookup.
+        bool ck_by_index = false;
+        for (U64 i = 0; i < n_ck; i++) {
+            ck_by_index |= static_cast<bool>(ck.eq_vals[i]) && col_is_indexed(tbl.clustering_key_col_indices[i]);
+        }
+        if (n_ck > 0 && !locator.ck.is_equality && !ck_by_index) {
             auto col_name = [&](U64 i) -> String8 {
                 return tbl.cols[tbl.clustering_key_col_indices[i]].name;
             };
@@ -1220,7 +1290,7 @@ namespace cql::planner {
                     bool covered = static_cast<bool>(ck.eq_vals[i]) || ck.in_seen[i];
                     if (!covered) {
                         prefix_broken = true;
-                    } else if (prefix_broken && static_cast<bool>(ck.eq_vals[i])) {
+                    } else if (prefix_broken && static_cast<bool>(ck.eq_vals[i]) && !col_is_indexed(tbl.clustering_key_col_indices[i])) {
                         filter.needs_allow_filtering = true;
                     }
                 }
@@ -1242,6 +1312,24 @@ namespace cql::planner {
             if (static_cast<bool>(ck.eq_vals[i]) || ck.in_seen[i] || ck.range_seen[i]) {
                 filter.needs_allow_filtering = true;
             }
+        }
+
+        if (ck_by_index) {
+            for (const auto& rel : ck.eq_rels) {
+                push_back(filter.predicates, rel);
+            }
+            // Clustering restrictions that are not a slice of the partition are answered by the
+            // index on one column; any other is filtered.
+            U64  ck_restricted = 0;
+            bool ck_slice      = true;
+            bool ck_gap        = false;
+            for (U64 i = 0; i < n_ck; i++) {
+                bool restricted = static_cast<bool>(ck.eq_vals[i]) || ck.in_seen[i] || ck.range_seen[i];
+                ck_restricted += restricted;
+                ck_slice = ck_slice && !(restricted && ck_gap);
+                ck_gap   = ck_gap || !restricted || ck.range_seen[i];
+            }
+            filter.needs_allow_filtering = filter.needs_allow_filtering || (!ck_slice && ck_restricted > 1);
         }
 
         // @note prefer the partition lookup over the index when both are available.
@@ -1730,6 +1818,11 @@ namespace cql::planner {
             auto [loc, flt] = build_row_locator(*stmt.where, tbl, ctx);
             plan.locator    = move(loc);
             plan.filter     = move(flt);
+            if (Optional<AutoString8> err = oversized_lookup_error(plan.locator, tbl)) {
+                plan.result.error   = PlanError::Invalid;
+                plan.result.context = move(*err);
+                return plan;
+            }
         }
 
         // @note DISTINCT restricts to per-partition projection, so WHERE must address whole

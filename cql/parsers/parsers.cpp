@@ -113,6 +113,8 @@ namespace cql::parsers {
         constexpr auto kw_limit        = LEXY_LIT_CI("limit");
         constexpr auto kw_in           = LEXY_LIT_CI("in");
         constexpr auto kw_contains     = LEXY_LIT_CI("contains");
+        constexpr auto kw_is           = LEXY_LIT_CI("is");
+        constexpr auto kw_like         = LEXY_LIT_CI("like");
         constexpr auto kw_true         = LEXY_LIT_CI("true");
         constexpr auto kw_false        = LEXY_LIT_CI("false");
         constexpr auto kw_null         = LEXY_LIT_CI("null");
@@ -191,8 +193,11 @@ namespace cql::parsers {
 
         struct quoted_identifier {
             static constexpr auto rule = [] {
-                auto escaped_quote = dsl::escape(LEXY_LIT("\"")).rule(dsl::lit_c<'"'>);
-                return dsl::delimited(LEXY_LIT("\""))(dsl::code_point - dsl::ascii::control, escaped_quote);
+                // @note a doubled quote is an escaped one, so only a quote not followed by
+                // another closes the identifier
+                auto escaped_quote = dsl::escape(LEXY_LIT("\"")).capture(dsl::lit_c<'"'>);
+                auto close         = dsl::not_followed_by(LEXY_LIT("\""), dsl::lit_c<'"'>);
+                return dsl::delimited(LEXY_LIT("\""), close)(dsl::code_point - dsl::ascii::control, escaped_quote);
             }();
             static constexpr auto value = as_autostr8;
         };
@@ -1204,6 +1209,10 @@ namespace cql::parsers {
                 static constexpr auto rule  = kw_in;
                 static constexpr auto value = lexy::constant(Operator::in);
             };
+            struct like : lexy::transparent_production {
+                static constexpr auto rule  = kw_like;
+                static constexpr auto value = lexy::constant(Operator::like);
+            };
             struct contains_rule : lexy::transparent_production {
                 static constexpr auto rule  = kw_contains >> dsl::opt(dsl::peek(dsl::p<ws> + kw_key) >> dsl::p<ws> + kw_key);
                 static constexpr auto value = lexy::callback<Operator>(
@@ -1212,7 +1221,13 @@ namespace cql::parsers {
                 );
             };
 
-            static constexpr auto rule  = dsl::p<ne> | dsl::p<le> | dsl::p<ge> | dsl::p<lt> | dsl::p<gt> | dsl::p<eq> | dsl::p<in_> | dsl::p<contains_rule>;
+            static constexpr auto rule  = dsl::p<ne> | dsl::p<le> | dsl::p<ge> | dsl::p<lt> | dsl::p<gt> | dsl::p<eq> | dsl::p<in_> | dsl::p<contains_rule> | dsl::p<like>;
+            static constexpr auto value = lexy::forward<Operator>;
+        };
+
+        // `token(...)` is compared by an ordering or (in)equality, never IN or CONTAINS
+        struct token_comparison_op {
+            static constexpr auto rule  = dsl::p<comparison_op::ne> | dsl::p<comparison_op::le> | dsl::p<comparison_op::ge> | dsl::p<comparison_op::lt> | dsl::p<comparison_op::gt> | dsl::p<comparison_op::eq>;
             static constexpr auto value = lexy::forward<Operator>;
         };
 
@@ -1235,11 +1250,17 @@ namespace cql::parsers {
 
         struct column_expression_relation {
             static constexpr auto rule = [] {
-                auto in_form    = dsl::peek(dsl::p<column_name> + dsl::p<ws> + kw_in) >> dsl::p<column_name> + dsl::p<ws> + kw_in + dsl::p<ws> + dsl::p<in_rhs_term>;
-                auto other_form = dsl::p<column_name> + dsl::p<ws> + dsl::p<comparison_op> + dsl::p<ws> + dsl::p<term_expr>;
-                return in_form | dsl::else_ >> other_form;
+                auto in_form     = dsl::peek(dsl::p<column_name> + dsl::p<ws> + kw_in) >> dsl::p<column_name> + dsl::p<ws> + kw_in + dsl::p<ws> + dsl::p<in_rhs_term>;
+                auto is_not_form = dsl::peek(dsl::p<column_name> + dsl::p<ws> + kw_is + dsl::p<ws>) >> dsl::p<column_name> + dsl::p<ws> + kw_is + dsl::p<ws> + kw_not + dsl::p<ws> + kw_null;
+                auto other_form  = dsl::p<column_name> + dsl::p<ws> + dsl::p<comparison_op> + dsl::p<ws> + dsl::p<term_expr>;
+                return in_form | is_not_form | dsl::else_ >> other_form;
             }();
             static constexpr auto value = lexy::callback<WhereClause::Relation>(
+                [](ColumnName&& col) -> WhereClause::Relation {
+                    return {
+                        .value = WhereClause::ColumnExpressionRelation{move(col), Operator::is_not, Term{.value = Literal{.value = Null{}}}}
+                    };
+                },
                 [](ColumnName&& col, Term&& val) -> WhereClause::Relation {
                     return {
                         .value = WhereClause::ColumnExpressionRelation{move(col), Operator::in, move(val)}
@@ -1272,7 +1293,7 @@ namespace cql::parsers {
         struct token_relation {
             static constexpr auto rule = [] {
                 auto cols = dsl::parenthesized(dsl::p<ws> + dsl::p<column_name_list> + dsl::p<ws>);
-                return kw_token >> dsl::p<ws> + cols + dsl::p<ws> + dsl::p<comparison_op> + dsl::p<ws> + dsl::p<term_expr>;
+                return kw_token >> dsl::p<ws> + cols + dsl::p<ws> + dsl::p<token_comparison_op> + dsl::p<ws> + dsl::p<term_expr>;
             }();
             static constexpr auto value = lexy::callback<WhereClause::Relation>(
                 [](DynamicArray<ColumnName>&& cols, Operator op, Term&& val) -> WhereClause::Relation {

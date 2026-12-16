@@ -1115,7 +1115,8 @@ CQL_NATIVE_TEST_CASE("CREATE INDEX: collection columns accept values/keys/entrie
         // Map: plain identifier defaults to values(), matching Cassandra/Scylla behavior.
         CHECK(send_query(client, "CREATE INDEX m_default ON ks.t (m);").opcode == op::RESULT);
         CHECK(send_query(client, "CREATE INDEX m_keys ON ks.t (keys(m));").opcode == op::RESULT);
-        CHECK(send_query(client, "CREATE INDEX m_values ON ks.t (values(m));").opcode == op::RESULT);
+        // values(m) is the default's target, so it duplicates m_default.
+        CHECK(send_query(client, "CREATE INDEX m_values ON ks.t (values(m));").opcode == op::ERROR);
         CHECK(send_query(client, "CREATE INDEX m_entries ON ks.t (entries(m));").opcode == op::RESULT);
 
         // Selector on a scalar column is rejected.

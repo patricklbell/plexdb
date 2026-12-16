@@ -94,3 +94,28 @@ TEST_CASE("Collection restrictions compare typed values", "[cql][engine][restric
     CHECK(rows_of(d, "SELECT k FROM ks.t WHERE l CONTAINS 3mo ALLOW FILTERING;") == "1");
     CHECK(contains(failure_of(d, "SELECT k FROM ks.t WHERE m > {'a': 1} ALLOW FILTERING;"), "cannot be restricted by a '>' relation"));
 }
+
+TEST_CASE("A clustering range that admits no row is empty", "[cql][engine][restrictions]") {
+    Database d;
+    exec(d, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};");
+    exec(d, "CREATE TABLE ks.t (k int, c int, v int, PRIMARY KEY (k, c));");
+    for (S32 c = 0; c < 10; c++) {
+        exec(d, AutoString8("INSERT INTO ks.t (k, c, v) VALUES (0, ") + plexdb::to_str(S64(c)) + ", 0);");
+    }
+    CHECK(rows_of(d, "SELECT c FROM ks.t WHERE k = 0 AND c > 7 AND c < 5;") == "");
+    CHECK(rows_of(d, "SELECT c FROM ks.t WHERE k = 0 AND c > 20 AND c < 30;") == "");
+    CHECK(rows_of(d, "SELECT c FROM ks.t WHERE k = 0 AND c > 7 AND c < 5 ORDER BY c DESC;") == "");
+    CHECK(rows_of(d, "SELECT c FROM ks.t WHERE k = 0 AND c > 7 AND c < 9;") == "8");
+}
+
+TEST_CASE("A static column added by ALTER reads as null on existing rows", "[cql][engine][restrictions]") {
+    Database d;
+    exec(d, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};");
+    exec(d, "CREATE TABLE ks.t (k int, c int, v int, PRIMARY KEY (k, c));");
+    exec(d, "INSERT INTO ks.t (k, c, v) VALUES (0, 0, 1);");
+    exec(d, "ALTER TABLE ks.t ADD s int static;");
+    CHECK(rows_of(d, "SELECT k, c, s, v FROM ks.t;") == "0, 0, null, 1");
+    exec(d, "UPDATE ks.t SET s = 5 WHERE k = 0;");
+    exec(d, "INSERT INTO ks.t (k, c, v) VALUES (0, 1, 2);");
+    CHECK(rows_of(d, "SELECT k, c, s, v FROM ks.t;") == "0, 0, 5, 1 | 0, 1, 5, 2");
+}

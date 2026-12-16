@@ -3,7 +3,7 @@
 # This replaces ScyllaDB's own conftest.py with a lightweight version that
 # provides only the pytest fixtures the upstream test files actually need:
 #   cql             — a cassandra-driver Session connected to cql
-#   test_keyspace   — a freshly-created keyspace, dropped after the test
+#   test_keyspace   — a freshly-created keyspace, dropped after the test module
 #   this_dc         — the data-center name reported by system.local
 #   scylla_only     — skips the test (cql is neither Scylla nor Cassandra)
 #   cassandra_bug   — no-op (we don't need to xfail Cassandra bugs)
@@ -379,6 +379,7 @@ def cql_test_connection(cql, server_manager, request):
         server_manager.restart()
         if not _connect_active(cql, host, port):
             pytest.skip("Cannot connect after server restart")
+        _recreate_fixture_keyspaces(cql)
 
     yield
 
@@ -390,7 +391,8 @@ def cql_test_connection(cql, server_manager, request):
         if server_manager is not None:
             print(f"\nServer crashed during {request.node.nodeid}; restarting...")
             server_manager.restart()
-            _connect_active(cql, host, port)  # best-effort; next test's pre-test check retries
+            if _connect_active(cql, host, port):  # best-effort; next test's pre-test check retries
+                _recreate_fixture_keyspaces(cql)
         else:
             pytest.exit(
                 f"cql crashed during {request.node.nodeid}",
@@ -423,7 +425,8 @@ def _drop_user_keyspaces(cql):
         return
     for row in rows:
         ks = row[0]
-        if ks in _SYSTEM_KEYSPACES:
+        # test_keyspace's own teardown drops a fixture keyspace once its module is done
+        if ks in _SYSTEM_KEYSPACES or ks.startswith("ksfixture"):
             continue
         try:
             cql.execute(f"DROP KEYSPACE {ks}")
@@ -464,14 +467,34 @@ def _unique_ks():
 _unique_ks.last = 0
 
 
-@pytest.fixture(scope="function")
-def test_keyspace(cql, this_dc):
-    ks = _unique_ks()
+# Fixture keyspaces still in use, recreated after a crash restarts the server on an empty
+# database so the rest of their module can run.
+_live_fixture_keyspaces = set()
+
+
+def _create_fixture_keyspace(cql, ks):
     cql.execute(
-        f"CREATE KEYSPACE {ks} WITH replication = "
+        f"CREATE KEYSPACE IF NOT EXISTS {ks} WITH replication = "
         f"{{'class': 'SimpleStrategy', 'replication_factor': 1}}"
     )
+
+
+def _recreate_fixture_keyspaces(cql):
+    for ks in _live_fixture_keyspaces:
+        try:
+            _create_fixture_keyspace(cql, ks)
+        except Exception:
+            pass
+
+
+# Module-scoped like upstream's, since upstream module-scoped fixtures build on it.
+@pytest.fixture(scope="module")
+def test_keyspace(cql, this_dc):
+    ks = _unique_ks()
+    _create_fixture_keyspace(cql, ks)
+    _live_fixture_keyspaces.add(ks)
     yield ks
+    _live_fixture_keyspaces.discard(ks)
     try:
         cql.execute(f"DROP KEYSPACE {ks}")
     except Exception:

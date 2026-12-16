@@ -712,6 +712,100 @@ namespace cql::engine {
     // ========================================================================
     // secondary indexes
     // ========================================================================
+    static const char* index_kind_name(schema::IndexKind kind) {
+        switch (kind) {
+            case schema::IndexKind::Values:
+                return "values";
+            case schema::IndexKind::Keys:
+                return "keys";
+            case schema::IndexKind::Entries:
+                return "entries";
+            case schema::IndexKind::Full:
+                return "full";
+        }
+        return "values";
+    }
+
+    static bool contains_duration(const type::Type& type) {
+        return visit(type.value, [](const auto& v) -> bool {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, type::Basic>) {
+                return v == type::Basic::duration;
+            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
+                return contains_duration(v.element);
+            } else if constexpr (SameAs<T, type::Set>) {
+                return contains_duration(v.key);
+            } else if constexpr (SameAs<T, type::Map>) {
+                return contains_duration(v.key) || contains_duration(v.value);
+            } else if constexpr (SameAs<T, type::Tuple>) {
+                for (const auto& e : v.elements) {
+                    if (contains_duration(e)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else {
+                for (const auto& f : v.udt->field_types) {
+                    if (contains_duration(f)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        });
+    }
+
+    // Why a column cannot take an index of `selector` (none for a plain `CREATE INDEX ON t (c)`).
+    static Optional<AutoString8> index_target_error(const schema::Table& tbl, U64 col_idx, Optional<schema::IndexKind> selector) {
+        const schema::Column& col  = tbl.cols[col_idx];
+        const type::Type&     type = col.type;
+        if (col.key_kind == schema::KeyKind::PartitionKey && tbl.partition_key_col_indices.length == 1) {
+            return AutoString8("Cannot create secondary index on the only partition key column ") + col.name;
+        }
+        for (const auto& other : tbl.cols) {
+            if (!other.dropped && type_matches_tag<type::Basic>(other.type.value) && get<type::Basic>(other.type.value) == type::Basic::counter) {
+                return AutoString8("Secondary indexes are not supported on counter tables");
+            }
+        }
+        if (type_matches_tag<type::Basic>(type.value) && get<type::Basic>(type.value) == type::Basic::duration) {
+            return AutoString8("Secondary indexes are not supported on duration columns");
+        }
+        bool is_collection = type_matches_tag<type::List>(type.value) || type_matches_tag<type::Set>(type.value) || type_matches_tag<type::Map>(type.value);
+        if (contains_duration(type)) {
+            const char* kind_name = is_collection ? "collections" : type_matches_tag<type::Tuple>(type.value) ? "tuples"
+                                                                                                              : "UDTs";
+            return fmt("Secondary indexes are not supported on %s containing durations", kind_name);
+        }
+        if (type_matches_tag<type::UdtRef>(type.value) && !get<type::UdtRef>(type.value).frozen) {
+            return AutoString8("Cannot create index on non-frozen UDT column ") + col.name;
+        }
+        if (!is_collection) {
+            if (selector) {
+                return fmt("Cannot create %s() index on %s. Non-collection columns only support simple indexes", index_kind_name(*selector), col.name.c_str);
+            }
+            return {};
+        }
+        bool              frozen = visit(type.value, [](const auto& v) -> bool {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, type::List> || SameAs<T, type::Set> || SameAs<T, type::Map>) {
+                return v.frozen;
+            } else {
+                return false;
+            }
+        });
+        schema::IndexKind kind   = selector ? *selector : schema::IndexKind::Values;
+        if (frozen && kind != schema::IndexKind::Full) {
+            return fmt("Cannot create %s() index on frozen column %s. Frozen collections only support full() indexes", index_kind_name(kind), col.name.c_str);
+        }
+        if (!frozen && kind == schema::IndexKind::Full) {
+            return AutoString8("full() indexes can only be created on frozen collections");
+        }
+        if ((kind == schema::IndexKind::Keys || kind == schema::IndexKind::Entries) && !type_matches_tag<type::Map>(type.value)) {
+            return fmt("Cannot create index on %s of column %s with non-map type", index_kind_name(kind), col.name.c_str);
+        }
+        return {};
+    }
+
     coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8 current_keyspace, store::Changes& changes, const CreateIndex& stmt) {
         ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
         if (resolved.failure) {
@@ -724,8 +818,6 @@ namespace cql::engine {
         if (!col_idx) {
             co_return invalid("column not found");
         }
-        const auto& col_type = tbl.cols[*col_idx].type.value;
-
         schema::IndexKind kind = schema::IndexKind::Values;
         if (stmt.selector) {
             String8 sel(*stmt.selector);
@@ -742,49 +834,53 @@ namespace cql::engine {
             }
         }
 
-        if (type_matches_tag<type::Basic>(col_type)) {
-            if (stmt.selector) {
-                co_return invalid("Selector function on non-collection column");
-            }
-        } else if (type_matches_tag<type::List>(col_type) || type_matches_tag<type::Set>(col_type)) {
-            if (kind == schema::IndexKind::Keys || kind == schema::IndexKind::Entries) {
-                co_return invalid("Cannot create keys() or entries() index on a list/set column");
-            }
-            const auto& el = type_matches_tag<type::List>(col_type) ? get<type::List>(col_type).element : get<type::Set>(col_type).key;
-            if (!type_matches_tag<type::Basic>(el.value)) {
-                co_return invalid("Cannot index collection of complex element type");
-            }
-        } else if (type_matches_tag<type::Map>(col_type)) {
-            // @note Cassandra/Scylla default plain `CREATE INDEX ON map_col` to values(map_col).
-            const auto& m = get<type::Map>(col_type);
-            if (!type_matches_tag<type::Basic>(m.key.value) || !type_matches_tag<type::Basic>(m.value.value)) {
-                co_return invalid("Cannot index map with complex key or value type");
-            }
-        } else {
-            co_return invalid("Cannot create index on column of this type");
-        }
-        if (tbl.cols[*col_idx].key_kind == schema::KeyKind::PartitionKey && tbl.partition_key_col_indices.length == 1) {
-            co_return invalid("Cannot create secondary index on the only partition key column");
+        if (Optional<AutoString8> error = index_target_error(tbl, *col_idx, stmt.selector ? Optional<schema::IndexKind>(kind) : Optional<schema::IndexKind>{})) {
+            co_return invalid(move(*error));
         }
         if (!schema::index_key_kind_supported(tbl.cols[*col_idx].type, kind)) {
             co_return invalid("Indexing this column type is not supported");
         }
 
+        auto name_taken = [&](String8 name) {
+            for (schema::Table& other : resolved.keyspace->tbls) {
+                if (schema::read_index(other, name).error == schema::Error::None) {
+                    return true;
+                }
+            }
+            return false;
+        };
         AutoString8 index_name = stmt.index_name ? AutoString8(*stmt.index_name) : AutoString8(stmt.table.table_name) + "_" + String8(stmt.column_name) + "_idx";
+        // @note a generated name takes the first free numeric suffix, as Cassandra's does
+        if (!stmt.index_name) {
+            AutoString8 base = index_name;
+            for (U64 n = 1; name_taken(index_name); n++) {
+                index_name = fmt("%s_%llu", base.c_str, (unsigned long long)n);
+            }
+        }
+        for (const schema::Index& existing : tbl.indexes) {
+            if (existing.col_idx == *col_idx && existing.kind == kind && !name_taken(index_name)) {
+                if (stmt.if_not_exists) {
+                    co_return Done{};
+                }
+                co_return invalid(AutoString8("Index ") + index_name + " is a duplicate of existing index " + existing.name);
+            }
+        }
         // @note index names are unique within a keyspace
         for (schema::Table& other : resolved.keyspace->tbls) {
             if (schema::read_index(other, index_name).error == schema::Error::None) {
                 if (stmt.if_not_exists) {
                     co_return Done{};
                 }
-                co_return Failure{.kind = FailureKind::AlreadyExists, .message = AutoString8("index already exists")};
+                co_return invalid(AutoString8("Index '") + index_name + "' already exists");
             }
         }
 
         co_await store::create_index(tx, schema, ks_name, tbl, index_name, *col_idx, kind);
         schema::Table updated = co_await store::load_table(tx, schema, ks_name, tbl.name);
         const U64*    index   = find(updated.indexes_by_name, String8(index_name));
-        co_await backfill_index(tx, &updated, updated.indexes[*index]);
+        if (Optional<AutoString8> error = co_await backfill_index(tx, &updated, updated.indexes[*index], max_stored_key_bytes(tx))) {
+            co_return invalid(move(*error));
+        }
         store::mark_table(changes, ks_name, tbl.name);
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
     }
@@ -811,7 +907,7 @@ namespace cql::engine {
             if (stmt.if_exists) {
                 co_return Done{};
             }
-            co_return invalid("index not found");
+            co_return invalid(AutoString8("Index '") + idx_name + "' could not be found in any of the tables of keyspace '" + ks_name + "'");
         }
         co_await store::drop_index(tx, schema, ks_name, found->name, idx_name);
         store::mark_table(changes, ks_name, found->name);
@@ -912,6 +1008,9 @@ namespace cql::engine {
                 auto type = resolve_field_type(*ks, ks_name, fd.type);
                 if (type.error != schema::Error::None) {
                     co_return type_failure(ks_name, AutoString8(type.message));
+                }
+                if (schema::type_references_udt(type.value, udt)) {
+                    co_return type_failure(ks_name, AutoString8("Cannot add new field ") + String8(fd.name.identifier) + " of type " + plexdb::to_str(type.value) + " to user type " + ks_name + "." + String8(stmt.name.table_name) + " as it would create a circular reference");
                 }
                 push_back(field_names, AutoString8(fd.name.identifier));
                 push_back(field_types, move(type.value));

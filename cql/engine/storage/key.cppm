@@ -29,6 +29,8 @@ export namespace cql::key {
     // @note index keys use the same self-delimiting encoding as clustering keys.
     DynamicArray<U8> encode_index_prefix(const Evaluated& val, type::Basic dtype);
     DynamicArray<U8> encode_index_prefix_from_cv(const ColumnValue& cv, type::Basic dtype);
+    DynamicArray<U8> encode_index_prefix(const Evaluated& val, const type::Type& type);
+    DynamicArray<U8> encode_index_prefix_from_cv(const ColumnValue& cv, const type::Type& type);
 
     // Prefix for `WHERE m[k] = v`: key component then value component.
     DynamicArray<U8> encode_index_prefix_entries(const Evaluated& key_val, type::Basic key_dtype, const Evaluated& val_val, type::Basic val_dtype);

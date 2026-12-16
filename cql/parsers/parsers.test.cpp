@@ -1890,6 +1890,24 @@ TEST_CASE("Conformance: SELECT WHERE operators", "[cql.conformance.parser]") {
         REQUIRE(tok.columns[0].identifier == "k");
         REQUIRE(tok.operator_ == Operator::ge);
     }
+    SECTION("IS NOT NULL and LIKE relations") {
+        auto r = parse("SELECT k FROM ks.t WHERE b IS NOT NULL AND c LIKE 'x%';").statement;
+        REQUIRE(r.has_value());
+        auto& s = get<Select>(r->value);
+        REQUIRE(s.where->relations.length == 2);
+        CHECK(get<WhereClause::ColumnExpressionRelation>(s.where->relations[0].value).operator_ == Operator::is_not);
+        CHECK(get<WhereClause::ColumnExpressionRelation>(s.where->relations[1].value).operator_ == Operator::like);
+    }
+    SECTION("a doubled quote in a quoted identifier is one quote") {
+        auto r = parse("SELECT \"a\"\"b\" FROM ks.t;").statement;
+        REQUIRE(r.has_value());
+        auto& s = get<Select>(r->value);
+        CHECK(get<ColumnName>(s.select.clauses[0].column.value).identifier == "a\"b");
+    }
+    SECTION("token() takes no IN or CONTAINS") {
+        CHECK(!parse("SELECT k FROM ks.t WHERE token(k) IN (token(1));").statement.has_value());
+        CHECK(!parse("SELECT k FROM ks.t WHERE token(k) CONTAINS 1;").statement.has_value());
+    }
     SECTION("multi-column tuple IN") {
         auto r = parse("SELECT * FROM ks.t WHERE (c1, c2) IN ((1, 1), (2, 2));").statement;
         REQUIRE(r.has_value());

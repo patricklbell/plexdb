@@ -238,6 +238,9 @@ export namespace cql::schema {
     ClusteringKeyPolicy                                    make_index_key_policy(const Index& idx);
     // Whether an index of `kind` can be built on a column of this type.
     bool index_key_kind_supported(const type::Type& col_type, IndexKind kind);
+    // Whether an index of `kind` keys on the column's whole value (a scalar, a tuple, a user type
+    // or a full() collection) rather than on the elements of a collection.
+    bool indexes_whole_value(const type::Type& col_type, IndexKind kind);
 
     // ========================================================================
     // errors and result wrapper

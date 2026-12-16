@@ -604,9 +604,9 @@ namespace cql::engine {
     }
 
     // ── statement ────────────────────────────────────────────────────────────
-    static const schema::Index* find_index(const schema::Table& tbl, U64 col_idx) {
+    static const schema::Index* find_index(const schema::Table& tbl, U64 col_idx, schema::IndexKind kind) {
         for (const auto& idx : tbl.indexes) {
-            if (idx.col_idx == col_idx) {
+            if (idx.col_idx == col_idx && idx.kind == kind) {
                 return &idx;
             }
         }
@@ -653,7 +653,7 @@ namespace cql::engine {
         }
         const schema::Index* index = nullptr;
         if (plan.locator.index_col_idx) {
-            index = find_index(*tbl, *plan.locator.index_col_idx);
+            index = find_index(*tbl, *plan.locator.index_col_idx, plan.locator.index_kind);
             if (index == nullptr) {
                 co_return server_error("secondary index not found");
             }

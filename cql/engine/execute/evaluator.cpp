@@ -531,6 +531,8 @@ namespace cql {
                 return false;
             case Operator::contains:
             case Operator::contains_key:
+            case Operator::is_not:
+            case Operator::like:
                 return false;
         }
         assert_true(false, "unhandled Operator in apply_operator");

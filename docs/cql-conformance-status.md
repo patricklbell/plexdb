@@ -59,12 +59,6 @@ A frozen collection, tuple or UDT as a partition or clustering key column is rej
 - **3 tests:** filtering on a list, map or tuple containing a duration reaches
   `compare_column_value` (`select_test::testFilteringOn{List,Map,Tuple}ContainingDurations`).
   Reject the comparison in the planner.
-- **2 tests:** a range whose start lies past its end dereferences the end iterator: an empty
-  clustering range (`t > 7 AND t < 5`, `simple_query_test::testStaticColumns`) and a range on
-  partition-key values, which Cassandra rejects
-  (`select_ordered_partitioner_test::testRangeKey`).
-- **1 test:** `split_index_leaf: cannot split an empty leaf` for a clustering key larger than a
-  page (`insert_invalidate_sized_records_test::testsingleValueClustering`). Reject oversized keys.
 
 ### `system_schema` metadata
 
@@ -135,20 +129,16 @@ B-trees; `system.local`, `system_views.*` and `system_virtual_schema.*` are comp
 
 ### Secondary indexes
 
-- Index targets on UDTs, frozen collections and `FULL()` (asserts in `schema.cpp`
-  `index_key_spec`, or "Cannot create index on column of this type").
-- An index on a clustering column is not used for a restriction that skips a preceding
-  clustering column (`testIndexesOnClustering`, `testIndexesOnComplexPrimaryKey`).
-- Index validation: counters, duration, frozen maps, unknown options.
+- Index validation: unknown options (`testUnknownCompressionOptions`).
 - Filtering on a UDT containing a duration aborts the server
   (`testFilteringOnUdtContainingDurations`, skiplisted).
 
 ### Validation and error wording
 
 - **Statements Cassandra rejects but plexdb accepts** (`DID NOT RAISE`, 44):
-  - Planner shapes: `token()` misuse, `IS NOT NULL`.
+  - Planner shapes: `token()` misuse.
   - Counter and non-counter BATCH mixing, oversized batches.
-  - UDT definitions (circular references, non-frozen nesting).
+  - UDT definitions (non-frozen nesting).
   - Table options (`bloom_filter_fp_chance`, `default_time_to_live` ≤ max TTL, table `id`).
 - **Wrong error message** (18): `testAdderNonCounter`, `testAllowFilteringOnPartitionKeyWithCounters`,
   `testAlias`, `testAlterTypeUsedInPartitionKey`, `testBatchWithInRestriction`, `CLUSTERING
@@ -312,6 +302,11 @@ deciding to advertise a 6.x `release_version`.
 
 - The parser accepts some shapes Cassandra rejects with `SyntaxException` (`testDoubleWith` × 2,
   skiplisted) where rejecting them would need bespoke logic.
+- A stored key, and each secondary-index entry, is capped at about a tenth of a page (386 bytes
+  on 4 KiB pages), so that every B-tree node holds the keys a split needs. A longer key is
+  rejected with Cassandra's "Key length of N is longer than maximum of M" (or "Cannot index
+  value of size N" for an index entry), where Cassandra allows 64 KiB
+  (`testsingleValueClustering`). Lifting it needs keys that overflow onto their own pages.
 - Key values are capped at 64 KiB, as in Cassandra. Collection elements are not: Cassandra
   rejects map keys and set elements over 64 KiB only in unprepared statements, and never limits
   list elements or bind values (scylladb/scylladb#7745), so matching it exactly is not worth it.
@@ -319,8 +314,6 @@ deciding to advertise a 6.x `release_version`.
 ## Harness gaps
 
 These fail tests without saying anything about the server.
-- Upstream module-scoped fixtures that depend on our function-scoped `test_keyspace` raise a
-  ScopeMismatch (8 tests, `secondary_index_on_map_entries_test`).
 - The driver suite runs one server without credentials, so the 11 `test_authentication*` tests
   that expect `PasswordAuthenticator` to reject bad credentials cannot pass. Needs a second
   server configured with credentials.

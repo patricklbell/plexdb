@@ -49,8 +49,11 @@ export namespace cql {
         blob::BlobCursor row_cursor;
         blob::BlobCursor static_cursor; // not valid when there is no static page
 
-        U64 row_column_count   = 0;
-        U64 current_column_idx = 0;
+        // @note a record stores only the columns the table had when it was written; later
+        // columns read as absent
+        U64 row_column_count    = 0;
+        U64 static_column_count = 0;
+        U64 current_column_idx  = 0;
 
         // All mask words loaded upfront in load(); safe to hold across transactions.
         DynamicArray<U64> masks;

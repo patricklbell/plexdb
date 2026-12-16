@@ -636,6 +636,58 @@ namespace cql::engine {
         };
     }
 
+    U64 max_stored_key_bytes(pager::ReadHandle tx) {
+        constexpr U16 value_bytes = U16(max(sizeof(schema::PartitionEntry), max(sizeof(schema::IndexEntry), sizeof(U64))));
+        return min(io::MAX_CQL_KEY_VALUE_BYTES, U64(btree::max_varlen_key_bytes(U32(pager::page_size(*tx.pager)), value_bytes)));
+    }
+
+    // @note names Cassandra's limit when the key exceeds it, and the storage's otherwise
+    static AutoString8 key_length_error(U64 length, U64 limit) {
+        U64 named = length > io::MAX_CQL_KEY_VALUE_BYTES ? io::MAX_CQL_KEY_VALUE_BYTES : limit;
+        return fmt("Key length of %llu is longer than maximum of %llu", (unsigned long long)length, (unsigned long long)named);
+    }
+
+    static Optional<AutoString8> oversized_index_key(const schema::Table* tbl, const PartitionWrite& write, const cells::Row& row, TArrayView<const U8, U16> ck, U64 limit) {
+        DynamicArray<ColumnValue> values = row.values;
+        for (U64 pk_ci : tbl->partition_key_col_indices) {
+            values[pk_ci] = write.key_values[pk_ci];
+        }
+        DynamicArray<ColumnValue> ck_values = key::decode_clustering(*tbl, ck);
+        for (U64 i = 0; i < ck_values.length; i++) {
+            values[tbl->clustering_key_col_indices[i]] = move(ck_values[i]);
+        }
+        IndexKeyLength longest = longest_index_key(tbl, values, write.pk.length, ck.length);
+        if (longest.length <= limit) {
+            return {};
+        }
+        U64 value_length = longest.length - write.pk.length - ck.length;
+        return fmt("Cannot index value of size %llu for index %s (maximum allowed size=%llu)", (unsigned long long)value_length, longest.index->name.c_str, (unsigned long long)(max(limit, write.pk.length + ck.length) - write.pk.length - ck.length));
+    }
+
+    Optional<AutoString8> oversized_key_error(pager::ReadHandle tx, const schema::Table* tbl, const PartitionWrite& write) {
+        U64 limit = max_stored_key_bytes(tx);
+        if (write.pk.length > limit) {
+            return key_length_error(write.pk.length, limit);
+        }
+        for (const RowWrite& rw : write.rows) {
+            if (rw.ck.length > limit) {
+                return key_length_error(rw.ck.length, limit);
+            }
+        }
+        if (tbl->indexes.length == 0) {
+            return {};
+        }
+        for (const RowWrite& rw : write.rows) {
+            if (Optional<AutoString8> error = oversized_index_key(tbl, write, rw.row, {rw.ck.ptr, U16(rw.ck.length)}, limit)) {
+                return error;
+            }
+        }
+        if (write.static_row) {
+            return oversized_index_key(tbl, write, *write.static_row, TArrayView<const U8, U16>(nullptr, 0), limit);
+        }
+        return {};
+    }
+
     coroutine::Task<void> apply_partition_write(pager::WriteHandle tx, schema::Table* tbl, const PartitionWrite& write, S64 now_ms) {
         PartitionState p = make_partition_state(tx, tbl, write.pk, write.key_values, now_ms);
         co_await reconcile_partition(p, write, false);

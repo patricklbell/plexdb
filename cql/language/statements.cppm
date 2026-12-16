@@ -210,7 +210,10 @@ export namespace cql {
         ne,
         in,
         contains,
-        contains_key
+        contains_key,
+        // `col IS NOT NULL`, whose value is null
+        is_not,
+        like
     };
 
     struct SimpleSelection {

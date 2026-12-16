@@ -52,8 +52,9 @@ export namespace cql::planner {
         U64 ck_eq_prefix_len = 0;
 
         // Set when a WHERE equality predicate matches an indexed non-key column.
-        Optional<U64>    index_col_idx;    // column index in tbl.cols
-        DynamicArray<U8> index_key_prefix; // encoded column value for index prefix scan
+        Optional<U64>     index_col_idx; // column index in tbl.cols
+        schema::IndexKind index_kind = schema::IndexKind::Values;
+        DynamicArray<U8>  index_key_prefix; // encoded column value for index prefix scan
     };
 
     enum class PlanError : U8 {

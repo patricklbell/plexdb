@@ -1,7 +1,7 @@
 # Server-crash attribution shared by the CQL and RESP conformance conftests.
 #
 # Server output always goes to a log file (the --log-dir one, or a temp dir). Each test
-# records the log offset at setup; if a failed test leaves the server dead, the log slice
+# records the log offset at setup; if a test leaves the server dead, the log slice
 # written during that test (the assert message / fatal-signal backtrace) is attached to the
 # test's report and listed in the end-of-session summary.
 
@@ -62,9 +62,10 @@ def on_setup(item):
 
 def on_report(item, report):
     manager = item.config.stash.get(_MANAGER, None)
-    if manager is None or not report.failed or _LOG_OFFSET not in item.stash:
+    # A passing or xfailed test can still kill the server, so every call phase is checked.
+    if manager is None or (report.when != "call" and not report.failed) or _LOG_OFFSET not in item.stash:
         return
-    returncode = manager.exited(timeout=0.1)
+    returncode = manager.exited(timeout=0.1 if report.failed else 0)
     if returncode is None:
         return
     output = manager.log.read_since(item.stash[_LOG_OFFSET])

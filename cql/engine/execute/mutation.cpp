@@ -164,8 +164,17 @@ namespace cql::engine {
         return false;
     }
 
-    static Failure key_too_long(U64 length) {
-        return invalid(AutoString8("Key length of ") + plexdb::to_str(S64(length)) + AutoString8(" is longer than maximum of ") + plexdb::to_str(S64(io::MAX_CQL_KEY_VALUE_BYTES)));
+    static Failure key_too_long(U64 length, U64 limit = io::MAX_CQL_KEY_VALUE_BYTES) {
+        return invalid(AutoString8("Key length of ") + plexdb::to_str(S64(length)) + AutoString8(" is longer than maximum of ") + plexdb::to_str(S64(limit)));
+    }
+
+    static Optional<Failure> stored_key_too_long(pager::ReadHandle tx, U64 pk_length, U64 ck_length) {
+        U64 limit  = max_stored_key_bytes(tx);
+        U64 length = max(pk_length, ck_length);
+        if (length > limit) {
+            return key_too_long(length, length > io::MAX_CQL_KEY_VALUE_BYTES ? io::MAX_CQL_KEY_VALUE_BYTES : limit);
+        }
+        return {};
     }
 
     static U64 literal_byte_length(const Evaluated& eval) {
@@ -859,7 +868,10 @@ namespace cql::engine {
         const CellStamp&             stamp,
         const EvalContext&           ctx
     ) {
-        const bool     ck_less = !schema::has_clustering_keys(*tbl);
+        const bool ck_less = !schema::has_clustering_keys(*tbl);
+        if (auto too_long = stored_key_too_long(tx, locator.pk.begin.length, max(locator.ck.begin.length, locator.ck.end.length))) {
+            co_return move(*too_long);
+        }
         PartitionWrite write{.pk = locator.pk.begin, .key_values = key_values_of(tbl, locator), .deletions = {}, .static_row = {}, .rows = {}};
 
         if (spec.is_full_delete) {
@@ -876,6 +888,9 @@ namespace cql::engine {
                                                                 .end      = bound_of(locator.ck.has_end, locator.ck.end_inclusive, locator.ck.end),
                                                                 .deletion = d,
                                                             });
+            }
+            if (Optional<AutoString8> too_long = oversized_key_error(tx, tbl, write)) {
+                co_return invalid(move(*too_long));
             }
             co_await apply_partition_write(tx, tbl, write, stamp.now_ms);
             co_return Optional<Failure>{};
@@ -894,6 +909,9 @@ namespace cql::engine {
             if (Optional<cells::Row> regular = cells_in_slots(tbl, update, is_regular_slot)) {
                 push_back(write.rows, RowWrite{.ck = ck_less ? DynamicArray<U8>{} : locator.ck.begin, .row = move(*regular)});
             }
+        }
+        if (Optional<AutoString8> too_long = oversized_key_error(tx, tbl, write)) {
+            co_return invalid(move(*too_long));
         }
         co_await apply_partition_write(tx, tbl, write, stamp.now_ms);
         co_return Optional<Failure>{};
@@ -1063,24 +1081,26 @@ namespace cql::engine {
                             push_back(clustering_evals, evaluate(v.values[*try_get_names_idx(tbl->cols[ck_ci].name)], ctx));
                         }
                         ck_bytes = key::encode_clustering(*tbl, clustering_evals);
-                        if (ck_bytes.length > io::MAX_CQL_KEY_VALUE_BYTES) {
-                            co_return key_too_long(ck_bytes.length);
-                        }
                     }
+                }
+
+                DynamicArray<Evaluated> partition_evals;
+                for (U64 pk_ci : tbl->partition_key_col_indices) {
+                    push_back(partition_evals, evaluate(v.values[*try_get_names_idx(tbl->cols[pk_ci].name)], ctx));
+                }
+                DynamicArray<U8> pk_bytes = key::encode_partition_key_from_evals(*tbl, partition_evals);
+                if (auto too_long = stored_key_too_long(tx, pk_bytes.length, ck_bytes.length)) {
+                    co_return move(*too_long);
                 }
 
                 if (auto bad_ts = validate_timestamp(*tbl, stmt.using_parameters)) {
                     co_return move(*bad_ts);
                 }
                 if (target != nullptr) {
-                    DynamicArray<Evaluated> partition_evals;
-                    for (U64 pk_ci : tbl->partition_key_col_indices) {
-                        push_back(partition_evals, evaluate(v.values[*try_get_names_idx(tbl->cols[pk_ci].name)], ctx));
-                    }
                     *target = CasTarget{
                         .keyspace    = ks->name,
                         .tbl         = tbl,
-                        .pk          = key::encode_partition_key_from_evals(*tbl, partition_evals),
+                        .pk          = move(pk_bytes),
                         .ck          = move(ck_bytes),
                         .static_only = schema::has_clustering_keys(*tbl) && !needs_clustering_row,
                     };
@@ -1108,11 +1128,7 @@ namespace cql::engine {
                     row.cells[ci]  = cells::live_cell(stamp.ts_us, stamp.expiry_ms);
                 }
 
-                DynamicArray<Evaluated> partition_evals;
-                for (U64 pk_ci : tbl->partition_key_col_indices) {
-                    push_back(partition_evals, evaluate(v.values[*try_get_names_idx(tbl->cols[pk_ci].name)], ctx));
-                }
-                PartitionWrite write{.pk = key::encode_partition_key_from_evals(*tbl, partition_evals), .key_values = cells::empty_row(tbl->cols.length).values, .deletions = {}, .static_row = {}, .rows = {}};
+                PartitionWrite write{.pk = move(pk_bytes), .key_values = cells::empty_row(tbl->cols.length).values, .deletions = {}, .static_row = {}, .rows = {}};
                 for (U64 i = 0; i < tbl->partition_key_col_indices.length; i++) {
                     U64 pk_ci               = tbl->partition_key_col_indices[i];
                     write.key_values[pk_ci] = co_await materialize_as_column_value(partition_evals[i], tbl->cols[pk_ci].type, ctx);
@@ -1126,6 +1142,9 @@ namespace cql::engine {
                         }
                     }
                     push_back(write.rows, RowWrite{.ck = move(ck_bytes), .row = move(row)});
+                }
+                if (Optional<AutoString8> too_long = oversized_key_error(tx, tbl, write)) {
+                    co_return invalid(move(*too_long));
                 }
                 co_await apply_partition_write(tx, tbl, write, stamp.now_ms);
                 co_return Done{};
@@ -1324,6 +1343,10 @@ namespace cql::engine {
                 return "CONTAINS";
             case Operator::contains_key:
                 return "CONTAINS KEY";
+            case Operator::is_not:
+                return "IS NOT";
+            case Operator::like:
+                return "LIKE";
         }
         return "";
     }
@@ -1503,6 +1526,9 @@ namespace cql::engine {
             }
         }
 
+        if (cond.op == Operator::is_not || cond.op == Operator::like) {
+            return Failure{.kind = FailureKind::SyntaxError, .message = AutoString8(operator_text(cond.op)) + " is not supported in conditions"};
+        }
         if (cond.op == Operator::contains || cond.op == Operator::contains_key) {
             if (out.part != ResolvedCondition::Part::Whole) {
                 return Failure{.kind = FailureKind::SyntaxError, .message = AutoString8("CONTAINS cannot apply to an element of ") + AutoString8(col.name)};
@@ -1657,6 +1683,9 @@ namespace cql::engine {
                 }
                 return false;
             }
+            case Operator::is_not:
+            case Operator::like:
+                return false;
         }
         return false;
     }

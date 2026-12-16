@@ -40,7 +40,8 @@ namespace cql {
             co_await blob::get(b, dst, size, off);
             off += size;
         };
-        out_header = co_await io::read_row_header(io::to_reader(r_fn));
+        out_header    = co_await io::read_row_header(io::to_reader(r_fn));
+        out_col_count = 0;
         co_await blob::get(b, reinterpret_cast<U8*>(&out_col_count), io::COLUMN_COUNT_BYTE_COUNT, off);
         off += io::COLUMN_COUNT_BYTE_COUNT;
         U64 mask_words = ceil_div(out_col_count, io::MASK_BIT_COUNT);
@@ -101,10 +102,11 @@ namespace cql {
         // Open cursors and read all mask words. Opens its own short transaction
         // if none is currently active; otherwise uses the caller's transaction.
 
-        it.row_column_count   = table->cols.length;
-        it.header             = {};
-        it.static_header      = {};
-        it.injected_pk_values = {};
+        it.row_column_count    = table->cols.length;
+        it.static_column_count = 0;
+        it.header              = {};
+        it.static_header       = {};
+        it.injected_pk_values  = {};
         // @note a table without a clustering key keeps its partition key at the start of its
         // single row blob, and has no static page
         bool ck_less = !schema::has_clustering_keys(*table);
@@ -131,9 +133,8 @@ namespace cql {
             // the blob's actual size rather than the table's schema, since a partition with
             // no static values ever set has a static page holding only the pk preamble.
             if (it.static_cursor.offset < it.static_cursor.blob.size_bytes) {
-                U64 static_col_count   = 0;
                 U64 static_data_offset = co_await read_blob_header(
-                    it.static_cursor.blob, it.static_header, static_col_count, it.static_masks, it.static_cursor.offset
+                    it.static_cursor.blob, it.static_header, it.static_column_count, it.static_masks, it.static_cursor.offset
                 );
                 it.static_cursor.offset = static_data_offset;
             }
@@ -151,10 +152,12 @@ namespace cql {
     }
 
     static bool current_is_null(const ColumnIterator& it) {
-        U64                      word  = it.current_column_idx / io::MASK_BIT_COUNT;
-        U64                      bit   = it.current_column_idx % io::MASK_BIT_COUNT;
-        const DynamicArray<U64>& masks = current_is_static(it) ? it.static_masks : it.masks;
-        return word >= masks.length || !(masks[word] & (1_u64 << bit));
+        bool                     is_static = current_is_static(it);
+        U64                      word      = it.current_column_idx / io::MASK_BIT_COUNT;
+        U64                      bit       = it.current_column_idx % io::MASK_BIT_COUNT;
+        const DynamicArray<U64>& masks     = is_static ? it.static_masks : it.masks;
+        U64                      stored    = is_static ? it.static_column_count : it.row_column_count;
+        return it.current_column_idx >= stored || word >= masks.length || !(masks[word] & (1_u64 << bit));
     }
 
     coroutine::Task<ColumnValue> ColumnIterator::deref() {
@@ -162,7 +165,7 @@ namespace cql {
         assert_true(this->table != nullptr, "cannot dereference an end iterator, this should never happen!");
         this->current_cell = {};
 
-        if (this->current_column_idx >= this->row_column_count) {
+        if (this->current_column_idx >= this->table->cols.length) {
             co_return ColumnValue{Null{}};
         }
 
@@ -199,7 +202,7 @@ namespace cql {
     coroutine::Task<void> ColumnIterator::advance() {
         assert_true(this->table != nullptr, "cannot advance end iterator");
 
-        if (this->current_column_idx >= this->row_column_count) {
+        if (this->current_column_idx >= this->table->cols.length) {
             this->table = nullptr;
             co_return;
         }
@@ -217,7 +220,7 @@ namespace cql {
         this->current_value_consumed = false;
         this->current_column_idx++;
 
-        if (this->current_column_idx >= this->row_column_count) {
+        if (this->current_column_idx >= this->table->cols.length) {
             this->table = nullptr;
         }
     }
@@ -380,6 +383,20 @@ namespace cql {
             }
         } else {
             it.clustering_end_it = btree::end<U64>(it.clustering_btree);
+        }
+
+        // A start already past a full upper bound is an empty range: the end iterator lies before it.
+        if (it.ck.has_end && !it.ck.end_is_partial && it.clustering_it != it.clustering_end_it) {
+            bool past_end = it.clustering_it == btree::end<U64>(it.clustering_btree);
+            if (!past_end) {
+                auto     end_view = TArrayView<const U8, U16>(it.ck.end.ptr, static_cast<U16>(it.ck.end.length));
+                Ordering ord      = key::compare_clustering(*it.table, it.clustering_it.key(), end_view);
+                past_end          = it.ck.end_inclusive ? (ord == Ordering::Greater) : (ord != Ordering::Less);
+            }
+            if (past_end) {
+                it.clustering_it     = btree::end<U64>(it.clustering_btree);
+                it.clustering_end_it = btree::end<U64>(it.clustering_btree);
+            }
         }
 
         it.static_only_row = (it.clustering_it == it.clustering_end_it && entry.static_page != 0);
