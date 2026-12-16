@@ -86,6 +86,8 @@ target_sources(plexdb_cql
             column_types/io.cppm
             engine/storage/key.cppm
             engine/storage/rows.cppm
+            engine/storage/cells.cppm
+            engine/storage/partition.cppm
             engine/storage/token.cppm
             log/log.cppm
             parsers/parsers.cppm
@@ -132,6 +134,8 @@ target_sources(plexdb_cql
         engine/storage/io.evaluator.cpp
         engine/storage/key.cpp
         engine/storage/rows.cpp
+        engine/storage/cells.cpp
+        engine/storage/partition.cpp
         engine/storage/token.cpp
         log/log.cpp
         parsers/parsers.cpp

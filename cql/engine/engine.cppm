@@ -15,6 +15,10 @@ import plexdb.coroutine;
 using namespace plexdb;
 
 export namespace cql::engine {
+    struct RequestOptions {
+        Optional<S64> timestamp_us;
+    };
+
     // `keyspace` resolves unqualified names. USE returns the new keyspace in KeyspaceSet.
-    coroutine::Task<ExecutionResult> execute(Database& database, const Statement& statement, String8 keyspace, RowSink sink);
+    coroutine::Task<ExecutionResult> execute(Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options = {});
 }

@@ -50,11 +50,11 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    static coroutine::Task<RequestOutcome> execute_and_respond(Connection& c, engine::Database& database, S16 stream, const Statement& stmt, String8 keyspace) {
+    static coroutine::Task<RequestOutcome> execute_and_respond(Connection& c, engine::Database& database, S16 stream, const Statement& stmt, String8 keyspace, Optional<S64> timestamp_us) {
         Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
         RowsFrame rows{.frame = &rows_frame};
         ZoneScopedN("engine::execute");
-        engine::ExecutionResult result = co_await engine::execute(database, stmt, keyspace, rows_sink(rows));
+        engine::ExecutionResult result = co_await engine::execute(database, stmt, keyspace, rows_sink(rows), engine::RequestOptions{.timestamp_us = timestamp_us});
         co_await send_execution_result(c, stream, result, rows);
 
         RequestOutcome outcome{};
@@ -93,31 +93,11 @@ namespace cql::native {
         return v;
     }
 
-    // Drivers attach a client-generated "now" to every request by default. Writes are applied
-    // in arrival order (see engine USING TIMESTAMP handling), which matches such a timestamp up
-    // to clock skew, so it is accepted and otherwise unused; a timestamp far from the server
-    // clock was set deliberately and cannot be honoured.
-    // @todo honour client timestamps once writes reconcile by timestamp
-    constexpr S64        CLIENT_TIMESTAMP_TOLERANCE_US = 5_s64 * 60 * 1000 * 1000;
-    static const String8 CLIENT_TIMESTAMP_ERROR        = "Client-supplied write timestamps more than 5 minutes from server time are not supported: writes are ordered by arrival";
-
-    static bool client_timestamp_acceptable(const Optional<S64>& timestamp_us) {
-        if (!timestamp_us) {
-            return true;
-        }
-        S64 now = S64(os::unix_us_now());
-        return *timestamp_us >= now - CLIENT_TIMESTAMP_TOLERANCE_US && *timestamp_us <= now + CLIENT_TIMESTAMP_TOLERANCE_US;
-    }
-
     // Rejects query parameters this server cannot honour. Returns false once a response has been
     // sent.
     static coroutine::Task<bool> check_query_parameters(Connection& c, S16 stream, const QueryParameters& params) {
         if (params.has_paging) {
             co_await send_error(c, stream, error_codes::INVALID, "Paging state is not supported: this server never returns one");
-            co_return false;
-        }
-        if (!client_timestamp_acceptable(params.timestamp)) {
-            co_await send_error(c, stream, error_codes::INVALID, CLIENT_TIMESTAMP_ERROR);
             co_return false;
         }
         co_return true;
@@ -144,7 +124,7 @@ namespace cql::native {
         if (!co_await decode_and_bind(c, stream, r, raw, statement)) {
             co_return {};
         }
-        co_return co_await execute_and_respond(c, database, stream, statement.statement, keyspace);
+        co_return co_await execute_and_respond(c, database, stream, statement.statement, keyspace, raw.params.timestamp);
     }
 
     static coroutine::Task<> handle_prepare(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 session_keyspace, S16 stream, Reader& r) {
@@ -206,7 +186,7 @@ namespace cql::native {
         if (!co_await decode_and_bind(c, stream, r, raw, bound)) {
             co_return {};
         }
-        co_return co_await execute_and_respond(c, database, stream, bound.statement, String8(statement->keyspace));
+        co_return co_await execute_and_respond(c, database, stream, bound.statement, String8(statement->keyspace), raw.params.timestamp);
     }
 
     struct BatchChild {
@@ -277,10 +257,6 @@ namespace cql::native {
             co_await send_reader_error(c, stream, r);
             co_return {};
         }
-        if (!client_timestamp_acceptable(batch_timestamp)) {
-            co_await send_error(c, stream, error_codes::INVALID, CLIENT_TIMESTAMP_ERROR);
-            co_return {};
-        }
 
         Batch batch{};
         batch.kind = batch_type == 0 ? Batch::Kind::LOGGED
@@ -312,7 +288,7 @@ namespace cql::native {
 
         Statement stmt;
         stmt.value = move(batch);
-        co_return co_await execute_and_respond(c, database, stream, stmt, keyspace);
+        co_return co_await execute_and_respond(c, database, stream, stmt, keyspace, batch_timestamp);
     }
 
     coroutine::Task<RequestOutcome> handle_request(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 keyspace, S16 stream, U8 op, Reader& r) {

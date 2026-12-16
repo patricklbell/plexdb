@@ -157,18 +157,24 @@ namespace cql::key {
         });
     }
 
-    DynamicArray<ColumnValue> decode_clustering(const schema::Table& tbl, TArrayView<const U8, U16> key_bytes) {
+    static DynamicArray<ColumnValue> decode_components(const schema::Table& tbl, const DynamicArray<U64>& col_indices, TArrayView<const U8, U16> key_bytes, U16 pos) {
         DynamicArray<ColumnValue> out;
-        U16                       pos = 0;
-        for (U64 i = 0; i < tbl.clustering_key_col_indices.length && pos < key_bytes.length; i++) {
-            U64                   col_idx = tbl.clustering_key_col_indices[i];
-            const schema::Column& col     = tbl.cols[col_idx];
-            type::Basic           dtype   = get<type::Basic>(col.type.value);
-            U64                   size    = codec::stored_size(key_bytes.ptr + pos, dtype);
-            assert_true(pos + size <= key_bytes.length, "clustering key component exceeds the key");
+        for (U64 i = 0; i < col_indices.length && pos < key_bytes.length; i++) {
+            type::Basic dtype = get<type::Basic>(tbl.cols[col_indices[i]].type.value);
+            U64         size  = codec::stored_size(key_bytes.ptr + pos, dtype);
+            assert_true(pos + size <= key_bytes.length, "key component exceeds the key");
             push_back(out, codec::decode_stored(key_bytes.ptr + pos, size, dtype));
             pos = U16(pos + size);
         }
         return out;
+    }
+
+    DynamicArray<ColumnValue> decode_clustering(const schema::Table& tbl, TArrayView<const U8, U16> key_bytes) {
+        return decode_components(tbl, tbl.clustering_key_col_indices, key_bytes, 0);
+    }
+
+    DynamicArray<ColumnValue> decode_partition_key(const schema::Table& tbl, TArrayView<const U8, U16> key_bytes) {
+        U16 token_size = U16(codec::stored_size(key_bytes.ptr, type::Basic::bigint));
+        return decode_components(tbl, tbl.partition_key_col_indices, key_bytes, token_size);
     }
 }

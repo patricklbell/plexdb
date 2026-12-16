@@ -18,7 +18,7 @@ import cql.engine.storage.indexes;
 import cql.engine.storage.io;
 import cql.engine.schema.builtin;
 import cql.engine.execute.name_resolution;
-import cql.engine.storage.rows;
+import cql.engine.storage.partition;
 import cql.engine.storage.row_store;
 import cql.engine.schema.types;
 import cql.language.types;
@@ -44,106 +44,6 @@ namespace cql::engine {
 
     static String8 cstr(const char* s) {
         return String8(s, __builtin_strlen(s));
-    }
-
-    // ========================================================================
-    // dropping columns
-    // ========================================================================
-    // Rewrites every row of `tbl`, whose dropped columns are marked but keep their types, without
-    // the dropped cells. A row that was only alive through dropped cells (no marker, no other
-    // regular cell) is deleted, and so is a partition left with no rows and no static cell.
-    static coroutine::Task<void> compact_after_column_drop(pager::WriteHandle tx, schema::Table* tbl, bool dropped_static) {
-        const bool have_indexes = tbl->indexes.length > 0;
-
-        struct PartitionRef {
-            DynamicArray<U8>       key;
-            schema::PartitionEntry entry;
-        };
-        auto                       partition_tree = schema::partition_btree(*tbl, tx);
-        DynamicArray<PartitionRef> partitions;
-        {
-            auto it  = co_await btree::begin<schema::PartitionEntry>(partition_tree);
-            auto end = btree::end<schema::PartitionEntry>(partition_tree);
-            while (it != end) {
-                auto         key = it.key();
-                PartitionRef ref{.key = {}, .entry = *it};
-                resize(ref.key, U64(key.length));
-                os::memory_copy(ref.key.ptr, key.ptr, key.length);
-                push_back(partitions, move(ref));
-                co_await it.advance();
-            }
-        }
-
-        for (PartitionRef& part : partitions) {
-            auto part_key = TArrayView<const U8, U16>(part.key.ptr, static_cast<U16>(part.key.length));
-            if (!schema::has_clustering_keys(*tbl)) {
-                DynamicArray<ColumnValue>                cv;
-                DynamicArray<bool>                       present;
-                DynamicArray<Optional<io::CellMetadata>> cell_meta;
-                io::RowMetadata                          meta{};
-                co_await read_row_into(tx, tbl, part.entry.data_page, part.entry.static_page, cv, present, &meta, &cell_meta);
-                Optional<io::RowMetadata> new_meta = recompute_row_metadata(tbl, present, cell_meta, existing_marker(meta, true));
-                if (new_meta) {
-                    co_await write_row_blob(tx, tbl, cv, present, cell_meta, *new_meta, part.entry.data_page);
-                    continue;
-                }
-                blob::BlobDynamicPaged<pager::WriteHandle> row_blob;
-                co_await blob::load(row_blob, tx, part.entry.data_page);
-                co_await blob::remove(row_blob);
-                co_await btree::remove(partition_tree, part_key);
-                co_await clear_indexes_for_deleted_row(tx, tbl, part_key, NO_CK_BYTES, have_indexes, cv, present);
-                continue;
-            }
-
-            if (dropped_static && part.entry.static_page != 0) {
-                DynamicArray<ColumnValue>                cv;
-                DynamicArray<bool>                       present;
-                DynamicArray<Optional<io::CellMetadata>> cell_meta;
-                co_await read_row_into(tx, tbl, 0, part.entry.static_page, cv, present, nullptr, &cell_meta);
-                co_await rewrite_static(tx, part.entry, tbl, cv, present, cell_meta);
-            }
-
-            schema::ClusteringBTree ck_btree{
-                tx, part.entry.data_page,
-                schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
-            };
-            struct RowRef {
-                DynamicArray<U8> key;
-                U64              page;
-            };
-            DynamicArray<RowRef> rows;
-            {
-                auto it  = co_await btree::begin<U64>(ck_btree);
-                auto end = btree::end<U64>(ck_btree);
-                while (it != end) {
-                    auto   key = it.key();
-                    RowRef ref{.key = {}, .page = *it};
-                    resize(ref.key, U64(key.length));
-                    os::memory_copy(ref.key.ptr, key.ptr, key.length);
-                    push_back(rows, move(ref));
-                    co_await it.advance();
-                }
-            }
-            for (const RowRef& row : rows) {
-                auto                                     ck_v = TArrayView<const U8, U16>(row.key.ptr, static_cast<U16>(row.key.length));
-                DynamicArray<ColumnValue>                cv;
-                DynamicArray<bool>                       present;
-                DynamicArray<Optional<io::CellMetadata>> cell_meta;
-                io::RowMetadata                          meta{};
-                co_await read_row_into(tx, tbl, row.page, part.entry.static_page, cv, present, &meta, &cell_meta, ck_v);
-                Optional<io::RowMetadata> new_meta = recompute_row_metadata(tbl, present, cell_meta, existing_marker(meta, true));
-                if (new_meta) {
-                    co_await write_row_blob(tx, tbl, cv, present, cell_meta, *new_meta, row.page);
-                    continue;
-                }
-                blob::BlobDynamicPaged<pager::WriteHandle> row_blob;
-                co_await blob::load(row_blob, tx, row.page);
-                co_await blob::remove(row_blob);
-                co_await btree::remove(ck_btree, ck_v);
-                co_await clear_indexes_for_deleted_row(tx, tbl, part_key, ck_v, have_indexes, cv, present);
-            }
-            co_await remove_partition_if_empty(tx, tbl, part_key, part.entry);
-        }
     }
 
     // ========================================================================
@@ -317,7 +217,7 @@ namespace cql::engine {
         }
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8, store::Changes& changes, const CreateKeyspace& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8, store::Changes& changes, const CreateKeyspace& stmt) {
         if (schema::is_reserved_keyspace(stmt.name) || schema::read_keyspace(schema, stmt.name).value != nullptr) {
             if (stmt.if_not_exists) {
                 co_return Done{};
@@ -337,7 +237,7 @@ namespace cql::engine {
         co_return schema_changed(SchemaChangeType::Created, SchemaChangeTarget::Keyspace, stmt.name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8, store::Changes& changes, const AlterKeyspace& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8, store::Changes& changes, const AlterKeyspace& stmt) {
         if (schema::is_reserved_keyspace(stmt.keyspace)) {
             co_return system_keyspace_invalid();
         }
@@ -378,7 +278,7 @@ namespace cql::engine {
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Keyspace, stmt.keyspace);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8, store::Changes& changes, const DropKeyspace& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8, store::Changes& changes, const DropKeyspace& stmt) {
         if (schema::is_reserved_keyspace(stmt.keyspace)) {
             co_return system_keyspace_invalid();
         }
@@ -519,7 +419,7 @@ namespace cql::engine {
         return {};
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const CreateTable& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8 current_keyspace, store::Changes& changes, const CreateTable& stmt) {
         String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
         ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name, Access::Write);
         if (resolved.failure) {
@@ -637,35 +537,37 @@ namespace cql::engine {
             if (def._static && !schema::has_clustering_keys(tbl)) {
                 co_return invalid("Static columns are only useful (and thus allowed) if the table has at least one clustering column");
             }
-            Optional<store::Row> dropped = co_await store::find_dropped_column(tx, schema, ks_name, tbl.name, def.name.identifier);
-            if (dropped) {
-                bool same_type = String8(get<AutoString8>((*dropped)[ss::dropped_columns::type])) == String8(plexdb::to_str(type.value));
-                bool same_kind = (String8(get<AutoString8>((*dropped)[ss::dropped_columns::kind])) == "static") == def._static;
-                if (!same_type || !same_kind) {
-                    if (instr.if_not_exists) {
-                        continue;
-                    }
-                    co_return invalid("Cannot re-add previously dropped column");
+            // @note a re-added column takes its old slot back, so its cells written after the drop reappear
+            Optional<U64> dropped;
+            for (U64 ci = 0; ci < tbl.cols.length; ci++) {
+                if (tbl.cols[ci].dropped && String8(tbl.cols[ci].name) == String8(def.name.identifier)) {
+                    dropped = ci;
                 }
             }
-            co_await store::add_column(tx, schema, ks_name, tbl.name, schema::Column{.is_static = def._static, .name = AutoString8(def.name.identifier), .type = move(type.value)}, slot++);
+            if (dropped && (tbl.cols[*dropped].type != type.value || tbl.cols[*dropped].is_static != def._static)) {
+                if (instr.if_not_exists) {
+                    continue;
+                }
+                co_return invalid("Cannot re-add previously dropped column");
+            }
+            co_await store::add_column(tx, schema, ks_name, tbl.name, schema::Column{.is_static = def._static, .name = AutoString8(def.name.identifier), .type = move(type.value)}, dropped ? *dropped : slot++);
         }
         store::mark_table(changes, ks_name, tbl.name);
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, tbl.name);
     }
 
-    static schema::Table with_columns_dropped(const schema::Table& tbl, const DynamicArray<U64>& doomed) {
+    static schema::Table with_columns_dropped(const schema::Table& tbl, const DynamicArray<U64>& doomed, S64 dropped_at_us) {
         schema::TableDescriptor desc = schema::descriptor_of(tbl);
         for (U64 ci : doomed) {
-            desc.cols[ci].dropped = true;
+            desc.cols[ci].dropped       = true;
+            desc.cols[ci].dropped_at_us = dropped_at_us;
         }
         return schema::make_table(move(desc));
     }
 
-    static coroutine::Task<ExecutionResult> drop_columns(const schema::Schema& schema, pager::WriteHandle tx, String8 ks_name, const schema::Table& tbl, const AlterTable::DropColumnInstruction& instr, store::Changes& changes) {
+    static coroutine::Task<ExecutionResult> drop_columns(const schema::Schema& schema, pager::WriteHandle tx, WriteTime time, String8 ks_name, const schema::Table& tbl, const AlterTable::DropColumnInstruction& instr, store::Changes& changes) {
         // Every column is checked before any is dropped, so a rejected statement changes nothing.
         DynamicArray<U64> doomed;
-        bool              dropped_static = false;
         for (const ColumnName& name : instr.columns) {
             Optional<U64> col = schema::find_column(tbl, name.identifier);
             if (!col) {
@@ -681,14 +583,13 @@ namespace cql::engine {
                 co_return move(*bad);
             }
             push_back(doomed, *col);
-            dropped_static = dropped_static || tbl.cols[*col].is_static;
         }
-        S64 now = static_cast<S64>(os::unix_ms_now());
+        S64 dropped_at_us = instr.timestamp_us ? *instr.timestamp_us : time.timestamp_us;
         for (U64 ci : doomed) {
-            co_await store::drop_column(tx, schema, ks_name, tbl.name, tbl.cols[ci], now);
+            co_await store::drop_column(tx, schema, ks_name, tbl.name, tbl.cols[ci], dropped_at_us);
         }
-        schema::Table dropped = with_columns_dropped(tbl, doomed);
-        co_await compact_after_column_drop(tx, &dropped, dropped_static);
+        schema::Table dropped = with_columns_dropped(tbl, doomed, dropped_at_us);
+        co_await purge_dropped_cells(tx, &dropped, time.now_ms);
         store::mark_table(changes, ks_name, tbl.name);
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, tbl.name);
     }
@@ -732,7 +633,7 @@ namespace cql::engine {
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, tbl.name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const AlterTable& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime time, String8 current_keyspace, store::Changes& changes, const AlterTable& stmt) {
         ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
         if (resolved.failure) {
             if (stmt.if_exists && resolved.not_found) {
@@ -747,7 +648,7 @@ namespace cql::engine {
             if constexpr (SameAs<I, AlterTable::AddColumnInstruction>) {
                 co_return co_await add_columns(schema, tx, ks_name, tbl, instr, changes);
             } else if constexpr (SameAs<I, AlterTable::DropColumnInstruction>) {
-                co_return co_await drop_columns(schema, tx, ks_name, tbl, instr, changes);
+                co_return co_await drop_columns(schema, tx, time, ks_name, tbl, instr, changes);
             } else if constexpr (SameAs<I, AlterTable::RenameColumnInstruction>) {
                 co_return co_await rename_columns(schema, tx, ks_name, tbl, instr, changes);
             } else if constexpr (SameAs<I, AlterTable::AlterColumnInstruction>) {
@@ -759,7 +660,7 @@ namespace cql::engine {
         });
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const DropTable& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8 current_keyspace, store::Changes& changes, const DropTable& stmt) {
         ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
         if (resolved.failure) {
             if (stmt.if_exists && resolved.not_found) {
@@ -772,13 +673,17 @@ namespace cql::engine {
         co_return schema_changed(SchemaChangeType::Dropped, SchemaChangeTarget::Table, resolved.keyspace_name, stmt.table.table_name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes&, const TruncateTable& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8 current_keyspace, store::Changes&, const TruncateTable& stmt) {
         ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }
         auto partitions = schema::partition_btree(*resolved.table, tx);
         co_await btree::truncate(partitions);
+        if (resolved.table->deletions_page != 0) {
+            auto deletions = schema::deletions_btree(*resolved.table, tx);
+            co_await btree::truncate(deletions);
+        }
         for (const schema::Index& idx : resolved.table->indexes) {
             auto entries = schema::index_btree(idx, tx);
             co_await btree::truncate(entries);
@@ -789,7 +694,7 @@ namespace cql::engine {
     // ========================================================================
     // secondary indexes
     // ========================================================================
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const CreateIndex& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8 current_keyspace, store::Changes& changes, const CreateIndex& stmt) {
         ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
         if (resolved.failure) {
             co_return move(*resolved.failure);
@@ -866,7 +771,7 @@ namespace cql::engine {
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Table, ks_name, stmt.table.table_name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const DropIndex& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8 current_keyspace, store::Changes& changes, const DropIndex& stmt) {
         String8          ks_name  = statement_keyspace(stmt.index_name.keyspace_name, current_keyspace);
         ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name, Access::Write);
         if (resolved.failure) {
@@ -919,7 +824,7 @@ namespace cql::engine {
         return AutoString8("Type ") + ks_name + "." + name;
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const CreateType& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8 current_keyspace, store::Changes& changes, const CreateType& stmt) {
         String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
         ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name, Access::Write);
         if (resolved.failure) {
@@ -955,7 +860,7 @@ namespace cql::engine {
         co_return schema_changed(SchemaChangeType::Created, SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const AlterType& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8 current_keyspace, store::Changes& changes, const AlterType& stmt) {
         String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
         ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name, Access::Write);
         if (resolved.failure) {
@@ -1012,7 +917,7 @@ namespace cql::engine {
         co_return schema_changed(SchemaChangeType::Updated, SchemaChangeTarget::Type, ks_name, stmt.name.table_name);
     }
 
-    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, String8 current_keyspace, store::Changes& changes, const DropType& stmt) {
+    coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8 current_keyspace, store::Changes& changes, const DropType& stmt) {
         String8          ks_name  = statement_keyspace(stmt.name.keyspace_name, current_keyspace);
         ResolvedKeyspace resolved = resolve_keyspace(schema, ks_name, Access::Write);
         if (resolved.failure) {

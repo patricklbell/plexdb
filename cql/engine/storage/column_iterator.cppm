@@ -36,13 +36,13 @@ export namespace cql {
 
         friend coroutine::Task<> load(ColumnIterator& it, pager::ReadHandle tx, const schema::Table* table, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes);
 
-        // @note row-blob metadata loaded by load(); inspect after load to enforce TTL expiry.
-        io::RowMetadata metadata{};
-        io::RowMetadata static_metadata{};
+        // The row and static headers load() read; check the row's for TTL expiry.
+        io::RowHeader header{};
+        io::RowHeader static_header{};
 
-        // Set by deref() to the per-cell metadata for the column it just read.
-        // When the cell_meta_mask bit is unset, derived from the appropriate row metadata.
-        io::CellMetadata current_cell_metadata{};
+        // Set by deref() to the cell it just read: a tombstone or an expired cell reads as Null
+        // but keeps its CellHeader here. Empty when the column has no stored cell.
+        cells::CellHeader current_cell{};
 
         const schema::Table* table = nullptr;
 
@@ -55,8 +55,6 @@ export namespace cql {
         // All mask words loaded upfront in load(); safe to hold across transactions.
         DynamicArray<U64> masks;
         DynamicArray<U64> static_masks;
-        DynamicArray<U64> cell_meta_mask;
-        DynamicArray<U64> static_cell_meta_mask;
 
         // @note PK/CK values are not stored in the row blob. load() always reads PK values
         // from the static page's preamble, and decodes CK values from ck_bytes (a no-op

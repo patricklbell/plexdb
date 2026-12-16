@@ -22,7 +22,7 @@ using namespace cql;
 using namespace cql::column_types;
 using namespace cql::test;
 
-CQL_NATIVE_TEST_CASE("Explicit write timestamps and non-positive limits are rejected", "[cql.native][semantics]") {
+CQL_NATIVE_TEST_CASE("Explicit write timestamps are honoured and non-positive limits are rejected", "[cql.native][semantics]") {
     run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
         CHECK(send_query(s, "CREATE KEYSPACE sem;").opcode == op::RESULT);
         CHECK(send_query(s, "CREATE TABLE sem.t (k int PRIMARY KEY, v text);").opcode == op::RESULT);
@@ -33,10 +33,11 @@ CQL_NATIVE_TEST_CASE("Explicit write timestamps and non-positive limits are reje
                  String8("DELETE FROM sem.t USING TIMESTAMP 10 WHERE k = 1;"),
                  String8("BEGIN BATCH USING TIMESTAMP 10 INSERT INTO sem.t (k, v) VALUES (1, 'a'); APPLY BATCH;"),
              }) {
-            Frame f = send_query(s, q);
-            CHECK(f.opcode == op::ERROR);
-            CHECK(body_contains(f, "USING TIMESTAMP is not supported"));
+            CHECK(send_query(s, q).opcode == op::RESULT);
         }
+        Frame both = send_query(s, "BEGIN BATCH USING TIMESTAMP 10 INSERT INTO sem.t (k, v) VALUES (1, 'a') USING TIMESTAMP 11; APPLY BATCH;");
+        CHECK(both.opcode == op::ERROR);
+        CHECK(body_contains(both, "Timestamp must be set either on BATCH or individual statements"));
         CHECK(send_query(s, "SELECT * FROM sem.t;").opcode == op::RESULT);
 
         CHECK(send_query(s, "SELECT * FROM sem.t LIMIT 0;").opcode == op::ERROR);

@@ -1622,14 +1622,19 @@ namespace cql::parsers {
             static constexpr auto value = lexy::forward<DynamicArray<ColumnName>>;
         };
         struct alter_table_drop {
-            // Optional USING TIMESTAMP n at the end (parsed and discarded — engine ignores it).
             static constexpr auto rule  = kw_drop >> dsl::p<ws> + dsl::p<if_exists> + dsl::p<ws> + dsl::p<drop_column_list> + dsl::p<ws> + dsl::p<using_clause>;
             static constexpr auto value = lexy::callback<AlterTable>(
-                [](bool if_exists, DynamicArray<ColumnName>&& cols, DynamicArray<UpdateParameter>&&) -> AlterTable {
+                [](bool if_exists, DynamicArray<ColumnName>&& cols, DynamicArray<UpdateParameter>&& params) -> AlterTable {
+                    Optional<S64> timestamp_us;
+                    for (const UpdateParameter& p : params) {
+                        if (p.kind == UpdateParameter::Kind::TIMESTAMP && type_matches_tag<S64>(p.value)) {
+                            timestamp_us = get<S64>(p.value);
+                        }
+                    }
                     return {
                         .if_exists               = {},
                         .table                   = {},
-                        .alter_table_instruction = AlterTable::DropColumnInstruction{.if_exists = if_exists, .columns = move(cols)}
+                        .alter_table_instruction = AlterTable::DropColumnInstruction{.if_exists = if_exists, .columns = move(cols), .timestamp_us = timestamp_us}
                     };
                 }
             );

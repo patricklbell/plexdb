@@ -30,9 +30,10 @@ namespace cql::schema::store {
     constexpr char FORMAT_ENTRY[]  = "cql.format";
     constexpr char BUILTIN_ENTRY[] = "cql.builtin";
 
-    static const String8 STORAGE_TABLE  = "table";
-    static const String8 STORAGE_INDEX  = "index";
-    static const String8 STORAGE_COLUMN = "column";
+    static const String8 STORAGE_TABLE     = "table";
+    static const String8 STORAGE_DELETIONS = "deletions";
+    static const String8 STORAGE_INDEX     = "index";
+    static const String8 STORAGE_COLUMN    = "column";
 
     // ========================================================================
     // values
@@ -492,6 +493,7 @@ namespace cql::schema::store {
     struct TableRows {
         const Row*               table;
         DynamicArray<const Row*> columns;
+        DynamicArray<const Row*> dropped;
         DynamicArray<const Row*> indexes;
         DynamicArray<const Row*> storage;
     };
@@ -501,11 +503,14 @@ namespace cql::schema::store {
         DynamicMap<String8, U64> index_pages;
         U64                      slot_count     = 0;
         U64                      partition_page = 0;
+        U64                      deletions_page = 0;
         for (const Row* row : rows.storage) {
             String8 kind = text_of((*row)[ss::plexdb_storage::kind]);
             String8 name = text_of((*row)[ss::plexdb_storage::name]);
             if (kind == STORAGE_TABLE) {
                 partition_page = static_cast<U64>(bigint_of((*row)[ss::plexdb_storage::root_page]));
+            } else if (kind == STORAGE_DELETIONS) {
+                deletions_page = static_cast<U64>(bigint_of((*row)[ss::plexdb_storage::root_page]));
             } else if (kind == STORAGE_INDEX) {
                 insert(index_pages, name, static_cast<U64>(bigint_of((*row)[ss::plexdb_storage::root_page])));
             } else if (kind == STORAGE_COLUMN) {
@@ -521,17 +526,36 @@ namespace cql::schema::store {
         for (Column& col : cols) {
             col = Column{.dropped = true, .name = {}, .type = type::create_basic(type::Basic::blob)};
         }
+        auto resolve = [&](String8 text) {
+            Result<type::Type> type = resolve_type_text(&*types, keyspace, text);
+            assert_true_always(type.error == Error::None, "a stored column type does not resolve");
+            return move(type.value);
+        };
+        for (const Row* row : rows.dropped) {
+            String8    name = text_of((*row)[ss::dropped_columns::column_name]);
+            const U64* slot = find(slots, name);
+            if (slot == nullptr) {
+                continue;
+            }
+            cols[*slot] = Column{
+                .dropped       = true,
+                .dropped_at_us = bigint_of((*row)[ss::dropped_columns::dropped_time]) * 1000,
+                .is_static     = text_of((*row)[ss::dropped_columns::kind]) == "static",
+                .name          = AutoString8(name),
+                .type          = resolve(text_of((*row)[ss::dropped_columns::type])),
+            };
+        }
         for (const Row* row : rows.columns) {
             String8    name = text_of((*row)[ss::columns::column_name]);
             const U64* slot = find(slots, name);
             assert_true_always(slot != nullptr, "a stored column has no storage slot");
-            Result<type::Type> type = resolve_type_text(&*types, keyspace, text_of((*row)[ss::columns::type]));
-            assert_true_always(type.error == Error::None, "a stored column type does not resolve");
             String8 kind = text_of((*row)[ss::columns::kind]);
             cols[*slot]  = Column{
+                 .dropped          = false,
+                 .dropped_at_us    = cols[*slot].dropped_at_us,
                  .is_static        = kind == "static",
                  .name             = AutoString8(name),
-                 .type             = move(type.value),
+                 .type             = resolve(text_of((*row)[ss::columns::type])),
                  .key_kind         = kind == "partition_key" ? KeyKind::PartitionKey : kind == "clustering" ? KeyKind::ClusteringKey
                                                                                                             : KeyKind::None,
                  .key_position     = static_cast<U16>(max(int_of((*row)[ss::columns::position]), 0)),
@@ -566,6 +590,7 @@ namespace cql::schema::store {
             .cols           = move(cols),
             .indexes        = move(indexes),
             .partition_page = partition_page,
+            .deletions_page = deletions_page,
             .options        = TableOptions{
                                            .default_ttl_ms   = S64(int_of(table[ss::tables::default_time_to_live])) * 1000,
                                            .gc_grace_seconds = int_of(table[ss::tables::gc_grace_seconds], 864000),
@@ -601,6 +626,7 @@ namespace cql::schema::store {
         const Table&      storage      = builtin_table(schema, ss::plexdb_storage::TABLE);
         DynamicArray<Row> table_rows   = co_await read_rows(tx, tables, key_of(tables, name));
         DynamicArray<Row> column_rows  = co_await read_rows(tx, columns, key_of(columns, name));
+        DynamicArray<Row> dropped_rows = co_await read_rows(tx, builtin_table(schema, ss::dropped_columns::TABLE), key_of(builtin_table(schema, ss::dropped_columns::TABLE), name));
         DynamicArray<Row> index_rows   = co_await read_rows(tx, indexes, key_of(indexes, name));
         DynamicArray<Row> storage_rows = co_await read_rows(tx, storage, key_of(storage, name));
         // @profile grouping is O(tables × rows); rows arrive sorted by table, so a merge would do
@@ -609,6 +635,7 @@ namespace cql::schema::store {
             TableRows rows{
                 .table   = &row,
                 .columns = rows_of_table(column_rows, ss::columns::table_name, table),
+                .dropped = rows_of_table(dropped_rows, ss::dropped_columns::table_name, table),
                 .indexes = rows_of_table(index_rows, ss::indexes::table_name, table),
                 .storage = rows_of_table(storage_rows, ss::plexdb_storage::table_name, table),
             };
@@ -627,11 +654,13 @@ namespace cql::schema::store {
             co_return Optional<Table>{};
         }
         DynamicArray<Row> column_rows  = co_await read_rows(tx, columns, key_of(columns, keyspace, table), 1);
+        DynamicArray<Row> dropped_rows = co_await read_rows(tx, builtin_table(schema, ss::dropped_columns::TABLE), key_of(builtin_table(schema, ss::dropped_columns::TABLE), keyspace, table), 1);
         DynamicArray<Row> index_rows   = co_await read_rows(tx, indexes, key_of(indexes, keyspace, table), 1);
         DynamicArray<Row> storage_rows = co_await read_rows(tx, storage, key_of(storage, keyspace, table), 1);
         TableRows         rows{
                     .table   = &table_rows[0],
                     .columns = rows_of_table(column_rows, ss::columns::table_name, table),
+                    .dropped = rows_of_table(dropped_rows, ss::dropped_columns::table_name, table),
                     .indexes = rows_of_table(index_rows, ss::indexes::table_name, table),
                     .storage = rows_of_table(storage_rows, ss::plexdb_storage::table_name, table),
         };
@@ -794,6 +823,7 @@ namespace cql::schema::store {
             co_await put_storage_slot(tx, storage, keyspace, name, columns[slot].name, slot);
         }
         co_await put_storage_page(tx, storage, keyspace, name, STORAGE_TABLE, "", co_await create_partition_btree(tx));
+        co_await put_storage_page(tx, storage, keyspace, name, STORAGE_DELETIONS, "", co_await create_partition_btree(tx));
     }
 
     coroutine::Task<Row> read_table_row(pager::ReadHandle tx, const Schema& schema, String8 keyspace, String8 table) {
@@ -826,23 +856,16 @@ namespace cql::schema::store {
         co_await put_storage_slot(tx, builtin_table(schema, ss::plexdb_storage::TABLE), keyspace, table, column.name, slot);
     }
 
-    coroutine::Task<void> drop_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table, const Column& column, S64 dropped_time_ms) {
+    coroutine::Task<void> drop_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table, const Column& column, S64 dropped_at_us) {
         const Table& columns = builtin_table(schema, ss::columns::TABLE);
         const Table& dropped = builtin_table(schema, ss::dropped_columns::TABLE);
-        const Table& storage = builtin_table(schema, ss::plexdb_storage::TABLE);
         co_await delete_rows(tx, columns, key_of(columns, keyspace, table, column.name), 2);
-        co_await delete_rows(tx, storage, storage_row(storage, keyspace, table, STORAGE_COLUMN, column.name), 3);
+        // @note dropped_time is a timestamp, in milliseconds, as in Cassandra
         Row row                                = key_of(dropped, keyspace, table, column.name);
-        row[ss::dropped_columns::dropped_time] = ColumnValue{dropped_time_ms};
+        row[ss::dropped_columns::dropped_time] = ColumnValue{dropped_at_us / 1000};
         row[ss::dropped_columns::kind]         = ColumnValue{AutoString8(kind_text(column.key_kind, column.is_static))};
         row[ss::dropped_columns::type]         = ColumnValue{to_str(column.type)};
         co_await put_row(tx, dropped, row);
-    }
-
-    coroutine::Task<Optional<Row>> find_dropped_column(pager::ReadHandle tx, const Schema& schema, String8 keyspace, String8 table, String8 column) {
-        const Table&      dropped = builtin_table(schema, ss::dropped_columns::TABLE);
-        DynamicArray<Row> rows    = co_await read_rows(tx, dropped, key_of(dropped, keyspace, table, column), 2);
-        co_return rows.length > 0 ? Optional<Row>{move(rows[0])} : Optional<Row>{};
     }
 
     coroutine::Task<void> rename_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, const Table& table, U64 slot, String8 new_name) {

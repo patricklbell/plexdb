@@ -30,6 +30,12 @@ extra conditions, only the simpler, weaker statement is given.
   time `resp(s)`. `ok(s)` holds if the response is not an error.
 - The writes that change the database (DML, DDL, mutating commands) have a commit order
   `1, 2, …`. `S_n` is the state after commits `1..n`.
+- On `CQL`, each cell, row deletion, range deletion and partition deletion carries a write
+  timestamp, and a write merges into `S_{n-1}` by last-write-wins: the higher timestamp wins, a
+  deletion wins a tie, and a deletion hides everything it covers with an equal or lower
+  timestamp. The timestamp is `USING TIMESTAMP`, else the request's protocol default timestamp,
+  else the server's clock, which increases with commit order. A counter update instead adds to
+  the stored value.
 
 ## Guarantees
 
@@ -56,7 +62,11 @@ Each item is a property a client might assume that the code does not provide.
   blocks (e.g. btrfs or ZFS) provides this for the db file.
 - Opening a database written by a build with another storage or WAL format. It is refused, not
   converted.
-- Conditional writes (`IF`, `IF NOT EXISTS`) and `USING TIMESTAMP`. Both are rejected, and
-  conflicting writes resolve by commit order.
+- Conditional writes (`IF`, `IF NOT EXISTS`). They are rejected.
+- On `CQL`, that a later commit overwrites an earlier one. That holds only between writes that
+  both use server timestamps; a client-supplied timestamp can lose to, or hide, writes that
+  committed after it.
+- On `CQL`, that a deletion keeps hiding late writes with older timestamps forever. Its tombstone
+  may be purged once `gc_grace_seconds` have passed, the next time its partition is written.
 - Any data surviving a `KV` process exit.
 - Replication, or anything across more than one process.

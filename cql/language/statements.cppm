@@ -340,6 +340,7 @@ export namespace cql {
         struct DropColumnInstruction {
             bool                     if_exists;
             DynamicArray<ColumnName> columns;
+            Optional<S64>            timestamp_us;
         };
 
         struct RenameColumnInstruction {

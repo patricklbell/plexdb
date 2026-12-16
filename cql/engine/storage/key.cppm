@@ -52,4 +52,6 @@ export namespace cql::key {
 
     // @note partial CK prefixes are legal; a component is only absent past the last one present.
     DynamicArray<ColumnValue> decode_clustering(const schema::Table& tbl, TArrayView<const U8, U16> key_bytes);
+    // The partition-key columns of an encode_partition_key result, in key order.
+    DynamicArray<ColumnValue> decode_partition_key(const schema::Table& tbl, TArrayView<const U8, U16> key_bytes);
 }

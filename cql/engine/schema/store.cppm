@@ -66,10 +66,9 @@ export namespace cql::schema::store {
     coroutine::Task<void> drop_table(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table);
 
     coroutine::Task<void> add_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table, const Column& column, U64 slot);
+    // @note the column keeps its slot
     coroutine::Task<void> drop_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table, const Column& column, S64 dropped_time_us);
-    // The previously dropped column of that name, as its system_schema.dropped_columns row.
-    coroutine::Task<Optional<Row>> find_dropped_column(pager::ReadHandle tx, const Schema& schema, String8 keyspace, String8 table, String8 column);
-    coroutine::Task<void>          rename_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, const Table& table, U64 slot, String8 new_name);
+    coroutine::Task<void> rename_column(pager::WriteHandle tx, const Schema& schema, String8 keyspace, const Table& table, U64 slot, String8 new_name);
 
     // Creates the index's B-tree and writes its rows.
     coroutine::Task<void> create_index(pager::WriteHandle tx, const Schema& schema, String8 keyspace, const Table& table, String8 name, U64 col_idx, IndexKind kind);

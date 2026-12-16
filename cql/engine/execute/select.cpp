@@ -187,10 +187,10 @@ namespace cql::engine {
 
     // A stored row, decoded. A source reuses one for every row it reads.
     struct StoredRow {
-        DynamicArray<ColumnValue>                values; // by table column
-        DynamicArray<bool>                       present;
-        DynamicArray<Optional<io::CellMetadata>> cell_meta;
-        DynamicArray<U8>                         clustering_key; // read for sorted output only
+        DynamicArray<ColumnValue>       values; // by table column
+        DynamicArray<bool>              present;
+        DynamicArray<cells::CellHeader> cells;
+        DynamicArray<U8>                clustering_key; // read for sorted output only
     };
 
     struct SortedRow {
@@ -257,17 +257,17 @@ namespace cql::engine {
                 }
                 return move_value ? move(row.values[o.col_idx]) : row.values[o.col_idx];
             } else if constexpr (SameAs<OT, planner::SelectOp::TtlOf>) {
-                const auto& meta = row.cell_meta[o.col_idx];
-                if (!row.present[o.col_idx] || !meta || !io::cell_has_ttl(*meta)) {
+                const cells::CellHeader& cell = row.cells[o.col_idx];
+                if (!row.present[o.col_idx] || !cells::is_expiring(cell)) {
                     return Null{};
                 }
-                return S32(max(S64(0), (meta->expiry_unix_ms - p.now_unix_ms) / 1000));
+                return S32(max(S64(0), (cell.dead_from_ms - p.now_unix_ms) / 1000));
             } else if constexpr (SameAs<OT, planner::SelectOp::WritetimeOf>) {
-                const auto& meta = row.cell_meta[o.col_idx];
-                if (!row.present[o.col_idx] || !meta || !io::cell_has_writetime(*meta)) {
+                const cells::CellHeader& cell = row.cells[o.col_idx];
+                if (!row.present[o.col_idx] || !cells::is_written(cell)) {
                     return Null{};
                 }
-                return meta->writetime_us;
+                return cell.ts_us;
             } else if constexpr (SameAs<OT, planner::SelectOp::Token>) {
                 return key::compute_partition_token(tbl, {row.values.ptr, row.values.length});
             } else if constexpr (SameAs<OT, planner::SelectOp::FuncCall>) {
@@ -377,11 +377,11 @@ namespace cql::engine {
             os::memory_copy(row.clustering_key.ptr, ck.ptr, ck.length);
         }
         ColumnRange columns = co_await it.deref();
-        if (io::row_is_expired(columns.start.metadata, p.now_unix_ms)) {
+        if (io::row_is_expired(columns.start.header, p.now_unix_ms)) {
             co_return false;
         }
         if (p.read != RowRead::Nothing) {
-            co_await drain_columns(p.table, columns.start, row.values, row.present, p.read == RowRead::ValuesAndCellMeta ? &row.cell_meta : nullptr);
+            co_await drain_columns(p.table, columns.start, row.values, row.present, p.read == RowRead::ValuesAndCellMeta ? &row.cells : nullptr);
         }
         co_return true;
     }
@@ -431,13 +431,13 @@ namespace cql::engine {
         resize(row.clustering_key, U64(ck_len));
         os::memory_copy(row.clustering_key.ptr, index_key.ptr + ck_start, ck_len);
 
-        io::RowMetadata metadata;
-        auto*           cell_meta = p.read == RowRead::ValuesAndCellMeta ? &row.cell_meta : nullptr;
-        co_await read_row_into(tx, p.table, entry.row_page, entry.static_page, row.values, row.present, &metadata, cell_meta, {row.clustering_key.ptr, ck_len});
-        co_return !io::row_is_expired(metadata, p.now_unix_ms);
+        io::RowHeader header;
+        auto*         cells = p.read == RowRead::ValuesAndCellMeta ? &row.cells : nullptr;
+        co_await read_row_into(tx, p.table, entry.row_page, entry.static_page, row.values, row.present, &header, cells, {row.clustering_key.ptr, ck_len});
+        co_return !io::row_is_expired(header, p.now_unix_ms);
     }
 
-    static coroutine::Task<void> scan_index(pager::ReadHandle tx, const schema::Index& index, const planner::RowLocator& locator, SelectPipeline& p, StoredRow& row) {
+    static coroutine::Task<void> scan_index(pager::ReadHandle tx, schema::Table* tbl, const schema::Index& index, const planner::RowLocator& locator, SelectPipeline& p, StoredRow& row) {
         auto prefix = TArrayView<const U8, U16>(locator.index_key_prefix.ptr, U16(locator.index_key_prefix.length));
         auto tree   = schema::index_btree(index, tx);
         auto it     = co_await btree::find_it<schema::IndexEntry, btree::SearchStrategy::FirstGreaterEqual>(tree, prefix);
@@ -446,6 +446,21 @@ namespace cql::engine {
             auto key = it.key();
             if (key.length < prefix.length || os::memory_compare(key.ptr, prefix.ptr, prefix.length) != 0) {
                 co_return;
+            }
+            // @note a static column's entry stands for every row of its partition
+            if (schema::has_clustering_keys(*p.table) && p.table->cols[index.col_idx].is_static) {
+                U16                 ck_start = key::index_key_ck_start(*p.table, index, key);
+                planner::RowLocator one{};
+                resize(one.pk.begin, U64(ck_start - prefix.length));
+                os::memory_copy(one.pk.begin.ptr, key.ptr + prefix.length, ck_start - prefix.length);
+                one.pk.has_begin       = true;
+                one.pk.begin_inclusive = true;
+                one.pk.is_equality     = true;
+                co_await it.advance();
+                if (!co_await scan_range(co_await create_table_range_it(tx, tbl, one), false, p, row)) {
+                    co_return;
+                }
+                continue;
             }
             bool live = co_await read_indexed_row(tx, index, key, *it, p, row);
             if (live && !accept_row(p, row)) {
@@ -538,8 +553,8 @@ namespace cql::engine {
             for (U64 ci = 0; ci < row.values.length; ci++) {
                 row.present[ci] = !type_matches_tag<Null>(row.values[ci]);
             }
-            clear(row.cell_meta);
-            resize(row.cell_meta, row.values.length);
+            clear(row.cells);
+            resize(row.cells, row.values.length);
             row.clustering_key = k.clustering;
             if (!accept_row(p, row)) {
                 return;
@@ -704,7 +719,7 @@ namespace cql::engine {
         if (tbl->generated) {
             scan_generated(generate_rows(node, schema, *tbl), plan.locator, distinct, p, row);
         } else if (index != nullptr) {
-            co_await scan_index(tx, *index, plan.locator, p, row);
+            co_await scan_index(tx, tbl, *index, plan.locator, p, row);
         } else if (by_partition) {
             co_await scan_partitions(tx, tbl, plan.locator, distinct, p, row);
         } else {

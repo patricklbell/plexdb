@@ -56,6 +56,7 @@ namespace cql::schema {
             .cols_by_name               = {},
             .indexes_by_name            = {},
             .partition_page             = desc.partition_page,
+            .deletions_page             = desc.deletions_page,
             .options                    = desc.options,
             .types                      = move(desc.types),
         };
@@ -146,6 +147,7 @@ namespace cql::schema {
             .cols           = tbl.cols,
             .indexes        = move(indexes),
             .partition_page = tbl.partition_page,
+            .deletions_page = tbl.deletions_page,
             .options        = tbl.options,
             .types          = tbl.types,
         };
@@ -283,6 +285,18 @@ namespace cql::schema {
         return IndexBTree<H>{tx, idx.btree_page, make_index_key_policy(idx), btree::FixedValuePolicy<sizeof(IndexEntry)>{}};
     }
 
+    template<pager::Handle H>
+    DeletionsBTree<H> deletions_btree(const Table& tbl, H tx) {
+        ClusteringKeyPolicy policy{
+            clustering_compare::ClusteringKeyComparator{
+                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.partition_key_specs.ptr, tbl.partition_key_specs.length)
+            }
+        };
+        return DeletionsBTree<H>{tx, tbl.deletions_page, policy, btree::FixedValuePolicy<sizeof(U64)>{}};
+    }
+
+    template DeletionsBTree<pager::ReadHandle>  deletions_btree(const Table&, pager::ReadHandle);
+    template DeletionsBTree<pager::WriteHandle> deletions_btree(const Table&, pager::WriteHandle);
     template PartitionBTree<pager::ReadHandle>  partition_btree(const Table&, pager::ReadHandle);
     template PartitionBTree<pager::WriteHandle> partition_btree(const Table&, pager::WriteHandle);
     template IndexBTree<pager::ReadHandle>      index_btree(const Index&, pager::ReadHandle);

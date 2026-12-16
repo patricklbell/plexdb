@@ -27,28 +27,26 @@ namespace cql {
     // column iterator
     // ========================================================================
 
+    // Reads a row header and column mask starting at `base_offset`; returns the offset of the
+    // first cell.
     static coroutine::Task<U64> read_blob_header(
         blob::BlobDynamicPaged<pager::ReadHandle>& b,
-        io::RowMetadata&                           out_meta,
-        U64& out_col_count, DynamicArray<U64>& out_masks, DynamicArray<U64>& out_cell_meta_mask,
+        io::RowHeader&                             out_header,
+        U64& out_col_count, DynamicArray<U64>& out_masks,
         U64 base_offset = 0
     ) {
-        co_await blob::get(b, reinterpret_cast<U8*>(&out_meta.flags), sizeof(out_meta.flags), base_offset);
-        co_await blob::get(b, reinterpret_cast<U8*>(&out_meta.expiry_unix_ms), sizeof(out_meta.expiry_unix_ms), base_offset + sizeof(out_meta.flags));
-        out_meta.marker_expiry_unix_ms = 0;
-        if ((out_meta.flags & io::ROW_FLAG_MARKER_TTL) != 0) {
-            co_await blob::get(b, reinterpret_cast<U8*>(&out_meta.marker_expiry_unix_ms), sizeof(out_meta.marker_expiry_unix_ms), base_offset + io::ROW_METADATA_BYTES);
-        }
-        U64 meta_bytes = io::row_metadata_byte_count(out_meta.flags);
-        co_await blob::get(b, reinterpret_cast<U8*>(&out_col_count), io::COLUMN_COUNT_BYTE_COUNT, base_offset + meta_bytes);
+        U64  off  = base_offset;
+        auto r_fn = [&b, &off](U8* dst, U64 size) -> coroutine::Task<void> {
+            co_await blob::get(b, dst, size, off);
+            off += size;
+        };
+        out_header = co_await io::read_row_header(io::to_reader(r_fn));
+        co_await blob::get(b, reinterpret_cast<U8*>(&out_col_count), io::COLUMN_COUNT_BYTE_COUNT, off);
+        off += io::COLUMN_COUNT_BYTE_COUNT;
         U64 mask_words = ceil_div(out_col_count, io::MASK_BIT_COUNT);
         resize(out_masks, mask_words);
-        resize(out_cell_meta_mask, mask_words);
-        U64 off = base_offset + meta_bytes + io::COLUMN_COUNT_BYTE_COUNT;
         if (mask_words > 0) {
             co_await blob::get(b, reinterpret_cast<U8*>(out_masks.ptr), mask_words * io::MASK_BYTE_COUNT, off);
-            off += mask_words * io::MASK_BYTE_COUNT;
-            co_await blob::get(b, reinterpret_cast<U8*>(out_cell_meta_mask.ptr), mask_words * io::MASK_BYTE_COUNT, off);
             off += mask_words * io::MASK_BYTE_COUNT;
         }
         co_return off;
@@ -104,8 +102,8 @@ namespace cql {
         // if none is currently active; otherwise uses the caller's transaction.
 
         it.row_column_count   = table->cols.length;
-        it.metadata           = {};
-        it.static_metadata    = {};
+        it.header             = {};
+        it.static_header      = {};
         it.injected_pk_values = {};
         // @note a table without a clustering key keeps its partition key at the start of its
         // single row blob, and has no static page
@@ -116,7 +114,7 @@ namespace cql {
                 co_await read_pk_preamble(it.row_cursor, table, it.injected_pk_values);
             }
             U64 data_offset = co_await read_blob_header(
-                it.row_cursor.blob, it.metadata, it.row_column_count, it.masks, it.cell_meta_mask, it.row_cursor.offset
+                it.row_cursor.blob, it.header, it.row_column_count, it.masks, it.row_cursor.offset
             );
             it.row_cursor.offset = data_offset;
         }
@@ -125,7 +123,7 @@ namespace cql {
             it.static_cursor = co_await blob::create_cursor(tx, static_page_idx);
             // Every live partition's static page starts with a partition-key preamble (one
             // io::write_column_value cell per partition-key column, in key_position order, no
-            // mask — pk values are never null). The static-row-header section (RowMetadata +
+            // mask — pk values are never null). The static-row-header section (RowHeader +
             // masks + static column cells) follows only when the table has static columns.
             co_await read_pk_preamble(it.static_cursor, table, it.injected_pk_values);
             // The static-row-header section is only present when rewrite_static wrote one
@@ -135,8 +133,7 @@ namespace cql {
             if (it.static_cursor.offset < it.static_cursor.blob.size_bytes) {
                 U64 static_col_count   = 0;
                 U64 static_data_offset = co_await read_blob_header(
-                    it.static_cursor.blob, it.static_metadata, static_col_count, it.static_masks, it.static_cell_meta_mask,
-                    it.static_cursor.offset
+                    it.static_cursor.blob, it.static_header, static_col_count, it.static_masks, it.static_cursor.offset
                 );
                 it.static_cursor.offset = static_data_offset;
             }
@@ -147,15 +144,6 @@ namespace cql {
         it.injected_ck_values     = key::decode_clustering(*table, ck_bytes);
         it.current_column_idx     = 0;
         it.current_value_consumed = false;
-    }
-
-    static io::CellMetadata derive_cell_meta_from_row(const io::RowMetadata& rm) {
-        io::CellMetadata cm{};
-        if (io::row_has_ttl(rm)) {
-            cm.flags |= io::CELL_FLAG_HAS_TTL;
-            cm.expiry_unix_ms = rm.expiry_unix_ms;
-        }
-        return cm;
     }
 
     static bool current_is_static(const ColumnIterator& it) {
@@ -169,25 +157,17 @@ namespace cql {
         return word >= masks.length || !(masks[word] & (1_u64 << bit));
     }
 
-    static bool current_has_cell_meta(const ColumnIterator& it) {
-        U64                      word  = it.current_column_idx / io::MASK_BIT_COUNT;
-        U64                      bit   = it.current_column_idx % io::MASK_BIT_COUNT;
-        const DynamicArray<U64>& masks = current_is_static(it) ? it.static_cell_meta_mask : it.cell_meta_mask;
-        return word < masks.length && (masks[word] & (1_u64 << bit));
-    }
-
     coroutine::Task<ColumnValue> ColumnIterator::deref() {
         ZoneScopedN("it::column_read");
         assert_true(this->table != nullptr, "cannot dereference an end iterator, this should never happen!");
+        this->current_cell = {};
 
         if (this->current_column_idx >= this->row_column_count) {
-            this->current_cell_metadata = {};
             co_return ColumnValue{Null{}};
         }
 
         if (current_is_null(*this)) {
-            this->current_cell_metadata = {};
-            const schema::Column& col   = this->table->cols[this->current_column_idx];
+            const schema::Column& col = this->table->cols[this->current_column_idx];
             if (col.key_kind == schema::KeyKind::PartitionKey && col.key_position < this->injected_pk_values.length) {
                 this->current_value_consumed = true;
                 co_return this->injected_pk_values[col.key_position];
@@ -199,22 +179,18 @@ namespace cql {
             co_return ColumnValue{Null{}};
         }
 
-        bool              is_static = current_is_static(*this);
-        blob::BlobCursor& cursor    = is_static ? this->static_cursor : this->row_cursor;
-
-        auto r_fn = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
+        blob::BlobCursor& cursor = current_is_static(*this) ? this->static_cursor : this->row_cursor;
+        auto              r_fn   = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
             co_await blob::read(cursor, dst, size);
         };
-        if (current_has_cell_meta(*this)) {
-            this->current_cell_metadata = co_await io::read_cell_metadata(io::to_reader(r_fn));
-        } else {
-            this->current_cell_metadata = derive_cell_meta_from_row(is_static ? this->static_metadata : this->metadata);
-        }
-        ColumnValue result           = co_await read_value(cursor, this->table->cols[this->current_column_idx].type);
+        this->current_cell           = co_await io::read_cell_header(io::to_reader(r_fn));
         this->current_value_consumed = true;
-        // An expired cell no longer exists; it reads as absent (and is dropped on rewrite).
-        if (io::cell_has_ttl(this->current_cell_metadata) && this->current_cell_metadata.expiry_unix_ms <= S64(os::unix_ms_now())) {
-            this->current_cell_metadata = {};
+        if (cells::is_tombstone(this->current_cell)) {
+            co_return ColumnValue{Null{}};
+        }
+        ColumnValue result = co_await read_value(cursor, this->table->cols[this->current_column_idx].type);
+        // @note an expired cell reads as absent
+        if (!cells::is_live(this->current_cell, S64(os::unix_ms_now()))) {
             co_return ColumnValue{Null{}};
         }
         co_return result;
@@ -229,22 +205,14 @@ namespace cql {
         }
 
         if (!current_is_null(*this) && !this->current_value_consumed) {
-            blob::BlobCursor& cursor = current_is_static(*this)
-                                         ? this->static_cursor
-                                         : this->row_cursor;
+            blob::BlobCursor& cursor = current_is_static(*this) ? this->static_cursor : this->row_cursor;
             auto              r_fn   = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
-                if (dst != nullptr) {
-                    co_await blob::read(cursor, dst, size);
-                } else {
-                    blob::skip(cursor, size);
-                }
+                co_await blob::read(cursor, dst, size);
             };
-            if (current_has_cell_meta(*this)) {
-                U8 flags;
-                co_await r_fn(&flags, sizeof(flags));
-                co_await io::skip_cell_metadata(io::to_reader(r_fn), flags);
+            cells::CellHeader cell = co_await io::read_cell_header(io::to_reader(r_fn));
+            if (!cells::is_tombstone(cell)) {
+                co_await skip_value(cursor, this->table->cols[this->current_column_idx].type);
             }
-            co_await skip_value(cursor, this->table->cols[this->current_column_idx].type);
         }
         this->current_value_consumed = false;
         this->current_column_idx++;

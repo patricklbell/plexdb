@@ -223,7 +223,9 @@ namespace cql::engine {
 
             schema::PartitionEntry entry = *part_it;
 
-            if (schema::has_clustering_keys(*tbl)) {
+            // @note a static column is indexed once per partition, under an empty clustering key
+            bool per_row = schema::has_clustering_keys(*tbl) && !tbl->cols[ci].is_static;
+            if (per_row) {
                 schema::ClusteringBTree ck_btree{
                     tx, entry.data_page,
                     schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
@@ -265,10 +267,11 @@ namespace cql::engine {
                 TArrayView<const U8, U16> ck_bytes{nullptr, 0};
                 DynamicArray<ColumnValue> cv;
                 DynamicArray<bool>        present;
-                co_await read_row_into(tx, tbl, entry.data_page, entry.static_page, cv, present);
+                U64                       row_page = schema::has_clustering_keys(*tbl) ? 0 : entry.data_page;
+                co_await read_row_into(tx, tbl, row_page, entry.static_page, cv, present);
 
                 if (ci < cv.length && present[ci] && !type_matches_tag<Null>(cv[ci])) {
-                    schema::IndexEntry entry_value = {entry.static_page, entry.data_page};
+                    schema::IndexEntry entry_value = {entry.static_page, row_page};
                     if (is_basic) {
                         DynamicArray<U8> ikey = key::make_full_index_key(
                             key::encode_index_prefix_from_cv(cv[ci], basic_dtype), pk_view, ck_bytes

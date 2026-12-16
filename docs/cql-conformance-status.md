@@ -1,11 +1,11 @@
 ## CQL conformance status
 
-Snapshot of **2026-12-06**: plexdb with the schema stored in the `system_schema` tables, against the
-pinned refs of both suites.
+Snapshot of **2026-12-14**: plexdb with last-write-wins timestamps and stored tombstones, against
+the pinned refs of both suites.
 
 | Suite | Upstream ref | Collected | Pass | Fail + error | Skip | xfail / xpass | Crashes |
 |-------|--------------|----------:|-----:|-------------:|-----:|--------------:|--------:|
-| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **387** | 584 + 35 | 407 | 194 / 27 | 6 |
+| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **413** | 558 + 35 | 407 | 194 / 27 | 6 |
 | Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **177** | 108 + 13 | 99 | — | 0 |
 
 Reproduce with `bash tools/cql/conformance_tests/run.sh -b <server>` and
@@ -36,7 +36,6 @@ Counts are failing conformance tests (fail + error) unless marked otherwise.
 | [Validation and error wording](#validation-and-error-wording) | Fix now; wording as a class is a redesign | ~75 | ~10 |
 | [Native protocol](#native-protocol-and-observability) | Fix now | ~4 | ~25 |
 | [Query planning](#query-planning) (`GROUP BY`, `PER PARTITION LIMIT`, empty restrictions) | Fix now | ~20 | — |
-| [Timestamps and tombstones](#redesigns) | Redesign | 23 | — |
 | [User-defined functions](#user-defined-functions-and-aggregates) | New subsystem | 62 | ~15 |
 | [Roles and permissions](#roles-and-permissions) | New subsystem | 15 + setup errors | — |
 | [Vector search](#vector-search) | New subsystem | ~40 | — |
@@ -58,9 +57,10 @@ A frozen collection, tuple or UDT as a partition or clustering key column is rej
 - **3 tests:** filtering on a list, map or tuple containing a duration reaches
   `compare_column_value` (`select_test::testFilteringOn{List,Map,Tuple}ContainingDurations`).
   Reject the comparison in the planner.
-- **2 tests:** a clustering key read past its buffer in `ClusteringKeyComparator`
-  (`simple_query_test::testStaticColumns`, `select_ordered_partitioner_test::testRangeKey`),
-  only after earlier tests ran on the same server. Not yet investigated.
+- **2 tests:** a range whose start lies past its end dereferences the end iterator: an empty
+  clustering range (`t > 7 AND t < 5`, `simple_query_test::testStaticColumns`) and a range on
+  partition-key values, which Cassandra rejects
+  (`select_ordered_partitioner_test::testRangeKey`).
 - **1 test:** `split_index_leaf: cannot split an empty leaf` for a clustering key larger than a
   page (`insert_invalidate_sized_records_test::testsingleValueClustering`). Reject oversized keys.
 
@@ -147,7 +147,6 @@ B-trees; `system.local`, `system_views.*` and `system_virtual_schema.*` are comp
 - An index on a clustering column is not used for a restriction that skips a preceding
   clustering column (`testIndexesOnClustering`, `testIndexesOnComplexPrimaryKey`).
 - Index validation: counters, duration, frozen maps, unknown options.
-- Partitions with only a static row, and paging over them.
 - Filtering on a UDT containing a duration aborts the server
   (`testFilteringOnUdtContainingDurations`, skiplisted).
 
@@ -207,7 +206,6 @@ Described in [`cql-conformance-plan.md`](cql-conformance-plan.md).
 | [Message spec](cql-conformance-plan.md#message-spec) | v5 metadata id and flags, unless fixed by hand first |
 | [Structured errors](cql-conformance-plan.md#structured-errors) | The 18 wording mismatches |
 | [Frozen values in keys](cql-conformance-plan.md#frozen-values-in-keys) | The 31 key crashes, element validation, `FULL()` index targets |
-| [Timestamps and tombstones](cql-conformance-plan.md#timestamps-and-tombstones) | `USING TIMESTAMP` (23, rejected today): `timestamp_test`, `time_sort_test`, `remove_cell_test`, `range_tombstone_boundary_test`, `tombstones_with_indexed_sstable_test`, `testDrop*WithTimestamp`, static-column deletions, `testReverseQueryWithRangeTombstoneOnMultipleBlocks` |
 
 ### User-defined functions and aggregates
 
@@ -267,6 +265,9 @@ following.
 - **TRUNCATE**, `system.size_estimates` and `token()`-ranged scans are per-shard operations
   coordinated by one shard.
 - **Vector ANN:** per-shard top-k, merged by the coordinator.
+- **Write timestamps** come from one clock per database. Each shard needs its own clock that
+  stays ahead of every timestamp it has issued, so server timestamps keep following commit order
+  within a partition.
 - **Shard-aware protocol extensions** (`SCYLLA_*` keys). Not exercised by python-driver; a
   ScyllaDB driver run would.
 
@@ -290,8 +291,9 @@ Beyond those, Cassandra and ScyllaDB parity needs:
   `STATUS_CHANGE` events (accepted, never fired); a real `rpc_address` in `system.local`
   (always 127.0.0.1); tokens per node.
 - **Schema agreement** across nodes. Drivers wait on `schema_version` agreement after every DDL.
-- **Last-write-wins timestamps** across replicas, which makes explicit and client-default
-  timestamps mandatory.
+- **Last-write-wins across replicas.** Writes already merge by timestamp and keep their
+  tombstones; replicas add hinted handoff and repair, and purging a tombstone after
+  `gc_grace_seconds` then also needs every replica to have seen it.
 - Replicated `system_auth`, materialized views and index maintenance.
 - Cross-partition transactions and causal reads (beyond Cassandra parity;
   [`concurrency-isolation-plan.md`](concurrency-isolation-plan.md)).
