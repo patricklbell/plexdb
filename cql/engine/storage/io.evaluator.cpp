@@ -13,6 +13,7 @@ import cql.language.codec;
 import cql.engine.execute.literal_widen;
 import cql.language.types;
 import cql.language.statements;
+import cql.engine.execute.json;
 
 using namespace plexdb;
 using namespace cql;
@@ -282,7 +283,10 @@ namespace cql::io {
     Optional<ColumnValue> resolve_evaluated(const Evaluated& eval, const type::Type& cdtype, const EvalContext& ctx) {
         return visit(eval.value, [&](const auto& cv) -> Optional<ColumnValue> {
             using T = Decay<decltype(cv)>;
-            if constexpr (SameAs<T, ColumnValue>) {
+            if constexpr (SameAs<T, JsonText>) {
+                json::Converted term = json::term_from_json(cv.text, cdtype);
+                return term.term ? resolve_evaluated(evaluate(*term.term, ctx), cdtype, ctx) : Optional<ColumnValue>{};
+            } else if constexpr (SameAs<T, ColumnValue>) {
                 if (!type_matches_tag<type::Basic>(cdtype.value) || type_matches_tag<Null>(cv) || codec::holds(cv, get<type::Basic>(cdtype.value))) {
                     return cv;
                 }

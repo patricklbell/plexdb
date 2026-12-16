@@ -88,4 +88,11 @@ export namespace cql::functions {
 
     // Cassandra's text form of a value, as CAST(v AS text) gives it.
     AutoString8 value_text(const ColumnValue& v, type::Basic t);
+
+    // A value as JSON, as toJson() and SELECT JSON give it.
+    AutoString8 to_json(const ColumnValue& v, const type::Type& t);
+    // `s` as a JSON string.
+    AutoString8 json_quote(String8 s);
+    // A column or field name as SELECT JSON keys it: quoted when it is case-sensitive.
+    AutoString8 json_name(String8 name);
 }

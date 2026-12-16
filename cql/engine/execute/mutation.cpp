@@ -18,6 +18,7 @@ import cql.engine.storage.partition;
 import cql.engine.execute.literal_widen;
 import cql.engine.execute.name_resolution;
 import cql.engine.execute.planner;
+import cql.engine.execute.json;
 import cql.engine.storage.rows;
 import cql.language.types;
 import cql.engine.row_sink;
@@ -974,10 +975,26 @@ namespace cql::engine {
             };
         }
 
-        co_return co_await visit(stmt.insert_clause, [tx, ks, tbl, &stmt, ctx, time, target](const auto& v) -> coroutine::Task<ExecutionResult> {
-            using T = Decay<decltype(v)>;
+        Insert::NamesValues        from_json{};
+        const Insert::NamesValues* names_values = nullptr;
+        if (type_matches_tag<Insert::JsonClause>(stmt.insert_clause)) {
+            const auto&           clause = get<Insert::JsonClause>(stmt.insert_clause);
+            Optional<ColumnValue> text   = io::resolve_evaluated(evaluate(clause.value, ctx), type::create_basic(type::Basic::text), ctx);
+            if (!text || !type_matches_tag<AutoString8>(*text)) {
+                co_return invalid(AutoString8("Got null for INSERT JSON values"));
+            }
+            json::InsertValues parsed = json::insert_values(get<AutoString8>(*text), *tbl, clause.default_ == Insert::JsonClause::Default::NUL);
+            if (parsed.error.length > 0) {
+                co_return invalid(move(parsed.error));
+            }
+            from_json    = Insert::NamesValues{.names = move(parsed.names), .values = move(parsed.values)};
+            names_values = &from_json;
+        } else {
+            names_values = &get<Insert::NamesValues>(stmt.insert_clause);
+        }
 
-            if constexpr (SameAs<T, Insert::NamesValues>) {
+        co_return co_await [tx, ks, tbl, &stmt, ctx, time, target](const Insert::NamesValues& v) -> coroutine::Task<ExecutionResult> {
+            {
                 if (v.names.length != v.values.length) {
                     co_return insert_value_count_mismatch(ks->name, tbl->name);
                 }
@@ -1148,12 +1165,8 @@ namespace cql::engine {
                 }
                 co_await apply_partition_write(tx, tbl, write, stamp.now_ms);
                 co_return Done{};
-            } else if constexpr (SameAs<T, Insert::JsonClause>) {
-                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("INSERT ... JSON is not supported")};
-            } else {
-                static_assert(!SameAs<T, T>, "missing type case");
             }
-        });
+        }(*names_values);
     }
 
     static coroutine::Task<ExecutionResult> write_update(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Update& stmt, CasTarget* target) {

@@ -447,6 +447,124 @@ namespace cql::functions {
     }
 
     // ========================================================================
+    // JSON
+    // ========================================================================
+    AutoString8 json_quote(String8 s) {
+        AutoString8 out = AutoString8("\"");
+        for (U64 i = 0; i < s.length; i++) {
+            U8 c = U8(s.data[i]);
+            if (c == '"' || c == '\\') {
+                out = out + (c == '"' ? "\\\"" : "\\\\");
+            } else if (c == '\n') {
+                out = out + "\\n";
+            } else if (c == '\r') {
+                out = out + "\\r";
+            } else if (c == '\t') {
+                out = out + "\\t";
+            } else if (c < 0x20) {
+                char escaped[8];
+                snprintf(escaped, sizeof(escaped), "\\u%04x", unsigned(c));
+                out = out + escaped;
+            } else {
+                out = out + String8(s.data + i, 1);
+            }
+        }
+        return out + "\"";
+    }
+
+    AutoString8 json_name(String8 name) {
+        bool lower = true;
+        for (U64 i = 0; i < name.length; i++) {
+            lower = lower && !(name.data[i] >= 'A' && name.data[i] <= 'Z');
+        }
+        return lower ? AutoString8(name) : AutoString8("\"") + name + "\"";
+    }
+
+    static AutoString8 basic_json(const ColumnValue& v, type::Basic t) {
+        switch (t) {
+            case type::Basic::tinyint:
+            case type::Basic::smallint:
+            case type::Basic::int_:
+            case type::Basic::bigint:
+            case type::Basic::counter:
+            case type::Basic::varint:
+            case type::Basic::decimal:
+            case type::Basic::boolean:
+                return value_text(v, t);
+            case type::Basic::float_:
+            case type::Basic::double_: {
+                // JSON has no NaN or infinities
+                F64 f = t == type::Basic::float_ ? F64(get<F32>(v)) : get<F64>(v);
+                return isnan(f) || isinf(f) ? AutoString8("null") : value_text(v, t);
+            }
+            case type::Basic::timestamp: {
+                AutoString8 text = timestamp_text(get<S64>(v));
+                for (U64 i = 0; i < text.length; i++) {
+                    if (text.c_str[i] == 'T') {
+                        return json_quote(String8(text.c_str, i) + " " + String8(text.c_str + i + 1, text.length - i - 1));
+                    }
+                }
+                return json_quote(text);
+            }
+            default:
+                return json_quote(value_text(v, t));
+        }
+    }
+
+    AutoString8 to_json(const ColumnValue& v, const type::Type& t) {
+        if (type_matches_tag<Null>(v)) {
+            return AutoString8("null");
+        }
+        return visit(t.value, [&](const auto& ty) -> AutoString8 {
+            using T = RemoveCVRef<decltype(ty)>;
+            AutoString8 out{};
+            auto        join = [&](String8 item) {
+                out = out + (out.length > 1 ? ", " : "") + item;
+            };
+            if constexpr (SameAs<T, type::Basic>) {
+                return basic_json(v, ty);
+            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
+                out = AutoString8("[");
+                for (const auto& e : get<DynamicArray<NestedColumnValue>>(v)) {
+                    join(to_json(e.value, ty.element));
+                }
+                return out + "]";
+            } else if constexpr (SameAs<T, type::Set>) {
+                out = AutoString8("[");
+                for (const auto* e : sorted_set_elements(get<DynamicSet<NestedColumnValue>>(v), ty.key)) {
+                    join(to_json(e->value, ty.key));
+                }
+                return out + "]";
+            } else if constexpr (SameAs<T, type::Map>) {
+                // JSON keys are strings, so a key that is not text is its JSON text, quoted
+                bool text_key = type_matches_tag<type::Basic>(ty.key.value) && is_text(get<type::Basic>(ty.key.value));
+                out           = AutoString8("{");
+                for (const auto* e : sorted_map_entries(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(v), ty.key)) {
+                    AutoString8 key = text_key ? json_quote(get<AutoString8>(e->first.value)) : json_quote(to_json(e->first.value, ty.key));
+                    join(key + ": " + to_json(e->second.value, ty.value));
+                }
+                return out + "}";
+            } else if constexpr (SameAs<T, type::Tuple>) {
+                const auto& items = get<DynamicArray<NestedColumnValue>>(v);
+                out               = AutoString8("[");
+                for (U64 i = 0; i < ty.elements.length; i++) {
+                    join(i < items.length ? to_json(items[i].value, ty.elements[i]) : AutoString8("null"));
+                }
+                return out + "]";
+            } else {
+                static_assert(SameAs<T, type::UdtRef>, "missing type case in to_json");
+                const auto& fields = get<DynamicArray<NestedColumnValue>>(v);
+                out                = AutoString8("{");
+                for (U64 i = 0; i < ty.udt->field_names.length; i++) {
+                    AutoString8 value = i < fields.length ? to_json(fields[i].value, ty.udt->field_types[i]) : AutoString8("null");
+                    join(json_quote(json_name(ty.udt->field_names[i])) + ": " + value);
+                }
+                return out + "}";
+            }
+        });
+    }
+
+    // ========================================================================
     // casts
     // ========================================================================
     bool can_cast(type::Basic from, type::Basic to) {
@@ -650,10 +768,11 @@ namespace cql::functions {
         Aggregate             aggregate = Aggregate::None;
         U8                    arity     = 0;
         Optional<type::Basic> params[2]; // empty: any type
-        Returns               returns     = Returns::Fixed;
-        type::Basic           return_type = type::Basic::COUNT;
-        Impl                  impl        = nullptr;
-        type::Basic           subject     = type::Basic::COUNT; // the type a blob conversion converts
+        Returns               returns        = Returns::Fixed;
+        type::Basic           return_type    = type::Basic::COUNT;
+        Impl                  impl           = nullptr;
+        type::Basic           subject        = type::Basic::COUNT; // the type a blob conversion converts
+        bool                  called_on_null = false;              // otherwise a null argument gives null
     };
 
     static CallResult ok(ColumnValue v) {
@@ -869,6 +988,14 @@ namespace cql::functions {
         push_back(natives, Native{.name = AutoString8("token"), .params = {}, .return_type = type::Basic::bigint, .impl = token_of});
 
         push_back(natives, Native{.name = AutoString8("count"), .aggregate = Aggregate::Count, .arity = 1, .params = {}, .return_type = type::Basic::bigint});
+        push_back(natives, Native{.name = AutoString8("tojson"), .arity = 1, .params = {}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue> args, const CallContext& ctx) {
+                                      return ok(ColumnValue{to_json(args[0], ctx.parameters[0])});
+                                  },
+                                  .called_on_null = true});
+        // @note fromJson() takes its receiver's type, so the evaluator converts it where that is known
+        push_back(natives, Native{.name = AutoString8("fromjson"), .arity = 1, .params = {type::Basic::text}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue>, const CallContext&) {
+                                      return CallResult{.value = ColumnValue{Null{}}, .error = AutoString8("fromJson() cannot be used in the selection clause of a SELECT statement")};
+                                  }});
         push_back(natives, Native{.name = AutoString8("max"), .aggregate = Aggregate::Max, .arity = 1, .params = {}, .returns = Returns::FirstArgument});
         push_back(natives, Native{.name = AutoString8("min"), .aggregate = Aggregate::Min, .arity = 1, .params = {}, .returns = Returns::FirstArgument});
         const type::Basic ts_12[] = {type::Basic::tinyint, type::Basic::smallint, type::Basic::int_, type::Basic::bigint, type::Basic::float_, type::Basic::double_, type::Basic::decimal, type::Basic::varint, type::Basic::counter};
@@ -1138,7 +1265,7 @@ namespace cql::functions {
     CallResult call(FunctionId id, TArrayView<const ColumnValue> args, const CallContext& ctx) {
         const Native& fn = natives()[id];
         for (const ColumnValue& a : args) {
-            if (type_matches_tag<Null>(a)) {
+            if (type_matches_tag<Null>(a) && !fn.called_on_null) {
                 return ok(ColumnValue{Null{}});
             }
         }

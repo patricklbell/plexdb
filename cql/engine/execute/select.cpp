@@ -613,6 +613,33 @@ namespace cql::engine {
         return nullptr;
     }
 
+    // SELECT JSON: each row as one text column, an object keyed by the selection's names.
+    struct JsonRows {
+        RowSink                    inner;
+        DynamicArray<ResultColumn> columns{};
+        ResultColumn               json_column{.name = AutoString8("[json]"), .type = type::create_basic(type::Basic::text)};
+    };
+
+    static void json_begin(void* context, const ResultSpec& spec) {
+        JsonRows& rows = *static_cast<JsonRows*>(context);
+        for (const ResultColumn& c : spec.columns) {
+            push_back(rows.columns, ResultColumn{.name = AutoString8(c.name), .type = c.type});
+        }
+        rows.inner.begin(rows.inner.context, ResultSpec{
+                                                 .keyspace = spec.keyspace, .table = spec.table, .columns = {&rows.json_column, 1}
+        });
+    }
+
+    static void json_row(void* context, TArrayView<const ColumnValue> values) {
+        JsonRows&   rows = *static_cast<JsonRows*>(context);
+        AutoString8 out  = AutoString8("{");
+        for (U64 i = 0; i < rows.columns.length && i < values.length; i++) {
+            out = out + (i > 0 ? ", " : "") + functions::json_quote(functions::json_name(rows.columns[i].name)) + ": " + functions::to_json(values[i], rows.columns[i].type);
+        }
+        ColumnValue row = ColumnValue{out + "}"};
+        rows.inner.row(rows.inner.context, {&row, 1});
+    }
+
     coroutine::Task<ExecutionResult> execute_select(const LocalNode& node, const schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink) {
         ZoneScopedN("engine::select");
         ResolvedTable resolved = resolve_table(schema, stmt.from, current_keyspace, Access::Read);
@@ -622,8 +649,9 @@ namespace cql::engine {
         String8        ks_name = resolved.keyspace_name;
         schema::Table* tbl     = resolved.table;
 
+        JsonRows json_rows{.inner = sink};
         if (stmt.transform && *stmt.transform == Select::Transform::JSON) {
-            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("SELECT JSON is not supported")};
+            sink = RowSink{.context = &json_rows, .begin = json_begin, .row = json_row};
         }
         U64 limit = MAX_U64;
         if (type_matches_tag<S64>(stmt.limit.value)) {

@@ -22,8 +22,13 @@ export namespace cql {
         const ColumnValue*                           row_values = nullptr; // array of length table->cols.length
     };
 
+    // fromJson()'s argument, which takes its type from the receiver it is written to.
+    struct JsonText {
+        AutoString8 text;
+    };
+
     using EvaluatedTypes = TypeList<
-        Literal, MapLiteral, SetLiteral, ListOrVectorLiteral, UdtLiteral, TupleLiteral, ColumnValue>;
+        Literal, MapLiteral, SetLiteral, ListOrVectorLiteral, UdtLiteral, TupleLiteral, ColumnValue, JsonText>;
 
     struct Evaluated {
         // @note @warn DO NOT modify without also checking TermWithIdentifier

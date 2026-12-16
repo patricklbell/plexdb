@@ -349,6 +349,12 @@ namespace cql {
     }
 
     static Evaluated evaluate_function_call(const FunctionCall& call, const EvalContext& ctx) {
+        AutoString8 name = AutoString8(call.identifier);
+        to_lowercase_inplace(name);
+        if ((name == String8("fromjson") || name == String8("system.fromjson")) && call.arguments.length == 1) {
+            Optional<ColumnValue> text = io::resolve_evaluated(evaluate_term(call.arguments[0], ctx), type::create_basic(type::Basic::text), ctx);
+            return text && type_matches_tag<AutoString8>(*text) ? Evaluated{JsonText{.text = get<AutoString8>(*text)}} : Evaluated{Literal{Null{}}};
+        }
         Optional<TypedValue> v = evaluate_typed_call(call, ctx);
         return v ? Evaluated{move(v->value)} : Evaluated{Literal{Null{}}};
     }

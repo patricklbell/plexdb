@@ -234,6 +234,11 @@ namespace cql::prepared {
                 }
             } else if constexpr (SameAs<T, FunctionCall>) {
                 DynamicArray<type::Type> parameters;
+                AutoString8              lowered = normalized_function_name(v.identifier);
+                if ((lowered == String8("fromjson") || lowered == String8("system.fromjson")) && v.arguments.length == 1) {
+                    walk_term(v.arguments[0], type::create_basic(type::Basic::text), "fromjson(arg0)");
+                    return;
+                }
                 if (resolving()) {
                     Optional<type::Type> returned = resolve_call(v, parameters);
                     if (!returned) {
@@ -509,6 +514,8 @@ namespace cql::prepared {
                     String8 col = i < nv.names.length ? String8(nv.names[i].identifier) : String8{};
                     walk_term(nv.values[i], i < nv.names.length ? column_type(col) : unknown(), col);
                 }
+            } else {
+                walk_term(get<Insert::JsonClause>(s.insert_clause).value, type::create_basic(type::Basic::text), "[json]");
             }
             walk_using(s.using_parameters);
         }

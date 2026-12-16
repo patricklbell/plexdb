@@ -424,8 +424,8 @@ export namespace cql {
                 NUL,
                 UNSET
             };
-            AutoString8 string;
-            Default     default_; // @note if not in query, defaults to UNSET
+            Term    value;    // a string constant or a bind marker
+            Default default_; // @note if not in query, defaults to UNSET
         };
 
         TableName                            table;

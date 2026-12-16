@@ -1537,6 +1537,11 @@ namespace cql::planner {
         if (!functions::is_known(name)) {
             return fail_selection(l, PlanError::Invalid, AutoString8("Unknown function ") + AutoString8(fn.function_name));
         }
+        AutoString8 lowered = AutoString8(name);
+        to_lowercase_inplace(lowered);
+        if (lowered == String8("fromjson") || lowered == String8("system.fromjson")) {
+            return fail_selection(l, PlanError::Invalid, AutoString8("fromJson() cannot be used in the selection clause of a SELECT statement"));
+        }
 
         U64                               n = fn.arguments.length;
         DynamicArray<Optional<U32>>       nodes;

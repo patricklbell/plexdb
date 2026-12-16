@@ -515,6 +515,11 @@ namespace cql::parsers {
                 static constexpr auto rule  = LEXY_LIT("us");
                 static constexpr auto value = lexy::constant(8);
             };
+            // `µs`, spelled with the micro sign or the Greek mu
+            struct unit_micro : lexy::transparent_production {
+                static constexpr auto rule  = LEXY_LIT("\xC2\xB5s") | LEXY_LIT("\xCE\xBCs");
+                static constexpr auto value = lexy::constant(8);
+            };
             struct unit_ns : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT("ns");
                 static constexpr auto value = lexy::constant(9);
@@ -544,7 +549,7 @@ namespace cql::parsers {
                 static constexpr auto value = lexy::constant(7);
             };
             struct dur_unit {
-                static constexpr auto rule  = dsl::p<unit_mo> | dsl::p<unit_ms> | dsl::p<unit_us> | dsl::p<unit_ns> | dsl::p<unit_y> | dsl::p<unit_w> | dsl::p<unit_d> | dsl::p<unit_h> | dsl::p<unit_m> | dsl::p<unit_s>;
+                static constexpr auto rule  = dsl::p<unit_mo> | dsl::p<unit_ms> | dsl::p<unit_us> | dsl::p<unit_micro> | dsl::p<unit_ns> | dsl::p<unit_y> | dsl::p<unit_w> | dsl::p<unit_d> | dsl::p<unit_h> | dsl::p<unit_m> | dsl::p<unit_s>;
                 static constexpr auto value = lexy::forward<int>;
             };
             struct dur_amount : lexy::transparent_production {
@@ -816,6 +821,12 @@ namespace cql::parsers {
         struct data_type {
             static constexpr auto rule  = dsl::p<frozen_type> | dsl::p<collection_type> | dsl::p<basic_type> | dsl::else_ >> dsl::p<udt_ref_type>;
             static constexpr auto value = lexy::forward<type::ast::Type>;
+        };
+
+        // A constant alone, as a JSON scalar spells one
+        struct standalone_constant {
+            static constexpr auto rule  = dsl::p<ws> + dsl::p<constant_value> + dsl::p<ws> + dsl::eof;
+            static constexpr auto value = lexy::forward<Literal>;
         };
 
         // A type alone, as system_schema stores it
@@ -1988,14 +1999,21 @@ namespace cql::parsers {
         struct insert_json {
             static constexpr auto rule = [] {
                 auto default_clause = dsl::opt(kw_default >> dsl::p<ws> + dsl::p<json_default_kind>);
-                return kw_json >> dsl::p<ws> + dsl::p<string_literal> + dsl::p<ws> + default_clause;
+                auto value          = dsl::p<bind_marker> | dsl::else_ >> dsl::p<string_literal>;
+                return kw_json >> dsl::p<ws> + value + dsl::p<ws> + default_clause;
             }();
             static constexpr auto value = lexy::callback<Insert::JsonClause>(
                 [](AutoString8&& json, lexy::nullopt) -> Insert::JsonClause {
-                    return {.string = move(json), .default_ = Insert::JsonClause::Default::UNSET};
+                    return {.value = Term{.value = Literal{.value = move(json)}}, .default_ = Insert::JsonClause::Default::UNSET};
                 },
                 [](AutoString8&& json, Insert::JsonClause::Default d) -> Insert::JsonClause {
-                    return {.string = move(json), .default_ = d};
+                    return {.value = Term{.value = Literal{.value = move(json)}}, .default_ = d};
+                },
+                [](Term&& marker, lexy::nullopt) -> Insert::JsonClause {
+                    return {.value = move(marker), .default_ = Insert::JsonClause::Default::UNSET};
+                },
+                [](Term&& marker, Insert::JsonClause::Default d) -> Insert::JsonClause {
+                    return {.value = move(marker), .default_ = d};
                 }
             );
         };
@@ -2408,6 +2426,16 @@ namespace cql::parsers {
             log::cql_parse_error(pr.err);
         }
         return pr;
+    }
+
+    Optional<Literal> parse_constant(String8 text) {
+        auto        input = lexy::string_input<lexy::utf8_char_encoding>(text.data, text.length);
+        AutoString8 err;
+        auto        result = lexy::parse<grammar::standalone_constant>(input, support::lexy::FirstErrorSink{&err});
+        if (!result.is_success()) {
+            return {};
+        }
+        return result.value();
     }
 
     Optional<type::ast::Type> parse_type(String8 text) {
