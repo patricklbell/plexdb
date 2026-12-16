@@ -87,3 +87,4 @@ selection/term_selection_test.py::testConstantFunctionArgs     # also covers ...
 selection/term_selection_test.py::testPreparedFunctionArgs     # creates functions
 selection/term_selection_test.py::testInsertUpdateDelete       # creates functions
 miscellaneous/pg_string_test.py::testPgStyleFunction           # creates a function
+miscellaneous/pg_string_test.py::testMarkerPgFail              # parses a function body

@@ -5,11 +5,11 @@ the pinned refs of both suites, with [deferred features](#deferred-features) ski
 
 | Suite | Upstream ref | Collected | Pass | Fail + error | Skip | xfail / xpass | Crashes |
 |-------|--------------|----------:|-----:|-------------:|-----:|--------------:|--------:|
-| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **411** | 401 + 35 | 594 | 166 / 27 | 6 |
-| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **177** | ~110 | 99 | — | 0 |
+| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **410** | 339 + 10 | 705 | 143 / 27 | 6 |
+| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **177** | ~96 | 99 | — | 0 |
 
-The driver row is from the 2026-12-14 run (108 + 13 fail + error), less the 11 materialized-view
-tests now deselected.
+The driver row is from the 2026-12-14 run (108 + 13 fail + error), less the 25 materialized-view
+and user-defined-function tests now deselected.
 
 Reproduce with `bash tools/cql/conformance_tests/run.sh -b <server>` and
 `bash tools/cql/driver_tests/run_python_driver.sh -b <server>`. Both are pinned to the refs above,
@@ -34,7 +34,7 @@ are not listed here.
 | [`system_schema` metadata](#system_schema-metadata) | Fix now | — | ~2 |
 | [Literals and grammar](#literals-and-grammar) | Fix now | ~50 | ~25 |
 | [Lightweight transactions](#lightweight-transactions) | Fix now | 68 | 7 |
-| [Functions and aggregates](#functions-and-aggregates) | Fix now | ~60 | — |
+| [Functions and aggregates](#functions-and-aggregates) | Fix now | ~40 | — |
 | [JSON](#json) | Fix now | 24 | 1 |
 | [System tables](#system-tables) | Fix now | ≤ 11 | — |
 | [Secondary indexes](#secondary-indexes) | Fix now | 36 | 1 |
@@ -112,7 +112,7 @@ Closes most of `insert_update_if_condition*` (59) and the conditional-BATCH test
 ### Functions and aggregates
 
 - **Aggregates.** Only `COUNT(*)` exists (`execute_select_aggregate`). Add `min`, `max`, `sum`,
-  `avg` and `count(col)` with Cassandra's overflow and precision rules (`aggregation_test`: 44).
+  `avg` and `count(col)` with Cassandra's overflow and precision rules (`aggregation_test`: 23).
   `count(col)` currently fails to parse in `count_selector`.
 - **Native functions** are a hard-coded list (`evaluator.cpp`: 20 names, `*AsBlob` only for
   int, bigint and text). Needed:
@@ -290,7 +290,7 @@ Cassandra switch for it as `false` where one exists. Cassandra 6 features are th
 | Feature | Skipped tests | How they are skipped |
 |---------|---------------|----------------------|
 | [Materialized views](#materialized-views) | 121 conformance, 11 driver | `view_*` files in the conformance skiplist; `MaterializedView*`, `test_refresh_metadata_for_mv` and `test_table_extensions` in the driver skiplist |
-| [User-defined functions and aggregates](#user-defined-functions-and-aggregates) | 110 conformance, 14 driver | `uf_*` files and the tests that create functions or aggregates in both skiplists |
+| [User-defined functions and aggregates](#user-defined-functions-and-aggregates) | 111 conformance, 14 driver | `uf_*` files and the tests that create functions or aggregates in both skiplists |
 | [Vector search](#vector-search) | 66 conformance | Search tests in `vector_*_test` and `vector_fcts_test` in the conformance skiplist. `vector` type tests still run. |
 | [Cassandra 6 features](#cassandra-6-features) | 225 conformance | `conftest.py` skips every test that requests upstream's `new_to_cassandra_6` fixture |
 
