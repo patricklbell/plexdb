@@ -1,12 +1,15 @@
 ## CQL conformance status
 
-Snapshot of **2026-12-14**: plexdb with last-write-wins timestamps and stored tombstones, against
-the pinned refs of both suites.
+Snapshot of **2026-12-16**: plexdb with last-write-wins timestamps and stored tombstones, against
+the pinned refs of both suites, with [deferred features](#deferred-features) skipped.
 
 | Suite | Upstream ref | Collected | Pass | Fail + error | Skip | xfail / xpass | Crashes |
 |-------|--------------|----------:|-----:|-------------:|-----:|--------------:|--------:|
-| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **413** | 558 + 35 | 407 | 194 / 27 | 6 |
-| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **177** | 108 + 13 | 99 | — | 0 |
+| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **411** | 401 + 35 | 594 | 166 / 27 | 6 |
+| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **177** | ~110 | 99 | — | 0 |
+
+The driver row is from the 2026-12-14 run (108 + 13 fail + error), less the 11 materialized-view
+tests now deselected.
 
 Reproduce with `bash tools/cql/conformance_tests/run.sh -b <server>` and
 `bash tools/cql/driver_tests/run_python_driver.sh -b <server>`. Both are pinned to the refs above,
@@ -16,12 +19,14 @@ mustpass list like any other pass.
 
 ## Overview
 
-Nearly every gap can be closed on the current single-node, single-shard architecture. Multiple
-shards change how some of these features are built (see [Multiple shards](#multiple-shards)), but
-nothing needs to wait for them. Only replication, topology and cross-node consensus need
-multiple nodes.
+This page lists the work left to do. Nearly every gap can be closed on the current single-node,
+single-shard architecture. Multiple shards change how some of these features are built (see
+[Multiple shards](#multiple-shards)), but nothing needs to wait for them. Only replication,
+topology and cross-node consensus need multiple nodes.
 
-Counts are failing conformance tests (fail + error) unless marked otherwise.
+Counts are failing tests (fail + error) in the current runs. Features that are
+[deferred](#deferred-features) are skipped by both suites, so they are not counted as failures and
+are not listed here.
 
 | Area | Needs | Conformance | Driver |
 |------|-------|------------:|-------:|
@@ -38,10 +43,7 @@ Counts are failing conformance tests (fail + error) unless marked otherwise.
 | [Query planning](#query-planning) (`GROUP BY`, `PER PARTITION LIMIT`, empty restrictions) | Fix now | ~20 | — |
 | [User-defined functions](#user-defined-functions-and-aggregates) | New subsystem | 62 | ~15 |
 | [Roles and permissions](#roles-and-permissions) | New subsystem | 15 + setup errors | — |
-| [Vector search](#vector-search) | New subsystem | ~40 | — |
-| [Materialized views](#materialized-views) | New subsystem | 110 | ~6 |
 | [Multiple nodes](#multiple-nodes) | Distributed database | — | ~10 |
-| [Cassandra 6 features](#cassandra-6-features) | Version decision | 225 skipped | — |
 
 ---
 
@@ -225,25 +227,6 @@ errors.
 
 Today `PasswordAuthenticator` checks a static credential list from the config.
 
-### Vector search
-
-~40 tests beyond the DDL type: an ANN index (`CREATE CUSTOM INDEX … USING
-'StorageAttachedIndex'`), `ORDER BY v ANN OF …`, and the `similarity_*` functions
-(`vector_*_test`, `cql_vector_test`, `vector_fcts_test`).
-
-Deferred: the search tests in `vector_*_test` and `vector_fcts_test` (66) are in the
-conformance skiplist until the feature lands. `vector` type tests still run.
-
-### Materialized views
-
-110 conformance tests, ~6 driver tests. `CREATE/ALTER/DROP MATERIALIZED VIEW`, view build,
-`system_schema.views`, and `view_build_status` for drivers. On one shard the view write can go
-in the base row's transaction. Route it through a mutation path that can later target another
-shard (see below), so the feature survives the move to multiple shards unchanged.
-
-Deferred: the `view_*` conformance files (121 tests) and the 11 driver tests that create views
-are in both suites' skiplists until the feature lands, so they count as skipped.
-
 ---
 
 ## Multiple shards
@@ -306,15 +289,37 @@ Beyond those, Cassandra and ScyllaDB parity needs:
 
 ---
 
-## Cassandra 6 features
+## Deferred features
 
-225 tests: constraints (128), `CREATE TABLE LIKE` (35), `format_bytes`/`format_time` (30),
-comments and security labels (26), `length` functions (3), `LIST SUPERUSERS` (2). They are
-deferred: `conftest.py` skips every test that requests upstream's `new_to_cassandra_6` fixture,
-whatever `system.local.release_version` reports. With the skip and the version gate removed, 222
-xfail and 1 passes.
-ScyllaDB lacks them too. They are local features; supporting them starts with deciding to
-advertise a 6.x `release_version`.
+Not being worked on. Their tests are skipped in both suites, so they do not appear as failures.
+To pick one up, delete its skip, then fix the tests that fail.
+
+| Feature | Skipped tests | How they are skipped |
+|---------|---------------|----------------------|
+| [Materialized views](#materialized-views) | 121 conformance, 11 driver | `view_*` files in the conformance skiplist; `MaterializedView*`, `test_refresh_metadata_for_mv` and `test_table_extensions` in the driver skiplist |
+| [Vector search](#vector-search) | 66 conformance | Search tests in `vector_*_test` and `vector_fcts_test` in the conformance skiplist. `vector` type tests still run. |
+| [Cassandra 6 features](#cassandra-6-features) | 225 conformance | `conftest.py` skips every test that requests upstream's `new_to_cassandra_6` fixture |
+
+### Materialized views
+
+`CREATE/ALTER/DROP MATERIALIZED VIEW`, view build, `system_schema.views`, and
+`view_build_status` for drivers. On one shard the view write can go in the base row's
+transaction. Route it through a mutation path that can later target another shard (see
+[Multiple shards](#multiple-shards)), so the feature survives the move to multiple shards
+unchanged. The porting shim also lacks `nodetool.no_autocompaction_context` (1 test).
+
+### Vector search
+
+An ANN index (`CREATE CUSTOM INDEX … USING 'StorageAttachedIndex'`), `ORDER BY v ANN OF …`, and
+the `similarity_*` functions.
+
+### Cassandra 6 features
+
+Constraints (128), `CREATE TABLE LIKE` (35), `format_bytes`/`format_time` (30), comments and
+security labels (26), `length` functions (3), `LIST SUPERUSERS` (2). The skip applies whatever
+`system.local.release_version` reports; with the skip and the version gate removed, 222 xfail
+and 1 passes. ScyllaDB lacks them too. They are local features; supporting them starts with
+deciding to advertise a 6.x `release_version`.
 
 ## Deliberate divergences
 
@@ -333,4 +338,3 @@ These fail tests without saying anything about the server.
   that expect `PasswordAuthenticator` to reject bad credentials cannot pass. Needs a second
   server configured with credentials.
 - `createFunctionOverload` is missing from the porting shim (3 tests, UDFs).
-- `nodetool.no_autocompaction_context` is missing (1 test, materialized views).
