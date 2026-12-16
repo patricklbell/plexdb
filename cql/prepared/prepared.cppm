@@ -14,6 +14,8 @@ export namespace cql::prepared {
     struct BindVariable {
         AutoString8 name;
         type::Type  type;
+        // The list of an IN relation, whose elements may be null.
+        bool in_list = false;
     };
 
     // A request's statement before its values are bound. `bind_variables` are in query-text order,

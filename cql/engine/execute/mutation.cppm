@@ -10,6 +10,7 @@ import plexdb.pager;
 
 import cql.engine.execute.evaluator;
 import cql.engine.result;
+import cql.engine.row_sink;
 import cql.engine.schema;
 import cql.language.statements;
 
@@ -17,12 +18,13 @@ using namespace plexdb;
 
 export namespace cql::engine {
     // INSERT, UPDATE, DELETE and BATCH, inside the write transaction `tx`. `current_keyspace`
-    // resolves unqualified table names.
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Insert& stmt);
+    // resolves unqualified table names. A conditional statement reports its outcome as rows into
+    // `sink`: `[applied]`, then the values it checked when it did not apply.
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, RowSink sink, const Insert& stmt);
 
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Update& stmt);
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, RowSink sink, const Update& stmt);
 
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Delete& stmt);
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, RowSink sink, const Delete& stmt);
 
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Batch& stmt);
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, RowSink sink, const Batch& stmt);
 }

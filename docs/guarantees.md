@@ -48,6 +48,7 @@ extra conditions, only the simpler, weaker statement is given.
 | G5 | **Connection order.** A connection's requests take effect in the order they were sent, and are answered in that order, pipelined or not. | `KV` |
 | G6 | **WAL corruption detection.** If a WAL record that was already synced is damaged, the server refuses to start rather than drop committed requests. An unsynced torn tail is discarded. | `CQL` |
 | G7 | **Fail-stop on I/O errors.** A failed file read, write or sync aborts the process before any request that depends on it is answered. | `CQL` |
+| G8 | **Conditional writes.** A statement or batch with `IF`, `IF EXISTS` or `IF NOT EXISTS` writes exactly when its conditions hold in the `S_n` it reads, and no commit comes between that read and its write. `[applied]` reports which. | `CQL` |
 
 ## Not guaranteed
 
@@ -62,7 +63,6 @@ Each item is a property a client might assume that the code does not provide.
   blocks (e.g. btrfs or ZFS) provides this for the db file.
 - Opening a database written by a build with another storage or WAL format. It is refused, not
   converted.
-- Conditional writes (`IF`, `IF NOT EXISTS`). They are rejected.
 - On `CQL`, that a later commit overwrites an earlier one. That holds only between writes that
   both use server timestamps; a client-supplied timestamp can lose to, or hide, writes that
   committed after it.

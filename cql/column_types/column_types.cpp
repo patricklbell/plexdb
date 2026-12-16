@@ -166,8 +166,10 @@ namespace cql::column_types {
             case Basic::time:
                 return compare_scalar(get<S64>(a), get<S64>(b));
             case Basic::int_:
-            case Basic::date:
                 return compare_scalar(get<S32>(a), get<S32>(b));
+            case Basic::date:
+                // @note a date holds its days since the epoch plus 2^31, so it compares unsigned
+                return compare_scalar(U32(get<S32>(a)), U32(get<S32>(b)));
             case Basic::smallint:
                 return compare_scalar(get<S16>(a), get<S16>(b));
             case Basic::tinyint:

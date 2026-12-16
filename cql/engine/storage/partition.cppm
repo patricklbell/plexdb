@@ -43,6 +43,14 @@ export namespace cql::engine {
     // their write metadata. An absent row reads as an empty one.
     coroutine::Task<cells::Row> read_live_row(pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, TArrayView<const U8, U16> ck);
 
+    struct LiveRow {
+        DynamicArray<U8> ck;
+        cells::Row       row;
+    };
+
+    // The partition's first clustering row live at `now_ms`, read as read_live_row reads it.
+    coroutine::Task<Optional<LiveRow>> read_first_live_row(pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, S64 now_ms);
+
     // Rewrites every partition of `tbl` without the cells its dropped columns shadow.
     coroutine::Task<void> purge_dropped_cells(pager::WriteHandle tx, schema::Table* tbl, S64 now_ms);
 }

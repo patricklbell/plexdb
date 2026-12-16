@@ -64,13 +64,13 @@ namespace cql::engine {
     }
 
     template<typename T>
-    static coroutine::Task<ExecutionResult> execute_write(Database& database, const T& stmt, String8 keyspace, RequestOptions options) {
+    static coroutine::Task<ExecutionResult> execute_write(Database& database, const T& stmt, String8 keyspace, RowSink sink, RequestOptions options) {
         // @note writers run one at a time and see every earlier commit, so they use the newest version
         pager::WriteTx tx     = co_await pager::begin_write(*database.pager);
         SchemaPin      schema = pin(database.schemas);
         // @note taken once the transaction begins, so server timestamps follow commit order
         WriteTime       time{.timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.timestamp_clock), .now_ms = S64(os::unix_ms_now())};
-        ExecutionResult result = co_await execute_mutation(schema.version->schema, tx.handle, EvalContext{}, time, keyspace, stmt);
+        ExecutionResult result = co_await execute_mutation(schema.version->schema, tx.handle, EvalContext{}, time, keyspace, sink, stmt);
         if (type_matches_tag<Failure>(result)) {
             co_await pager::abort(move(tx));
         } else {
@@ -110,7 +110,7 @@ namespace cql::engine {
             } else if constexpr (access == StatementAccess::Read) {
                 co_return co_await execute_read(database, stmt, keyspace, sink);
             } else if constexpr (access == StatementAccess::Write) {
-                co_return co_await execute_write(database, stmt, keyspace, options);
+                co_return co_await execute_write(database, stmt, keyspace, sink, options);
             } else {
                 co_return co_await execute_schema_change(database, stmt, keyspace);
             }

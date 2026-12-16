@@ -655,6 +655,24 @@ namespace cql::engine {
         co_return co_await read_row_cells(tx, tbl, page ? *page : 0, entry->static_page, ck);
     }
 
+    coroutine::Task<Optional<LiveRow>> read_first_live_row(pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, S64 now_ms) {
+        auto                             partitions = schema::partition_btree(*tbl, tx);
+        Optional<schema::PartitionEntry> entry      = co_await btree::tfind<schema::PartitionEntry>(partitions, pk);
+        if (!entry || !schema::has_clustering_keys(*tbl)) {
+            co_return Optional<LiveRow>{};
+        }
+        DynamicArray<U64>                          live_slots = liveness_slots(tbl);
+        schema::ClusteringBTree<pager::ReadHandle> tree{tx, entry->data_page, schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}};
+        for (auto it = co_await btree::begin<U64>(tree); it != btree::end<U64>(tree); co_await it.advance()) {
+            DynamicArray<U8> ck  = copy_key(it.key());
+            cells::Row       row = co_await read_row_cells(tx, tbl, *it, entry->static_page, key_view(ck));
+            if (cells::row_liveness(row, TArrayView<const U64, U64>(live_slots.ptr, live_slots.length), now_ms).live) {
+                co_return LiveRow{.ck = move(ck), .row = move(row)};
+            }
+        }
+        co_return Optional<LiveRow>{};
+    }
+
     coroutine::Task<void> purge_dropped_cells(pager::WriteHandle tx, schema::Table* tbl, S64 now_ms) {
         DynamicArray<DynamicArray<U8>> keys;
         {

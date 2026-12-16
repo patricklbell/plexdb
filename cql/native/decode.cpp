@@ -321,6 +321,7 @@ namespace cql::native {
         Top,     // a bind value: null and (v4+) unset allowed
         Element, // a collection element: neither null nor unset allowed
         Field,   // a tuple / UDT field: null allowed, unset not
+        InList,  // an element of an IN list: null allowed, written by some drivers as an empty value
     };
 
     static Term read_value_in_context(Reader& r, const type::Type& dtype, U8 version, ValueContext ctx);
@@ -357,7 +358,7 @@ namespace cql::native {
     }
 
     // Decodes a non-null value body.
-    static Term decode_value_body(Reader& r, const type::Type& dtype, const U8* data, S32 len, U8 version) {
+    static Term decode_value_body(Reader& r, const type::Type& dtype, const U8* data, S32 len, U8 version, ValueContext element_ctx = ValueContext::Element) {
         return visit(dtype.value, [&](const auto& v) -> Term {
             using T = RemoveCVRef<decltype(v)>;
             if constexpr (SameAs<T, type::Basic>) {
@@ -381,7 +382,7 @@ namespace cql::native {
                 const type::Type&  elem_type = *elem_type_ptr;
                 DynamicArray<Term> elements;
                 for (S32 i = 0; i < count && reader_ok(cr); i++) {
-                    push_back(elements, read_value_in_context(cr, elem_type, version, ValueContext::Element));
+                    push_back(elements, read_value_in_context(cr, elem_type, version, element_ctx));
                 }
                 if (reader_ok(cr) && cr.p != cr.end) {
                     reader_fail_invalid(cr, "Unexpected extraneous bytes after collection value");
@@ -507,11 +508,25 @@ namespace cql::native {
             }
             return Term{.value = Literal{.value = Null{}}};
         }
+        if (ctx == ValueContext::InList && len == 0 && type_matches_tag<type::Basic>(dtype.value) && codec::fixed_width(get<type::Basic>(dtype.value)) > 0) {
+            return Term{.value = Literal{.value = Null{}}};
+        }
         return decode_value_body(r, dtype, data, len, version);
     }
 
-    Term read_value_as_term(Reader& r, const type::Type& dtype, U8 version) {
-        return read_value_in_context(r, dtype, version, ValueContext::Top);
+    Term read_value_as_term(Reader& r, const type::Type& dtype, U8 version, bool in_list) {
+        if (!in_list) {
+            return read_value_in_context(r, dtype, version, ValueContext::Top);
+        }
+        const U8* data = nullptr;
+        S32       len  = read_bytes(r, data);
+        if (!reader_ok(r) || len == -1) {
+            return Term{.value = Literal{.value = Null{}}};
+        }
+        if (len < 0) {
+            return Term{.value = Literal{.value = Unset{}}};
+        }
+        return decode_value_body(r, dtype, data, len, version, ValueContext::InList);
     }
 
     // ------------------------------------------------------------------------
@@ -578,7 +593,7 @@ namespace cql::native {
             }
             for (U64 i = 0; i < specs.length && reader_ok(err); i++) {
                 Reader vr{.p = raw.raw_values[i].at, .end = err.end};
-                push_back(values, read_value_as_term(vr, specs[i].type, version));
+                push_back(values, read_value_as_term(vr, specs[i].type, version, specs[i].in_list));
                 if (!reader_ok(vr)) {
                     vr.invalid_error.length ? reader_fail_invalid_owned(err, AutoString8(vr.invalid_error)) : reader_fail_protocol(err, vr.protocol_error);
                 }
@@ -599,7 +614,7 @@ namespace cql::native {
                 }
                 matched = true;
                 Reader vr{.p = rv.at, .end = err.end};
-                values[i] = read_value_as_term(vr, specs[i].type, version);
+                values[i] = read_value_as_term(vr, specs[i].type, version, specs[i].in_list);
                 filled[i] = true;
                 if (!reader_ok(vr)) {
                     vr.invalid_error.length ? reader_fail_invalid_owned(err, AutoString8(vr.invalid_error)) : reader_fail_protocol(err, vr.protocol_error);

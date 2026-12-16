@@ -20,6 +20,7 @@ import cql.engine.execute.name_resolution;
 import cql.engine.execute.planner;
 import cql.engine.storage.rows;
 import cql.language.types;
+import cql.engine.row_sink;
 
 using namespace cql::column_types;
 
@@ -159,6 +160,40 @@ namespace cql::engine {
         }
         if (type_matches_tag<ColumnValue>(eval.value)) {
             return type_matches_tag<Null>(get<ColumnValue>(eval.value));
+        }
+        return false;
+    }
+
+    static Failure key_too_long(U64 length) {
+        return invalid(AutoString8("Key length of ") + plexdb::to_str(S64(length)) + AutoString8(" is longer than maximum of ") + plexdb::to_str(S64(io::MAX_CQL_KEY_VALUE_BYTES)));
+    }
+
+    static U64 literal_byte_length(const Evaluated& eval) {
+        if (!type_matches_tag<Literal>(eval.value)) {
+            return 0;
+        }
+        return visit(get<Literal>(eval.value).value, [](const auto& v) -> U64 {
+            using T = Decay<decltype(v)>;
+            if constexpr (SameAs<T, AutoString8>) {
+                return v.length;
+            } else if constexpr (SameAs<T, Blob> || SameAs<T, Hex>) {
+                return v.value.length;
+            } else {
+                return 0;
+            }
+        });
+    }
+
+    static bool eval_is_empty_bytes(const Evaluated& eval) {
+        if (type_matches_tag<Literal>(eval.value)) {
+            const Literal& lit = get<Literal>(eval.value);
+            return (type_matches_tag<AutoString8>(lit.value) && get<AutoString8>(lit.value).length == 0)
+                || (type_matches_tag<Blob>(lit.value) && get<Blob>(lit.value).value.length == 0);
+        }
+        if (type_matches_tag<ColumnValue>(eval.value)) {
+            const ColumnValue& cv = get<ColumnValue>(eval.value);
+            return (type_matches_tag<AutoString8>(cv) && get<AutoString8>(cv).length == 0)
+                || (type_matches_tag<Blob>(cv) && get<Blob>(cv).value.length == 0);
         }
         return false;
     }
@@ -847,7 +882,40 @@ namespace cql::engine {
     // ========================================================================
     // statements
     // ========================================================================
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Insert& stmt) {
+    // The CQL row a conditional statement checks.
+    struct CasTarget {
+        String8          keyspace;
+        schema::Table*   tbl = nullptr;
+        DynamicArray<U8> pk;
+        // Empty for a static-only statement or a table without clustering keys.
+        DynamicArray<U8> ck;
+        // The statement writes only static columns of a table with clustering keys, so it checks
+        // the partition's static row.
+        bool static_only = false;
+    };
+
+    // `kind` names the statements in messages: "updates" or "deletions". An unconditional statement
+    // of a conditional batch only has to name one partition.
+    static Optional<Failure> cas_target_of(String8 keyspace, schema::Table* tbl, const planner::RowLocator& locator, const char* kind, bool conditional, CasTarget& target) {
+        if (locator.pk.has_in || locator.pk.in_values.length > 0) {
+            return invalid(AutoString8("IN on the partition key is not supported with conditional ") + AutoString8(kind));
+        }
+        if (conditional && (locator.ck.has_in || locator.ck.in_values.length > 0)) {
+            return invalid(AutoString8("IN on the clustering key columns is not supported with conditional ") + AutoString8(kind));
+        }
+        bool has_ck = schema::has_clustering_keys(*tbl);
+        target      = CasTarget{
+                 .keyspace    = keyspace,
+                 .tbl         = tbl,
+                 .pk          = locator.pk.begin,
+                 .ck          = has_ck && locator.ck.is_equality ? locator.ck.begin : DynamicArray<U8>{},
+                 .static_only = has_ck && !locator.ck.is_equality,
+        };
+        return {};
+    }
+
+    // With `target`, validates the statement and fills `target` instead of writing.
+    static coroutine::Task<ExecutionResult> write_insert(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Insert& stmt, CasTarget* target) {
         ZoneScopedN("engine::insert");
         if (auto bad_ttl = validate_using_ttl(stmt.using_parameters)) {
             co_return move(*bad_ttl);
@@ -868,7 +936,7 @@ namespace cql::engine {
             };
         }
 
-        co_return co_await visit(stmt.insert_clause, [tx, ks, tbl, &stmt, ctx, time](const auto& v) -> coroutine::Task<ExecutionResult> {
+        co_return co_await visit(stmt.insert_clause, [tx, ks, tbl, &stmt, ctx, time, target](const auto& v) -> coroutine::Task<ExecutionResult> {
             using T = Decay<decltype(v)>;
 
             if constexpr (SameAs<T, Insert::NamesValues>) {
@@ -916,12 +984,18 @@ namespace cql::engine {
                             }
                             continue;
                         }
+                        if (col.key_kind != schema::KeyKind::None && eval_is_null(eval)) {
+                            co_return invalid(AutoString8("Invalid null value in condition for column ") + AutoString8(col.name));
+                        }
+                        if (col.key_kind == schema::KeyKind::PartitionKey && tbl->partition_key_col_indices.length == 1 && eval_is_empty_bytes(eval)) {
+                            co_return invalid(AutoString8("Key may not be empty"));
+                        }
                         if (!io::can_write_evaluated_as_column_value(eval, col.type, ctx)) {
                             co_return insert_incompatible_literal(ks->name, tbl->name);
                         }
                         // @note clustering columns are capped on the whole encoded key below
                         if (col.key_kind == schema::KeyKind::PartitionKey && io::evaluated_exceeds_max_key_size(eval)) {
-                            co_return insert_incompatible_literal(ks->name, tbl->name);
+                            co_return key_too_long(literal_byte_length(eval));
                         }
                     }
                 }
@@ -970,16 +1044,27 @@ namespace cql::engine {
                         }
                         ck_bytes = key::encode_clustering(*tbl, clustering_evals);
                         if (ck_bytes.length > io::MAX_CQL_KEY_VALUE_BYTES) {
-                            co_return invalid(AutoString8("Key length of ") + plexdb::to_str(S64(ck_bytes.length)) + AutoString8(" is longer than maximum of ") + plexdb::to_str(S64(io::MAX_CQL_KEY_VALUE_BYTES)));
+                            co_return key_too_long(ck_bytes.length);
                         }
                     }
                 }
 
-                if (stmt.if_not_exists) {
-                    co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("INSERT ... IF NOT EXISTS is not supported")};
-                }
                 if (auto bad_ts = validate_timestamp(*tbl, stmt.using_parameters)) {
                     co_return move(*bad_ts);
+                }
+                if (target != nullptr) {
+                    DynamicArray<Evaluated> partition_evals;
+                    for (U64 pk_ci : tbl->partition_key_col_indices) {
+                        push_back(partition_evals, evaluate(v.values[*try_get_names_idx(tbl->cols[pk_ci].name)], ctx));
+                    }
+                    *target = CasTarget{
+                        .keyspace    = ks->name,
+                        .tbl         = tbl,
+                        .pk          = key::encode_partition_key_from_evals(*tbl, partition_evals),
+                        .ck          = move(ck_bytes),
+                        .static_only = schema::has_clustering_keys(*tbl) && !needs_clustering_row,
+                    };
+                    co_return Done{};
                 }
 
                 CellStamp  stamp = stamp_of(stmt.using_parameters, tbl->options.default_ttl_ms, time);
@@ -1032,13 +1117,10 @@ namespace cql::engine {
         });
     }
 
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Update& stmt) {
+    static coroutine::Task<ExecutionResult> write_update(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Update& stmt, CasTarget* target) {
         ZoneScopedN("engine::update");
         if (auto bad_ttl = validate_using_ttl(stmt.using_parameters)) {
             co_return move(*bad_ttl);
-        }
-        if (stmt.if_) {
-            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("UPDATE ... IF is not supported")};
         }
 
         ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
@@ -1053,6 +1135,12 @@ namespace cql::engine {
         planner::MutationPlan mp = planner::plan_update(stmt, *tbl, ctx);
         if (auto err = planner::plan_failure(mp.result)) {
             co_return move(*err);
+        }
+        if (target != nullptr) {
+            if (auto failure = cas_target_of(resolved.keyspace_name, tbl, mp.locator, "updates", static_cast<bool>(stmt.if_), *target)) {
+                co_return move(*failure);
+            }
+            co_return Done{};
         }
         CellStamp stamp        = stamp_of(stmt.using_parameters, tbl->options.default_ttl_ms, time);
         auto      apply_for_ck = [&](planner::MutationPlan& mp_ref) -> coroutine::Task<void> {
@@ -1080,15 +1168,12 @@ namespace cql::engine {
         co_return Done{};
     }
 
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Delete& stmt) {
+    static coroutine::Task<ExecutionResult> write_delete(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Delete& stmt, CasTarget* target) {
         ZoneScopedN("engine::delete");
         for (const auto& param : stmt.using_parameters) {
             if (param.kind == UpdateParameter::Kind::TTL) {
                 co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("DELETE USING TTL is not implemented")};
             }
-        }
-        if (stmt.if_) {
-            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("DELETE ... IF is not supported")};
         }
 
         ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
@@ -1103,6 +1188,19 @@ namespace cql::engine {
         planner::MutationPlan mp = planner::plan_delete(stmt, *tbl, ctx);
         if (auto err = planner::plan_failure(mp.result)) {
             co_return move(*err);
+        }
+        if (target != nullptr) {
+            if (auto failure = cas_target_of(resolved.keyspace_name, tbl, mp.locator, "deletions", static_cast<bool>(stmt.if_), *target)) {
+                co_return move(*failure);
+            }
+            bool deletes_regular = mp.spec.is_full_delete;
+            for (const auto& upd : mp.spec.updates) {
+                deletes_regular = deletes_regular || !tbl->cols[upd.col_idx].is_static;
+            }
+            if (stmt.if_ && target->static_only && deletes_regular) {
+                co_return invalid(AutoString8("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to delete non static columns"));
+            }
+            co_return Done{};
         }
         CellStamp stamp            = stamp_of(stmt.using_parameters, 0, time);
         auto      apply_for_ck_del = [&](planner::MutationPlan& mp_ref) -> coroutine::Task<void> {
@@ -1130,10 +1228,834 @@ namespace cql::engine {
         co_return Done{};
     }
 
-    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Batch& stmt) {
+    // ========================================================================
+    // conditional statements
+    //   A conditional statement reads the row it checks and writes only when its condition holds.
+    //   Writers run one at a time, so the read and the write see no other write between them.
+    // ========================================================================
+    static bool is_conditional(const Insert& stmt) {
+        return stmt.if_not_exists;
+    }
+
+    template<typename T>
+    static bool is_conditional(const T& stmt) {
+        return static_cast<bool>(stmt.if_);
+    }
+
+    static coroutine::Task<ExecutionResult> write_statement(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Insert& stmt, CasTarget* target) {
+        co_return co_await write_insert(schema, tx, ctx, time, current_keyspace, stmt, target);
+    }
+
+    static coroutine::Task<ExecutionResult> write_statement(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Update& stmt, CasTarget* target) {
+        co_return co_await write_update(schema, tx, ctx, time, current_keyspace, stmt, target);
+    }
+
+    static coroutine::Task<ExecutionResult> write_statement(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const Delete& stmt, CasTarget* target) {
+        co_return co_await write_delete(schema, tx, ctx, time, current_keyspace, stmt, target);
+    }
+
+    // One IF condition, its right-hand side resolved to the type of what it compares.
+    struct ResolvedCondition {
+        enum class Part : U8 {
+            Whole,
+            Element, // a list element or map value, at `element_key`
+            Field,   // a user-type field, at `field`
+        };
+        U64         col  = 0;
+        Operator    op   = Operator::eq;
+        Part        part = Part::Whole;
+        ColumnValue element_key{Null{}};
+        U64         field = 0;
+        // The type of the compared part; for CONTAINS and CONTAINS KEY, of an element or key.
+        type::Type type;
+        // One value, or one per IN element. Null for a null value.
+        DynamicArray<ColumnValue> values;
+    };
+
+    static String8 operator_text(Operator op) {
+        switch (op) {
+            case Operator::eq:
+                return "=";
+            case Operator::lt:
+                return "<";
+            case Operator::gt:
+                return ">";
+            case Operator::le:
+                return "<=";
+            case Operator::ge:
+                return ">=";
+            case Operator::ne:
+                return "!=";
+            case Operator::in:
+                return "IN";
+            case Operator::contains:
+                return "CONTAINS";
+            case Operator::contains_key:
+                return "CONTAINS KEY";
+        }
+        return "";
+    }
+
+    static bool type_has_duration(const type::Type& t) {
+        return visit(t.value, [](const auto& v) -> bool {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, type::Basic>) {
+                return v == type::Basic::duration;
+            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
+                return type_has_duration(v.element);
+            } else if constexpr (SameAs<T, type::Set>) {
+                return type_has_duration(v.key);
+            } else if constexpr (SameAs<T, type::Map>) {
+                return type_has_duration(v.key) || type_has_duration(v.value);
+            } else if constexpr (SameAs<T, type::Tuple>) {
+                for (const auto& e : v.elements) {
+                    if (type_has_duration(e)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else {
+                for (const auto& f : v.udt->field_types) {
+                    if (type_has_duration(f)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        });
+    }
+
+    static bool has_null_element(const ColumnValue& cv) {
+        if (type_matches_tag<DynamicArray<NestedColumnValue>>(cv)) {
+            return false; // @note tuple and user-type values hold null fields
+        }
+        if (type_matches_tag<DynamicSet<NestedColumnValue>>(cv)) {
+            return contains(get<DynamicSet<NestedColumnValue>>(cv), NestedColumnValue{ColumnValue{Null{}}});
+        }
+        if (type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv)) {
+            const auto& map = get<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv);
+            for (auto it = map.begin(); it != map.end(); ++it) {
+                if (type_matches_tag<Null>((*it).first.value) || type_matches_tag<Null>((*it).second.value)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool is_list_type(const type::Type& t) {
+        return type_matches_tag<type::List>(t.value);
+    }
+
+    static bool list_has_null(const ColumnValue& cv) {
+        if (!type_matches_tag<DynamicArray<NestedColumnValue>>(cv)) {
+            return false;
+        }
+        for (const auto& e : get<DynamicArray<NestedColumnValue>>(cv)) {
+            if (type_matches_tag<Null>(e.value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A non-frozen collection holds no empty value: an empty one reads as null.
+    static bool is_multi_cell(const type::Type& t) {
+        return (type_matches_tag<type::List>(t.value) && !get<type::List>(t.value).frozen)
+            || (type_matches_tag<type::Set>(t.value) && !get<type::Set>(t.value).frozen)
+            || (type_matches_tag<type::Map>(t.value) && !get<type::Map>(t.value).frozen);
+    }
+
+    static bool is_empty_collection(const ColumnValue& cv) {
+        return (type_matches_tag<DynamicArray<NestedColumnValue>>(cv) && get<DynamicArray<NestedColumnValue>>(cv).length == 0)
+            || (type_matches_tag<DynamicSet<NestedColumnValue>>(cv) && length(get<DynamicSet<NestedColumnValue>>(cv)) == 0)
+            || (type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv) && length(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv)) == 0);
+    }
+
+    static Optional<Failure> resolve_condition_value(const Evaluated& eval, const type::Type& type, const ResolvedCondition& c, String8 col_name, const EvalContext& ctx, DynamicArray<ColumnValue>& out) {
+        if (eval_is_unset(eval)) {
+            return invalid(AutoString8("Invalid 'unset' value in condition"));
+        }
+        if (eval_is_null(eval)) {
+            if (c.op != Operator::eq && c.op != Operator::ne && c.op != Operator::in) {
+                return invalid(AutoString8("Invalid comparison with null for operator \"") + AutoString8(operator_text(c.op)) + AutoString8("\""));
+            }
+            push_back(out, ColumnValue{Null{}});
+            return {};
+        }
+        // @note `{}` parses as an empty set, which also spells an empty map
+        bool empty_curly = (type_matches_tag<SetLiteral>(eval.value) && get<SetLiteral>(eval.value).keys.length == 0)
+                        || (type_matches_tag<MapLiteral>(eval.value) && get<MapLiteral>(eval.value).key_values.length == 0);
+        Optional<ColumnValue> cv;
+        if (empty_curly && type_matches_tag<type::Map>(type.value)) {
+            cv = ColumnValue{DynamicMap<NestedColumnValue, NestedColumnValue>{}};
+        } else if (empty_curly && type_matches_tag<type::Set>(type.value)) {
+            cv = ColumnValue{DynamicSet<NestedColumnValue>{}};
+        } else {
+            cv = io::resolve_evaluated(eval, type, ctx);
+        }
+        if (!cv) {
+            return invalid(AutoString8("Invalid value for column ") + AutoString8(col_name) + AutoString8(" in condition"));
+        }
+        if (has_null_element(*cv) || (is_list_type(type) && list_has_null(*cv))) {
+            return invalid(AutoString8("null is not supported inside collections"));
+        }
+        if (c.part == ResolvedCondition::Part::Whole && is_multi_cell(type) && is_empty_collection(*cv)) {
+            if (c.op != Operator::eq && c.op != Operator::ne && c.op != Operator::in) {
+                return invalid(AutoString8("Invalid comparison with null for operator \"") + AutoString8(operator_text(c.op)) + AutoString8("\""));
+            }
+            *cv = ColumnValue{Null{}};
+        }
+        push_back(out, move(*cv));
+        return {};
+    }
+
+    static Optional<Failure> resolve_condition(const schema::Table& tbl, const Condition& cond, const EvalContext& ctx, ResolvedCondition& out) {
+        Optional<U64> ci = schema::find_column(tbl, cond.selection.column.identifier);
+        if (!ci) {
+            return invalid(AutoString8("Undefined column name ") + AutoString8(cond.selection.column.identifier));
+        }
+        const schema::Column& col = tbl.cols[*ci];
+        if (col.key_kind != schema::KeyKind::None) {
+            return invalid(AutoString8("PRIMARY KEY column '") + AutoString8(col.name) + AutoString8("' cannot have IF conditions"));
+        }
+        out.col  = *ci;
+        out.op   = cond.op;
+        out.type = col.type;
+
+        if (cond.selection.access) {
+            const auto& access = *cond.selection.access;
+            if (type_matches_tag<SimpleSelection::FieldAccess>(access)) {
+                const String8 field = get<SimpleSelection::FieldAccess>(access).field;
+                if (!type_matches_tag<type::UdtRef>(col.type.value)) {
+                    return invalid(AutoString8("Invalid field selection: ") + AutoString8(col.name) + AutoString8(" is not a user type"));
+                }
+                const type::UDT* udt   = get<type::UdtRef>(col.type.value).udt;
+                bool             found = false;
+                for (U64 fi = 0; fi < udt->field_names.length; fi++) {
+                    if (udt->field_names[fi] == field) {
+                        out.part  = ResolvedCondition::Part::Field;
+                        out.field = fi;
+                        out.type  = udt->field_types[fi];
+                        found     = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    return invalid(AutoString8("Unknown field ") + AutoString8(field) + AutoString8(" in user type ") + AutoString8(udt->name));
+                }
+            } else {
+                Evaluated key = evaluate(get<SimpleSelection::Subscript>(access).index, ctx);
+                if (eval_is_unset(key)) {
+                    return invalid(AutoString8("Invalid 'unset' value in condition"));
+                }
+                type::Type key_type;
+                if (type_matches_tag<type::List>(col.type.value)) {
+                    key_type = type::create_basic(type::Basic::int_);
+                    out.type = get<type::List>(col.type.value).element;
+                } else if (type_matches_tag<type::Map>(col.type.value)) {
+                    key_type = get<type::Map>(col.type.value).key;
+                    out.type = get<type::Map>(col.type.value).value;
+                } else {
+                    return invalid(AutoString8("Invalid element access syntax for non-collection column ") + AutoString8(col.name));
+                }
+                if (eval_is_null(key)) {
+                    return invalid(AutoString8("Invalid null value for ") + AutoString8(type_matches_tag<type::List>(col.type.value) ? "list index" : "map key"));
+                }
+                Optional<ColumnValue> key_cv = io::resolve_evaluated(key, key_type, ctx);
+                if (!key_cv) {
+                    return invalid(AutoString8("Invalid element key for column ") + AutoString8(col.name));
+                }
+                out.part        = ResolvedCondition::Part::Element;
+                out.element_key = move(*key_cv);
+            }
+        }
+
+        if (cond.op == Operator::contains || cond.op == Operator::contains_key) {
+            if (out.part != ResolvedCondition::Part::Whole) {
+                return Failure{.kind = FailureKind::SyntaxError, .message = AutoString8("CONTAINS cannot apply to an element of ") + AutoString8(col.name)};
+            }
+            if (cond.op == Operator::contains_key) {
+                if (!type_matches_tag<type::Map>(col.type.value)) {
+                    return invalid(AutoString8("Cannot use CONTAINS KEY on non-map column ") + AutoString8(col.name));
+                }
+                out.type = get<type::Map>(col.type.value).key;
+            } else if (type_matches_tag<type::List>(col.type.value)) {
+                out.type = get<type::List>(col.type.value).element;
+            } else if (type_matches_tag<type::Set>(col.type.value)) {
+                out.type = get<type::Set>(col.type.value).key;
+            } else if (type_matches_tag<type::Map>(col.type.value)) {
+                out.type = get<type::Map>(col.type.value).value;
+            } else {
+                return invalid(AutoString8("Cannot use CONTAINS on non-collection column ") + AutoString8(col.name));
+            }
+        }
+
+        bool slice = cond.op == Operator::lt || cond.op == Operator::le || cond.op == Operator::gt || cond.op == Operator::ge;
+        if (slice && type_has_duration(out.type)) {
+            return invalid(AutoString8("Slice conditions ( ") + AutoString8(operator_text(cond.op)) + AutoString8(" ) are not supported on durations"));
+        }
+
+        if (cond.op != Operator::in) {
+            return resolve_condition_value(evaluate(cond.value, ctx), out.type, out, col.name, ctx, out.values);
+        }
+        auto resolve_terms = [&](const DynamicArray<Term>& elements) -> Optional<Failure> {
+            for (const Term& e : elements) {
+                if (auto failure = resolve_condition_value(evaluate(e, ctx), out.type, out, col.name, ctx, out.values)) {
+                    return failure;
+                }
+            }
+            return {};
+        };
+        if (type_matches_tag<TupleLiteral>(cond.value.value)) {
+            return resolve_terms(get<TupleLiteral>(cond.value.value).elements);
+        }
+        Evaluated rhs = evaluate(cond.value, ctx);
+        if (eval_is_unset(rhs)) {
+            return invalid(AutoString8("Invalid 'unset' value in condition"));
+        }
+        if (eval_is_null(rhs)) {
+            return invalid(AutoString8("Invalid null list in IN condition"));
+        }
+        if (type_matches_tag<TupleLiteral>(rhs.value)) {
+            return resolve_terms(get<TupleLiteral>(rhs.value).elements);
+        }
+        if (type_matches_tag<ListOrVectorLiteral>(rhs.value)) {
+            return resolve_terms(get<ListOrVectorLiteral>(rhs.value).elements);
+        }
+        if (type_matches_tag<ColumnValue>(rhs.value) && type_matches_tag<DynamicArray<NestedColumnValue>>(get<ColumnValue>(rhs.value))) {
+            for (const auto& e : get<DynamicArray<NestedColumnValue>>(get<ColumnValue>(rhs.value))) {
+                if (auto failure = resolve_condition_value(Evaluated{e.value}, out.type, out, col.name, ctx, out.values)) {
+                    return failure;
+                }
+            }
+            return {};
+        }
+        return invalid(AutoString8("Invalid IN condition on column ") + AutoString8(col.name));
+    }
+
+    // The part of `whole` a condition compares, or Null when it is absent.
+    static ColumnValue condition_part(const ResolvedCondition& c, const ColumnValue& whole) {
+        switch (c.part) {
+            case ResolvedCondition::Part::Whole:
+                return whole;
+            case ResolvedCondition::Part::Field:
+                if (type_matches_tag<DynamicArray<NestedColumnValue>>(whole) && c.field < get<DynamicArray<NestedColumnValue>>(whole).length) {
+                    return get<DynamicArray<NestedColumnValue>>(whole)[c.field].value;
+                }
+                return ColumnValue{Null{}};
+            case ResolvedCondition::Part::Element:
+                if (type_matches_tag<DynamicArray<NestedColumnValue>>(whole) && type_matches_tag<S32>(c.element_key)) {
+                    const auto& list = get<DynamicArray<NestedColumnValue>>(whole);
+                    S32         i    = get<S32>(c.element_key);
+                    return i >= 0 && U64(i) < list.length ? list[U64(i)].value : ColumnValue{Null{}};
+                }
+                if (type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(whole)) {
+                    const auto* v = find(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(whole), NestedColumnValue{c.element_key});
+                    return v != nullptr ? v->value : ColumnValue{Null{}};
+                }
+                return ColumnValue{Null{}};
+        }
+        return ColumnValue{Null{}};
+    }
+
+    static bool values_equal(const ColumnValue& a, const ColumnValue& b, const type::Type& type) {
+        bool a_null = type_matches_tag<Null>(a);
+        bool b_null = type_matches_tag<Null>(b);
+        if (a_null || b_null) {
+            return a_null == b_null;
+        }
+        // @note duration has no order, only equality
+        return type_has_duration(type) ? NestedColumnValue{a} == NestedColumnValue{b} : compare_typed_values(a, b, type) == 0;
+    }
+
+    static bool condition_holds(const ResolvedCondition& c, const ColumnValue& whole) {
+        ColumnValue cur = condition_part(c, whole);
+        switch (c.op) {
+            case Operator::eq:
+                return values_equal(cur, c.values[0], c.type);
+            case Operator::ne:
+                return !values_equal(cur, c.values[0], c.type);
+            case Operator::in:
+                for (const ColumnValue& v : c.values) {
+                    if (values_equal(cur, v, c.type)) {
+                        return true;
+                    }
+                }
+                return false;
+            case Operator::lt:
+            case Operator::le:
+            case Operator::gt:
+            case Operator::ge: {
+                if (type_matches_tag<Null>(cur)) {
+                    return false;
+                }
+                S32 cmp = compare_typed_values(cur, c.values[0], c.type);
+                return c.op == Operator::lt ? cmp < 0 : c.op == Operator::le ? cmp <= 0
+                                                  : c.op == Operator::gt     ? cmp > 0
+                                                                             : cmp >= 0;
+            }
+            case Operator::contains:
+            case Operator::contains_key: {
+                const ColumnValue& needle = c.values[0];
+                if (type_matches_tag<Null>(cur) || type_matches_tag<Null>(needle)) {
+                    return false;
+                }
+                if (type_matches_tag<DynamicArray<NestedColumnValue>>(cur)) {
+                    for (const auto& e : get<DynamicArray<NestedColumnValue>>(cur)) {
+                        if (values_equal(e.value, needle, c.type)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                if (type_matches_tag<DynamicSet<NestedColumnValue>>(cur)) {
+                    return contains(get<DynamicSet<NestedColumnValue>>(cur), NestedColumnValue{needle});
+                }
+                if (type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(cur)) {
+                    const auto& map = get<DynamicMap<NestedColumnValue, NestedColumnValue>>(cur);
+                    if (c.op == Operator::contains_key) {
+                        return find(map, NestedColumnValue{needle}) != nullptr;
+                    }
+                    for (auto it = map.begin(); it != map.end(); ++it) {
+                        if (values_equal((*it).second.value, needle, c.type)) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // One statement of a conditional statement or batch.
+    struct CasCheck {
+        CasTarget                       target;
+        bool                            conditional   = false;
+        bool                            if_not_exists = false;
+        bool                            if_exists     = false;
+        DynamicArray<ResolvedCondition> conditions;
+    };
+
+    // What a conditional statement read of the row it checks.
+    struct CasRead {
+        // One value per table column, key columns included; Null where absent.
+        DynamicArray<ColumnValue> values;
+        DynamicArray<U8>          ck;
+        bool                      row_exists  = false;
+        bool                      static_live = false;
+    };
+
+    static void fill_key_values(const schema::Table* tbl, TArrayView<const U8, U16> pk, TArrayView<const U8, U16> ck, DynamicArray<ColumnValue>& values) {
+        DynamicArray<ColumnValue> pk_values = key::decode_partition_key(*tbl, pk);
+        for (U64 i = 0; i < pk_values.length; i++) {
+            values[tbl->partition_key_col_indices[i]] = move(pk_values[i]);
+        }
+        if (ck.length > 0) {
+            DynamicArray<ColumnValue> ck_values = key::decode_clustering(*tbl, ck);
+            for (U64 i = 0; i < ck_values.length && i < tbl->clustering_key_col_indices.length; i++) {
+                values[tbl->clustering_key_col_indices[i]] = move(ck_values[i]);
+            }
+        }
+    }
+
+    // `first_row`: a static-only check reads the partition's first live row along with its
+    // static row, so a batch can report it.
+    static coroutine::Task<CasRead> read_checked_row(pager::WriteHandle tx, const CasTarget& t, S64 now_ms, bool first_row) {
+        const schema::Table*      tbl = t.tbl;
+        TArrayView<const U8, U16> pk(t.pk.ptr, U16(t.pk.length));
+        cells::Row                row = co_await read_live_row(tx, tbl, pk, TArrayView<const U8, U16>(t.ck.ptr, U16(t.ck.length)));
+        CasRead                   out{.values = {}, .ck = t.ck, .row_exists = false, .static_live = false};
+        for (U64 si : tbl->static_col_indices) {
+            out.static_live = out.static_live || cells::has_value(row, si);
+        }
+        if (t.static_only) {
+            out.row_exists = out.static_live;
+            if (first_row || !out.static_live) {
+                if (Optional<LiveRow> live = co_await read_first_live_row(tx, tbl, pk, now_ms)) {
+                    out.ck = move(live->ck);
+                    row    = move(live->row);
+                }
+            }
+        } else {
+            DynamicArray<U64> live_slots = liveness_slots(tbl);
+            out.row_exists               = cells::row_liveness(row, TArrayView<const U64, U64>(live_slots.ptr, live_slots.length), now_ms).live;
+        }
+        out.values = cells::empty_row(tbl->cols.length).values;
+        for (U64 i = 0; i < tbl->cols.length; i++) {
+            if (tbl->cols[i].key_kind == schema::KeyKind::None && cells::has_value(row, i)) {
+                out.values[i] = move(row.values[i]);
+            }
+        }
+        fill_key_values(tbl, pk, TArrayView<const U8, U16>(out.ck.ptr, U16(out.ck.length)), out.values);
+        co_return out;
+    }
+
+    static bool check_holds(const CasCheck& check, const CasRead& read) {
+        if (check.if_not_exists) {
+            return !read.row_exists;
+        }
+        if (check.if_exists) {
+            return read.row_exists;
+        }
+        for (const auto& c : check.conditions) {
+            if (!condition_holds(c, read.values[c.col])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether a check that did not apply reports the row it read.
+    static bool reports_row(const CasCheck& check, const CasRead& read) {
+        if (check.if_not_exists || check.if_exists) {
+            return read.row_exists;
+        }
+        if (read.row_exists) {
+            return true;
+        }
+        for (const auto& c : check.conditions) {
+            if (check.target.tbl->cols[c.col].is_static && read.static_live) {
+                return true;
+            }
+        }
+        return check.target.static_only && read.ck.length > 0;
+    }
+
+    static bool same_bytes(const DynamicArray<U8>& a, const DynamicArray<U8>& b) {
+        return a.length == b.length && (a.length == 0 || os::memory_compare(a.ptr, b.ptr, a.length) == 0);
+    }
+
+    static void push_column(DynamicArray<U64>& cols, U64 ci) {
+        for (U64 c : cols) {
+            if (c == ci) {
+                return;
+            }
+        }
+        push_back(cols, ci);
+    }
+
+    // `[applied]`, then for a statement that did not apply the values it read: of the columns its
+    // conditions name (regular before static), or of every column for IF EXISTS and IF NOT
+    // EXISTS. A batch also reports each row's primary key, one row per row it checked.
+    static U64 send_cas_result(RowSink sink, String8 keyspace, bool applied, bool is_batch, TArrayView<const CasCheck, U64> checks, TArrayView<const CasRead, U64> reads) {
+        const schema::Table* tbl = checks[0].target.tbl;
+        DynamicArray<U64>    cols;
+        if (!applied) {
+            if (is_batch) {
+                for (U64 ci : tbl->partition_key_col_indices) {
+                    push_column(cols, ci);
+                }
+                for (U64 ci : tbl->clustering_key_col_indices) {
+                    push_column(cols, ci);
+                }
+            }
+            bool every_column = false;
+            for (const auto& check : checks) {
+                every_column = every_column || check.if_exists || check.if_not_exists;
+            }
+            if (every_column) {
+                for (U64 ci : tbl->select_star_col_indices) {
+                    push_column(cols, ci);
+                }
+            } else {
+                for (const auto& check : checks) {
+                    for (const auto& c : check.conditions) {
+                        if (!tbl->cols[c.col].is_static) {
+                            push_column(cols, c.col);
+                        }
+                    }
+                    for (const auto& c : check.conditions) {
+                        if (tbl->cols[c.col].is_static) {
+                            push_column(cols, c.col);
+                        }
+                    }
+                }
+            }
+        }
+
+        DynamicArray<U64> shown;
+        if (!applied) {
+            for (U64 i = 0; i < checks.length; i++) {
+                if (!checks[i].conditional || !reports_row(checks[i], reads[i])) {
+                    continue;
+                }
+                bool duplicate = false;
+                for (U64 j : shown) {
+                    duplicate = duplicate || same_bytes(reads[j].ck, reads[i].ck);
+                }
+                if (!duplicate) {
+                    push_back(shown, i);
+                }
+            }
+            for (U64 a = 1; a < shown.length; a++) {
+                for (U64 b = a; b > 0; b--) {
+                    const DynamicArray<U8>& x = reads[shown[b - 1]].ck;
+                    const DynamicArray<U8>& y = reads[shown[b]].ck;
+                    // @note an empty key (a static row) sorts first
+                    bool y_first = y.length == 0 ? x.length > 0 : x.length > 0 && key::compare_clustering(*tbl, TArrayView<const U8, U16>(y.ptr, U16(y.length)), TArrayView<const U8, U16>(x.ptr, U16(x.length))) == Ordering::Less;
+                    if (!y_first) {
+                        break;
+                    }
+                    swap(shown[b - 1], shown[b]);
+                }
+            }
+            if (!is_batch && shown.length > 1) {
+                resize(shown, 1_u64);
+            }
+        }
+        // @note a statement that did not apply but read nothing reports only [applied]
+        if (shown.length == 0) {
+            resize(cols, 0_u64);
+        }
+
+        DynamicArray<ResultColumn> columns;
+        push_back(columns, ResultColumn{.name = AutoString8("[applied]"), .type = type::create_basic(type::Basic::boolean)});
+        for (U64 ci : cols) {
+            push_back(columns, ResultColumn{.name = AutoString8(tbl->cols[ci].name), .type = tbl->cols[ci].type});
+        }
+        if (sink.begin == nullptr) {
+            return 0;
+        }
+        sink.begin(sink.context, ResultSpec{
+                                     .keyspace = keyspace, .table = tbl->name, .columns = {columns.ptr, columns.length}
+        });
+        DynamicArray<ColumnValue> row;
+        if (shown.length == 0) {
+            push_back(row, ColumnValue{U8(applied ? 1 : 0)});
+            sink.row(sink.context, {row.ptr, row.length});
+            return 1;
+        }
+        for (U64 i : shown) {
+            resize(row, 0_u64);
+            push_back(row, ColumnValue{U8(0)});
+            for (U64 ci : cols) {
+                push_back(row, reads[i].values[ci]);
+            }
+            sink.row(sink.context, {row.ptr, row.length});
+        }
+        return shown.length;
+    }
+
+    template<typename T>
+    static coroutine::Task<Optional<Failure>> prepare_check(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, const T& stmt, CasCheck& check) {
+        check.conditional = is_conditional(stmt);
+        if (check.conditional && has_using_timestamp(stmt.using_parameters)) {
+            co_return invalid(AutoString8("Cannot provide custom timestamp for conditional updates"));
+        }
+        if constexpr (SameAs<T, Insert>) {
+            check.if_not_exists = check.conditional;
+        } else if (check.conditional && type_matches_tag<IfExists>(*stmt.if_)) {
+            check.if_exists = true;
+        } else if (check.conditional) {
+            ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
+            if (resolved.failure) {
+                co_return move(*resolved.failure);
+            }
+            for (const Condition& cond : get<IfConditions>(*stmt.if_).conditions) {
+                ResolvedCondition condition;
+                if (auto failure = resolve_condition(*resolved.table, cond, ctx, condition)) {
+                    co_return failure;
+                }
+                push_back(check.conditions, move(condition));
+            }
+        }
+        ExecutionResult collected = co_await write_statement(schema, tx, ctx, time, current_keyspace, stmt, &check.target);
+        if (type_matches_tag<Failure>(collected)) {
+            co_return move(get<Failure>(collected));
+        }
+        if (!check.conditional) {
+            co_return Optional<Failure>{};
+        }
+        const schema::Table* tbl = check.target.tbl;
+        if (planner::table_has_counter(*tbl)) {
+            co_return invalid(AutoString8("Conditional updates are not supported on counter tables"));
+        }
+        for (const auto& c : check.conditions) {
+            if (check.target.static_only && !tbl->cols[c.col].is_static) {
+                if constexpr (SameAs<T, Delete>) {
+                    co_return invalid(AutoString8("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to use IF conditions on non static columns"));
+                } else {
+                    co_return invalid(AutoString8("Some clustering keys are missing: ") + AutoString8(tbl->cols[tbl->clustering_key_col_indices[0]].name));
+                }
+            }
+        }
+        co_return Optional<Failure>{};
+    }
+
+    // `stmt` holds one statement unless `is_batch`; at least one of them is conditional.
+    static coroutine::Task<ExecutionResult> execute_conditional(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, RowSink sink, const Batch& stmt, bool is_batch) {
+        ZoneScopedN("engine::conditional");
+        if (is_batch && has_using_timestamp(stmt.using_parameters)) {
+            co_return invalid(AutoString8("Cannot provide custom timestamp for conditional BATCH"));
+        }
+        if (stmt.kind == Batch::Kind::COUNTER) {
+            co_return invalid(AutoString8("Cannot provide conditions on counter BATCH"));
+        }
+        DynamicArray<CasCheck> checks;
+        for (const auto& mod : stmt.statements) {
+            CasCheck          check;
+            Optional<Failure> failure = co_await visit(mod.value, [&](const auto& m) -> coroutine::Task<Optional<Failure>> {
+                co_return co_await prepare_check(schema, tx, ctx, time, current_keyspace, m, check);
+            });
+            if (failure) {
+                co_return move(*failure);
+            }
+            if (checks.length > 0) {
+                if (check.target.tbl != checks[0].target.tbl) {
+                    co_return invalid(AutoString8("Batch with conditions cannot span multiple tables"));
+                }
+                if (!same_bytes(check.target.pk, checks[0].target.pk)) {
+                    co_return invalid(AutoString8("Batch with conditions cannot span multiple partitions"));
+                }
+            }
+            push_back(checks, move(check));
+        }
+
+        DynamicArray<CasRead> reads;
+        bool                  applied = true;
+        for (const auto& check : checks) {
+            push_back(reads, co_await read_checked_row(tx, check.target, time.now_ms, is_batch));
+            if (check.conditional) {
+                applied = applied && check_holds(check, reads[reads.length - 1]);
+            }
+        }
+
+        if (applied) {
+            for (const auto& mod : stmt.statements) {
+                ExecutionResult written = co_await visit(mod.value, [&](const auto& m) -> coroutine::Task<ExecutionResult> {
+                    co_return co_await write_statement(schema, tx, ctx, time, current_keyspace, m, nullptr);
+                });
+                if (type_matches_tag<Failure>(written)) {
+                    co_return written;
+                }
+            }
+        }
+        String8 keyspace = checks[0].target.keyspace;
+        U64     count    = send_cas_result(sink, keyspace, applied, is_batch, {checks.ptr, checks.length}, {reads.ptr, reads.length});
+        co_return Rows{.count = count};
+    }
+
+    // Cassandra's default batch_size_fail_threshold.
+    constexpr U64 MAX_BATCH_BYTES = 50_u64 * 1024_u64;
+
+    static U64 term_data_size(const Term& term) {
+        return visit(term.value, [](const auto& v) -> U64 {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, Literal>) {
+                return visit(v.value, [](const auto& lit) -> U64 {
+                    using L = RemoveCVRef<decltype(lit)>;
+                    if constexpr (SameAs<L, AutoString8>) {
+                        return lit.length;
+                    } else if constexpr (SameAs<L, Blob> || SameAs<L, Hex>) {
+                        return lit.value.length;
+                    } else {
+                        return 8;
+                    }
+                });
+            } else if constexpr (SameAs<T, ListOrVectorLiteral> || SameAs<T, TupleLiteral>) {
+                U64 n = 0;
+                for (const Term& e : v.elements) {
+                    n += term_data_size(e);
+                }
+                return n;
+            } else if constexpr (SameAs<T, SetLiteral>) {
+                U64 n = 0;
+                for (const Term& e : v.keys) {
+                    n += term_data_size(e);
+                }
+                return n;
+            } else if constexpr (SameAs<T, MapLiteral>) {
+                U64 n = 0;
+                for (const auto& kv : v.key_values) {
+                    n += term_data_size(kv.first) + term_data_size(kv.second);
+                }
+                return n;
+            } else {
+                return 8;
+            }
+        });
+    }
+
+    // The size of the values a batch writes, as its size limit counts it.
+    static U64 batch_data_size(const Batch& stmt) {
+        U64 n = 0;
+        for (const auto& mod : stmt.statements) {
+            if (type_matches_tag<Insert>(mod.value) && type_matches_tag<Insert::NamesValues>(get<Insert>(mod.value).insert_clause)) {
+                for (const Term& t : get<Insert::NamesValues>(get<Insert>(mod.value).insert_clause).values) {
+                    n += term_data_size(t);
+                }
+            } else if (type_matches_tag<Update>(mod.value)) {
+                for (const auto& a : get<Update>(mod.value).assignments) {
+                    n += type_matches_tag<Literal>(a.value.value) ? term_data_size(Term{.value = get<Literal>(a.value.value)}) : 8;
+                }
+            }
+        }
+        return n;
+    }
+
+    // A COUNTER batch holds only counter updates; a LOGGED batch none; no batch both kinds.
+    static Optional<Failure> validate_batch_kinds(const schema::Schema& schema, String8 current_keyspace, const Batch& stmt) {
+        bool any_counter = false;
+        bool any_regular = false;
+        for (const auto& mod : stmt.statements) {
+            const TableName& name     = visit(mod.value, [](const auto& m) -> const TableName& {
+                return m.table;
+            });
+            ResolvedTable    resolved = resolve_table(schema, name, current_keyspace, Access::Write);
+            if (resolved.failure) {
+                continue;
+            }
+            bool counter = planner::table_has_counter(*resolved.table);
+            any_counter  = any_counter || counter;
+            any_regular  = any_regular || !counter;
+        }
+        if (stmt.kind == Batch::Kind::COUNTER && any_regular) {
+            return invalid(AutoString8("Only counter mutations are allowed in COUNTER batches"));
+        }
+        if (any_counter && any_regular) {
+            return invalid(AutoString8("Counter and non-counter mutations cannot exist in the same batch"));
+        }
+        if (stmt.kind == Batch::Kind::LOGGED && any_counter) {
+            return invalid(AutoString8("Cannot include a counter statement in a logged batch"));
+        }
+        return {};
+    }
+
+    template<typename T>
+    static Batch single_statement_batch(const T& stmt) {
+        Batch batch{.kind = Batch::Kind::LOGGED, .using_parameters = {}, .statements = {}};
+        push_back(batch.statements, Batch::ModificationStatement{.value = stmt});
+        return batch;
+    }
+
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, RowSink sink, const Insert& stmt) {
+        if (is_conditional(stmt)) {
+            co_return co_await execute_conditional(schema, tx, ctx, time, current_keyspace, sink, single_statement_batch(stmt), false);
+        }
+        co_return co_await write_insert(schema, tx, ctx, time, current_keyspace, stmt, nullptr);
+    }
+
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, RowSink sink, const Update& stmt) {
+        if (is_conditional(stmt)) {
+            co_return co_await execute_conditional(schema, tx, ctx, time, current_keyspace, sink, single_statement_batch(stmt), false);
+        }
+        co_return co_await write_update(schema, tx, ctx, time, current_keyspace, stmt, nullptr);
+    }
+
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, RowSink sink, const Delete& stmt) {
+        if (is_conditional(stmt)) {
+            co_return co_await execute_conditional(schema, tx, ctx, time, current_keyspace, sink, single_statement_batch(stmt), false);
+        }
+        co_return co_await write_delete(schema, tx, ctx, time, current_keyspace, stmt, nullptr);
+    }
+
+    coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, RowSink sink, const Batch& stmt) {
         ZoneScopedN("engine::batch");
         // @note batch-level USING TIMESTAMP/TTL falls through to children that don't supply their own.
         bool batch_timestamp = has_using_timestamp(stmt.using_parameters);
+        bool any_conditional = false;
         for (const auto& mod : stmt.statements) {
             bool child_timestamp = visit(mod.value, [](const auto& m) {
                 return has_using_timestamp(m.using_parameters);
@@ -1141,36 +2063,38 @@ namespace cql::engine {
             if (batch_timestamp && child_timestamp) {
                 co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Timestamp must be set either on BATCH or individual statements")};
             }
+            any_conditional = any_conditional || visit(mod.value, [](const auto& m) {
+                                  return is_conditional(m);
+                              });
         }
         if (batch_timestamp && stmt.kind == Batch::Kind::COUNTER) {
             co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Cannot provide custom timestamp for counter BATCH")};
         }
+        if (auto failure = validate_batch_kinds(schema, current_keyspace, stmt)) {
+            co_return move(*failure);
+        }
+        // @note as in Cassandra, only a batch of several mutations is held to the limit
+        if (stmt.statements.length > 1 && batch_data_size(stmt) > MAX_BATCH_BYTES) {
+            co_return invalid(AutoString8("Batch too large"));
+        }
 
-        auto run_child = [&schema, tx, &ctx, time, current_keyspace, &stmt](const auto& m) -> coroutine::Task<ExecutionResult> {
-            using M     = Decay<decltype(m)>;
-            M child_mod = m;
-            if (child_mod.using_parameters.length == 0) {
-                for (const auto& p : stmt.using_parameters) {
-                    push_back(child_mod.using_parameters, p);
+        Batch children = stmt;
+        for (auto& mod : children.statements) {
+            visit(mod.value, [&stmt](auto& m) {
+                if (m.using_parameters.length == 0) {
+                    for (const auto& p : stmt.using_parameters) {
+                        push_back(m.using_parameters, p);
+                    }
                 }
-            }
-            bool has_conditional = false;
-            if constexpr (SameAs<M, Insert>) {
-                has_conditional = child_mod.if_not_exists;
-            } else {
-                has_conditional = static_cast<bool>(child_mod.if_);
-            }
-            if (has_conditional) {
-                co_return Failure{
-                    .kind    = FailureKind::Invalid,
-                    .message = AutoString8("Conditional statements (IF / IF NOT EXISTS) inside BATCH are not supported"),
-                };
-            }
-            co_return co_await execute_mutation(schema, tx, ctx, time, current_keyspace, child_mod);
-        };
-
-        for (const auto& mod : stmt.statements) {
-            ExecutionResult child_res = co_await visit(mod.value, run_child);
+            });
+        }
+        if (any_conditional) {
+            co_return co_await execute_conditional(schema, tx, ctx, time, current_keyspace, sink, children, true);
+        }
+        for (const auto& mod : children.statements) {
+            ExecutionResult child_res = co_await visit(mod.value, [&](const auto& m) -> coroutine::Task<ExecutionResult> {
+                co_return co_await write_statement(schema, tx, ctx, time, current_keyspace, m, nullptr);
+            });
             if (type_matches_tag<Failure>(child_res)) {
                 co_return child_res;
             }

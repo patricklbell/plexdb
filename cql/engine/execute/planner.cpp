@@ -303,6 +303,107 @@ namespace cql::planner {
         return false;
     }
 
+    // The primary-key column a relation compares to null, if any.
+    static Optional<AutoString8> where_null_key_column(const WhereClause& where, const schema::Table& tbl) {
+        for (const auto& rel : where.relations) {
+            if (!type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
+                continue;
+            }
+            const auto& r = get<WhereClause::ColumnExpressionRelation>(rel.value);
+            if (!term_is_literal_null(r.value)) {
+                continue;
+            }
+            Optional<U64> ci = schema::find_column(tbl, r.column.identifier);
+            if (ci && tbl.cols[*ci].key_kind != schema::KeyKind::None) {
+                return AutoString8(r.column.identifier);
+            }
+        }
+        return {};
+    }
+
+    // Cassandra's name for the kind of a constant, as its messages print it.
+    static String8 constant_kind(const Literal& lit) {
+        return visit(lit.value, [](const auto& v) -> String8 {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, S64> || SameAs<T, VarInt>) {
+                return "INTEGER";
+            } else if constexpr (SameAs<T, F64>) {
+                return "FLOAT";
+            } else if constexpr (SameAs<T, AutoString8>) {
+                return "STRING";
+            } else if constexpr (SameAs<T, bool>) {
+                return "BOOLEAN";
+            } else if constexpr (SameAs<T, UUID>) {
+                return "UUID";
+            } else if constexpr (SameAs<T, Duration>) {
+                return "DURATION";
+            } else {
+                return "HEX";
+            }
+        });
+    }
+
+    static AutoString8 constant_text(const Literal& lit) {
+        return visit(lit.value, [](const auto& v) -> AutoString8 {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, S64>) {
+                return plexdb::to_str(v);
+            } else if constexpr (SameAs<T, F64>) {
+                return AutoString8(fmt("%g", v));
+            } else if constexpr (SameAs<T, AutoString8>) {
+                return AutoString8(v);
+            } else if constexpr (SameAs<T, bool>) {
+                return AutoString8(v ? "true" : "false");
+            } else {
+                return AutoString8("...");
+            }
+        });
+    }
+
+    static Optional<AutoString8> key_value_type_error(const Evaluated& eval, const schema::Column& col, const EvalContext& ctx) {
+        if (is_null_eval(eval) || (type_matches_tag<Literal>(eval.value) && type_matches_tag<Unset>(get<Literal>(eval.value).value))) {
+            return {};
+        }
+        if (io::can_write_evaluated_as_column_value(eval, col.type, ctx)) {
+            return {};
+        }
+        if (type_matches_tag<Literal>(eval.value)) {
+            const Literal& lit = get<Literal>(eval.value);
+            return AutoString8("Invalid ") + AutoString8(constant_kind(lit)) + AutoString8(" constant (") + constant_text(lit) + AutoString8(") for \"") + AutoString8(col.name) + AutoString8("\" of type ") + to_str(col.type);
+        }
+        return AutoString8("Invalid value for \"") + AutoString8(col.name) + AutoString8("\" of type ") + to_str(col.type);
+    }
+
+    // A primary-key relation whose value the key column's type cannot hold.
+    static Optional<AutoString8> where_key_type_error(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
+        for (const auto& rel : where.relations) {
+            if (!type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
+                continue;
+            }
+            const auto&   r  = get<WhereClause::ColumnExpressionRelation>(rel.value);
+            Optional<U64> ci = schema::find_column(tbl, r.column.identifier);
+            if (!ci || tbl.cols[*ci].key_kind == schema::KeyKind::None || r.operator_ == Operator::contains || r.operator_ == Operator::contains_key) {
+                continue;
+            }
+            Evaluated eval = evaluate(r.value, ctx);
+            if (r.operator_ != Operator::in) {
+                if (auto err = key_value_type_error(eval, tbl.cols[*ci], ctx)) {
+                    return err;
+                }
+                continue;
+            }
+            const DynamicArray<Term>* elements = type_matches_tag<TupleLiteral>(eval.value)        ? &get<TupleLiteral>(eval.value).elements
+                                               : type_matches_tag<ListOrVectorLiteral>(eval.value) ? &get<ListOrVectorLiteral>(eval.value).elements
+                                                                                                   : nullptr;
+            for (U64 i = 0; elements != nullptr && i < elements->length; i++) {
+                if (auto err = key_value_type_error(evaluate((*elements)[i], ctx), tbl.cols[*ci], ctx)) {
+                    return err;
+                }
+            }
+        }
+        return {};
+    }
+
     static bool is_slice_operator(Operator op) {
         return op == Operator::lt || op == Operator::le || op == Operator::gt || op == Operator::ge;
     }
@@ -1107,6 +1208,19 @@ namespace cql::planner {
             return plan;
         }
 
+        if (stmt.where) {
+            if (Optional<AutoString8> col = where_null_key_column(*stmt.where, tbl)) {
+                plan.result.error   = PlanError::Invalid;
+                plan.result.context = AutoString8("Invalid null value in condition for column ") + *col;
+                return plan;
+            }
+            if (Optional<AutoString8> err = where_key_type_error(*stmt.where, tbl, ctx)) {
+                plan.result.error   = PlanError::Invalid;
+                plan.result.context = move(*err);
+                return plan;
+            }
+        }
+
         if (stmt.where && where_has_null_counter_predicate(*stmt.where, tbl)) {
             plan.result.error = PlanError::NullValueForCounter;
             return plan;
@@ -1562,11 +1676,53 @@ namespace cql::planner {
         return {PlanError::None, {}};
     }
 
+    static bool is_frozen_collection(const type::Type& t) {
+        return (type_matches_tag<type::List>(t.value) && get<type::List>(t.value).frozen)
+            || (type_matches_tag<type::Set>(t.value) && get<type::Set>(t.value).frozen)
+            || (type_matches_tag<type::Map>(t.value) && get<type::Map>(t.value).frozen);
+    }
+
+    // A term as a statement spells it, for messages; only constants are spelled out.
+    static AutoString8 term_text(const Term& term) {
+        if (!type_matches_tag<Literal>(term.value)) {
+            return AutoString8("?");
+        }
+        const Literal& lit = get<Literal>(term.value);
+        if (type_matches_tag<AutoString8>(lit.value)) {
+            return AutoString8("'") + get<AutoString8>(lit.value) + AutoString8("'");
+        }
+        return constant_text(lit);
+    }
+
+    // Whether an IF condition reads a regular column, which needs the row's full clustering key.
+    static bool condition_reads_row(const Optional<IfClause>& if_, const schema::Table& tbl) {
+        if (!if_ || !type_matches_tag<IfConditions>(*if_)) {
+            return false;
+        }
+        for (const Condition& c : get<IfConditions>(*if_).conditions) {
+            Optional<U64> ci = schema::find_column(tbl, c.selection.column.identifier);
+            if (ci && !tbl.cols[*ci].is_static && tbl.cols[*ci].key_kind == schema::KeyKind::None) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     MutationPlan plan_update(const Update& stmt, const schema::Table& tbl, const EvalContext& ctx) {
         MutationPlan plan{};
 
         if (where_has_unset_binding(stmt.where, ctx)) {
             plan.result.error = PlanError::UnsetValueInWhere;
+            return plan;
+        }
+        if (Optional<AutoString8> col = where_null_key_column(stmt.where, tbl)) {
+            plan.result.error   = PlanError::Invalid;
+            plan.result.context = AutoString8("Invalid null value in condition for column ") + *col;
+            return plan;
+        }
+        if (Optional<AutoString8> err = where_key_type_error(stmt.where, tbl, ctx)) {
+            plan.result.error   = PlanError::Invalid;
+            plan.result.context = move(*err);
             return plan;
         }
 
@@ -1644,6 +1800,12 @@ namespace cql::planner {
                 }
             }
 
+            if (assign.target.access && is_frozen_collection(col.type) && type_matches_tag<SimpleSelection::Subscript>(*assign.target.access)) {
+                plan.result.error   = PlanError::Invalid;
+                plan.result.context = AutoString8("Invalid operation (") + AutoString8(col.name) + AutoString8("[") + term_text(get<SimpleSelection::Subscript>(*assign.target.access).index) + AutoString8("] = ")
+                                    + (type_matches_tag<Literal>(assign.value.value) ? term_text(Term{.value = get<Literal>(assign.value.value)}) : AutoString8("?")) + AutoString8(") for frozen collection column ") + AutoString8(col.name);
+                return plan;
+            }
             if (assign.target.access) {
                 if (!is_collection) {
                     plan.result.error   = PlanError::InvalidSubscriptTarget;
@@ -1763,7 +1925,7 @@ namespace cql::planner {
                 plan.result.context = AutoString8(tbl.cols[tbl.clustering_key_col_indices[0]].name);
                 return plan;
             }
-            if (ck_specified && !has_non_static_assignment) {
+            if (ck_specified && !has_non_static_assignment && !condition_reads_row(stmt.if_, tbl)) {
                 plan.result.error = PlanError::StaticOnlyUpdateWithCK;
                 return plan;
             }
@@ -1796,6 +1958,16 @@ namespace cql::planner {
 
         if (where_has_unset_binding(stmt.where, ctx)) {
             plan.result.error = PlanError::UnsetValueInWhere;
+            return plan;
+        }
+        if (Optional<AutoString8> col = where_null_key_column(stmt.where, tbl)) {
+            plan.result.error   = PlanError::Invalid;
+            plan.result.context = AutoString8("Invalid null value in condition for column ") + *col;
+            return plan;
+        }
+        if (Optional<AutoString8> err = where_key_type_error(stmt.where, tbl, ctx)) {
+            plan.result.error   = PlanError::Invalid;
+            plan.result.context = move(*err);
             return plan;
         }
 
@@ -1875,7 +2047,7 @@ namespace cql::planner {
                 push_back(plan.spec.updates, ColumnUpdate{*col_idx, TaggedUnion<Evaluated, TermWithIdentifiers, CollectionPatch>{Evaluated{Literal{Null{}}}}});
             }
 
-            if (is_static_only && ck_specified) {
+            if (is_static_only && ck_specified && !condition_reads_row(stmt.if_, tbl)) {
                 plan.result.error = PlanError::StaticOnlyDeleteWithCK;
                 return plan;
             }
@@ -1901,8 +2073,8 @@ namespace cql::planner {
                 }
             }
             if (!all_static) {
-                plan.result.error   = PlanError::MissingClusteringKey;
-                plan.result.context = AutoString8(tbl.cols[tbl.clustering_key_col_indices[0]].name);
+                plan.result.error   = PlanError::Invalid;
+                plan.result.context = AutoString8("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to delete non static columns");
                 return plan;
             }
         }
@@ -2003,6 +2175,8 @@ namespace cql::planner {
                     .kind    = engine::FailureKind::Invalid,
                     .message = AutoString8("Invalid unset value in where clause"),
                 };
+            case PlanError::Invalid:
+                return engine::invalid(result.context);
             case PlanError::InvalidTtlArgument:
             case PlanError::InvalidWritetimeArgument: {
                 return engine::invalid(result.context);

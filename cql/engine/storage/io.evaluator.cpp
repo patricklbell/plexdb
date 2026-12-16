@@ -58,8 +58,10 @@ namespace cql::io {
         }
     }
 
+    // @note every NaN is stored as the canonical quiet NaN, so NaN and -NaN are one key
     static ColumnValue narrow_floating(F64 v, type::Basic b) {
-        return b == type::Basic::float_ ? ColumnValue{F32(v)} : ColumnValue{v};
+        F64 canonical = v != v ? __builtin_nan("") : v;
+        return b == type::Basic::float_ ? ColumnValue{F32(canonical)} : ColumnValue{canonical};
     }
 
     // whether a literal held as T can be written to a column of type `b`
@@ -93,7 +95,28 @@ namespace cql::io {
         }
     }
 
+    // whether `v` fits an integer type of narrower range than S64
+    static bool integer_in_range(S64 v, type::Basic b) {
+        switch (b) {
+            case type::Basic::tinyint:
+                return v >= -128 && v <= 127;
+            case type::Basic::smallint:
+                return v >= -32768 && v <= 32767;
+            case type::Basic::int_:
+                return v >= S64(MIN_S32) && v <= S64(MAX_S32);
+            case type::Basic::date:
+                return v >= 0 && v <= S64(MAX_U32);
+            case type::Basic::time:
+                return v >= 0 && v < 86'400'000'000'000LL;
+            default:
+                return true;
+        }
+    }
+
     Optional<ColumnValue> resolve_literal_scalar(const Literal& lit, const type::Type& cdtype) {
+        if (type_matches_tag<Null>(lit.value)) {
+            return ColumnValue{Null{}};
+        }
         if (!type_matches_tag<type::Basic>(cdtype.value)) {
             return {};
         }
@@ -114,9 +137,7 @@ namespace cql::io {
                         Decimal{0, c}
                     };
                 }
-                if (is_integer(b)) {
-                    return narrow_integer(s64_from_varint_truncating(c), b);
-                }
+                // @note a varint literal is one that does not fit S64, so no narrower integer
                 return {};
             }
             if constexpr (SameAs<T, F64>) {
@@ -124,7 +145,32 @@ namespace cql::io {
                     return ColumnValue{decimal_from_f64(c)};
                 }
             }
+            if constexpr (SameAs<T, S64>) {
+                if (is_floating(b)) {
+                    return narrow_floating(F64(c), b);
+                }
+                if (b == type::Basic::varint) {
+                    return ColumnValue{varint_from_s64(c)};
+                }
+                if (b == type::Basic::decimal) {
+                    return ColumnValue{
+                        Decimal{0, varint_from_s64(c)}
+                    };
+                }
+            }
             if constexpr (SameAs<T, AutoString8>) {
+                if (b == type::Basic::date) {
+                    Optional<S32> d = date_from_string(String8(c));
+                    return d ? Optional<ColumnValue>{ColumnValue{*d}} : Optional<ColumnValue>{};
+                }
+                if (b == type::Basic::time) {
+                    Optional<S64> t = time_from_string(String8(c));
+                    return t ? Optional<ColumnValue>{ColumnValue{*t}} : Optional<ColumnValue>{};
+                }
+                if (b == type::Basic::timestamp) {
+                    Optional<S64> t = timestamp_from_string(String8(c));
+                    return t ? Optional<ColumnValue>{ColumnValue{*t}} : Optional<ColumnValue>{};
+                }
                 if (b == type::Basic::inet) {
                     Optional<Inet> parsed = inet_from_string(String8(c));
                     if (!parsed.has_value()) {
@@ -141,6 +187,9 @@ namespace cql::io {
                 // @note A null scalar carries no width; it is written via the column mask
                 return ColumnValue{Null{}};
             } else if constexpr (SameAs<T, S64>) {
+                if (!integer_in_range(c, b)) {
+                    return {};
+                }
                 return narrow_integer(c, b);
             } else if constexpr (SameAs<T, bool>) {
                 return ColumnValue{static_cast<U8>(c ? 1 : 0)};
@@ -149,6 +198,10 @@ namespace cql::io {
             } else if constexpr (SameAs<T, AutoString8>) {
                 return ColumnValue{AutoString8{c}}; // text/ascii/varchar are wire-identical
             } else if constexpr (SameAs<T, UUID>) {
+                // @note a timeuuid is a version 1 uuid
+                if (b == type::Basic::timeuuid && (c.value[6] >> 4) != 1) {
+                    return {};
+                }
                 return ColumnValue{c};
             } else if constexpr (SameAs<T, Blob>) {
                 return ColumnValue{c};

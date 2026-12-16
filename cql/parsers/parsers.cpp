@@ -1,5 +1,6 @@
 module;
 #include <plexdb/support/tracy/tracy.hpp>
+#include <stdlib.h>
 #include <lexy/action/parse.hpp>
 #include <lexy/callback.hpp>
 #include <lexy/dsl.hpp>
@@ -157,8 +158,27 @@ namespace cql::parsers {
         // ====================================================================
         // identifiers
         // ====================================================================
-        struct unquoted_identifier {
+        // Cassandra's reserved keywords (reserved_keywords.txt): never an unquoted identifier
+        struct reserved_keyword {
+            static constexpr auto rule  = (LEXY_LIT_CI("columnfamily") | LEXY_LIT_CI("materialized") | LEXY_LIT_CI("norecursive") | LEXY_LIT_CI("authorize") | LEXY_LIT_CI("describe") | LEXY_LIT_CI("infinity") | LEXY_LIT_CI("keyspace") | LEXY_LIT_CI("truncate") | LEXY_LIT_CI("unlogged") | LEXY_LIT_CI("entries") | LEXY_LIT_CI("execute") | LEXY_LIT_CI("primary") | LEXY_LIT_CI("create") | LEXY_LIT_CI("delete") | LEXY_LIT_CI("insert") | LEXY_LIT_CI("modify") | LEXY_LIT_CI("rename") | LEXY_LIT_CI("revoke") | LEXY_LIT_CI("schema") | LEXY_LIT_CI("select") | LEXY_LIT_CI("update") | LEXY_LIT_CI("allow") | LEXY_LIT_CI("alter") | LEXY_LIT_CI("apply") | LEXY_LIT_CI("batch") | LEXY_LIT_CI("begin") | LEXY_LIT_CI("grant") | LEXY_LIT_CI("index") | LEXY_LIT_CI("limit") | LEXY_LIT_CI("order") | LEXY_LIT_CI("table") | LEXY_LIT_CI("token") | LEXY_LIT_CI("using") | LEXY_LIT_CI("where") | LEXY_LIT_CI("desc") | LEXY_LIT_CI("drop") | LEXY_LIT_CI("from") | LEXY_LIT_CI("full") | LEXY_LIT_CI("into") | LEXY_LIT_CI("null") | LEXY_LIT_CI("view") | LEXY_LIT_CI("with") | LEXY_LIT_CI("add") | LEXY_LIT_CI("and") | LEXY_LIT_CI("asc") | LEXY_LIT_CI("nan") | LEXY_LIT_CI("not") | LEXY_LIT_CI("set") | LEXY_LIT_CI("use") | LEXY_LIT_CI("by") | LEXY_LIT_CI("if") | LEXY_LIT_CI("in") | LEXY_LIT_CI("is") | LEXY_LIT_CI("of") | LEXY_LIT_CI("on") | LEXY_LIT_CI("or") | LEXY_LIT_CI("to")) + dsl::peek_not(dsl::ascii::alpha_digit_underscore);
+            static constexpr auto value = lexy::noop;
+        };
+
+        // An unquoted name that may be a reserved keyword, where the grammar allows one
+        struct any_unquoted_identifier {
             static constexpr auto rule  = dsl::identifier(dsl::ascii::alpha_underscore, dsl::ascii::alpha_digit_underscore);
+            static constexpr auto value = lexy::callback<AutoString8>(
+                [](auto lex) -> AutoString8 {
+                    AutoString8 result{static_cast<U64>(lex.size())};
+                    os::memory_copy(result.c_str, lex.begin(), lex.size());
+                    to_lowercase_inplace(result);
+                    return move(result);
+                }
+            );
+        };
+
+        struct unquoted_identifier {
+            static constexpr auto rule  = dsl::peek_not(dsl::p<reserved_keyword>) >> dsl::identifier(dsl::ascii::alpha_underscore, dsl::ascii::alpha_digit_underscore);
             static constexpr auto value = lexy::callback<AutoString8>(
                 [](auto lex) -> AutoString8 {
                     AutoString8 result{static_cast<U64>(lex.size())};
@@ -172,13 +192,22 @@ namespace cql::parsers {
         struct quoted_identifier {
             static constexpr auto rule = [] {
                 auto escaped_quote = dsl::escape(LEXY_LIT("\"")).rule(dsl::lit_c<'"'>);
-                return dsl::delimited(LEXY_LIT("\""))(dsl::ascii::print, escaped_quote);
+                return dsl::delimited(LEXY_LIT("\""))(dsl::code_point - dsl::ascii::control, escaped_quote);
             }();
             static constexpr auto value = as_autostr8;
         };
 
         struct identifier {
             static constexpr auto rule  = dsl::p<quoted_identifier> | dsl::p<unquoted_identifier>;
+            static constexpr auto value = lexy::forward<AutoString8>;
+        };
+
+        // A function's name: an identifier, or TOKEN, which is reserved but names a function
+        struct function_name {
+            static constexpr auto rule = [] {
+                auto token_name = dsl::peek(LEXY_LIT_CI("token") + dsl::peek_not(dsl::ascii::alpha_digit_underscore)) >> dsl::p<any_unquoted_identifier>;
+                return token_name | dsl::p<quoted_identifier> | dsl::p<unquoted_identifier>;
+            }();
             static constexpr auto value = lexy::forward<AutoString8>;
         };
 
@@ -213,7 +242,7 @@ namespace cql::parsers {
         };
 
         struct dollar_string_literal {
-            static constexpr auto rule  = dsl::delimited(LEXY_LIT("$$"))(dsl::ascii::character);
+            static constexpr auto rule  = dsl::delimited(LEXY_LIT("$$"))(dsl::code_point);
             static constexpr auto value = as_autostr8;
         };
 
@@ -334,59 +363,76 @@ namespace cql::parsers {
             );
         };
 
+        // Cassandra's FLOAT token: INTEGER EXPONENT | INTEGER '.' DIGIT* EXPONENT?
         struct float_literal {
-            struct integer : lexy::transparent_production {
-                static constexpr auto rule  = dsl::sign + dsl::integer<S64>;
-                static constexpr auto value = lexy::as_integer<S64>;
-            };
-            struct fraction : lexy::transparent_production {
-                static constexpr auto rule  = dsl::lit_c<'.'> >> dsl::capture(dsl::digits<>);
-                static constexpr auto value = lexy::callback<F64>(
-                    [](auto lexeme) -> F64 {
-                        F64 val = 0.0, divisor = 1.0;
-                        for (auto c : lexeme) {
-                            divisor *= 10.0;
-                            val += static_cast<F64>(c - '0') / divisor;
-                        }
-                        return val;
-                    }
-                );
-            };
-            struct exponent : lexy::transparent_production {
-                static constexpr auto rule = [] {
-                    auto exp_char = dsl::lit_c<'e'> / dsl::lit_c<'E'>;
-                    return exp_char >> dsl::sign + dsl::integer<S64>;
-                }();
-                static constexpr auto value = lexy::as_integer<S64>;
-            };
-
             static constexpr auto rule = [] {
-                auto has_dot_or_exp = dsl::peek(dsl::sign + dsl::while_(dsl::digit<>) + (dsl::lit_c<'.'> | dsl::lit_c<'e'> | dsl::lit_c<'E'>));
-                return has_dot_or_exp >> dsl::p<integer> + dsl::opt(dsl::p<fraction>) + dsl::opt(dsl::p<exponent>);
+                auto sign           = dsl::opt(dsl::lit_c<'-'> / dsl::lit_c<'+'>);
+                auto exponent       = (dsl::lit_c<'e'> / dsl::lit_c<'E'>)+dsl::opt(dsl::lit_c<'-'> / dsl::lit_c<'+'>) + dsl::digits<>;
+                auto has_dot_or_exp = dsl::peek(sign + dsl::digits<> + (dsl::lit_c<'.'> | dsl::lit_c<'e'> | dsl::lit_c<'E'>));
+                auto fraction       = dsl::lit_c<'.'> >> dsl::while_(dsl::digit<>);
+                auto exp_opt        = dsl::opt(dsl::peek(dsl::lit_c<'e'> / dsl::lit_c<'E'>) >> exponent);
+                return has_dot_or_exp >> dsl::capture(dsl::token(sign + dsl::digits<> + dsl::opt(fraction) + exp_opt));
             }();
-
-            static auto apply_exp(F64 val, S64 exp) -> F64 {
-                S64 abs_exp = exp < 0 ? -exp : exp;
-                F64 factor  = 1.0;
-                for (S64 i = 0; i < abs_exp; i++) {
-                    factor *= 10.0;
-                }
-                return exp > 0 ? val * factor : val / factor;
-            }
-
             static constexpr auto value = lexy::callback<F64>(
-                [](S64 ip, lexy::nullopt, lexy::nullopt) -> F64 {
-                    return static_cast<F64>(ip);
-                },
-                [](S64 ip, F64 frac, lexy::nullopt) -> F64 {
-                    return ip < 0 ? static_cast<F64>(ip) - frac : static_cast<F64>(ip) + frac;
-                },
-                [](S64 ip, lexy::nullopt, S64 exp) -> F64 {
-                    return apply_exp(static_cast<F64>(ip), exp);
-                },
-                [](S64 ip, F64 frac, S64 exp) -> F64 {
-                    F64 val = ip < 0 ? static_cast<F64>(ip) - frac : static_cast<F64>(ip) + frac;
-                    return apply_exp(val, exp);
+                [](auto lex) -> F64 {
+                    char buf[128];
+                    U64  n = min(U64(lex.size()), U64(sizeof(buf) - 1));
+                    os::memory_copy(buf, lex.begin(), n);
+                    buf[n] = '\0';
+                    return strtod(buf, nullptr);
+                }
+            );
+        };
+
+        // NaN and Infinity, optionally negated; keywords, so a following identifier character
+        // makes them an identifier instead.
+        struct special_float_literal {
+            static constexpr auto rule = [] {
+                auto word = (LEXY_LIT_CI("nan") | LEXY_LIT_CI("infinity")) + dsl::peek_not(dsl::ascii::alpha_digit_underscore);
+                auto head = dsl::peek(dsl::opt(dsl::lit_c<'-'>) + word);
+                return head >> dsl::capture(dsl::token(dsl::opt(dsl::lit_c<'-'>) + (LEXY_LIT_CI("nan") | LEXY_LIT_CI("infinity"))));
+            }();
+            static constexpr auto value = lexy::callback<F64>(
+                [](auto lex) -> F64 {
+                    auto it  = lex.begin();
+                    bool neg = *it == '-';
+                    it += neg ? 1 : 0;
+                    bool nan = *it == 'n' || *it == 'N';
+                    F64  v   = nan ? __builtin_nan("") : __builtin_inf();
+                    return neg && !nan ? -v : v;
+                }
+            );
+        };
+
+        // A blob constant: 0x followed by an even or odd number of hex digits (odd is invalid).
+        struct hex_literal {
+            static constexpr auto rule = [] {
+                auto head = dsl::peek(dsl::lit_c<'0'> + (dsl::lit_c<'x'> / dsl::lit_c<'X'>));
+                return head >> dsl::lit_c<'0'> + (dsl::lit_c<'x'> / dsl::lit_c<'X'>)+dsl::capture(dsl::token(dsl::while_(dsl::digit<dsl::hex>))) + dsl::peek_not(dsl::ascii::alpha_digit_underscore);
+            }();
+            static constexpr auto value = lexy::callback<Literal>(
+                [](auto lex) -> Literal {
+                    auto hex_val = [](char c) -> U8 {
+                        if (c >= '0' && c <= '9') {
+                            return U8(c - '0');
+                        }
+                        if (c >= 'a' && c <= 'f') {
+                            return U8(c - 'a' + 10);
+                        }
+                        return U8(c - 'A' + 10);
+                    };
+                    U64 n = U64(lex.size());
+                    if (n % 2 != 0) {
+                        // @note an odd digit count is no blob; a string constant is never a blob either
+                        return Literal{.value = AutoString8("0x") + AutoString8(String8(lex.begin(), n))};
+                    }
+                    Blob b{};
+                    resize(b.value, n / 2);
+                    auto it = lex.begin();
+                    for (U64 i = 0; i < n / 2; i++) {
+                        b.value[i] = U8(hex_val(it[2 * i]) << 4 | hex_val(it[2 * i + 1]));
+                    }
+                    return Literal{.value = move(b)};
                 }
             );
         };
@@ -572,10 +618,12 @@ namespace cql::parsers {
                 auto boolean  = dsl::p<boolean_literal>;
                 auto null     = dsl::p<null_literal>;
                 auto uuid     = dsl::p<uuid_literal>;
+                auto special  = dsl::p<special_float_literal>;
+                auto hex      = dsl::p<hex_literal>;
                 auto flt      = dsl::p<float_literal>;
                 auto duration = dsl::p<duration_literal>;
                 auto integer  = dsl::p<exact_integer_literal>;
-                return str | dollar | boolean | null | uuid | flt | duration | integer;
+                return str | dollar | boolean | null | special | hex | uuid | flt | duration | integer;
             }();
             static constexpr auto value = lexy::callback<Literal>(
                 [](AutoString8&& s) -> Literal { return {.value = move(s)}; },
@@ -816,8 +864,8 @@ namespace cql::parsers {
         struct function_call_term {
             static constexpr auto rule = [] {
                 auto args    = dsl::opt(dsl::peek_not(dsl::lit_c<')'>) >> dsl::p<term_args_list>);
-                auto fn_head = dsl::peek(dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<'('>);
-                return fn_head >> dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + args + dsl::p<ws> + dsl::lit_c<')'>;
+                auto fn_head = dsl::peek(dsl::p<function_name> + dsl::p<ws> + dsl::lit_c<'('>);
+                return fn_head >> dsl::p<function_name> + dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + args + dsl::p<ws> + dsl::lit_c<')'>;
             }();
             static constexpr auto value = lexy::callback<Term>(
                 [](AutoString8&& name, lexy::nullopt) -> Term {
@@ -873,7 +921,7 @@ namespace cql::parsers {
         };
         struct curly_literal {
             static constexpr auto rule = [] {
-                auto is_udt  = dsl::peek(dsl::ascii::alpha_underscore + dsl::while_(dsl::ascii::alpha_digit_underscore) + dsl::p<ws> + dsl::lit_c<':'>);
+                auto is_udt  = dsl::peek(dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<':'>);
                 auto is_map  = dsl::lookahead(LEXY_LIT(":"), LEXY_LIT("}"));
                 auto is_set  = dsl::peek_not(dsl::lit_c<'}'>);
                 auto content = is_udt >> dsl::p<udt_literal_inner> | is_map >> dsl::p<map_literal_inner> | is_set >> dsl::p<set_literal_inner>;
@@ -1253,11 +1301,18 @@ namespace cql::parsers {
             );
         };
 
+        // `IN` takes a parenthesized list or a bind marker
         struct condition {
             static constexpr auto rule = [] {
-                return dsl::p<simple_selection_rule> + dsl::p<ws> + dsl::p<comparison_op> + dsl::p<ws> + dsl::p<term_expr>;
+                auto in_kw      = kw_in + dsl::peek_not(dsl::ascii::alnum / dsl::lit_c<'_'>);
+                auto in_form    = dsl::peek(dsl::p<simple_selection_rule> + dsl::p<ws> + in_kw) >> dsl::p<simple_selection_rule> + dsl::p<ws> + in_kw + dsl::p<ws> + (dsl::p<in_value_list> | dsl::else_ >> dsl::p<bind_marker>);
+                auto other_form = dsl::p<simple_selection_rule> + dsl::p<ws> + dsl::p<comparison_op> + dsl::p<ws> + dsl::p<term_expr>;
+                return in_form | dsl::else_ >> other_form;
             }();
             static constexpr auto value = lexy::callback<Condition>(
+                [](SimpleSelection&& sel, Term&& val) -> Condition {
+                    return {.selection = move(sel), .op = Operator::in, .value = move(val)};
+                },
                 [](SimpleSelection&& sel, Operator op, Term&& val) -> Condition {
                     return {.selection = move(sel), .op = op, .value = move(val)};
                 }
@@ -1748,7 +1803,7 @@ namespace cql::parsers {
             struct index_col_spec : lexy::transparent_production {
                 using Result               = Pair<Optional<AutoString8>, AutoString8>;
                 static constexpr auto rule = [] {
-                    auto fn_form = dsl::peek(dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<'('>) >> dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<')'>;
+                    auto fn_form = dsl::peek(dsl::p<any_unquoted_identifier> + dsl::p<ws> + dsl::lit_c<'('>) >> dsl::p<any_unquoted_identifier> + dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<')'>;
                     return fn_form | dsl::else_ >> dsl::p<identifier>;
                 }();
                 static constexpr auto value = lexy::callback<Result>(
@@ -2021,8 +2076,8 @@ namespace cql::parsers {
         struct function_selector {
             static constexpr auto rule = [] {
                 auto args     = dsl::opt(dsl::peek_not(dsl::lit_c<')'>) >> dsl::p<selector_args_list>);
-                auto id_paren = dsl::peek(dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<'('>);
-                return id_paren >> dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + args + dsl::p<ws> + dsl::lit_c<')'>;
+                auto id_paren = dsl::peek(dsl::p<function_name> + dsl::p<ws> + dsl::lit_c<'('>);
+                return id_paren >> dsl::p<function_name> + dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + args + dsl::p<ws> + dsl::lit_c<')'>;
             }();
             static constexpr auto value = lexy::callback<Select::Selector>(
                 [](AutoString8&& name, lexy::nullopt) -> Select::Selector {
@@ -2212,7 +2267,7 @@ namespace cql::parsers {
         ZoneScopedN("parsers::parse");
         log::db_query_text(bytes);
 
-        auto input = lexy::string_input<lexy::ascii_encoding>(bytes.data, bytes.length);
+        auto input = lexy::string_input<lexy::utf8_char_encoding>(bytes.data, bytes.length);
 
         ParseResult pr;
         auto        result = lexy::parse<grammar::statement>(input, support::lexy::FirstErrorSink{&pr.err});
@@ -2227,7 +2282,7 @@ namespace cql::parsers {
     }
 
     Optional<type::ast::Type> parse_type(String8 text) {
-        auto        input = lexy::string_input<lexy::ascii_encoding>(text.data, text.length);
+        auto        input = lexy::string_input<lexy::utf8_char_encoding>(text.data, text.length);
         AutoString8 err;
         auto        result = lexy::parse<grammar::standalone_type>(input, support::lexy::FirstErrorSink{&err});
         if (!result.is_success()) {

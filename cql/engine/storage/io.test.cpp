@@ -400,7 +400,9 @@ TEST_CASE("resolve_literal_scalar matches cast_write storage bytes", "[cql.engin
         u.value[i] = static_cast<U8>(i);
     }
     same_bytes(Literal{u}, type::create_basic(B::uuid));
-    same_bytes(Literal{u}, type::create_basic(B::timeuuid));
+    UUID tu     = u;
+    tu.value[6] = U8(0x10 | (tu.value[6] & 0x0f)); // a timeuuid is version 1
+    same_bytes(Literal{tu}, type::create_basic(B::timeuuid));
     Blob bl{};
     push_back(bl.value, static_cast<U8>(0xde));
     push_back(bl.value, static_cast<U8>(0xad));

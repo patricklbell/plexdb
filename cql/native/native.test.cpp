@@ -730,8 +730,8 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
 
         run_native_server_with_handshake(database, cache, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE wks;").opcode == op::RESULT);
-            CHECK(send_query(client, "CREATE TABLE wks.entries (id int PRIMARY KEY, msg text);").opcode == op::RESULT);
-            CHECK(send_query(client, "INSERT INTO wks.entries (id, msg) VALUES (1, 'durable');").opcode == op::RESULT);
+            CHECK(send_query(client, "CREATE TABLE wks.journal (id int PRIMARY KEY, msg text);").opcode == op::RESULT);
+            CHECK(send_query(client, "INSERT INTO wks.journal (id, msg) VALUES (1, 'durable');").opcode == op::RESULT);
             signal_notify_safe(interrupt);
         });
         run_test_task(close_test_pager(pager));
@@ -749,7 +749,7 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
         run_test_task(engine::load_schema(database));
 
         run_native_server_with_handshake(database, cache, port2, [&](Socket& client, Notifier& interrupt) {
-            Frame sel = send_query(client, "SELECT * FROM wks.entries;");
+            Frame sel = send_query(client, "SELECT * FROM wks.journal;");
             CHECK(result_kind(sel) == result::ROWS);
             CHECK(body_contains(sel, "durable"));
             signal_notify_safe(interrupt);

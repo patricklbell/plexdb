@@ -53,3 +53,25 @@ TEST_CASE("inet_from_string parses IPv4 and IPv6", "[literal_widen]") {
     CHECK_FALSE(inet_from_string("not-an-address").has_value());
     CHECK_FALSE(inet_from_string("256.0.0.1").has_value());
 }
+
+TEST_CASE("date, time and timestamp strings convert to their stored forms", "[literal_widen]") {
+    REQUIRE(date_from_string("1970-01-01").has_value());
+    CHECK(days_from_date(*date_from_string("1970-01-01")) == 0);
+    CHECK(days_from_date(*date_from_string("2000-03-01")) == 11017);
+    CHECK(days_from_date(*date_from_string("1969-12-31")) == -1);
+    CHECK(*date_from_string("2147483648") == date_from_days(0));
+    CHECK_FALSE(date_from_string("2000-13-01").has_value());
+    CHECK_FALSE(date_from_string("not a date").has_value());
+
+    CHECK(*time_from_string("00:00:01") == 1000000000);
+    CHECK(*time_from_string("01:02:03.5") == 3723500000000);
+    CHECK(*time_from_string("42") == 42);
+    CHECK_FALSE(time_from_string("24:00:00").has_value());
+
+    CHECK(*timestamp_from_string("1970-01-01") == 0);
+    CHECK(*timestamp_from_string("1970-01-01 00:00:01.250") == 1250);
+    CHECK(*timestamp_from_string("1970-01-01T01:00:00+0100") == 0);
+    CHECK(*timestamp_from_string("1970-01-01 00:00:00Z") == 0);
+    CHECK(*timestamp_from_string("-1000") == -1000);
+    CHECK_FALSE(timestamp_from_string("1970-01-01 25:00").has_value());
+}

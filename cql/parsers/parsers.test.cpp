@@ -2363,3 +2363,66 @@ TEST_CASE("CQL standalone types", "[cql.cql]") {
         REQUIRE_FALSE(parse_type("").has_value());
     }
 }
+
+namespace {
+    Literal inserted_literal(String8 value_text) {
+        AutoString8 query = AutoString8("INSERT INTO t (k, v) VALUES (0, ") + AutoString8(value_text) + AutoString8(");");
+        auto        r     = parse(query).statement;
+        REQUIRE(r.has_value());
+        auto& values = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause).values;
+        REQUIRE(type_matches_tag<Literal>(values[1].value));
+        return get<Literal>(values[1].value);
+    }
+}
+
+TEST_CASE("CQL constants", "[cql.cql]") {
+    SECTION("blob constants") {
+        Literal lit = inserted_literal("0xCAfe");
+        REQUIRE(type_matches_tag<Blob>(lit.value));
+        REQUIRE(get<Blob>(lit.value).value.length == 2);
+        CHECK(get<Blob>(lit.value).value[0] == 0xca);
+        CHECK(get<Blob>(lit.value).value[1] == 0xfe);
+        CHECK(get<Blob>(inserted_literal("0x").value).value.length == 0);
+    }
+    SECTION("floats with an exponent or no fraction digits") {
+        CHECK(get<F64>(inserted_literal("3.E10").value) == 3e10);
+        CHECK(get<F64>(inserted_literal("1.5e-3").value) == 1.5e-3);
+        CHECK(get<F64>(inserted_literal("2e2").value) == 200.0);
+    }
+    SECTION("NaN and Infinity") {
+        F64 nan = get<F64>(inserted_literal("NaN").value);
+        CHECK(nan != nan);
+        CHECK(get<F64>(inserted_literal("Infinity").value) > 1e308);
+    }
+    SECTION("UTF-8 strings and quoted identifiers") {
+        CHECK(String8(get<AutoString8>(inserted_literal("'h\xc3\xa9llo \xe2\x82\xac'").value)) == String8("h\xc3\xa9llo \xe2\x82\xac"));
+        auto r = parse("SELECT \"\xc3\xa9t\xc3\xa9\" FROM t;").statement;
+        CHECK(r.has_value());
+    }
+}
+
+TEST_CASE("CQL reserved keywords are not identifiers unless quoted", "[cql.cql]") {
+    CHECK_FALSE(parse("CREATE TABLE ks.t (k int PRIMARY KEY, select int);").statement.has_value());
+    CHECK_FALSE(parse("CREATE TABLE ks.from (k int PRIMARY KEY);").statement.has_value());
+    CHECK(parse("CREATE TABLE ks.t (k int PRIMARY KEY, \"select\" int);").statement.has_value());
+    // unreserved keywords stay usable as names
+    CHECK(parse("CREATE TABLE ks.t (k int PRIMARY KEY, ttl int, key text, writetime int);").statement.has_value());
+    CHECK(parse("SELECT token(k) FROM ks.t WHERE token(k) > 0;").statement.has_value());
+}
+
+TEST_CASE("CQL IF conditions", "[cql.cql]") {
+    SECTION("IN takes a parenthesized list or a bind marker") {
+        auto r = parse("UPDATE t SET v = 1 WHERE k = 0 IF v IN ({a: 1});").statement;
+        REQUIRE(r.has_value());
+        const auto& cond = get<IfConditions>(*get<Update>(r->value).if_).conditions[0];
+        CHECK(cond.op == Operator::in);
+        REQUIRE(type_matches_tag<TupleLiteral>(cond.value.value));
+        CHECK(get<TupleLiteral>(cond.value.value).elements.length == 1);
+        CHECK(parse("UPDATE t SET v = 1 WHERE k = 0 IF v IN ?;").statement.has_value());
+        CHECK_FALSE(parse("UPDATE t SET v = 1 WHERE k = 0 IF v IN 367;").statement.has_value());
+        CHECK_FALSE(parse("UPDATE t SET v = 1 WHERE k = 0 IF v IN null;").statement.has_value());
+    }
+    SECTION("a map literal may have null keys and values") {
+        CHECK(parse("UPDATE t SET v = 1 WHERE k = 0 IF m = {null: null};").statement.has_value());
+    }
+}

@@ -411,8 +411,31 @@ namespace cql::prepared {
                 return;
             }
             for (auto& cond : get<IfConditions>(*if_).conditions) {
-                type::Type t = walk_selection(cond.selection);
-                walk_term(cond.value, cond.op == Operator::in && type_matches_tag<BindMarker>(cond.value.value) ? type::create_list(t) : t, String8(cond.selection.column.identifier));
+                type::Type t    = walk_selection(cond.selection);
+                String8    name = String8(cond.selection.column.identifier);
+                if (cond.op == Operator::contains_key && type_matches_tag<type::Map>(t.value)) {
+                    type::Type key = get<type::Map>(t.value).key;
+                    t              = move(key);
+                } else if (cond.op == Operator::contains) {
+                    type::Type element = type_matches_tag<type::List>(t.value) ? get<type::List>(t.value).element
+                                       : type_matches_tag<type::Set>(t.value)  ? get<type::Set>(t.value).key
+                                       : type_matches_tag<type::Map>(t.value)  ? get<type::Map>(t.value).value
+                                                                               : t;
+                    t                  = move(element);
+                }
+                if (cond.op != Operator::in) {
+                    walk_term(cond.value, t, name);
+                } else if (type_matches_tag<TupleLiteral>(cond.value.value)) {
+                    for (auto& e : get<TupleLiteral>(cond.value.value).elements) {
+                        walk_term(e, t, name);
+                    }
+                } else if (type_matches_tag<ListOrVectorLiteral>(cond.value.value)) {
+                    for (auto& e : get<ListOrVectorLiteral>(cond.value.value).elements) {
+                        walk_term(e, t, name);
+                    }
+                } else {
+                    walk_term(cond.value, type::create_list(t), String8(AutoString8("in(") + name + ")"));
+                }
             }
         }
 
@@ -536,7 +559,7 @@ namespace cql::prepared {
         U64            marker_count = 0;
         auto           emit         = [&](BindSlot, const type::Type& t, String8 name) {
             marker_count++;
-            emplace_back(out.variables, BindVariable{.name = AutoString8(name), .type = t});
+            emplace_back(out.variables, BindVariable{.name = AutoString8(name), .type = t, .in_list = name.length > 3 && String8(name.data, 3) == String8("in(")});
         };
         // @note the walker only reads the statement when collecting
         BindWalker<decltype(emit)> walker{.schema = &schema, .keyspace = current_keyspace, .emit = emit};

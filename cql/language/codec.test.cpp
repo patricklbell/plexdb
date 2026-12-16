@@ -80,11 +80,18 @@ namespace {
                 add(ColumnValue{S16(0x0102)});
                 break;
             case type::Basic::int_:
-            case type::Basic::date:
                 add(ColumnValue{S32(MIN_S32)});
                 add(ColumnValue{S32(-1)});
                 add(ColumnValue{S32(1)});
                 add(ColumnValue{S32(MAX_S32)});
+                break;
+            case type::Basic::date:
+                // a date is days since the epoch plus 2^31, ordered unsigned
+                add(ColumnValue{S32(0)});
+                add(ColumnValue{S32(1)});
+                add(ColumnValue{S32(MAX_S32)});
+                add(ColumnValue{S32(MIN_S32)});
+                add(ColumnValue{S32(-1)});
                 break;
             case type::Basic::bigint:
             case type::Basic::timestamp:

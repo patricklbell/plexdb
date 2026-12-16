@@ -84,6 +84,7 @@ export namespace cql::planner {
         // @note these errors set context to the full message
         ClusteringRestrictedAfterNonEq,
         ClusteringRestrictedWithoutPrefix,
+        Invalid,
     };
 
     struct FilterPlan {
