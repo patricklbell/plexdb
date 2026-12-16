@@ -231,12 +231,18 @@ Today `PasswordAuthenticator` checks a static credential list from the config.
 'StorageAttachedIndex'`), `ORDER BY v ANN OF …`, and the `similarity_*` functions
 (`vector_*_test`, `cql_vector_test`, `vector_fcts_test`).
 
+Deferred: the search tests in `vector_*_test` and `vector_fcts_test` (66) are in the
+conformance skiplist until the feature lands. `vector` type tests still run.
+
 ### Materialized views
 
 110 conformance tests, ~6 driver tests. `CREATE/ALTER/DROP MATERIALIZED VIEW`, view build,
 `system_schema.views`, and `view_build_status` for drivers. On one shard the view write can go
 in the base row's transaction. Route it through a mutation path that can later target another
 shard (see below), so the feature survives the move to multiple shards unchanged.
+
+Deferred: the `view_*` conformance files (121 tests) and the 11 driver tests that create views
+are in both suites' skiplists until the feature lands, so they count as skipped.
 
 ---
 
@@ -303,8 +309,10 @@ Beyond those, Cassandra and ScyllaDB parity needs:
 ## Cassandra 6 features
 
 225 tests: constraints (128), `CREATE TABLE LIKE` (35), `format_bytes`/`format_time` (30),
-comments and security labels (26), `length` functions (3), `LIST SUPERUSERS` (2). They skip
-because `system.local.release_version` is `5.0.8`; with the gate removed, 222 xfail and 1 passes.
+comments and security labels (26), `length` functions (3), `LIST SUPERUSERS` (2). They are
+deferred: `conftest.py` skips every test that requests upstream's `new_to_cassandra_6` fixture,
+whatever `system.local.release_version` reports. With the skip and the version gate removed, 222
+xfail and 1 passes.
 ScyllaDB lacks them too. They are local features; supporting them starts with deciding to
 advertise a 6.x `release_version`.
 

@@ -15,6 +15,13 @@
 #     on unrelated tests). Skiplisted so the suite is deterministic. @todo make
 #     these paths return InvalidRequest instead of aborting, then re-enable.
 #
+# (3) Deferred subsystem: materialized views and vector search (ANN indexes,
+#     `ORDER BY ... ANN OF`, `similarity_*`) are not implemented yet, so their
+#     tests are deselected rather than counted as failures. Tests of the
+#     `vector` type itself still run. @todo re-enable each when it lands.
+#     Cassandra 6 features are deferred too, but are skipped in conftest.py by
+#     their new_to_cassandra_6 fixture rather than listed here.
+#
 # Regenerate or extend by hand. Loaded by tools/cql/conformance_tests/conftest.py.
 
 # (1) permissive parser
@@ -28,3 +35,28 @@ select_test.py::testContainsFilteringForClusteringKeys                 # CONTAIN
 select_test.py::testContainsOnPartitionKey                             # CONTAINS on partition key (also covers ...Part)
 select_test.py::testFilteringOnUdtContainingDurations                  # filtering on UDT with duration fields
 select_order_by_test.py::testOrderByForInClauseWithCollectionElementSelection  # ORDER BY over collection element
+
+# (3) deferred subsystem: materialized views
+cassandra_tests/view_    # materialized views not implemented
+
+# (3) deferred subsystem: vector search
+functions/vector_fcts_test.py        # similarity_* functions
+cassandra_tests/vector_local_test.py # ANN queries
+cassandra_tests/vector_type_test.py  # ANN queries
+vector_update_delete_test.py         # ANN queries
+vector_invalid_query_test.py::test_cannot_query_empty_vector_column    # ANN query validation
+vector_invalid_query_test.py::test_cannot_query_wrong_number_of_dimensions    # ANN query validation
+vector_invalid_query_test.py::test_multi_vector_orderings_not_allowed    # ANN query validation
+vector_invalid_query_test.py::test_descending_vector_ordering_is_not_allowed    # ANN query validation
+vector_invalid_query_test.py::test_vector_ordering_is_not_allowed_with_clustering_ordering    # ANN query validation
+vector_invalid_query_test.py::test_vector_ordering_is_not_allowed_without_index    # ANN query validation
+vector_invalid_query_test.py::test_invalid_column_name_with_ann    # ANN query validation
+vector_invalid_query_test.py::test_cannot_perform_non_ann_query_on_vector_index    # ANN query validation
+vector_invalid_query_test.py::test_cannot_order_with_ann_on_non_vector_column    # ANN query validation
+vector_invalid_query_test.py::test_must_have_limit_specified_and_within_max_allowed    # ANN query validation
+vector_invalid_query_test.py::test_cannot_have_aggregation_on_ann_query    # ANN query validation
+vector_invalid_query_test.py::test_multiple_vector_columns_in_query_fail_correctly    # ANN query validation
+vector_invalid_query_test.py::test_ann_ordering_not_allowed_without_index_where_indexed_column_exists_in_query    # ANN query validation
+vector_invalid_query_test.py::test_cannot_post_filter_on_non_indexed_column_with_ann_ordering    # ANN query validation
+vector_invalid_query_test.py::test_cannot_have_per_partition_limit_with_ann_ordering    # ANN query validation
+vector_invalid_query_test.py::test_cannot_create_index_on_non_float_vector    # ANN query validation

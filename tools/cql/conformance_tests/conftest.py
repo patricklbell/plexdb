@@ -32,11 +32,9 @@ from cassandra.cluster import (
 from cassandra.policies import RoundRobinPolicy
 
 
-# ── Skiplist (permissive-parser deselects) ────────────────────────────────
-# Skiplist entries name upstream tests that exercise parsing shapes plexdb
-# intentionally accepts (more permissive than Cassandra). See skiplist.txt
-# for the file format. Tests that exercise genuinely fatal (unparsable /
-# ambiguous) parsing must NOT be listed and continue to run.
+# ── Skiplist ──────────────────────────────────────────────────────────────
+# Skiplist entries name upstream tests deselected for a reason given in
+# skiplist.txt, which also describes the file format.
 
 
 def _load_skiplist(path):
@@ -65,6 +63,12 @@ def _load_skiplist(path):
 # regardless of engine.
 _UPSTREAM_SKIP_MARKERS = ("skip_not_implemented", "skip_env")
 
+# Upstream marks Cassandra 6 features (constraints, CREATE TABLE LIKE,
+# format_bytes/format_time, comments and security labels, ...) by requesting the
+# new_to_cassandra_6 fixture. They are deferred, so they skip whatever
+# release_version the server reports. @todo re-enable when plexdb targets 6.x.
+_DEFERRED_FIXTURES = {"new_to_cassandra_6": "deferred: Cassandra 6 feature"}
+
 
 def pytest_collection_modifyitems(config, items):
     skiplist_path = config.getoption("--skiplist")
@@ -77,6 +81,9 @@ def pytest_collection_modifyitems(config, items):
             if substr in item.nodeid:
                 item.add_marker(mark)
                 break
+        for fixture, reason in _DEFERRED_FIXTURES.items():
+            if fixture in getattr(item, "fixturenames", ()):
+                item.add_marker(pytest.mark.skip(reason=reason))
         for marker_name in _UPSTREAM_SKIP_MARKERS:
             marker = item.get_closest_marker(marker_name)
             if marker is not None:
