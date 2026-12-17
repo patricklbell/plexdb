@@ -205,3 +205,13 @@ TEST_CASE("A string constant for a tuple is the tuple's string form", "[cql][eng
     CHECK(rows_of(d, "SELECT t FROM ks.t;") == "(0, 0) | (1, null) | (1, 1:1) | (null, 1)");
     CHECK(failure_of(d, "INSERT INTO ks.t (k, c, t) VALUES (1, 0, '1:2:3');") == String8("Invalid tuple literal: too many elements. Type frozen<tuple<int, text>> expects 2 but got 3"));
 }
+
+TEST_CASE("CONTAINS on a clustering column is checked like other clustering restrictions", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (a int, b int, c frozen<list<int>>, d int, PRIMARY KEY (a, b, c));");
+    exec(d, "INSERT INTO ks.t (a, b, c, d) VALUES (21, 22, [2, 3], 24);");
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE b > 20 AND c CONTAINS 2;") == String8("Clustering column \"c\" cannot be restricted (preceding column \"b\" is restricted by a non-EQ relation)"));
+    CHECK(rows_of(d, "SELECT d FROM ks.t WHERE b > 20 AND c CONTAINS 2 ALLOW FILTERING;") == "24");
+    CHECK(failure_of(d, "DELETE FROM ks.t WHERE a = 21 AND b = 22 AND c CONTAINS 2;") == String8("Cannot restrict clustering column c by a CONTAINS relation in a modification statement"));
+}

@@ -1396,6 +1396,24 @@ namespace cql::planner {
                     break;
                 }
             }
+            // CONTAINS on a clustering column after a slice of an earlier one
+            for (const auto& rel : where.relations) {
+                if (filter.chain_violation != PlanError::None || !type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
+                    continue;
+                }
+                const auto&   r      = get<WhereClause::ColumnExpressionRelation>(rel.value);
+                Optional<U64> ck_pos = find_ck_position(tbl, r.column.identifier);
+                if (!ck_pos || (r.operator_ != Operator::contains && r.operator_ != Operator::contains_key)) {
+                    continue;
+                }
+                for (U64 j = 0; j < *ck_pos; j++) {
+                    if (ck.range_seen[j] && !ck.eq_vals[j] && !ck.in_seen[j]) {
+                        filter.chain_violation         = PlanError::ClusteringRestrictedAfterNonEq;
+                        filter.chain_violation_message = AutoString8("Clustering column \"") + AutoString8(col_name(*ck_pos)) + AutoString8("\" cannot be restricted (preceding column \"") + AutoString8(col_name(j)) + AutoString8("\" is restricted by a non-EQ relation)");
+                        break;
+                    }
+                }
+            }
         }
 
         // @note CK EQ on position N with a smaller-N position missing is filtering inside
@@ -2137,6 +2155,9 @@ namespace cql::planner {
             }
             if (!pk_pos && !ck_pos) {
                 return {PlanError::NonKeyColumnInMutationWhere, AutoString8(cer.column.identifier)};
+            }
+            if (ck_pos && (cer.operator_ == Operator::contains || cer.operator_ == Operator::contains_key)) {
+                return {PlanError::Invalid, AutoString8("Cannot restrict clustering column ") + cer.column.identifier + " by a " + (cer.operator_ == Operator::contains ? "CONTAINS" : "CONTAINS KEY") + " relation in a modification statement"};
             }
             if (static_cast<bool>(pk_pos) && cer.operator_ != Operator::eq && cer.operator_ != Operator::in) {
                 AutoString8 op_name;
