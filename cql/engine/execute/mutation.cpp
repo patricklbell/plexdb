@@ -1030,7 +1030,7 @@ namespace cql::engine {
         }
         assert_true(static_cast<bool>(stmt.insert_clause), "missing insert clause, this should never happen");
 
-        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::WriteRows);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }
@@ -1285,7 +1285,7 @@ namespace cql::engine {
             co_return move(*bad_ttl);
         }
 
-        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::WriteRows);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }
@@ -1344,7 +1344,7 @@ namespace cql::engine {
             }
         }
 
-        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::WriteRows);
         if (resolved.failure) {
             co_return move(*resolved.failure);
         }
@@ -2020,7 +2020,7 @@ namespace cql::engine {
         } else if (check.conditional && type_matches_tag<IfExists>(*stmt.if_)) {
             check.if_exists = true;
         } else if (check.conditional) {
-            ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
+            ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::WriteRows);
             if (resolved.failure) {
                 co_return move(*resolved.failure);
             }
@@ -2215,7 +2215,7 @@ namespace cql::engine {
             if (type_matches_tag<Insert>(mod.value) && type_matches_tag<Insert::NamesValues>(get<Insert>(mod.value).insert_clause)) {
                 const Insert&              ins = get<Insert>(mod.value);
                 const Insert::NamesValues& nv  = get<Insert::NamesValues>(ins.insert_clause);
-                ResolvedTable              rt  = resolve_table(schema, ins.table, current_keyspace, Access::Write);
+                ResolvedTable              rt  = resolve_table(schema, ins.table, current_keyspace, Access::WriteRows);
                 Optional<AutoString8>      row;
                 if (rt.table != nullptr) {
                     row = row_identity(*rt.table, ins.table.table_name, [&nv](String8 name) -> const Term* {
@@ -2232,7 +2232,7 @@ namespace cql::engine {
                 }
             } else if (type_matches_tag<Update>(mod.value)) {
                 const Update&         upd = get<Update>(mod.value);
-                ResolvedTable         rt  = resolve_table(schema, upd.table, current_keyspace, Access::Write);
+                ResolvedTable         rt  = resolve_table(schema, upd.table, current_keyspace, Access::WriteRows);
                 Optional<AutoString8> row;
                 if (rt.table != nullptr) {
                     row = row_identity(*rt.table, upd.table.table_name, [&upd](String8 name) -> const Term* {
@@ -2264,7 +2264,7 @@ namespace cql::engine {
             const TableName& name     = visit(mod.value, [](const auto& m) -> const TableName& {
                 return m.table;
             });
-            ResolvedTable    resolved = resolve_table(schema, name, current_keyspace, Access::Write);
+            ResolvedTable    resolved = resolve_table(schema, name, current_keyspace, Access::WriteRows);
             if (resolved.failure) {
                 continue;
             }

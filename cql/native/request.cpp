@@ -113,14 +113,18 @@ namespace cql::native {
     }
 
     static Tracing begin_tracing(String8 request) {
-        Tracing trace{
-            .session    = {.id = {}, .request = AutoString8(request), .started_at_ms = S64(os::unix_ms_now()), .duration_us = 0, .parameters = {}},
+        return Tracing{
+            .session    = {.id = engine::new_timeuuid(), .request = AutoString8(request), .started_at_ms = S64(os::unix_ms_now()), .duration_us = 0, .parameters = {}, .events = {}},
             .started_us = os::monotonic_us()
         };
-        os::random_bytes(&trace.session.id.value[0], UUID::length);
-        trace.session.id.value[6] = U8((trace.session.id.value[6] & 0x0f) | 0x40);
-        trace.session.id.value[8] = U8((trace.session.id.value[8] & 0x3f) | 0x80);
-        return trace;
+    }
+
+    static S32 trace_elapsed_us(const Tracing& trace) {
+        return S32(min(os::monotonic_us() - trace.started_us, S64(MAX_S32)));
+    }
+
+    static void trace_event(Tracing& trace, String8 activity) {
+        push_back(trace.session.events, engine::TraceEvent{.id = engine::new_timeuuid(), .activity = AutoString8(activity), .elapsed_us = trace_elapsed_us(trace)});
     }
 
     // A SELECT has already written its rows into `rows` while it executed.
@@ -156,9 +160,13 @@ namespace cql::native {
         Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream, .tracing_id = trace != nullptr ? &trace->session.id : nullptr};
         RowsFrame rows{.frame = &rows_frame};
         ZoneScopedN("engine::execute");
+        if (trace != nullptr) {
+            trace_event(*trace, "Executing statement");
+        }
         engine::ExecutionResult result = co_await engine::execute(database, stmt, keyspace, rows_sink(rows), engine::RequestOptions{.timestamp_us = timestamp_us});
         if (trace != nullptr) {
-            trace->session.duration_us = S32(min(os::monotonic_us() - trace->started_us, S64(MAX_S32)));
+            trace_event(*trace, "Request complete");
+            trace->session.duration_us = trace_elapsed_us(*trace);
             // @note recorded before the response, so a client that reads the trace once it has
             // the response finds it complete
             co_await engine::record_trace(database, trace->session);

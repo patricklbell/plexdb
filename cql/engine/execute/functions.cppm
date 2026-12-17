@@ -51,7 +51,9 @@ export namespace cql::functions {
     Optional<type::Basic> preferred_type(const Literal& lit);
 
     bool is_known(String8 name);
-    bool is_aggregate(String8 name);
+    // A version-1 UUID of the current time, greater than every one this process made before.
+    column_types::UUID now_timeuuid();
+    bool               is_aggregate(String8 name);
     // `name` is matched case-insensitively and may carry a `system.` keyspace.
     Resolved resolve(String8 name, TArrayView<const Argument> args, const schema::Table* table);
 

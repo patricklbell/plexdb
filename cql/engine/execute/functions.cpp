@@ -736,7 +736,7 @@ namespace cql::functions {
         return U64(unix_ms) * 10000 + 122192928000000000ULL;
     }
 
-    static UUID now_timeuuid() {
+    UUID now_timeuuid() {
         Array<U8, 2> entropy{};
         os::random_bytes(entropy.values, 2);
         // @note Cassandra's consecutive now() values strictly increase; the clock has millisecond

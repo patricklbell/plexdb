@@ -133,11 +133,20 @@ CQL_NATIVE_TEST_CASE("A traced query is recorded in system_traces.sessions under
         CHECK(traced.body[18] == 0);
         CHECK(traced.body[19] == U8(result::VOID));
 
-        AutoString8 select  = AutoString8(fmt("SELECT parameters, request, duration FROM system_traces.sessions WHERE session_id = %02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x;", id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7], id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15]));
-        Frame       session = send_query(s, select);
+        AutoString8 where   = AutoString8(fmt(" WHERE session_id = %02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x;", id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7], id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15]));
+        Frame       session = send_query(s, AutoString8("SELECT parameters, request, duration FROM system_traces.sessions") + where);
         CHECK(result_kind(session) == result::ROWS);
         CHECK(body_contains(session, "INSERT INTO tr.t (k, v) VALUES (1, 'traced');"));
         CHECK(body_contains(session, "Execute CQL3 query"));
+
+        Frame steps = send_query(s, AutoString8("SELECT activity FROM system_traces.events") + where);
+        CHECK(result_kind(steps) == result::ROWS);
+        CHECK(body_contains(steps, "Executing statement"));
+        CHECK(body_contains(steps, "Request complete"));
+
+        CHECK(send_query(s, AutoString8("DELETE FROM system_traces.events") + where).opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE system_traces.mine (k int PRIMARY KEY);").opcode == op::ERROR);
+        CHECK(send_query(s, "INSERT INTO system_schema.keyspaces (keyspace_name) VALUES ('x');").opcode == op::ERROR);
         signal_notify_safe(interrupt);
     });
 }

@@ -13,6 +13,7 @@ import cql.engine.execute.ddl;
 import cql.engine.schema;
 import cql.language;
 import cql.engine.execute.evaluator;
+import cql.engine.execute.functions;
 import cql.engine.execute.mutation;
 import cql.engine.execute.select;
 import cql.engine.schema.store;
@@ -149,6 +150,26 @@ namespace cql::engine {
         row[S::request]          = ColumnValue{AutoString8(trace.request)};
         row[S::started_at]       = ColumnValue{trace.started_at_ms};
         co_await row_store::put_row(tx.handle, tbl, row);
+
+        using E                    = schema::builtin::system_traces::events;
+        const schema::Table& table = schema::store::builtin_table(schema.version->schema, E::TABLE);
+        for (const TraceEvent& event : trace.events) {
+            row_store::Row     e = row_store::empty_row(table);
+            column_types::Inet source;
+            source.v4            = Array<U8, 4>{127, 0, 0, 1};
+            e[E::session_id]     = ColumnValue{trace.id};
+            e[E::event_id]       = ColumnValue{event.id};
+            e[E::activity]       = ColumnValue{AutoString8(event.activity)};
+            e[E::source]         = ColumnValue{move(source)};
+            e[E::source_elapsed] = ColumnValue{event.elapsed_us};
+            e[E::source_port]    = ColumnValue{S32(database.node.native_port)};
+            e[E::thread]         = ColumnValue{AutoString8("native")};
+            co_await row_store::put_row(tx.handle, table, e);
+        }
         co_await pager::commit(move(tx));
+    }
+
+    column_types::UUID new_timeuuid() {
+        return functions::now_timeuuid();
     }
 }
