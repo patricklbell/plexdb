@@ -146,8 +146,11 @@ namespace cql::engine {
         io::write_column_mask(write, io::to_checker(is_stored), tbl->cols.length);
         for (U64 ci = 0; ci < tbl->cols.length; ci++) {
             if (is_stored(ci)) {
-                io::write_cell_header(write, row.cells[ci]);
-                if (!cells::is_tombstone(row.cells[ci])) {
+                cells::CellHeader cell = row.cells[ci];
+                bool              live = !cells::is_tombstone(cell);
+                cell.flags             = U8((cell.flags & ~cells::CELL_EMPTY) | (live && type_matches_tag<Empty>(row.values[ci]) ? cells::CELL_EMPTY : 0));
+                io::write_cell_header(write, cell);
+                if (cells::has_stored_value(cell)) {
                     io::write_column_value(out, row.values[ci], tbl->cols[ci].type);
                 }
             }

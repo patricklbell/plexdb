@@ -92,6 +92,33 @@ namespace cql::planner {
         return type_matches_tag<type::List>(tv) || type_matches_tag<type::Set>(tv) || type_matches_tag<type::Map>(tv);
     }
 
+    static bool col_is_non_frozen_udt(const schema::Column& col) {
+        return type_matches_tag<type::UdtRef>(col.type.value) && !get<type::UdtRef>(col.type.value).frozen;
+    }
+
+    // The field's position in a non-frozen user type column, or the error for accessing it.
+    static schema::Result<U64> udt_field_position(const schema::Column& col, String8 field, bool deletion, String8 assignment_text) {
+        thread_local AutoString8 message;
+        if (!type_matches_tag<type::UdtRef>(col.type.value)) {
+            message = deletion ? AutoString8("Invalid field deletion operation for non-UDT column ") + col.name
+                               : AutoString8("Invalid operation (") + assignment_text + ") for non-UDT column " + col.name;
+            return schema::Result<U64>{0, schema::Error::InvalidOptions, String8(message)};
+        }
+        if (get<type::UdtRef>(col.type.value).frozen) {
+            message = deletion ? AutoString8("Frozen UDT column ") + col.name + " does not support field deletion"
+                               : AutoString8("Invalid operation (") + assignment_text + ") for frozen UDT column " + col.name;
+            return schema::Result<U64>{0, schema::Error::InvalidOptions, String8(message)};
+        }
+        const type::UDT* udt = get<type::UdtRef>(col.type.value).udt;
+        for (U64 i = 0; i < udt->field_names.length; i++) {
+            if (udt->field_names[i] == field) {
+                return schema::Result<U64>{i};
+            }
+        }
+        message = AutoString8("UDT column ") + col.name + " does not have a field named " + field;
+        return schema::Result<U64>{0, schema::Error::InvalidOptions, String8(message)};
+    }
+
     Optional<CompoundForm> match_compound_form(const TermWithIdentifiers& twi, const String8& target_col) {
         if (!type_matches_tag<TOIArithmeticOperation>(twi.value)) {
             return {};
@@ -285,6 +312,9 @@ namespace cql::planner {
         if (is_null_eval(eval) || (type_matches_tag<Literal>(eval.value) && type_matches_tag<Unset>(get<Literal>(eval.value).value))) {
             return {};
         }
+        if (Optional<AutoString8> nested_error = nested_literal_error(eval, type, ctx)) {
+            return nested_error;
+        }
         if (io::can_write_evaluated_as_column_value(eval, type, ctx)) {
             return {};
         }
@@ -296,6 +326,10 @@ namespace cql::planner {
     }
 
     static Optional<AutoString8> key_value_type_error(const Evaluated& eval, const schema::Column& col, const EvalContext& ctx) {
+        // @note keys are encoded per component with no empty form
+        if (col.key_kind != schema::KeyKind::None && type_matches_tag<ColumnValue>(eval.value) && type_matches_tag<Empty>(get<ColumnValue>(eval.value))) {
+            return col.key_kind == schema::KeyKind::PartitionKey ? AutoString8("Key may not be empty") : AutoString8("Invalid empty value for clustering column ") + col.name;
+        }
         return value_type_error(eval, col.name, col.type, ctx);
     }
 
@@ -804,7 +838,8 @@ namespace cql::planner {
             if (locator.index_col_idx) {
                 return;
             }
-            if (is_null_eval(eval)) {
+            // an empty value is not indexed, so its lookup scans
+            if (is_null_eval(eval) || (type_matches_tag<ColumnValue>(eval.value) && type_matches_tag<Empty>(get<ColumnValue>(eval.value)))) {
                 return;
             }
             if (!col_is_indexed(ci)) {
@@ -2106,7 +2141,7 @@ namespace cql::planner {
                     continue;
                 }
                 Optional<U64> dup_col_idx = schema::find_column(tbl, stmt.assignments[i].target.column.identifier);
-                if (dup_col_idx && col_is_collection(tbl.cols[*dup_col_idx])) {
+                if (dup_col_idx && (col_is_collection(tbl.cols[*dup_col_idx]) || col_is_non_frozen_udt(tbl.cols[*dup_col_idx]))) {
                     continue;
                 }
                 plan.result.error   = PlanError::DuplicateColumnInMutation;
@@ -2157,6 +2192,39 @@ namespace cql::planner {
                 }
             }
 
+            if (assign.target.access && type_matches_tag<SimpleSelection::FieldAccess>(*assign.target.access)) {
+                const AutoString8&  field = get<SimpleSelection::FieldAccess>(*assign.target.access).field;
+                AutoString8         text  = AutoString8(col.name) + "." + field + " = " + (type_matches_tag<Literal>(assign.value.value) ? term_text(Term{.value = get<Literal>(assign.value.value)}) : AutoString8("?"));
+                schema::Result<U64> pos   = udt_field_position(col, field, false, text);
+                if (pos.error != schema::Error::None) {
+                    plan.result.error   = PlanError::Invalid;
+                    plan.result.context = AutoString8(pos.message);
+                    return plan;
+                }
+                if (twi_has_column_ref(assign.value)) {
+                    plan.result.error   = PlanError::Invalid;
+                    plan.result.context = AutoString8("Field assignment must not reference other columns: ") + col.name;
+                    return plan;
+                }
+                CollectionPatch patch;
+                patch.op    = CollectionPatch::Op::FieldSet;
+                patch.key   = Evaluated{Literal{S64(pos.value)}};
+                patch.value = evaluate(assign.value, ctx);
+                if (type_matches_tag<Literal>(patch.value.value) && type_matches_tag<Unset>(get<Literal>(patch.value.value).value)) {
+                    continue;
+                }
+                const type::Type& field_type = get<type::UdtRef>(col.type.value).udt->field_types[pos.value];
+                if (Optional<AutoString8> err = value_type_error(patch.value, field, field_type, ctx)) {
+                    plan.result.error   = PlanError::Invalid;
+                    plan.result.context = move(*err);
+                    return plan;
+                }
+                if (!col.is_static) {
+                    has_non_static_assignment = true;
+                }
+                push_back(plan.spec.updates, ColumnUpdate{*col_idx, TaggedUnion<Evaluated, TermWithIdentifiers, CollectionPatch>{move(patch)}});
+                continue;
+            }
             if (assign.target.access && is_frozen_collection(col.type) && type_matches_tag<SimpleSelection::Subscript>(*assign.target.access)) {
                 plan.result.error   = PlanError::Invalid;
                 plan.result.context = AutoString8("Invalid operation (") + AutoString8(col.name) + AutoString8("[") + term_text(get<SimpleSelection::Subscript>(*assign.target.access).index) + AutoString8("] = ")
@@ -2378,6 +2446,19 @@ namespace cql::planner {
                     plan.result.error   = PlanError::InvalidSubscriptTarget;
                     plan.result.context = AutoString8("Invalid deletion of primary key part ") + AutoString8(col.name);
                     return plan;
+                }
+                if (sel.access && type_matches_tag<SimpleSelection::FieldAccess>(*sel.access)) {
+                    schema::Result<U64> pos = udt_field_position(col, get<SimpleSelection::FieldAccess>(*sel.access).field, true, "");
+                    if (pos.error != schema::Error::None) {
+                        plan.result.error   = PlanError::Invalid;
+                        plan.result.context = AutoString8(pos.message);
+                        return plan;
+                    }
+                    CollectionPatch patch;
+                    patch.op  = CollectionPatch::Op::FieldDelete;
+                    patch.key = Evaluated{Literal{S64(pos.value)}};
+                    push_back(plan.spec.updates, ColumnUpdate{*col_idx, TaggedUnion<Evaluated, TermWithIdentifiers, CollectionPatch>{move(patch)}});
+                    continue;
                 }
                 if (sel.access) {
                     if (!col_is_collection(col)) {

@@ -155,7 +155,10 @@ namespace cql::engine {
                 continue;
             }
             cells::CellHeader cell = co_await io::read_cell_header(io::to_reader(r_fn));
-            if (!cells::is_tombstone(cell)) {
+            if (!cells::is_tombstone(cell) && !cells::has_stored_value(cell) && ci < row.values.length) {
+                row.values[ci] = ColumnValue{Empty{}};
+            }
+            if (cells::has_stored_value(cell)) {
                 U64 size = codec::stored_size(c.buf.ptr + c.off, tbl->cols[ci].type);
                 if (ci < row.values.length) {
                     row.values[ci] = codec::decode_stored(c.buf.ptr + c.off, size, tbl->cols[ci].type);

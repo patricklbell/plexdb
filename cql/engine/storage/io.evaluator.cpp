@@ -287,6 +287,9 @@ namespace cql::io {
                 json::Converted term = json::term_from_json(cv.text, cdtype);
                 return term.term ? resolve_evaluated(evaluate(*term.term, ctx), cdtype, ctx) : Optional<ColumnValue>{};
             } else if constexpr (SameAs<T, ColumnValue>) {
+                if (type_matches_tag<Empty>(cv)) {
+                    return type_matches_tag<type::Basic>(cdtype.value) ? Optional<ColumnValue>{cv} : Optional<ColumnValue>{};
+                }
                 if (!type_matches_tag<type::Basic>(cdtype.value) || type_matches_tag<Null>(cv) || codec::holds(cv, get<type::Basic>(cdtype.value))) {
                     return cv;
                 }
@@ -368,7 +371,16 @@ namespace cql::io {
                 if (!type_matches_tag<type::UdtRef>(cdtype.value)) {
                     return {};
                 }
-                type::UDT*                      u = get<type::UdtRef>(cdtype.value).udt;
+                type::UDT* u = get<type::UdtRef>(cdtype.value).udt;
+                for (const auto& field : cv.identifier_values) {
+                    bool known = false;
+                    for (U64 j = 0; j < u->field_names.length; j++) {
+                        known = known || String8(field.first) == u->field_names[j];
+                    }
+                    if (!known) {
+                        return {};
+                    }
+                }
                 DynamicArray<NestedColumnValue> arr{};
                 for (U64 j = 0; j < u->field_types.length; j++) {
                     const Term* term = nullptr;

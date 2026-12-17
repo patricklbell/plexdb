@@ -15,9 +15,25 @@ namespace cql::schema {
     // an unfrozen one inside an unfrozen collection.
     static Result<type::Type> resolve(const UserTypes* types, String8 keyspace, const type::ast::Type& ast, bool in_frozen) {
         thread_local AutoString8 message;
-        auto                     collection = [&](type::Type t, bool frozen, bool unfrozen_element) -> Result<type::Type> {
+        // names an unfrozen user type with its keyspace, as Cassandra's message does
+        auto element_str = [](const type::Type& t) -> AutoString8 {
+            return is_unfrozen_udt(t) ? AutoString8(get<type::UdtRef>(t.value).udt->keyspace) + "." + get<type::UdtRef>(t.value).udt->name : to_str(t);
+        };
+        auto collection = [&](type::Type t, bool frozen, bool unfrozen_element) -> Result<type::Type> {
             if (!frozen && unfrozen_element) {
-                message = "Non-frozen UDTs are not allowed inside collections: "_as + to_str(t);
+                AutoString8 printed = visit(t.value, [&](const auto& c) -> AutoString8 {
+                    using C = RemoveCVRef<decltype(c)>;
+                    if constexpr (SameAs<C, type::List>) {
+                        return "list<"_as + element_str(c.element) + ">";
+                    } else if constexpr (SameAs<C, type::Set>) {
+                        return "set<"_as + element_str(c.key) + ">";
+                    } else if constexpr (SameAs<C, type::Map>) {
+                        return "map<"_as + element_str(c.key) + ", " + element_str(c.value) + ">";
+                    } else {
+                        return to_str(t);
+                    }
+                });
+                message             = "Non-frozen UDTs are not allowed inside collections: "_as + printed;
                 return Result<type::Type>{{}, Error::InvalidOptions, String8(message)};
             }
             return Result<type::Type>{move(t)};

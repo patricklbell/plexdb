@@ -35,7 +35,6 @@ are not listed here.
 | [Literals and grammar](#literals-and-grammar) | Fix now | ~50 | ~25 |
 | [Lightweight transactions](#lightweight-transactions) | Fix now | 68 | 7 |
 | [Functions and aggregates](#functions-and-aggregates) | Fix now | ~5 | — |
-| [JSON](#json) | Fix now | 24 | 1 |
 | [System tables](#system-tables) | Fix now | ≤ 11 | — |
 | [Secondary indexes](#secondary-indexes) | Fix now | 36 | 1 |
 | [Validation and error wording](#validation-and-error-wording) | Fix now; wording as a class is a redesign | ~75 | ~10 |
@@ -71,21 +70,15 @@ wrote, with Cassandra's table options and defaults.
 
 ### Literals and grammar
 
-- **Hex blob literals do not parse** (`0xcafe`, empty `0x`). `constant_value` has no hex
-  alternative, so `0` lexes as an integer and `x` fails. Fails `empty_values_test` (11),
-  `testEmptyBlob`, `testBlobAsFunction`, and 12 driver tests (column encryption, Cython
-  handlers, `test_can_insert_empty_values_for_int32`).
 - **Non-ASCII string literals do not parse.** The parser reads input as
   `lexy::ascii_encoding` (`parsers.cpp` `parse`), so `'é'` fails in `primary_term`. Read UTF-8
   and validate on decode (5 driver tests including `test_unicode`).
-- `NaN`, `Infinity`, `-Infinity` float literals (`testNanInfinityValues`), and the remaining
-  exponent form in `testFloatWithExponent`.
+- The remaining exponent form in `testFloatWithExponent`.
+- A duration literal whose months, days or nanoseconds overflow is not rejected
+  (`testCreateTableWithDurationColumns`): the parser has no way to report an invalid constant.
 - **`vector<T, N>`** parses in DDL. Remaining vector failures are in functions, literals of
   nested vectors and validation.
-- Non-frozen UDT field update and delete
-  (`SET v.a = …`, `DELETE v.a`); nested frozen literals inside map and set
-  (`testFrozenMapInSet`, `testFrozenSetInMap`); `ALTER TYPE … ADD` with existing data
-  (`testAddUDTField*`, `testAlterUDT`).
+- Nested frozen literals inside map and set (`testFrozenMapInSet`, `testFrozenSetInMap`).
 - `ALTER TABLE … RENAME` of an empty name (`testrenameToEmptyTest`).
 - Reserved-keyword and identifier validation (`overflow_test::testReservedKeywords`,
   `testIdentifiers`, `keywords_test`).
@@ -113,11 +106,6 @@ function library in `functions.cpp`, which overloads by argument type.
 - `writetime`/`maxwritetime` of collections and UDT fields.
 - `testInfinity` in `cast_fcts_test`.
 
-### JSON
-
-`SELECT JSON`, `INSERT … JSON` (with `DEFAULT UNSET`/`NULL`), and `toJson()`/`fromJson()`, all
-rejected cleanly today. The value-codec walk can produce JSON directly.
-
 ### System tables
 
 Built-in tables are generated from `cql/codegen/builtin.json`. Stored ones are ordinary
@@ -138,7 +126,6 @@ B-trees; `system.local`, `system_views.*` and `system_virtual_schema.*` are comp
 - **Statements Cassandra rejects but plexdb accepts** (`DID NOT RAISE`, 44):
   - Planner shapes: `token()` misuse.
   - Counter and non-counter BATCH mixing, oversized batches.
-  - UDT definitions (non-frozen nesting).
   - Table options (`bloom_filter_fp_chance`, `default_time_to_live` ≤ max TTL, table `id`).
 - **Wrong error message** (18): `testAdderNonCounter`, `testAllowFilteringOnPartitionKeyWithCounters`,
   `testAlias`, `testAlterTypeUsedInPartitionKey`, `testBatchWithInRestriction`, `CLUSTERING
@@ -154,8 +141,8 @@ B-trees; `system.local`, `system_views.*` and `system_virtual_schema.*` are comp
 Extensions to the SELECT pipeline (source → filter → output):
 - `IN` with `ORDER BY`: re-check `testOrderByForInClause*`, `testInOrderByWithoutSelecting` and
   `testINWithDuplicateValue` now that sorted IN merges partitions.
-- Empty restriction values (`testEmptyRestrictionValue*`, 4) and filtering on durations
-  (`testFilteringOnDurationColumn`, `…TupleContainingDurations`), which return wrong rows.
+- Filtering on durations (`testFilteringOnDurationColumn`, `…TupleContainingDurations`), which
+  return wrong rows.
 - Shapes that reach the "planner should have rejected" `assert_not_implemented` backstops in
   `engine.cpp` and `evaluator.cpp`: reject them in the planner.
 
@@ -307,6 +294,12 @@ deciding to advertise a 6.x `release_version`.
   rejected with Cassandra's "Key length of N is longer than maximum of M" (or "Cannot index
   value of size N" for an index entry), where Cassandra allows 64 KiB
   (`testsingleValueClustering`). Lifting it needs keys that overflow onto their own pages.
+- An empty value of a non-text type (`blobAsInt(0x)`) is rejected in a primary key column, which
+  Cassandra allows in a clustering column or a composite partition key: keys are encoded per
+  component with no empty form. As a regular column it is stored and returned as in Cassandra.
+- A non-frozen UDT is one cell, not one per field. `SET v.a = …` and `DELETE v.a` rewrite the
+  whole value, so a field write carries the timestamp of the latest write to any field; with
+  client timestamps an older field write can replace a newer one.
 - Key values are capped at 64 KiB, as in Cassandra. Collection elements are not: Cassandra
   rejects map keys and set elements over 64 KiB only in unprepared statements, and never limits
   list elements or bind values (scylladb/scylladb#7745), so matching it exactly is not worth it.

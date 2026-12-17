@@ -23,6 +23,10 @@ namespace cql::cells {
         return (c.flags & CELL_TOMBSTONE) != 0;
     }
 
+    bool has_stored_value(const CellHeader& c) {
+        return (c.flags & (CELL_TOMBSTONE | CELL_EMPTY)) == 0;
+    }
+
     bool is_expiring(const CellHeader& c) {
         return (c.flags & CELL_EXPIRING) != 0;
     }

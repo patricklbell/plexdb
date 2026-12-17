@@ -246,7 +246,7 @@ namespace cql::native {
         bool any_neg = parts[0] < 0 || parts[1] < 0 || parts[2] < 0;
         bool any_pos = parts[0] > 0 || parts[1] > 0 || parts[2] > 0;
         if (any_neg && any_pos) {
-            reader_fail_invalid(r, "The duration months, days and nanoseconds must be all of the same sign");
+            reader_fail_invalid_owned(r, fmt("The duration months, days and nanoseconds must be all of the same sign (%lld, %lld, %lld)", (long long)parts[0], (long long)parts[1], (long long)parts[2]));
             return false;
         }
         return true;

@@ -515,6 +515,9 @@ namespace cql::functions {
         if (type_matches_tag<Null>(v)) {
             return AutoString8("null");
         }
+        if (type_matches_tag<Empty>(v)) {
+            return AutoString8("\"\"");
+        }
         return visit(t.value, [&](const auto& ty) -> AutoString8 {
             using T = RemoveCVRef<decltype(ty)>;
             AutoString8 out{};
@@ -855,8 +858,8 @@ namespace cql::functions {
 
     static CallResult from_blob(const Native& fn, TArrayView<const ColumnValue> args, const CallContext&) {
         const Blob& blob = get<Blob>(args[0]);
-        if (blob.value.length == 0 && codec::fixed_width(fn.subject) != 0) {
-            return ok(ColumnValue{Null{}});
+        if (blob.value.length == 0 && !is_text(fn.subject) && fn.subject != type::Basic::blob) {
+            return ok(ColumnValue{Empty{}});
         }
         if (!valid_body(blob.value.ptr, blob.value.length, fn.subject)) {
             return CallResult{
@@ -1264,8 +1267,10 @@ namespace cql::functions {
 
     CallResult call(FunctionId id, TArrayView<const ColumnValue> args, const CallContext& ctx) {
         const Native& fn = natives()[id];
+        // only blob conversions and toJson() read an empty value; to the rest it is null
+        bool reads_empty = fn.called_on_null || fn.subject != type::Basic::COUNT;
         for (const ColumnValue& a : args) {
-            if (type_matches_tag<Null>(a) && !fn.called_on_null) {
+            if ((type_matches_tag<Null>(a) && !fn.called_on_null) || (type_matches_tag<Empty>(a) && !reads_empty)) {
                 return ok(ColumnValue{Null{}});
             }
         }
@@ -1314,10 +1319,14 @@ namespace cql::functions {
             state.count++;
             return;
         }
-        if (type_matches_tag<Null>(arg)) {
+        // an empty value counts as a value but has none to aggregate
+        if (type_matches_tag<Null>(arg) || (type_matches_tag<Empty>(arg) && kind != Aggregate::Count)) {
             return;
         }
         state.count++;
+        if (kind == Aggregate::Count) {
+            return;
+        }
         switch (kind) {
             case Aggregate::Max:
             case Aggregate::Min: {

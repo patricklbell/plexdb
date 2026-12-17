@@ -360,6 +360,10 @@ namespace cql::json {
             }
             return converted(literal_term(Literal{.value = AutoString8(v.text)}));
         }
+        // an empty string is the type's empty value
+        if (v.kind == Value::Kind::String && v.text.length == 0 && b != type::Basic::blob) {
+            return converted(Term{.value = ColumnValue{Empty{}}});
+        }
         if (is_number_type(b)) {
             Optional<Literal> lit = v.kind == Value::Kind::Number || v.kind == Value::Kind::String ? parsers::parse_constant(v.text) : Optional<Literal>{};
             bool              ok  = lit && (type_matches_tag<S64>(lit->value) || type_matches_tag<VarInt>(lit->value) || (is_floating(b) && type_matches_tag<F64>(lit->value)));

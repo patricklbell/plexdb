@@ -162,13 +162,18 @@ namespace cql::codec {
                 append_vector_element(out, e.value, vec.element);
             }
         } else {
-            // @note one [bytes] per field and no count; a UDT value written before ALTER TYPE ADD
-            // carries fewer fields than its type
+            // @note one [bytes] per field and no count. A UDT value omits its trailing null fields,
+            // which the native protocol allows, so a value is encoded the same before and after
+            // ALTER TYPE ADD and keys holding it stay equal.
             const bool        is_tuple    = type_matches_tag<type::Tuple>(t.value);
             const type::Type* field_types = is_tuple ? get<type::Tuple>(t.value).elements.ptr : get<type::UdtRef>(t.value).udt->field_types.ptr;
             U64               field_count = is_tuple ? get<type::Tuple>(t.value).elements.length : get<type::UdtRef>(t.value).udt->field_types.length;
             assert_true(v.length <= field_count, "tuple or UDT value has more fields than its type");
-            for (U64 i = 0; i < v.length; i++) {
+            U64 written = v.length;
+            while (!is_tuple && written > 0 && type_matches_tag<Null>(v[written - 1].value)) {
+                written--;
+            }
+            for (U64 i = 0; i < written; i++) {
                 append_value(out, v[i].value, field_types[i]);
             }
         }
@@ -218,6 +223,8 @@ namespace cql::codec {
                     append_value(out, e->first.value, m.key);
                     append_value(out, e->second.value, m.value);
                 }
+            } else if constexpr (SameAs<T, Empty>) {
+                // zero bytes
             } else if constexpr (SameAs<T, Null>) {
                 assert_true(false, "null has no body");
             } else {

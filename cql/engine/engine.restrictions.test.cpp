@@ -119,3 +119,23 @@ TEST_CASE("A static column added by ALTER reads as null on existing rows", "[cql
     exec(d, "INSERT INTO ks.t (k, c, v) VALUES (0, 1, 2);");
     CHECK(rows_of(d, "SELECT k, c, s, v FROM ks.t;") == "0, 0, 5, 1 | 0, 1, 5, 2");
 }
+
+TEST_CASE("Tuple relations compare by the column's type", "[cql][engine][restrictions]") {
+    Database d;
+    exec(d, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};");
+    exec(d, "CREATE TABLE ks.t (k blob, c blob, d int, PRIMARY KEY (k, c, d));");
+    exec(d, "INSERT INTO ks.t (k, c, d) VALUES (0x01, 0x31, 1);");
+    exec(d, "INSERT INTO ks.t (k, c, d) VALUES (0x01, 0x32, 2);");
+    CHECK(rows_of(d, "SELECT d FROM ks.t WHERE k = 0x01 AND (c) = (0x31);") == "1");
+    CHECK(rows_of(d, "SELECT d FROM ks.t WHERE k = 0x01 AND (c) > (0x31);") == "2");
+    CHECK(rows_of(d, "SELECT d FROM ks.t WHERE k = 0x01 AND (c) IN ((0x), (0x32));") == "2");
+    CHECK(rows_of(d, "SELECT d FROM ks.t WHERE k = 0x01 AND (c, d) = (0x31, 1);") == "1");
+}
+
+TEST_CASE("A negated duration keeps its value", "[cql][engine][restrictions]") {
+    Database d;
+    exec(d, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};");
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, d duration);");
+    exec(d, "INSERT INTO ks.t (k, d) VALUES (0, -P1DT1H);");
+    CHECK(rows_of(d, "SELECT d FROM ks.t;") == "0mo-1d-3600000000000ns");
+}

@@ -231,7 +231,7 @@ namespace cql::prepared {
                             }
                         }
                         if (!known && resolving()) {
-                            fail(AutoString8("Unknown field ") + String8(kv.first) + " in user type literal");
+                            fail(AutoString8("Unknown field '") + String8(kv.first) + "' in value of user defined type " + udt->name);
                         }
                     } else if (resolving()) {
                         fail(AutoString8("Invalid user type literal for ") + name);

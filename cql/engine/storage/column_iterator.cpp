@@ -191,7 +191,7 @@ namespace cql {
         if (cells::is_tombstone(this->current_cell)) {
             co_return ColumnValue{Null{}};
         }
-        ColumnValue result = co_await read_value(cursor, this->table->cols[this->current_column_idx].type);
+        ColumnValue result = cells::has_stored_value(this->current_cell) ? co_await read_value(cursor, this->table->cols[this->current_column_idx].type) : ColumnValue{Empty{}};
         // @note an expired cell reads as absent
         if (!cells::is_live(this->current_cell, S64(os::unix_ms_now()))) {
             co_return ColumnValue{Null{}};
@@ -213,7 +213,7 @@ namespace cql {
                 co_await blob::read(cursor, dst, size);
             };
             cells::CellHeader cell = co_await io::read_cell_header(io::to_reader(r_fn));
-            if (!cells::is_tombstone(cell)) {
+            if (cells::has_stored_value(cell)) {
                 co_await skip_value(cursor, this->table->cols[this->current_column_idx].type);
             }
         }

@@ -1911,6 +1911,28 @@ TEST_CASE("Conformance: SELECT WHERE operators", "[cql.conformance.parser]") {
         CHECK(type_matches_tag<BindMarker>(jc.value.value));
         CHECK(jc.default_ == Insert::JsonClause::Default::NUL);
     }
+    SECTION("a hex constant, NaN or Infinity may be followed by a keyword") {
+        CHECK(parse("SELECT k FROM ks.t WHERE b = 0x01 AND k = 1;").statement.has_value());
+        CHECK(parse("SELECT k FROM ks.t WHERE d = NaN AND k = 1;").statement.has_value());
+        CHECK(parse("SELECT k FROM ks.t WHERE d > -Infinity AND k = 1;").statement.has_value());
+    }
+    SECTION("a function name may name its keyspace") {
+        auto r = parse("INSERT INTO ks.t (k, v) VALUES (0, system.fromjson('1'));").statement;
+        REQUIRE(r.has_value());
+        auto& nv = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
+        CHECK(get<FunctionCall>(nv.values[1].value).identifier == "system.fromjson");
+        CHECK(parse("SELECT system.now() FROM ks.t;").statement.has_value());
+    }
+    SECTION("a quoted identifier is not empty") {
+        CHECK(!parse("CREATE TYPE \"\" (a int, b int);").statement.has_value());
+        CHECK(!parse("CREATE TYPE ks.t (\"\" int, b int);").statement.has_value());
+        CHECK(parse("SELECT \"\"\"\" FROM ks.t;").statement.has_value());
+    }
+    SECTION("CREATE TYPE skips empty field entries") {
+        auto r = parse("CREATE TYPE ks.t (a int, , b text,);").statement;
+        REQUIRE(r.has_value());
+        CHECK(get<CreateType>(r->value).fields.length == 2);
+    }
     SECTION("a duration may use the micro sign") {
         CHECK(parse("INSERT INTO ks.t (k, d) VALUES (0, 12\xC2\xB5s);").statement.has_value());
     }
@@ -2315,6 +2337,20 @@ TEST_CASE("Conformance: Duration literals", "[cql.conformance.parser]") {
         auto& nv  = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
         auto& dur = get<Duration>(get<Literal>(nv.values[1].value).value);
         REQUIRE(dur.nanoseconds == 2 * 3'600'000'000'000LL + 30 * 60'000'000'000LL);
+    }
+    SECTION("ISO 8601 durations, where M is months before T and minutes after it") {
+        auto duration_of = [](String8 literal) {
+            auto r = parse(AutoString8("INSERT INTO ks.t (k, d) VALUES (1, ") + literal + ");").statement;
+            REQUIRE(r.has_value());
+            auto& nv = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
+            return get<Duration>(get<Literal>(nv.values[1].value).value);
+        };
+        CHECK(duration_of("P1Y1M2DT10H5M") == Duration{.months = 13, .days = 2, .nanoseconds = 10 * 3'600'000'000'000LL + 5 * 60'000'000'000LL});
+        CHECK(duration_of("PT20M") == Duration{.months = 0, .days = 0, .nanoseconds = 20 * 60'000'000'000LL});
+        CHECK(duration_of("P2W") == Duration{.months = 0, .days = 14, .nanoseconds = 0});
+        CHECK(duration_of("p1y3mt2h") == Duration{.months = 15, .days = 0, .nanoseconds = 2 * 3'600'000'000'000LL});
+        CHECK(duration_of("P0001-03-00T02:10:00") == Duration{.months = 15, .days = 0, .nanoseconds = (2 * 3600 + 10 * 60) * 1'000'000'000LL});
+        CHECK(duration_of("1Y2MO") == Duration{.months = 14, .days = 0, .nanoseconds = 0});
     }
     SECTION("compound duration (years, months, days)") {
         auto r = parse("INSERT INTO ks.t (k, d) VALUES (1, 1y2mo3d);").statement;

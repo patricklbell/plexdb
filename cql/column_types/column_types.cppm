@@ -13,6 +13,9 @@ export namespace cql::column_types {
     // value types
     // ========================================================================
     struct Null {};
+    // A zero-length value of a type whose values are otherwise never empty (not text or blob).
+    // Unlike null it is a value: it is written, read and returned as zero bytes.
+    struct Empty {};
     // @note CQL native protocol [bytes] length -2 = UNSET; distinct from NULL — UNSET means
     // "no change" for INSERT/UPDATE assignments; NULL means "remove the value".
     struct Unset {};
@@ -244,7 +247,7 @@ export namespace cql::column_types {
             DynamicArray<NestedColumnValue>,
             DynamicSet<NestedColumnValue>,
             DynamicMap<NestedColumnValue, NestedColumnValue>>,
-        TypeList<Null>>;
+        TypeList<Null, Empty>>;
     using ColumnValue = ExpandTaggedUnion<ColumnValueTypes>;
 
     struct NestedColumnValue {

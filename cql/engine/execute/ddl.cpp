@@ -396,6 +396,19 @@ namespace cql::engine {
         return type_matches_tag<type::ast::UdtRef>(t.value) && !get<type::ast::UdtRef>(t.value).frozen;
     }
 
+    static bool non_frozen_udt_with_collection(const type::Type& t) {
+        if (!type_matches_tag<type::UdtRef>(t.value) || get<type::UdtRef>(t.value).frozen) {
+            return false;
+        }
+        for (const type::Type& f : get<type::UdtRef>(t.value).udt->field_types) {
+            bool non_frozen = (type_matches_tag<type::List>(f.value) && !get<type::List>(f.value).frozen) || (type_matches_tag<type::Set>(f.value) && !get<type::Set>(f.value).frozen) || (type_matches_tag<type::Map>(f.value) && !get<type::Map>(f.value).frozen);
+            if (non_frozen) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Rejects a key, counter or static column Cassandra rejects, or one the engine cannot store.
     static Optional<Failure> check_columns(const CreateTable& create, const PrimaryKeyDefs& keys) {
         bool any_counter = false, any_non_counter = false;
@@ -403,10 +416,10 @@ namespace cql::engine {
             const ColumnDefinition& def    = create.column_definitions[i];
             bool                    is_key = position_in(keys.partition, i) || position_in(keys.clustering, i);
             if (is_key && ast_is_basic(def.type, type::Basic::counter)) {
-                return invalid("counter type is not supported for PRIMARY KEY");
+                return invalid(AutoString8("counter type is not supported for PRIMARY KEY column '") + String8(def.name.identifier) + "'");
             }
             if (is_key && ast_is_basic(def.type, type::Basic::duration)) {
-                return invalid("duration type is not supported for PRIMARY KEY");
+                return invalid(AutoString8("duration type is not supported for PRIMARY KEY column '") + String8(def.name.identifier) + "'");
             }
             if (is_key && ast_is_non_frozen_collection(def.type)) {
                 return invalid(AutoString8("Invalid non-frozen collection type for PRIMARY KEY component ") + String8(def.name.identifier));
@@ -509,6 +522,9 @@ namespace cql::engine {
             if (type.error != schema::Error::None) {
                 co_return invalid(AutoString8(type.message));
             }
+            if (non_frozen_udt_with_collection(type.value)) {
+                co_return invalid(AutoString8("Non-frozen UDTs with nested non-frozen collections are not supported for column ") + String8(def.name.identifier));
+            }
             push_back(types, move(type.value));
         }
         DynamicArray<schema::Column> columns;
@@ -545,6 +561,9 @@ namespace cql::engine {
             auto type = schema::resolve_type_ast(&*tbl.types, ks_name, def.type);
             if (type.error != schema::Error::None) {
                 co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8(type.message), .keyspace = AutoString8(ks_name)};
+            }
+            if (non_frozen_udt_with_collection(type.value)) {
+                co_return invalid(AutoString8("Non-frozen UDTs with nested non-frozen collections are not supported for column ") + String8(def.name.identifier));
             }
             if (schema::find_column(tbl, def.name.identifier)) {
                 if (instr.if_not_exists) {
@@ -962,6 +981,9 @@ namespace cql::engine {
                     co_return type_failure(ks_name, AutoString8("Duplicate field name ") + String8(fd.name.identifier) + " in type " + String8(stmt.name.table_name));
                 }
             }
+            if (ast_contains_counter(fd.type)) {
+                co_return type_failure(ks_name, "A user type cannot contain counters");
+            }
             auto type = resolve_field_type(*ks, ks_name, fd.type);
             if (type.error != schema::Error::None) {
                 co_return type_failure(ks_name, AutoString8(type.message));
@@ -992,18 +1014,14 @@ namespace cql::engine {
             push_back(field_types, udt->field_types[i]);
         }
         if (type_matches_tag<AlterType::AddFieldInstruction>(stmt.instruction)) {
-            for (const schema::Table& tbl : ks->tbls) {
-                for (const schema::Column& col : tbl.cols) {
-                    if (!col.dropped && col.key_kind != schema::KeyKind::None && schema::type_references_udt(col.type, udt)) {
-                        co_return type_failure(ks_name, "Cannot add new field to a user type used in a primary key");
-                    }
-                }
-            }
             for (const auto& fd : get<AlterType::AddFieldInstruction>(stmt.instruction).fields) {
                 for (const AutoString8& seen : field_names) {
                     if (seen == fd.name.identifier) {
                         co_return type_failure(ks_name, AutoString8("Cannot add new field ") + String8(fd.name.identifier) + " to type " + String8(stmt.name.table_name) + ": a field of the same name already exists");
                     }
+                }
+                if (ast_contains_counter(fd.type)) {
+                    co_return type_failure(ks_name, "A user type cannot contain counters");
                 }
                 auto type = resolve_field_type(*ks, ks_name, fd.type);
                 if (type.error != schema::Error::None) {

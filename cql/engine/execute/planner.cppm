@@ -155,8 +155,9 @@ export namespace cql::planner {
         bool              is_aggregate    = false;
     };
 
-    // @note `key` is the list index or map key for Subscript*; `value` is the
-    // RHS collection for compound ops and the scalar element for SubscriptSet.
+    // @note `key` is the list index or map key for Subscript* and the field's position in its
+    // user type for Field*; `value` is the RHS collection for compound ops and the scalar element
+    // for SubscriptSet and FieldSet.
     struct CollectionPatch {
         enum class Op : U8 {
             Append,
@@ -164,6 +165,8 @@ export namespace cql::planner {
             Subtract,
             SubscriptSet,
             SubscriptDelete,
+            FieldSet,
+            FieldDelete,
         };
         Op        op;
         Evaluated key{};

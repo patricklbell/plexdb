@@ -234,6 +234,9 @@ namespace cql {
             }
             return Evaluated{Literal{move(negated)}};
         }
+        if (const Duration* d = as_value<Duration>(value)) {
+            return Evaluated{Literal{Duration{.months = -d->months, .days = -d->days, .nanoseconds = -d->nanoseconds}}};
+        }
         S64 v;
         if (!as_s64(value, v)) {
             return Evaluated{Literal{Null{}}};
@@ -648,6 +651,29 @@ namespace cql {
         return compare_typed_values(lhs, *rhs_cv, col_type);
     }
 
+    // Compares a non-null row value with the right-hand side by the column's type, when the
+    // right-hand side resolves to it; otherwise callers fall back to the untyped comparison, which
+    // misorders uuid, timeuuid, varint and decimal and cannot compare blobs.
+    // @note duration is unordered, so its result is only equal or not; the planner rejects slices on it
+    static Optional<S32> compare_basic_relation(const ColumnValue& lhs, const Evaluated& rhs, type::Basic dtype) {
+        if (type_matches_tag<Null>(lhs)) {
+            return {};
+        }
+        Optional<ColumnValue> rhs_cv;
+        if (type_matches_tag<Literal>(rhs.value)) {
+            rhs_cv = io::resolve_literal_scalar(get<Literal>(rhs.value), type::Type{dtype});
+        } else if (type_matches_tag<ColumnValue>(rhs.value)) {
+            rhs_cv = get<ColumnValue>(rhs.value);
+        }
+        if (!rhs_cv.has_value() || type_matches_tag<Null>(*rhs_cv)) {
+            return {};
+        }
+        if (dtype == type::Basic::duration) {
+            return S32(!(get<Duration>(lhs) == get<Duration>(*rhs_cv)));
+        }
+        return compare_column_value(lhs, *rhs_cv, dtype);
+    }
+
     static bool evaluate_column_relation(const WhereClause::ColumnExpressionRelation& cer, const EvalContext& ctx) {
         Optional<U64> col_ci = ctx.table ? schema::find_column(*ctx.table, cer.column.identifier) : Optional<U64>{};
         Evaluated     lhs    = (col_ci && ctx.row_values) ? Evaluated{ctx.row_values[*col_ci]} : Evaluated{Literal{Null{}}};
@@ -713,27 +739,9 @@ namespace cql {
             return c.has_value() && apply_operator(*c, cer.operator_);
         }
 
-        // Compared by the column's type when the right-hand side resolves to it; otherwise by
-        // the untyped fallback below, which misorders uuid, timeuuid, varint and decimal.
-        if (type_matches_tag<ColumnValue>(lhs.value)) {
-            const ColumnValue& lhs_cv = get<ColumnValue>(lhs.value);
-            if (!type_matches_tag<Null>(lhs_cv) && type_matches_tag<type::Basic>(ctx.table->cols[*col_ci].type.value)) {
-                type::Basic           dtype = get<type::Basic>(ctx.table->cols[*col_ci].type.value);
-                Optional<ColumnValue> rhs_cv;
-                if (type_matches_tag<Literal>(rhs.value)) {
-                    rhs_cv = io::resolve_literal_scalar(get<Literal>(rhs.value), type::Type{dtype});
-                } else if (type_matches_tag<ColumnValue>(rhs.value)) {
-                    rhs_cv = get<ColumnValue>(rhs.value);
-                }
-                if (rhs_cv.has_value() && !type_matches_tag<Null>(*rhs_cv)) {
-                    // @note duration is unordered; the planner rejects slices on it, leaving = / !=
-                    if (dtype == type::Basic::duration) {
-                        bool equal = get<Duration>(lhs_cv) == get<Duration>(*rhs_cv);
-                        return cer.operator_ == Operator::eq ? equal : !equal;
-                    }
-                    S32 cmp = compare_column_value(lhs_cv, *rhs_cv, dtype);
-                    return apply_operator(cmp, cer.operator_);
-                }
+        if (type_matches_tag<ColumnValue>(lhs.value) && type_matches_tag<type::Basic>(ctx.table->cols[*col_ci].type.value)) {
+            if (Optional<S32> cmp = compare_basic_relation(get<ColumnValue>(lhs.value), rhs, get<type::Basic>(ctx.table->cols[*col_ci].type.value))) {
+                return apply_operator(*cmp, cer.operator_);
             }
         }
 
@@ -759,7 +767,91 @@ namespace cql {
             comparable      = c.has_value();
             return c ? *c : 0;
         }
+        if (ci && ctx.row_values) {
+            if (Optional<S32> c = compare_basic_relation(ctx.row_values[*ci], rhs, get<type::Basic>(ctx.table->cols[*ci].type.value))) {
+                comparable = true;
+                return *c;
+            }
+        }
         return compare_evaluated(lookup_column_value(col_name, ctx), rhs, comparable);
+    }
+
+    static bool is_unset_eval(const Evaluated& e) {
+        return type_matches_tag<Literal>(e.value) && type_matches_tag<Unset>(get<Literal>(e.value).value);
+    }
+
+    Optional<AutoString8> nested_literal_error(const Evaluated& value, const type::Type& type, const EvalContext& ctx) {
+        auto nested = [&](const Term& t, const type::Type* sub) -> Optional<AutoString8> {
+            Evaluated e = evaluate_term(t, ctx);
+            if (is_unset_eval(e)) {
+                return AutoString8("Unset values are not allowed inside collections, tuples or user types");
+            }
+            return sub ? nested_literal_error(e, *sub, ctx) : Optional<AutoString8>{};
+        };
+        if (const TupleLiteral* tl = type_matches_tag<TupleLiteral>(value.value) ? &get<TupleLiteral>(value.value) : nullptr) {
+            const type::Tuple* tt = type_matches_tag<type::Tuple>(type.value) ? &get<type::Tuple>(type.value) : nullptr;
+            for (U64 i = 0; i < tl->elements.length; i++) {
+                Evaluated e = evaluate_term(tl->elements[i], ctx);
+                if (is_unset_eval(e)) {
+                    return fmt("Invalid unset value for tuple field number %llu", (unsigned long long)i);
+                }
+                if (tt && i < tt->elements.length) {
+                    if (Optional<AutoString8> err = nested_literal_error(e, tt->elements[i], ctx)) {
+                        return err;
+                    }
+                }
+            }
+            return {};
+        }
+        if (const UdtLiteral* ul = type_matches_tag<UdtLiteral>(value.value) ? &get<UdtLiteral>(value.value) : nullptr) {
+            const type::UDT* udt = type_matches_tag<type::UdtRef>(type.value) ? get<type::UdtRef>(type.value).udt : nullptr;
+            for (const auto& field : ul->identifier_values) {
+                Evaluated e = evaluate_term(field.second, ctx);
+                if (is_unset_eval(e)) {
+                    return AutoString8("Invalid unset value for field '") + field.first + "' of user defined type " + (udt ? String8(udt->name) : String8(""));
+                }
+                bool known = udt == nullptr;
+                for (U64 i = 0; udt && i < udt->field_names.length; i++) {
+                    if (udt->field_names[i] == String8(field.first)) {
+                        known = true;
+                        if (Optional<AutoString8> err = nested_literal_error(e, udt->field_types[i], ctx)) {
+                            return err;
+                        }
+                    }
+                }
+                if (!known) {
+                    return AutoString8("Unknown field '") + field.first + "' in value of user defined type " + udt->name;
+                }
+            }
+            return {};
+        }
+        const type::Type* element = type_matches_tag<type::List>(type.value) ? &get<type::List>(type.value).element
+                                  : type_matches_tag<type::Set>(type.value)  ? &get<type::Set>(type.value).key
+                                                                             : nullptr;
+        if (type_matches_tag<ListOrVectorLiteral>(value.value)) {
+            for (const Term& t : get<ListOrVectorLiteral>(value.value).elements) {
+                if (Optional<AutoString8> err = nested(t, element)) {
+                    return err;
+                }
+            }
+        } else if (type_matches_tag<SetLiteral>(value.value)) {
+            for (const Term& t : get<SetLiteral>(value.value).keys) {
+                if (Optional<AutoString8> err = nested(t, element)) {
+                    return err;
+                }
+            }
+        } else if (type_matches_tag<MapLiteral>(value.value)) {
+            const type::Map* mt = type_matches_tag<type::Map>(type.value) ? &get<type::Map>(type.value) : nullptr;
+            for (const auto& kv : get<MapLiteral>(value.value).key_values) {
+                if (Optional<AutoString8> err = nested(kv.first, mt ? &mt->key : nullptr)) {
+                    return err;
+                }
+                if (Optional<AutoString8> err = nested(kv.second, mt ? &mt->value : nullptr)) {
+                    return err;
+                }
+            }
+        }
+        return {};
     }
 
     bool evaluate_where(TArrayView<const WhereClause::Relation> predicates, const EvalContext& ctx) {

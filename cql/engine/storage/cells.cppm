@@ -32,6 +32,8 @@ export namespace cql::cells {
     enum CellFlags : U8 {
         CELL_TOMBSTONE = 0x01,
         CELL_EXPIRING  = 0x02,
+        // A live cell whose value is Empty, which stores no value bytes.
+        CELL_EMPTY = 0x04,
     };
 
     // A cell write without its value.
@@ -49,6 +51,8 @@ export namespace cql::cells {
     bool is_tombstone(const CellHeader& c);
     bool is_expiring(const CellHeader& c);
     bool is_live(const CellHeader& c, S64 now_ms);
+    // Whether value bytes follow the cell's header in a stored row.
+    bool has_stored_value(const CellHeader& c);
 
     CellHeader live_cell(S64 ts_us, S64 expiry_ms = 0);
     CellHeader tombstone_cell(S64 ts_us, S64 now_ms);

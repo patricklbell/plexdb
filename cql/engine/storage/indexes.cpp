@@ -101,8 +101,14 @@ namespace cql::engine {
         return {};
     }
 
+    // @note an empty value has no index key, as its indexed-value prefix would have no bytes; a
+    // lookup of one scans instead
+    static bool indexable(const ColumnValue& v) {
+        return !type_matches_tag<Null>(v) && !type_matches_tag<Empty>(v);
+    }
+
     static U64 index_key_length(const schema::Table* tbl, const schema::Index& idx, const DynamicArray<ColumnValue>& values, U64 pk_length, U64 ck_length) {
-        if (idx.col_idx >= values.length || type_matches_tag<Null>(values[idx.col_idx])) {
+        if (idx.col_idx >= values.length || !indexable(values[idx.col_idx])) {
             return 0;
         }
         const ColumnValue& cv       = values[idx.col_idx];
@@ -165,8 +171,8 @@ namespace cql::engine {
             auto              idx_tree = schema::index_btree(idx, tx);
 
             if (schema::indexes_whole_value(col_type, idx.kind)) {
-                bool old_has = ci < old_cv.length && old_present[ci] && !type_matches_tag<Null>(old_cv[ci]);
-                bool new_has = ci < new_cv.length && new_present[ci] && !type_matches_tag<Null>(new_cv[ci]);
+                bool old_has = ci < old_cv.length && old_present[ci] && indexable(old_cv[ci]);
+                bool new_has = ci < new_cv.length && new_present[ci] && indexable(new_cv[ci]);
                 if (old_has) {
                     DynamicArray<U8> old_key = key::make_full_index_key(
                         key::encode_index_prefix_from_cv(old_cv[ci], col_type), pk_view, ck_bytes
@@ -184,8 +190,8 @@ namespace cql::engine {
                 continue;
             }
 
-            bool                               old_has = ci < old_cv.length && old_present[ci] && !type_matches_tag<Null>(old_cv[ci]);
-            bool                               new_has = ci < new_cv.length && new_present[ci] && !type_matches_tag<Null>(new_cv[ci]);
+            bool                               old_has = ci < old_cv.length && old_present[ci] && indexable(old_cv[ci]);
+            bool                               new_has = ci < new_cv.length && new_present[ci] && indexable(new_cv[ci]);
             DynamicArray<CollectionIndexEntry> old_entries =
                 old_has ? enumerate_collection_entries(old_cv[ci]) : DynamicArray<CollectionIndexEntry>{};
             DynamicArray<CollectionIndexEntry> new_entries =
@@ -276,7 +282,7 @@ namespace cql::engine {
                     DynamicArray<bool>        present;
                     co_await read_row_into(tx, tbl, *ck_it, entry.static_page, cv, present, nullptr, nullptr, ck_bytes);
 
-                    if (ci < cv.length && present[ci] && !type_matches_tag<Null>(cv[ci])) {
+                    if (ci < cv.length && present[ci] && indexable(cv[ci])) {
                         if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, ck_bytes.length, max_key_bytes)) {
                             co_return error;
                         }
@@ -306,7 +312,7 @@ namespace cql::engine {
                 U64                       row_page = schema::has_clustering_keys(*tbl) ? 0 : entry.data_page;
                 co_await read_row_into(tx, tbl, row_page, entry.static_page, cv, present);
 
-                if (ci < cv.length && present[ci] && !type_matches_tag<Null>(cv[ci])) {
+                if (ci < cv.length && present[ci] && indexable(cv[ci])) {
                     if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, 0, max_key_bytes)) {
                         co_return error;
                     }

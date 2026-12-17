@@ -41,6 +41,10 @@ export namespace cql {
 
     bool evaluate_where(TArrayView<const WhereClause::Relation> predicates, const EvalContext& ctx);
 
+    // The error for an unset value or an unknown user type field inside a tuple, user type or
+    // collection literal written as `type`; empty when there is none.
+    Optional<AutoString8> nested_literal_error(const Evaluated& value, const type::Type& type, const EvalContext& ctx);
+
     // Extract the outermost TypeHint's asserted basic type from a Term or
     // TermWithIdentifiers. Empty when the outermost node is not a TypeHint or
     // its asserted type is not a basic type.

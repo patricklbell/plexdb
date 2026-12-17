@@ -159,6 +159,12 @@ namespace cql::column_types {
     }
 
     S32 compare_column_value(const ColumnValue& a, const ColumnValue& b, Basic dtype) {
+        // an empty value orders before every other value
+        bool a_empty = type_matches_tag<Empty>(a);
+        bool b_empty = type_matches_tag<Empty>(b);
+        if (a_empty || b_empty) {
+            return S32(b_empty) - S32(a_empty);
+        }
         switch (dtype) {
             case Basic::bigint:
             case Basic::timestamp:
@@ -239,8 +245,8 @@ namespace cql::column_types {
     bool operator==(const NestedColumnValue& a, const NestedColumnValue& b) {
         return visit(a.value, [&b](const auto& av) -> bool {
             using T = Decay<decltype(av)>;
-            if constexpr (SameAs<T, Null>) {
-                return type_matches_tag<Null>(b.value);
+            if constexpr (SameAs<T, Null> || SameAs<T, Empty>) {
+                return type_matches_tag<T>(b.value);
             } else if constexpr (IsInTypeList<T, ColumnValueBasicTypes>) {
                 return type_matches_tag<T>(b.value) && av == get<T>(b.value);
             } else if constexpr (SameAs<T, DynamicArray<NestedColumnValue>>) {
@@ -300,6 +306,8 @@ namespace cql::column_types {
             using T = Decay<decltype(v)>;
             if constexpr (SameAs<T, Null>) {
                 return 0x9e3779b97f4a7c15ULL;
+            } else if constexpr (SameAs<T, Empty>) {
+                return 0x7f4a7c159e3779b9ULL;
             } else if constexpr (SameAs<T, AutoString8>) {
                 return plexdb::hash(v);
             } else if constexpr (Either<T, S64, S32, S16, U8>) {
@@ -403,6 +411,8 @@ namespace plexdb {
                 return to_str(v);
             } else if constexpr (SameAs<T, cql::column_types::Null>) {
                 return "null"_as;
+            } else if constexpr (SameAs<T, cql::column_types::Empty>) {
+                return ""_as;
             } else if constexpr (SameAs<T, cql::column_types::UUID>) {
                 AutoString8 hex = bytes_to_hex(&v.value[0], 16);
                 AutoString8 result{36};

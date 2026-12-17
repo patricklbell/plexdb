@@ -207,6 +207,15 @@ namespace cql::engine {
         });
     }
 
+    // @note keys are encoded per component with no empty form, so a key column takes no empty value
+    static bool eval_is_empty_value(const Evaluated& eval) {
+        return type_matches_tag<ColumnValue>(eval.value) && type_matches_tag<Empty>(get<ColumnValue>(eval.value));
+    }
+
+    static AutoString8 empty_key_message(const schema::Column& col) {
+        return col.key_kind == schema::KeyKind::PartitionKey ? AutoString8("Key may not be empty") : AutoString8("Invalid empty value for clustering column ") + col.name;
+    }
+
     static bool eval_is_empty_bytes(const Evaluated& eval) {
         if (type_matches_tag<Literal>(eval.value)) {
             const Literal& lit = get<Literal>(eval.value);
@@ -296,6 +305,28 @@ namespace cql::engine {
         };
 
         using Op = planner::CollectionPatch::Op;
+
+        // @note a non-frozen user type is rewritten whole; it is null once every field is
+        if (type_matches_tag<type::UdtRef>(col_type.value)) {
+            const type::UDT*                udt = get<type::UdtRef>(col_type.value).udt;
+            U64                             pos = U64(*evaluated_to_s64(patch.key));
+            DynamicArray<NestedColumnValue> fields{};
+            if (col_present[idx] && type_matches_tag<DynamicArray<NestedColumnValue>>(col_values[idx])) {
+                fields = get<DynamicArray<NestedColumnValue>>(col_values[idx]);
+            }
+            while (fields.length < udt->field_types.length) {
+                push_back(fields, NestedColumnValue{ColumnValue{Null{}}});
+            }
+            bool sets   = patch.op == Op::FieldSet && !eval_is_null(patch.value);
+            fields[pos] = sets ? NestedColumnValue{co_await materialize_as_column_value(patch.value, udt->field_types[pos], ctx)} : NestedColumnValue{ColumnValue{Null{}}};
+            bool any    = false;
+            for (const NestedColumnValue& f : fields) {
+                any = any || !type_matches_tag<Null>(f.value);
+            }
+            col_present[idx] = any;
+            col_values[idx]  = any ? ColumnValue{move(fields)} : ColumnValue{Null{}};
+            co_return Optional<AutoString8>{};
+        }
 
         if (is_list) {
             const type::Type& el_type = get<type::List>(col_type.value).element;
@@ -399,6 +430,10 @@ namespace cql::engine {
                     }
                     co_return Optional<AutoString8>{};
                 }
+                case Op::FieldSet:
+                case Op::FieldDelete:
+                    assert_not_implemented("list columns do not support field access; planner should have rejected");
+                    co_return Optional<AutoString8>{};
             }
         }
 
@@ -456,7 +491,9 @@ namespace cql::engine {
                 }
                 case Op::Prepend:
                 case Op::SubscriptSet:
-                    assert_not_implemented("set columns do not support prepend or subscript-set; planner should have rejected");
+                case Op::FieldSet:
+                case Op::FieldDelete:
+                    assert_not_implemented("set columns do not support prepend, subscript-set or field access; planner should have rejected");
                     co_return Optional<AutoString8>{};
             }
         }
@@ -540,7 +577,9 @@ namespace cql::engine {
                     co_return Optional<AutoString8>{};
                 }
                 case Op::Prepend:
-                    assert_not_implemented("map columns do not support prepend; planner should have rejected");
+                case Op::FieldSet:
+                case Op::FieldDelete:
+                    assert_not_implemented("map columns do not support prepend or field access; planner should have rejected");
                     co_return Optional<AutoString8>{};
             }
         }
@@ -616,7 +655,9 @@ namespace cql::engine {
                     break;
                 }
                 case Op::Prepend:
-                    assert_not_implemented("map columns do not support prepend; planner should have rejected");
+                case Op::FieldSet:
+                case Op::FieldDelete:
+                    assert_not_implemented("map columns do not support prepend or field access; planner should have rejected");
                     break;
             }
         }
@@ -681,7 +722,9 @@ namespace cql::engine {
                 }
                 case Op::Prepend:
                 case Op::SubscriptSet:
-                    assert_not_implemented("set columns do not support prepend or subscript-set; planner should have rejected");
+                case Op::FieldSet:
+                case Op::FieldDelete:
+                    assert_not_implemented("set columns do not support prepend, subscript-set or field access; planner should have rejected");
                     break;
             }
         }
@@ -1060,6 +1103,12 @@ namespace cql::engine {
                         }
                         if (col.key_kind == schema::KeyKind::PartitionKey && tbl->partition_key_col_indices.length == 1 && eval_is_empty_bytes(eval)) {
                             co_return invalid(AutoString8("Key may not be empty"));
+                        }
+                        if (col.key_kind != schema::KeyKind::None && eval_is_empty_value(eval)) {
+                            co_return invalid(empty_key_message(col));
+                        }
+                        if (Optional<AutoString8> nested_error = nested_literal_error(eval, col.type, ctx)) {
+                            co_return invalid(move(*nested_error));
                         }
                         if (!io::can_write_evaluated_as_column_value(eval, col.type, ctx)) {
                             co_return insert_incompatible_literal(ks->name, tbl->name);
