@@ -145,17 +145,27 @@ namespace cql::engine {
     // ========================================================================
     // column updates
     // ========================================================================
-    // A non-frozen collection holds no empty value: an empty one reads as null.
-    static bool is_multi_cell(const type::Type& t) {
-        return (type_matches_tag<type::List>(t.value) && !get<type::List>(t.value).frozen)
-            || (type_matches_tag<type::Set>(t.value) && !get<type::Set>(t.value).frozen)
-            || (type_matches_tag<type::Map>(t.value) && !get<type::Map>(t.value).frozen);
-    }
-
-    static bool is_empty_collection(const ColumnValue& cv) {
-        return (type_matches_tag<DynamicArray<NestedColumnValue>>(cv) && get<DynamicArray<NestedColumnValue>>(cv).length == 0)
-            || (type_matches_tag<DynamicSet<NestedColumnValue>>(cv) && length(get<DynamicSet<NestedColumnValue>>(cv)) == 0)
-            || (type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv) && length(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv)) == 0);
+    // A non-frozen collection or user type is one cell per element or field, so it holds no empty
+    // value: an empty collection, or a user type whose fields are all null, reads as null.
+    static bool holds_no_cells(const ColumnValue& cv, const type::Type& t) {
+        if (type_matches_tag<type::UdtRef>(t.value)) {
+            if (get<type::UdtRef>(t.value).frozen || !type_matches_tag<DynamicArray<NestedColumnValue>>(cv)) {
+                return false;
+            }
+            for (const NestedColumnValue& field : get<DynamicArray<NestedColumnValue>>(cv)) {
+                if (!type_matches_tag<Null>(field.value)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        const bool multi_cell = (type_matches_tag<type::List>(t.value) && !get<type::List>(t.value).frozen)
+                             || (type_matches_tag<type::Set>(t.value) && !get<type::Set>(t.value).frozen)
+                             || (type_matches_tag<type::Map>(t.value) && !get<type::Map>(t.value).frozen);
+        return multi_cell
+            && ((type_matches_tag<DynamicArray<NestedColumnValue>>(cv) && get<DynamicArray<NestedColumnValue>>(cv).length == 0)
+                || (type_matches_tag<DynamicSet<NestedColumnValue>>(cv) && length(get<DynamicSet<NestedColumnValue>>(cv)) == 0)
+                || (type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv) && length(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv)) == 0));
     }
 
     static coroutine::Task<ColumnValue> materialize_as_column_value(
@@ -848,7 +858,7 @@ namespace cql::engine {
                 col_values[idx]  = move(*resolved);
                 touch_cell(idx);
             }
-            if (col_present[idx] && is_multi_cell(tbl->cols[idx].type) && is_empty_collection(col_values[idx])) {
+            if (col_present[idx] && holds_no_cells(col_values[idx], tbl->cols[idx].type)) {
                 col_present[idx] = false;
             }
         }
@@ -1237,7 +1247,7 @@ namespace cql::engine {
                         continue;
                     }
                     row.values[ci] = co_await materialize_as_column_value(eval, col.type, ctx);
-                    if (is_multi_cell(col.type) && is_empty_collection(row.values[ci])) {
+                    if (holds_no_cells(row.values[ci], col.type)) {
                         row.values[ci] = ColumnValue{Null{}};
                         row.cells[ci]  = cells::tombstone_cell(stamp.ts_us, stamp.now_ms);
                         continue;
@@ -1555,7 +1565,7 @@ namespace cql::engine {
         if (has_null_element(*cv) || (is_list_type(type) && list_has_null(*cv))) {
             return invalid(AutoString8("null is not supported inside collections"));
         }
-        if (c.part == ResolvedCondition::Part::Whole && is_multi_cell(type) && is_empty_collection(*cv)) {
+        if (c.part == ResolvedCondition::Part::Whole && holds_no_cells(*cv, type)) {
             if (c.op != Operator::eq && c.op != Operator::ne && c.op != Operator::in) {
                 return invalid(AutoString8("Invalid comparison with null for operator \"") + AutoString8(operator_text(c.op)) + AutoString8("\""));
             }
@@ -2140,20 +2150,110 @@ namespace cql::engine {
     }
 
     // The size of the values a batch writes, as its size limit counts it.
-    static U64 batch_data_size(const Batch& stmt) {
-        U64 n = 0;
+    // Appends a constant's type and bytes to `out`; false for a term that is not a constant.
+    static bool append_constant_bytes(AutoString8& out, const Term& term) {
+        if (!type_matches_tag<Literal>(term.value)) {
+            return false;
+        }
+        const Literal& lit = get<Literal>(term.value);
+        out += plexdb::to_str(S64(lit.value.index)) + String8(":");
+        visit(lit.value, [&out](const auto& v) {
+            using L = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<L, AutoString8>) {
+                out += String8(v);
+            } else if constexpr (SameAs<L, Blob> || SameAs<L, Hex>) {
+                out += String8(reinterpret_cast<const char*>(v.value.ptr), v.value.length);
+            } else if constexpr (SameAs<L, S64> || SameAs<L, bool> || SameAs<L, F64> || SameAs<L, UUID> || SameAs<L, Duration>) {
+                out += String8(reinterpret_cast<const char*>(&v), sizeof(v));
+            } else if constexpr (SameAs<L, VarInt>) {
+                out += String8(v.negative ? "-" : "+") + String8(reinterpret_cast<const char*>(v.magnitude.ptr), v.magnitude.length);
+            }
+        });
+        out += String8("\x1f");
+        return true;
+    }
+
+    // The bytes each cell a batch writes, counting a cell once however many children write it:
+    // Cassandra holds the merged mutations to its threshold.
+    struct BatchCells {
+        DynamicMap<AutoString8, U64> by_cell;
+        U64                          total = 0;
+    };
+
+    static void count_cell(BatchCells& cells, const Optional<AutoString8>& row, String8 column, U64 size) {
+        if (!row) {
+            cells.total += size;
+            return;
+        }
+        AutoString8 cell = *row + column;
+        if (U64* existing = find(cells.by_cell, cell)) {
+            cells.total -= *existing;
+        }
+        insert(cells.by_cell, move(cell), size);
+        cells.total += size;
+    }
+
+    // `table` followed by the constant of every key column, or empty when a key column is not
+    // given as a constant.
+    static Optional<AutoString8> row_identity(const schema::Table& tbl, String8 table, auto&& key_term) {
+        AutoString8 out = AutoString8(table) + String8("\x1e");
+        for (U64 ci = 0; ci < tbl.cols.length; ci++) {
+            if (tbl.cols[ci].key_kind == schema::KeyKind::None) {
+                continue;
+            }
+            const Term* term = key_term(String8(tbl.cols[ci].name));
+            if (term == nullptr || !append_constant_bytes(out, *term)) {
+                return {};
+            }
+        }
+        return out;
+    }
+
+    static U64 batch_data_size(const schema::Schema& schema, String8 current_keyspace, const Batch& stmt) {
+        BatchCells cells;
         for (const auto& mod : stmt.statements) {
             if (type_matches_tag<Insert>(mod.value) && type_matches_tag<Insert::NamesValues>(get<Insert>(mod.value).insert_clause)) {
-                for (const Term& t : get<Insert::NamesValues>(get<Insert>(mod.value).insert_clause).values) {
-                    n += term_data_size(t);
+                const Insert&              ins = get<Insert>(mod.value);
+                const Insert::NamesValues& nv  = get<Insert::NamesValues>(ins.insert_clause);
+                ResolvedTable              rt  = resolve_table(schema, ins.table, current_keyspace, Access::Write);
+                Optional<AutoString8>      row;
+                if (rt.table != nullptr) {
+                    row = row_identity(*rt.table, ins.table.table_name, [&nv](String8 name) -> const Term* {
+                        for (U64 i = 0; i < nv.names.length && i < nv.values.length; i++) {
+                            if (String8(nv.names[i].identifier) == name) {
+                                return &nv.values[i];
+                            }
+                        }
+                        return nullptr;
+                    });
+                }
+                for (U64 i = 0; i < nv.values.length; i++) {
+                    count_cell(cells, row, i < nv.names.length ? String8(nv.names[i].identifier) : String8(""), term_data_size(nv.values[i]));
                 }
             } else if (type_matches_tag<Update>(mod.value)) {
-                for (const auto& a : get<Update>(mod.value).assignments) {
-                    n += type_matches_tag<Literal>(a.value.value) ? term_data_size(Term{.value = get<Literal>(a.value.value)}) : 8;
+                const Update&         upd = get<Update>(mod.value);
+                ResolvedTable         rt  = resolve_table(schema, upd.table, current_keyspace, Access::Write);
+                Optional<AutoString8> row;
+                if (rt.table != nullptr) {
+                    row = row_identity(*rt.table, upd.table.table_name, [&upd](String8 name) -> const Term* {
+                        for (const auto& rel : upd.where.relations) {
+                            if (type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
+                                const auto& r = get<WhereClause::ColumnExpressionRelation>(rel.value);
+                                if (r.operator_ == Operator::eq && String8(r.column.identifier) == name) {
+                                    return &r.value;
+                                }
+                            }
+                        }
+                        return nullptr;
+                    });
+                }
+                for (const auto& a : upd.assignments) {
+                    U64 size = type_matches_tag<Literal>(a.value.value) ? term_data_size(Term{.value = get<Literal>(a.value.value)}) : 8;
+                    count_cell(cells, a.target.access ? Optional<AutoString8>{} : row, String8(a.target.column.identifier), size);
                 }
             }
         }
-        return n;
+        return cells.total;
     }
 
     // A COUNTER batch holds only counter updates; a LOGGED batch none; no batch both kinds.
@@ -2235,7 +2335,7 @@ namespace cql::engine {
             co_return move(*failure);
         }
         // @note as in Cassandra, only a batch of several mutations is held to the limit
-        if (stmt.statements.length > 1 && batch_data_size(stmt) > MAX_BATCH_BYTES) {
+        if (stmt.statements.length > 1 && batch_data_size(schema, current_keyspace, stmt) > MAX_BATCH_BYTES) {
             co_return invalid(AutoString8("Batch too large"));
         }
 

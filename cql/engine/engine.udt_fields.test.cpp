@@ -94,3 +94,17 @@ TEST_CASE("User type definitions Cassandra rejects", "[cql][engine][udt]") {
     exec(d, "CREATE TABLE ks.v (k int PRIMARY KEY, f frozen<p>);");
     CHECK(failure_of(d, "INSERT INTO ks.v (k, f) VALUES (0, {a: 0, zz: 0});") == String8("Unknown field 'zz' in value of user defined type p"));
 }
+
+TEST_CASE("A user type whose fields are all null is null only when it is not frozen", "[cql][engine][udt]") {
+    Database d;
+    create(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v p, f frozen<p>);");
+    exec(d, "INSERT INTO ks.t (k, v, f) VALUES (0, {a: null, b: null}, {a: null, b: null});");
+    CHECK(rows_of(d, "SELECT v FROM ks.t;") == "null");
+    CHECK(rows_of(d, "SELECT f FROM ks.t;") != "null");
+    CHECK(rows_of(d, "SELECT f.a, f.b FROM ks.t;") == "null, null");
+    exec(d, "CREATE TABLE ks.keyed (k frozen<p> PRIMARY KEY, v int);");
+    exec(d, "INSERT INTO ks.keyed (k, v) VALUES ({a: null, b: null}, 1);");
+    exec(d, "INSERT INTO ks.keyed (k, v) VALUES ({a: null}, 2);");
+    CHECK(rows_of(d, "SELECT v FROM ks.keyed;") == "2");
+}

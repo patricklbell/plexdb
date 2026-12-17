@@ -170,7 +170,8 @@ namespace cql::codec {
             U64               field_count = is_tuple ? get<type::Tuple>(t.value).elements.length : get<type::UdtRef>(t.value).udt->field_types.length;
             assert_true(v.length <= field_count, "tuple or UDT value has more fields than its type");
             U64 written = v.length;
-            while (!is_tuple && written > 0 && type_matches_tag<Null>(v[written - 1].value)) {
+            // @note the first field is always written: a value of zero bytes reads as null
+            while (!is_tuple && written > 1 && type_matches_tag<Null>(v[written - 1].value)) {
                 written--;
             }
             for (U64 i = 0; i < written; i++) {

@@ -235,3 +235,23 @@ TEST_CASE("A duration literal out of range fails the write", "[cql][engine][vali
     CHECK(failure_of(d, "INSERT INTO ks.t (k, d) VALUES (0, 9223372036854775807d);") == String8("Invalid duration. The total number of days must be less or equal to 2147483647"));
     CHECK(rows_of(d, "SELECT k FROM ks.t;") == "");
 }
+
+TEST_CASE("A batch is held to its size limit by the cells it writes", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v text);");
+    AutoString8 value(U64(200));
+    for (U64 i = 0; i < value.length; i++) {
+        value.c_str[i] = 'x';
+    }
+    AutoString8 same_row("BEGIN UNLOGGED BATCH ");
+    AutoString8 many_rows("BEGIN UNLOGGED BATCH ");
+    for (U64 i = 0; i < 500; i++) {
+        same_row  = same_row + String8("INSERT INTO ks.t (k, v) VALUES (0, '") + value + String8("'); ");
+        many_rows = many_rows + String8(fmt("INSERT INTO ks.t (k, v) VALUES (%llu, '", (unsigned long long)i)) + value + String8("'); ");
+    }
+    same_row  = same_row + String8("APPLY BATCH;");
+    many_rows = many_rows + String8("APPLY BATCH;");
+    exec(d, same_row);
+    CHECK(failure_of(d, many_rows) == String8("Batch too large"));
+}
