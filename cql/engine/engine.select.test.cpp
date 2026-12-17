@@ -99,7 +99,7 @@ TEST_CASE("select reads only the partitions listed by IN", "[cql][engine][select
     exec(d, "INSERT INTO ks.t (k, c, v) VALUES (3, 1, 'z');");
 
     CHECK(unordered(select(d, "SELECT k, c FROM ks.t WHERE k IN (2, 1);")) == "1, 1 | 1, 2 | 2, 1 | 2, 3");
-    CHECK(joined(select(d, "SELECT k, c FROM ks.t WHERE k IN (2, 1) ORDER BY c DESC;").rows) == "2, 3 | 1, 2 | 2, 1 | 1, 1");
+    CHECK(joined(select(d, "SELECT k, c FROM ks.t WHERE k IN (2, 1) ORDER BY c DESC;").rows) == "2, 3 | 1, 2 | 1, 1 | 2, 1");
     CHECK(joined(select(d, "SELECT COUNT(*) FROM ks.t WHERE k IN (1, 2);").rows) == "4");
 }
 

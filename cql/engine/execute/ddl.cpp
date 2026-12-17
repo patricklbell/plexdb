@@ -104,12 +104,17 @@ namespace cql::engine {
         return f64_from_str(*text);
     }
 
+    // a bound as Cassandra prints it: without a fraction when it is whole
+    static AutoString8 bound_text(F64 v) {
+        return v == F64(S64(v)) ? plexdb::to_str(S64(v)) : plexdb::to_str(v);
+    }
+
     static Optional<Failure> check_bounds(const schema::builtin::TableOptionSpec& o, F64 value, String8 text) {
         if (o.has_min && (o.min_exclusive ? value <= o.min : value < o.min)) {
-            return config_error(AutoString8(cstr(o.name)) + " must be greater than " + String8(o.min_exclusive ? "" : "or equal to ") + plexdb::to_str(o.min) + " (got " + text + ")");
+            return config_error(AutoString8(cstr(o.name)) + " must be greater than " + String8(o.min_exclusive ? "" : "or equal to ") + bound_text(o.min) + " (got " + text + ")");
         }
         if (o.has_max && value > o.max) {
-            return config_error(AutoString8(cstr(o.name)) + " must be less than or equal to " + plexdb::to_str(o.max) + " (got " + text + ")");
+            return config_error(AutoString8(cstr(o.name)) + " must be less than or equal to " + bound_text(o.max) + " (got " + text + ")");
         }
         return {};
     }
@@ -428,7 +433,7 @@ namespace cql::engine {
                 return invalid(AutoString8("Invalid non-frozen user-defined type for PRIMARY KEY component ") + String8(def.name.identifier));
             }
             if (!ast_is_basic(def.type, type::Basic::counter) && ast_contains_counter(def.type)) {
-                return invalid("counter type is not allowed inside collections");
+                return invalid("Counters are not allowed inside collections");
             }
             if (def.mask) {
                 return invalid("MASK is not supported");
@@ -499,9 +504,35 @@ namespace cql::engine {
                     log::schema_info("ignoring COMPACT STORAGE (single-node no-op)");
                     return {};
                 } else if constexpr (SameAs<O, CreateTable::ClusteringOrder>) {
+                    // @note a prefix of the clustering columns, in their order
+                    auto clustering_name = [&](U64 i) -> String8 {
+                        return stmt.column_definitions[keys->clustering[i]].name.identifier;
+                    };
+                    auto is_listed = [&](String8 name) {
+                        for (const auto& co : o.column_orders) {
+                            if (String8(co.column.identifier) == name) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    for (const auto& co : o.column_orders) {
+                        bool clustering = false;
+                        for (U64 i = 0; i < orders.length; i++) {
+                            clustering = clustering || clustering_name(i) == String8(co.column.identifier);
+                        }
+                        if (!clustering) {
+                            return invalid(AutoString8("Only clustering key columns can be defined in CLUSTERING ORDER directive: [") + co.column.identifier + "] are not clustering columns");
+                        }
+                    }
+                    if (o.column_orders.length > orders.length) {
+                        return invalid("Duplicate column in CLUSTERING ORDER directive");
+                    }
                     for (U64 i = 0; i < o.column_orders.length; i++) {
-                        if (i >= orders.length || stmt.column_definitions[keys->clustering[i]].name.identifier != o.column_orders[i].column.identifier) {
-                            return invalid("CLUSTERING ORDER BY must list a sequential prefix of the table's clustering columns");
+                        String8 expected = clustering_name(i);
+                        if (expected != String8(o.column_orders[i].column.identifier)) {
+                            return is_listed(expected) ? invalid(AutoString8("The order of columns in the CLUSTERING ORDER directive must match that of the clustering columns (") + expected + " must appear before " + o.column_orders[i].column.identifier + ")")
+                                                       : invalid(AutoString8("Missing CLUSTERING ORDER for column ") + expected);
                         }
                         orders[i] = o.column_orders[i].sort;
                     }

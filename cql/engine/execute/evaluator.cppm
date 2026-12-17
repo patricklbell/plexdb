@@ -20,6 +20,9 @@ export namespace cql {
         TArrayView<const Pair<AutoString8, Literal>> named_bindings{};
         const schema::Table*                         table      = nullptr;
         const ColumnValue*                           row_values = nullptr; // array of length table->cols.length
+        // Where a function call that fails records its error, the first one only; the call itself
+        // evaluates to null. Null: errors are not kept.
+        Optional<AutoString8>* call_error = nullptr;
     };
 
     // fromJson()'s argument, which takes its type from the receiver it is written to.
@@ -41,8 +44,8 @@ export namespace cql {
 
     bool evaluate_where(TArrayView<const WhereClause::Relation> predicates, const EvalContext& ctx);
 
-    // The error for an unset value or an unknown user type field inside a tuple, user type or
-    // collection literal written as `type`; empty when there is none.
+    // The error for an unset value, a null collection element or an unknown user type field inside
+    // a tuple, user type or collection literal written as `type`; empty when there is none.
     Optional<AutoString8> nested_literal_error(const Evaluated& value, const type::Type& type, const EvalContext& ctx);
 
     // Extract the outermost TypeHint's asserted basic type from a Term or

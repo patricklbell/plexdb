@@ -208,12 +208,26 @@ namespace cql::prepared {
                 }
             } else if constexpr (SameAs<T, TupleLiteral>) {
                 const bool is_tuple = type_matches_tag<type::Tuple>(t.value);
+                // @note a tuple is always frozen, as Cassandra prints it
+                auto frozen_tuple_text = [](const type::Type& tt) {
+                    AutoString8 printed = plexdb::to_str(tt);
+                    return get<type::Tuple>(tt.value).frozen ? move(printed) : AutoString8("frozen<") + printed + ">";
+                };
+                auto too_long = [](const Term& e, const type::Type& et) {
+                    return type_matches_tag<TupleLiteral>(e.value) && type_matches_tag<type::Tuple>(et.value) && get<TupleLiteral>(e.value).elements.length > get<type::Tuple>(et.value).elements.length;
+                };
+                if (is_tuple && v.elements.length > get<type::Tuple>(t.value).elements.length && resolving()) {
+                    fail(AutoString8("Invalid tuple literal for ") + name + ": too many elements. Type " + frozen_tuple_text(t) + " expects " + plexdb::to_str(S64(get<type::Tuple>(t.value).elements.length)) + " but got " + plexdb::to_str(S64(v.elements.length)));
+                }
                 for (U64 i = 0; i < v.elements.length; i++) {
                     type::Type et = unknown();
                     if (is_tuple && i < get<type::Tuple>(t.value).elements.length) {
                         et = get<type::Tuple>(t.value).elements[i];
-                    } else if (resolving()) {
-                        fail(AutoString8("Invalid tuple literal for ") + name);
+                        if (resolving() && too_long(v.elements[i], et)) {
+                            fail(AutoString8("Invalid tuple literal for ") + name + ": component " + plexdb::to_str(S64(i)) + " is not of type " + frozen_tuple_text(et));
+                        }
+                    } else if (resolving() && !is_tuple) {
+                        fail(AutoString8("Invalid tuple type literal for ") + name + " of type " + plexdb::to_str(t));
                     }
                     walk_term(v.elements[i], et, name);
                 }

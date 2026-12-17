@@ -348,6 +348,9 @@ namespace cql {
                                                                  values.ptr, values.length
         },
                                                        functions::CallContext{.parameters = {r.parameters.ptr, r.parameters.length}, .table = ctx.table});
+        if (result.error && ctx.call_error != nullptr && !*ctx.call_error) {
+            *ctx.call_error = move(*result.error);
+        }
         return TypedValue{.value = move(result.value), .type = r.return_type};
     }
 
@@ -785,6 +788,9 @@ namespace cql {
             Evaluated e = evaluate_term(t, ctx);
             if (is_unset_eval(e)) {
                 return AutoString8("Unset values are not allowed inside collections, tuples or user types");
+            }
+            if (eval_is_null(e)) {
+                return AutoString8("null is not supported inside collections");
             }
             return sub ? nested_literal_error(e, *sub, ctx) : Optional<AutoString8>{};
         };

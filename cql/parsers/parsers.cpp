@@ -847,8 +847,9 @@ namespace cql::parsers {
             );
         };
 
+        // @note a native type in frozen<> parses as a user type name, which resolution rejects
         struct frozen_type {
-            static constexpr auto rule  = kw_frozen >> dsl::p<ws> + dsl::lit_c<'<'> + dsl::p<ws> + (dsl::p<basic_type> | dsl::peek(kw_list) >> dsl::recurse<collection_type> | dsl::peek(kw_set) >> dsl::recurse<collection_type> | dsl::peek(kw_map) >> dsl::recurse<collection_type> | dsl::peek(kw_tuple) >> dsl::recurse<collection_type> | dsl::peek(kw_vector) >> dsl::recurse<collection_type> | dsl::else_ >> dsl::p<udt_ref_type>)+dsl::p<ws> + dsl::lit_c<'>'>;
+            static constexpr auto rule  = kw_frozen >> dsl::p<ws> + dsl::lit_c<'<'> + dsl::p<ws> + (dsl::peek(kw_list) >> dsl::recurse<collection_type> | dsl::peek(kw_set) >> dsl::recurse<collection_type> | dsl::peek(kw_map) >> dsl::recurse<collection_type> | dsl::peek(kw_tuple) >> dsl::recurse<collection_type> | dsl::peek(kw_vector) >> dsl::recurse<collection_type> | dsl::else_ >> dsl::p<udt_ref_type>)+dsl::p<ws> + dsl::lit_c<'>'>;
             static constexpr auto value = lexy::callback<type::ast::Type>(
                 [](type::ast::Type fwd) {
                     visit(fwd.value, [](auto& v) {

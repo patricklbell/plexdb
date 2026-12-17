@@ -69,8 +69,12 @@ namespace cql::engine {
         pager::WriteTx tx     = co_await pager::begin_write(*database.pager);
         SchemaPin      schema = pin(database.schemas);
         // @note taken once the transaction begins, so server timestamps follow commit order
-        WriteTime       time{.timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.timestamp_clock), .now_ms = S64(os::unix_ms_now())};
-        ExecutionResult result = co_await execute_mutation(schema.version->schema, tx.handle, EvalContext{}, time, keyspace, sink, stmt);
+        WriteTime             time{.timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.timestamp_clock), .now_ms = S64(os::unix_ms_now())};
+        Optional<AutoString8> call_error;
+        ExecutionResult       result = co_await execute_mutation(schema.version->schema, tx.handle, EvalContext{.call_error = &call_error}, time, keyspace, sink, stmt);
+        if (call_error && !type_matches_tag<Failure>(result)) {
+            result = Failure{.kind = FailureKind::Invalid, .message = move(*call_error)};
+        }
         if (type_matches_tag<Failure>(result)) {
             co_await pager::abort(move(tx));
         } else {

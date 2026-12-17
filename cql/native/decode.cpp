@@ -358,6 +358,25 @@ namespace cql::native {
         });
     }
 
+    // A collection's element count, checked against the bytes its elements need at the least:
+    // each element is at least its [int] length.
+    static S32 read_collection_size(Reader& cr, const char* kind, U64 min_element_bytes) {
+        if (U64(cr.end - cr.p) < 4) {
+            reader_fail_invalid_owned(cr, fmt("Not enough bytes to read a %s", kind));
+            return 0;
+        }
+        S32 count = read_s32(cr);
+        if (reader_ok(cr) && count < 0) {
+            reader_fail_invalid_owned(cr, fmt("The data cannot be deserialized as a %s", kind));
+            return 0;
+        }
+        if (reader_ok(cr) && U64(count) * min_element_bytes > U64(cr.end - cr.p)) {
+            reader_fail_invalid_owned(cr, fmt("Not enough bytes to read a %s", kind));
+            return 0;
+        }
+        return count;
+    }
+
     // Decodes a non-null value body.
     static Term decode_value_body(Reader& r, const type::Type& dtype, const U8* data, S32 len, U8 version, ValueContext element_ctx = ValueContext::Element) {
         return visit(dtype.value, [&](const auto& v) -> Term {
@@ -368,12 +387,9 @@ namespace cql::native {
                 }
                 return basic_term(v, data, len);
             } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Set>) {
-                constexpr bool is_list = SameAs<T, type::List>;
-                Reader         cr{.p = data, .end = data + len};
-                S32            count = read_s32(cr);
-                if (reader_ok(cr) && count < 0) {
-                    reader_fail_invalid(cr, "Invalid negative collection size");
-                }
+                constexpr bool    is_list = SameAs<T, type::List>;
+                Reader            cr{.p = data, .end = data + len};
+                S32               count         = read_collection_size(cr, is_list ? "list" : "set", 4);
                 const type::Type* elem_type_ptr = nullptr;
                 if constexpr (is_list) {
                     elem_type_ptr = &v.element;
@@ -398,11 +414,8 @@ namespace cql::native {
                     return Term{.value = SetLiteral{.keys = move(elements)}};
                 }
             } else if constexpr (SameAs<T, type::Map>) {
-                Reader cr{.p = data, .end = data + len};
-                S32    count = read_s32(cr);
-                if (reader_ok(cr) && count < 0) {
-                    reader_fail_invalid(cr, "Invalid negative collection size");
-                }
+                Reader     cr{.p = data, .end = data + len};
+                S32        count = read_collection_size(cr, "map", 8);
                 MapLiteral lit{};
                 for (S32 i = 0; i < count && reader_ok(cr); i++) {
                     Term key = read_value_in_context(cr, v.key, version, ValueContext::Element);

@@ -363,6 +363,12 @@ namespace cql::engine {
                 const schema::Table* tbl     = p.table;
                 bool                 reverse = p.plan->locator.reverse_clustering;
                 support::sort::sort<SortedRow, U64>(p.sorted, [tbl, reverse](const SortedRow& x, const SortedRow& y) {
+                    // a partition's static row alone has no clustering key, which orders first
+                    if (x.clustering_key.length == 0 || y.clustering_key.length == 0) {
+                        bool x_first = x.clustering_key.length == 0 && y.clustering_key.length != 0;
+                        bool y_first = y.clustering_key.length == 0 && x.clustering_key.length != 0;
+                        return reverse ? y_first : x_first;
+                    }
                     Ordering ord = key::compare_clustering(
                         *tbl,
                         TArrayView<const U8, U16>(x.clustering_key.ptr, U16(x.clustering_key.length)),
@@ -671,6 +677,12 @@ namespace cql::engine {
         planner::SelectPlan plan = planner::plan_select(stmt, *tbl, ctx);
         if (auto err = planner::plan_failure(plan.result)) {
             co_return move(*err);
+        }
+        if (per_partition_limit != MAX_U64 && stmt.transform && *stmt.transform == Select::Transform::UNIQUE) {
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("PER PARTITION LIMIT is not allowed with SELECT DISTINCT queries")};
+        }
+        if (per_partition_limit != MAX_U64 && plan.projection.is_aggregate && plan.group_by.length == 0) {
+            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("PER PARTITION LIMIT is not allowed with aggregate queries.")};
         }
         if (plan.projection.outputs.length == 0) {
             for (U64 ci : tbl->select_star_col_indices) {

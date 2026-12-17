@@ -1,0 +1,159 @@
+#include <catch2/catch_test_macros.hpp>
+
+import plexdb.base;
+import plexdb.dynamic.containers;
+import plexdb.tagged_union;
+
+import cql.engine;
+import cql.test.engine_helpers;
+
+using namespace plexdb;
+using namespace cql;
+using namespace cql::test;
+
+namespace {
+    constexpr const char* REQUIRES_FILTERING = "Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to execute this query despite the performance unpredictability, use ALLOW FILTERING";
+
+    AutoString8 rows_of(Database& d, String8 cql) {
+        CollectedRows rows = select(d, cql);
+        AutoString8   out{""};
+        String8       separator = "";
+        for (const auto& row : rows.rows) {
+            out       = out + separator + row;
+            separator = " | ";
+        }
+        return out;
+    }
+
+    AutoString8 failure_of(Database& d, String8 cql) {
+        engine::ExecutionResult result = run(d, cql, discard_rows());
+        REQUIRE(type_matches_tag<engine::Failure>(result));
+        return AutoString8(get<engine::Failure>(result).message);
+    }
+
+    void create_keyspace(Database& d) {
+        exec(d, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};");
+    }
+}
+
+TEST_CASE("Partitions named by IN are returned in the order of their key values", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int, c int, PRIMARY KEY (k, c));");
+    for (S32 k = 0; k < 6; k++) {
+        exec(d, AutoString8("INSERT INTO ks.t (k, c) VALUES (") + plexdb::to_str(S64(k)) + ", 0);");
+    }
+    CHECK(rows_of(d, "SELECT k FROM ks.t WHERE k IN (5, 1, 3, 0);") == "0 | 1 | 3 | 5");
+}
+
+TEST_CASE("token() must name every partition key column in order", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (a int, b int, c int, PRIMARY KEY ((a, b), c));");
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(a, e) = token(0, 0);") == String8("Undefined column name e"));
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(a, c) = token(0, 0);") == String8("The token() function is only supported on the partition key, found on c"));
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(b, a) = token(0, 0);") == String8("The token function arguments must be in the partition key order: a, b"));
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(a) = token(0);") == String8("The token() function must be applied to all partition key components or none of them"));
+}
+
+TEST_CASE("PER PARTITION LIMIT is rejected where it has no meaning", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int, c int, PRIMARY KEY (k, c));");
+    CHECK(failure_of(d, "SELECT DISTINCT k FROM ks.t PER PARTITION LIMIT 2;") == String8("PER PARTITION LIMIT is not allowed with SELECT DISTINCT queries"));
+    CHECK(failure_of(d, "SELECT count(*) FROM ks.t PER PARTITION LIMIT 2;") == String8("PER PARTITION LIMIT is not allowed with aggregate queries."));
+}
+
+TEST_CASE("Element updates of a frozen collection are rejected", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, l frozen<list<int>>, m frozen<map<int, int>>);");
+    CHECK(failure_of(d, "DELETE l[0] FROM ks.t WHERE k = 0;") == String8("Invalid deletion operation for frozen collection column l"));
+    CHECK(failure_of(d, "DELETE m[0] FROM ks.t WHERE k = 0;") == String8("Invalid deletion operation for frozen collection column m"));
+}
+
+TEST_CASE("A function that fails in a write fails the write", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
+    run(d, "INSERT INTO ks.t (k, v) VALUES (0, blobAsInt(0x01));", discard_rows());
+    run(d, "UPDATE ks.t SET v = blobAsInt(0x01) WHERE k = 1;", discard_rows());
+    CHECK(rows_of(d, "SELECT k FROM ks.t;") == "");
+}
+
+TEST_CASE("Aggregates over infinity stay infinite", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v double);");
+    exec(d, "INSERT INTO ks.t (k, v) VALUES (0, Infinity);");
+    exec(d, "INSERT INTO ks.t (k, v) VALUES (1, 1.0);");
+    CHECK(rows_of(d, "SELECT sum(v), avg(v) FROM ks.t;") == "Inf, Inf");
+}
+
+TEST_CASE("A collection literal may not hold null", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, l list<int>);");
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, l) VALUES (0, [1, null]);") == String8("null is not supported inside collections"));
+}
+
+TEST_CASE("One index answers a query across partitions; other restrictions filter", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int, c1 int, c2 int, a text, b text, PRIMARY KEY (k, c1, c2));");
+    exec(d, "CREATE INDEX ON ks.t (a);");
+    exec(d, "CREATE INDEX ON ks.t (b);");
+    exec(d, "CREATE INDEX ON ks.t (c2);");
+    exec(d, "INSERT INTO ks.t (k, c1, c2, a, b) VALUES (0, 1, 2, 'x', 'y');");
+
+    SECTION("a clustering restriction with an index on another column filters") {
+        CHECK(failure_of(d, "SELECT k FROM ks.t WHERE c1 = 1 AND a = 'x';") == String8(REQUIRES_FILTERING));
+        CHECK(failure_of(d, "SELECT k FROM ks.t WHERE c1 > 0 AND a = 'x';") == String8(REQUIRES_FILTERING));
+        CHECK(rows_of(d, "SELECT k FROM ks.t WHERE c1 = 1 AND a = 'x' ALLOW FILTERING;") == "0");
+    }
+
+    SECTION("a second indexed column filters") {
+        CHECK(failure_of(d, "SELECT k FROM ks.t WHERE a = 'x' AND b = 'y';") == String8(REQUIRES_FILTERING));
+        CHECK(failure_of(d, "SELECT k FROM ks.t WHERE c2 = 2 AND a = 'x';") == String8(REQUIRES_FILTERING));
+        CHECK(failure_of(d, "SELECT k FROM ks.t WHERE a = 'x' AND c2 = 2;") == String8(REQUIRES_FILTERING));
+        CHECK(rows_of(d, "SELECT k FROM ks.t WHERE a = 'x' AND b = 'y' ALLOW FILTERING;") == "0");
+    }
+
+    SECTION("within one partition a clustering slice uses no index") {
+        CHECK(rows_of(d, "SELECT k FROM ks.t WHERE k = 0 AND c1 = 1 AND c2 >= 0 AND a = 'x';") == "0");
+    }
+
+    SECTION("CONTAINS on a clustering column without an index names the operator") {
+        exec(d, "CREATE TABLE ks.f (k int, c frozen<list<int>>, PRIMARY KEY (k, c));");
+        CHECK(failure_of(d, "SELECT * FROM ks.f WHERE c CONTAINS 1;") == String8("Clustering column restrictions require the use of secondary indices or filtering for map-element restrictions and for the following operators: CONTAINS, CONTAINS KEY, LIKE, ANN"));
+    }
+}
+
+TEST_CASE("A partition holding only static data orders before its rows", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (a int, b int, s int static, PRIMARY KEY (a, b));");
+    exec(d, "INSERT INTO ks.t (a, b) VALUES (1, 1);");
+    exec(d, "UPDATE ks.t SET s = 3 WHERE a = 3;");
+    CHECK(rows_of(d, "SELECT a, b FROM ks.t WHERE a IN (1, 3) ORDER BY b ASC;") == "3, null | 1, 1");
+    CHECK(rows_of(d, "SELECT a, b FROM ks.t WHERE a IN (1, 3) ORDER BY b DESC;") == "1, 1 | 3, null");
+}
+
+TEST_CASE("CLUSTERING ORDER names a prefix of the clustering columns in order", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    CHECK(failure_of(d, "CREATE TABLE ks.t (pk int, ck1 int, ck2 int, v int, PRIMARY KEY (pk, ck1, ck2)) WITH CLUSTERING ORDER BY (ck1 ASC, v ASC);") == String8("Only clustering key columns can be defined in CLUSTERING ORDER directive: [v] are not clustering columns"));
+    CHECK(failure_of(d, "CREATE TABLE ks.t (pk int, ck1 int, ck2 int, v int, PRIMARY KEY (pk, ck1, ck2)) WITH CLUSTERING ORDER BY (ck2 ASC, ck1 DESC);") == String8("The order of columns in the CLUSTERING ORDER directive must match that of the clustering columns (ck1 must appear before ck2)"));
+    CHECK(failure_of(d, "CREATE TABLE ks.t (pk int, ck1 int, ck2 int, v int, PRIMARY KEY (pk, ck1, ck2)) WITH CLUSTERING ORDER BY (ck2 ASC);") == String8("Missing CLUSTERING ORDER for column ck1"));
+    exec(d, "CREATE TABLE ks.t (pk int, ck1 int, ck2 int, PRIMARY KEY (pk, ck1, ck2)) WITH CLUSTERING ORDER BY (ck1 DESC);");
+}
+
+TEST_CASE("Column types that cannot be stored are rejected", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    CHECK(failure_of(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v frozen<text>);") == String8("frozen<> is only allowed on collections, tuples, and user-defined types"));
+    CHECK(failure_of(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v set<set<int>>);") == String8("Non-frozen collections are not allowed inside collections: set<set<int>>"));
+    CHECK(failure_of(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v set<counter>);") == String8("Counters are not allowed inside collections"));
+    CHECK(failure_of(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int) WITH default_time_to_live = -1;") == String8("default_time_to_live must be greater than or equal to 0 (got -1)"));
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v set<frozen<set<int>>>);");
+}

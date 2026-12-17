@@ -1352,11 +1352,12 @@ namespace cql::functions {
                 } else if (t == type::Basic::decimal) {
                     state.value = type_matches_tag<Null>(state.value) ? arg : ColumnValue{decimal_add(get<Decimal>(state.value), get<Decimal>(arg))};
                 } else {
-                    F64 x              = t == type::Basic::float_ ? F64(get<F32>(arg)) : get<F64>(arg);
-                    F64 sum            = type_matches_tag<Null>(state.value) ? 0.0 : get<F64>(state.value);
-                    F64 y              = x - state.compensation;
-                    F64 total          = sum + y;
-                    state.compensation = (total - sum) - y;
+                    F64 x     = t == type::Basic::float_ ? F64(get<F32>(arg)) : get<F64>(arg);
+                    F64 sum   = type_matches_tag<Null>(state.value) ? 0.0 : get<F64>(state.value);
+                    F64 y     = x - state.compensation;
+                    F64 total = sum + y;
+                    // @note an infinite total has no rounding error, and (total - sum) - y is NaN
+                    state.compensation = __builtin_isfinite(total) ? (total - sum) - y : 0.0;
                     state.value        = ColumnValue{total};
                 }
                 return;

@@ -19,7 +19,26 @@ namespace cql::schema {
         auto element_str = [](const type::Type& t) -> AutoString8 {
             return is_unfrozen_udt(t) ? AutoString8(get<type::UdtRef>(t.value).udt->keyspace) + "." + get<type::UdtRef>(t.value).udt->name : to_str(t);
         };
+        auto is_unfrozen_collection = [](const type::Type& t) {
+            return (type_matches_tag<type::List>(t.value) && !get<type::List>(t.value).frozen) || (type_matches_tag<type::Set>(t.value) && !get<type::Set>(t.value).frozen) || (type_matches_tag<type::Map>(t.value) && !get<type::Map>(t.value).frozen);
+        };
         auto collection = [&](type::Type t, bool frozen, bool unfrozen_element) -> Result<type::Type> {
+            bool nested_collection = visit(t.value, [&](const auto& c) -> bool {
+                using C = RemoveCVRef<decltype(c)>;
+                if constexpr (SameAs<C, type::List>) {
+                    return is_unfrozen_collection(c.element);
+                } else if constexpr (SameAs<C, type::Set>) {
+                    return is_unfrozen_collection(c.key);
+                } else if constexpr (SameAs<C, type::Map>) {
+                    return is_unfrozen_collection(c.key) || is_unfrozen_collection(c.value);
+                } else {
+                    return false;
+                }
+            });
+            if (!frozen && nested_collection) {
+                message = "Non-frozen collections are not allowed inside collections: "_as + to_str(t);
+                return Result<type::Type>{{}, Error::InvalidOptions, String8(message)};
+            }
             if (!frozen && unfrozen_element) {
                 AutoString8 printed = visit(t.value, [&](const auto& c) -> AutoString8 {
                     using C = RemoveCVRef<decltype(c)>;
@@ -95,6 +114,12 @@ namespace cql::schema {
                     return Result<type::Type>{{}, Error::InvalidOptions, String8(message)};
                 }
                 type::UDT* const* found = types != nullptr ? find(types->by_name, String8(v.name)) : nullptr;
+                if (found == nullptr && v.frozen && v.keyspace.length == 0) {
+                    Optional<type::ast::Type> native = parsers::parse_type(String8(v.name));
+                    if (native && type_matches_tag<type::Basic>(native->value)) {
+                        return Result<type::Type>{{}, Error::InvalidOptions, "frozen<> is only allowed on collections, tuples, and user-defined types"};
+                    }
+                }
                 if (found == nullptr) {
                     message = AutoString8("Unknown type ") + named_keyspace + "." + String8(v.name);
                     return Result<type::Type>{{}, Error::MissingType, String8(message)};

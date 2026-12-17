@@ -5,6 +5,7 @@ import plexdb.os;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
+import plexdb.support.sort;
 
 import cql.language.column_value;
 import cql.engine.execute.evaluator;
@@ -223,6 +224,23 @@ namespace cql::planner {
             }
         }
         return false;
+    }
+
+    // The error for an unset value inside a tuple or other literal compared with a column, which
+    // names its position.
+    static Optional<AutoString8> where_nested_literal_error(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
+        for (const auto& rel : where.relations) {
+            if (!type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
+                continue;
+            }
+            const auto& r = get<WhereClause::ColumnExpressionRelation>(rel.value);
+            if (Optional<U64> ci = schema::find_column(tbl, r.column.identifier); ci && r.operator_ != Operator::in) {
+                if (Optional<AutoString8> err = nested_literal_error(evaluate(r.value, ctx), tbl.cols[*ci].type, ctx)) {
+                    return err;
+                }
+            }
+        }
+        return {};
     }
 
     // @note Cassandra reports counter-specific message for any predicate that
@@ -465,11 +483,57 @@ namespace cql::planner {
 
     // A relation Cassandra rejects whatever the data: a primary-key value the key column's type
     // cannot hold, multi-column relations out of key order, or IN on a non-frozen collection.
+    // Whether WHERE has CONTAINS or CONTAINS KEY on a clustering column, which an unindexed
+    // query answers only by filtering.
+    static bool clustering_element_restriction(const WhereClause& where, const schema::Table& tbl) {
+        for (const auto& rel : where.relations) {
+            if (!type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
+                continue;
+            }
+            const auto&   r  = get<WhereClause::ColumnExpressionRelation>(rel.value);
+            Optional<U64> ci = schema::find_column(tbl, r.column.identifier);
+            if (ci && tbl.cols[*ci].key_kind == schema::KeyKind::ClusteringKey && (r.operator_ == Operator::contains || r.operator_ == Operator::contains_key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // token(...) in WHERE names every partition key column, in order.
+    static Optional<AutoString8> token_relation_error(const WhereClause::TokenRelation& r, const schema::Table& tbl) {
+        bool in_order = r.columns.length == tbl.partition_key_col_indices.length;
+        for (U64 i = 0; i < r.columns.length; i++) {
+            Optional<U64> ci = schema::find_column(tbl, r.columns[i].identifier);
+            if (!ci) {
+                return AutoString8("Undefined column name ") + r.columns[i].identifier;
+            }
+            if (tbl.cols[*ci].key_kind != schema::KeyKind::PartitionKey) {
+                return AutoString8("The token() function is only supported on the partition key, found on ") + r.columns[i].identifier;
+            }
+            in_order = in_order && tbl.partition_key_col_indices[i] == *ci;
+        }
+        if (in_order) {
+            return {};
+        }
+        AutoString8 names{""};
+        for (U64 i = 0; i < tbl.partition_key_col_indices.length; i++) {
+            names = names + (i > 0 ? ", " : "") + tbl.cols[tbl.partition_key_col_indices[i]].name;
+        }
+        return r.columns.length == tbl.partition_key_col_indices.length ? AutoString8("The token function arguments must be in the partition key order: ") + names
+                                                                        : AutoString8("The token() function must be applied to all partition key components or none of them");
+    }
+
     static Optional<AutoString8> where_relation_error(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
         if (auto err = where_restriction_error(where, tbl)) {
             return err;
         }
         for (const auto& rel : where.relations) {
+            if (type_matches_tag<WhereClause::TokenRelation>(rel.value)) {
+                if (auto err = token_relation_error(get<WhereClause::TokenRelation>(rel.value), tbl)) {
+                    return err;
+                }
+                continue;
+            }
             if (type_matches_tag<WhereClause::TupleExpressionRelation>(rel.value) && !tuple_columns_in_key_order(get<WhereClause::TupleExpressionRelation>(rel.value), tbl)) {
                 return AutoString8("Clustering columns must appear in the PRIMARY KEY order in multi-column relations");
             }
@@ -745,6 +809,21 @@ namespace cql::planner {
         }
     }
 
+    // Orders the partitions of a partition key IN by their key values, as Cassandra returns them,
+    // rather than by token or by the order of the IN list.
+    static void sort_partition_keys(const schema::Table& tbl, DynamicArray<DynamicArray<U8>>& keys) {
+        support::sort::sort<DynamicArray<U8>, U64>(keys, [&tbl](const DynamicArray<U8>& a, const DynamicArray<U8>& b) {
+            DynamicArray<ColumnValue> av = key::decode_partition_key(tbl, TArrayView<const U8, U16>(a.ptr, U16(a.length)));
+            DynamicArray<ColumnValue> bv = key::decode_partition_key(tbl, TArrayView<const U8, U16>(b.ptr, U16(b.length)));
+            for (U64 i = 0; i < av.length && i < bv.length; i++) {
+                if (S32 c = compare_typed_values(av[i], bv[i], tbl.cols[tbl.partition_key_col_indices[i]].type); c != 0) {
+                    return c < 0;
+                }
+            }
+            return false;
+        });
+    }
+
     // @note matches the kind a collection-index lookup needs for `col CONTAINS x`
     // (Values for list/set/map) or `col CONTAINS KEY x` (Keys for map). Returns
     // false when no compatible index exists or the operator is wrong for the column.
@@ -854,6 +933,10 @@ namespace cql::planner {
             locator.index_key_prefix = key::encode_index_prefix(eval, tbl.cols[ci].type);
         };
 
+        // One index answers a query that spans partitions; restrictions on other indexed columns
+        // then filter.
+        bool second_index_restriction = false;
+
         KeyConstraints pk;
         KeyConstraints ck;
         init_constraints(pk, n_pk);
@@ -958,6 +1041,7 @@ namespace cql::planner {
                             if (Optional<U64> ci_opt = schema::find_column(tbl, r.column.identifier); ci_opt && col_is_indexed(*ci_opt)) {
                                 Evaluated eval = evaluate(r.value, ctx);
                                 if (!is_null_eval(eval)) {
+                                    second_index_restriction = second_index_restriction || (locator.index_col_idx && *locator.index_col_idx != *ci_opt);
                                     try_capture_index(*ci_opt, eval);
                                     covered_by_index = true;
                                 }
@@ -1169,6 +1253,7 @@ namespace cql::planner {
         } else if (all_positions_covered(pk, n_pk)) {
             locator.pk.has_in = true;
             build_cartesian_combos(pk, n_pk, serialize_pk, locator.pk.in_values);
+            sort_partition_keys(tbl, locator.pk.in_values);
             for (const auto& r : pk.eq_rels) {
                 push_back(filter.predicates, r);
             }
@@ -1341,9 +1426,12 @@ namespace cql::planner {
             filter.needs_allow_filtering = true;
         }
 
-        // A clustering restriction across partitions filters every partition it scans.
-        bool partition_fixed = locator.pk.is_equality || locator.pk.has_in || locator.pk.in_values.length > 0;
-        for (U64 i = 0; i < n_ck && !partition_fixed && !locator.index_col_idx; i++) {
+        // A clustering restriction across partitions filters every partition it scans, or every
+        // row an index on another column finds.
+        bool partition_fixed         = locator.pk.is_equality || locator.pk.has_in || locator.pk.in_values.length > 0;
+        bool ck_index_used           = ck_by_index && locator.index_col_idx && tbl.cols[*locator.index_col_idx].key_kind == schema::KeyKind::ClusteringKey;
+        filter.needs_allow_filtering = filter.needs_allow_filtering || (second_index_restriction && !partition_fixed);
+        for (U64 i = 0; i < n_ck && !partition_fixed && !ck_index_used; i++) {
             if (static_cast<bool>(ck.eq_vals[i]) || ck.in_seen[i] || ck.range_seen[i]) {
                 filter.needs_allow_filtering = true;
             }
@@ -1827,6 +1915,11 @@ namespace cql::planner {
         SelectPlan plan{};
 
         if (stmt.where && where_has_unset_binding(*stmt.where, ctx)) {
+            if (Optional<AutoString8> nested = where_nested_literal_error(*stmt.where, tbl, ctx)) {
+                plan.result.error   = PlanError::Invalid;
+                plan.result.context = move(*nested);
+                return plan;
+            }
             plan.result.error = PlanError::UnsetValueInWhere;
             return plan;
         }
@@ -1914,6 +2007,11 @@ namespace cql::planner {
         }
 
         if (!stmt.allow_filtering && plan.filter.needs_allow_filtering) {
+            if (stmt.where && clustering_element_restriction(*stmt.where, tbl)) {
+                plan.result.error   = PlanError::Invalid;
+                plan.result.context = AutoString8("Clustering column restrictions require the use of secondary indices or filtering for map-element restrictions and for the following operators: CONTAINS, CONTAINS KEY, LIKE, ANN");
+                return plan;
+            }
             plan.result.error = PlanError::RequiresAllowFiltering;
             return plan;
         }
@@ -2459,6 +2557,11 @@ namespace cql::planner {
                     patch.key = Evaluated{Literal{S64(pos.value)}};
                     push_back(plan.spec.updates, ColumnUpdate{*col_idx, TaggedUnion<Evaluated, TermWithIdentifiers, CollectionPatch>{move(patch)}});
                     continue;
+                }
+                if (sel.access && is_frozen_collection(col.type)) {
+                    plan.result.error   = PlanError::Invalid;
+                    plan.result.context = AutoString8("Invalid deletion operation for frozen collection column ") + col.name;
+                    return plan;
                 }
                 if (sel.access) {
                     if (!col_is_collection(col)) {
