@@ -39,6 +39,17 @@ namespace cql::schema {
                 message = "Non-frozen collections are not allowed inside collections: "_as + to_str(t);
                 return Result<type::Type>{{}, Error::InvalidOptions, String8(message)};
             }
+            auto is_duration = [](const type::Type& e) {
+                return type_matches_tag<type::Basic>(e.value) && get<type::Basic>(e.value) == type::Basic::duration;
+            };
+            if (type_matches_tag<type::Map>(t.value) && is_duration(get<type::Map>(t.value).key)) {
+                message = "Durations are not allowed as map keys: "_as + to_str(t);
+                return Result<type::Type>{{}, Error::InvalidOptions, String8(message)};
+            }
+            if (type_matches_tag<type::Set>(t.value) && is_duration(get<type::Set>(t.value).key)) {
+                message = "Durations are not allowed inside sets: "_as + to_str(t);
+                return Result<type::Type>{{}, Error::InvalidOptions, String8(message)};
+            }
             if (!frozen && unfrozen_element) {
                 AutoString8 printed = visit(t.value, [&](const auto& c) -> AutoString8 {
                     using C = RemoveCVRef<decltype(c)>;

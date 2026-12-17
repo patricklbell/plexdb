@@ -346,6 +346,10 @@ namespace cql::prepared {
         }
 
         void walk_term(Term& term, const type::Type& t, String8 name) {
+            if (type_matches_tag<Literal>(term.value) && get<Literal>(term.value).invalid != nullptr) {
+                fail(AutoString8(get<Literal>(term.value).invalid));
+                return;
+            }
             if (type_matches_tag<BindMarker>(term.value)) {
                 found(BindSlot{.term = &term}, get<BindMarker>(term.value), t, name);
                 return;

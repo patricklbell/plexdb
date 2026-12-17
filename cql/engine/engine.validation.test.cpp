@@ -215,3 +215,23 @@ TEST_CASE("CONTAINS on a clustering column is checked like other clustering rest
     CHECK(rows_of(d, "SELECT d FROM ks.t WHERE b > 20 AND c CONTAINS 2 ALLOW FILTERING;") == "24");
     CHECK(failure_of(d, "DELETE FROM ks.t WHERE a = 21 AND b = 22 AND c CONTAINS 2;") == String8("Cannot restrict clustering column c by a CONTAINS relation in a modification statement"));
 }
+
+TEST_CASE("Durations are kept out of keys, sets and map keys", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    CHECK(failure_of(d, "CREATE TABLE ks.t (k int PRIMARY KEY, s set<duration>);") == String8("Durations are not allowed inside sets: set<duration>"));
+    CHECK(failure_of(d, "CREATE TABLE ks.t (s frozen<set<duration>> PRIMARY KEY, v int);") == String8("Durations are not allowed inside sets: frozen<set<duration>>"));
+    CHECK(failure_of(d, "CREATE TABLE ks.t (k int PRIMARY KEY, m map<duration, text>);") == String8("Durations are not allowed as map keys: map<duration, text>"));
+    CHECK(failure_of(d, "CREATE TABLE ks.t (k int, m frozen<map<text, list<tuple<int, duration>>>>, PRIMARY KEY (k, m));") == String8("duration type is not supported for PRIMARY KEY column 'm'"));
+    exec(d, "CREATE TYPE ks.u (a duration);");
+    CHECK(failure_of(d, "CREATE TABLE ks.t (k int, u frozen<u>, PRIMARY KEY (k, u));") == String8("duration type is not supported for PRIMARY KEY column 'u'"));
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, d duration, l list<duration>);");
+}
+
+TEST_CASE("A duration literal out of range fails the write", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, d duration);");
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, d) VALUES (0, 9223372036854775807d);") == String8("Invalid duration. The total number of days must be less or equal to 2147483647"));
+    CHECK(rows_of(d, "SELECT k FROM ks.t;") == "");
+}

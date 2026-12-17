@@ -512,6 +512,13 @@ namespace cql::parsers {
             );
         };
 
+        // A duration's parts before they are checked against the ranges of its fields.
+        struct DurationDelta {
+            __int128 months      = 0;
+            __int128 days        = 0;
+            __int128 nanoseconds = 0;
+        };
+
         struct duration_literal {
             struct unit_mo : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT_CI("mo");
@@ -568,50 +575,18 @@ namespace cql::parsers {
             };
             struct component {
                 static constexpr auto rule  = dsl::p<dur_amount> + dsl::p<dur_unit>;
-                static constexpr auto value = lexy::callback<Duration>(
-                    [](S64 n, int u) -> Duration {
-                        Duration d{};
-                        switch (u) {
-                            case 0:
-                                d.months = static_cast<S32>(n * 12);
-                                break;
-                            case 1:
-                                d.months = static_cast<S32>(n);
-                                break;
-                            case 2:
-                                d.days = static_cast<S32>(n * 7);
-                                break;
-                            case 3:
-                                d.days = static_cast<S32>(n);
-                                break;
-                            case 4:
-                                d.nanoseconds = n * 3'600'000'000'000LL;
-                                break;
-                            case 5:
-                                d.nanoseconds = n * 1'000'000LL;
-                                break;
-                            case 6:
-                                d.nanoseconds = n * 60'000'000'000LL;
-                                break;
-                            case 7:
-                                d.nanoseconds = n * 1'000'000'000LL;
-                                break;
-                            case 8:
-                                d.nanoseconds = n * 1'000LL;
-                                break;
-                            case 9:
-                                d.nanoseconds = n;
-                                break;
-                            default:
-                                break;
-                        }
-                        return d;
+                static constexpr auto value = lexy::callback<DurationDelta>(
+                    [](S64 n, int u) -> DurationDelta {
+                        constexpr __int128 factors[] = {12, 1, 7, 1, 3'600'000'000'000LL, 1'000'000LL, 60'000'000'000LL, 1'000'000'000LL, 1'000LL, 1};
+                        __int128           amount    = __int128(n) * factors[u];
+                        return u <= 1 ? DurationDelta{.months = amount} : u <= 3 ? DurationDelta{.days = amount}
+                                                                                 : DurationDelta{.nanoseconds = amount};
                     }
                 );
             };
             struct components {
                 static constexpr auto rule  = dsl::list(dsl::peek(dsl::digit<>) >> dsl::p<component>);
-                static constexpr auto value = as_dyn_arr<Duration>;
+                static constexpr auto value = as_dyn_arr<DurationDelta>;
             };
 
             // ISO 8601 `PnYnMnWnDTnHnMnS`: `M` is months before the `T` and minutes after it
@@ -638,11 +613,11 @@ namespace cql::parsers {
             };
             struct iso_date_list {
                 static constexpr auto rule  = dsl::list(dsl::peek(dsl::digit<>) >> dsl::p<iso_date_component>);
-                static constexpr auto value = as_dyn_arr<Duration>;
+                static constexpr auto value = as_dyn_arr<DurationDelta>;
             };
             struct iso_time_list {
                 static constexpr auto rule  = dsl::list(dsl::peek(dsl::digit<>) >> dsl::p<iso_time_component>);
-                static constexpr auto value = as_dyn_arr<Duration>;
+                static constexpr auto value = as_dyn_arr<DurationDelta>;
             };
             // ISO 8601 alternative format `PYYYY-MM-DDThh:mm:ss`
             struct iso_alternative {
@@ -650,8 +625,8 @@ namespace cql::parsers {
                     auto two = dsl::n_digits<2>;
                     return LEXY_LIT_CI("p") + dsl::capture(dsl::token(dsl::n_digits<4> + dsl::lit_c<'-'> + two + dsl::lit_c<'-'> + two + LEXY_LIT_CI("t") + two + dsl::lit_c<':'> + two + dsl::lit_c<':'> + two));
                 }();
-                static constexpr auto value = lexy::callback<DynamicArray<Duration>>(
-                    [](auto lex) -> DynamicArray<Duration> {
+                static constexpr auto value = lexy::callback<DynamicArray<DurationDelta>>(
+                    [](auto lex) -> DynamicArray<DurationDelta> {
                         const char* c      = lex.begin();
                         auto        number = [c](U64 at, U64 n) {
                             S64 v = 0;
@@ -660,11 +635,11 @@ namespace cql::parsers {
                             }
                             return v;
                         };
-                        DynamicArray<Duration> out;
-                        push_back(out, Duration{
-                                           .months      = S32(number(0, 4) * 12 + number(5, 2)),
-                                           .days        = S32(number(8, 2)),
-                                           .nanoseconds = (number(11, 2) * 3600 + number(14, 2) * 60 + number(17, 2)) * 1'000'000'000LL,
+                        DynamicArray<DurationDelta> out;
+                        push_back(out, DurationDelta{
+                                           .months      = number(0, 4) * 12 + number(5, 2),
+                                           .days        = number(8, 2),
+                                           .nanoseconds = __int128(number(11, 2) * 3600 + number(14, 2) * 60 + number(17, 2)) * 1'000'000'000LL,
                                        });
                         return out;
                     }
@@ -676,10 +651,10 @@ namespace cql::parsers {
                     auto time_only = LEXY_LIT_CI("t") >> dsl::p<iso_time_list>;
                     return LEXY_LIT_CI("p") + (with_date | time_only);
                 }();
-                static constexpr auto value = lexy::callback<DynamicArray<Duration>>(
-                    [](DynamicArray<Duration>&& parts) { return move(parts); },
-                    [](DynamicArray<Duration>&& date, lexy::nullopt) { return move(date); },
-                    [](DynamicArray<Duration>&& date, DynamicArray<Duration>&& time) {
+                static constexpr auto value = lexy::callback<DynamicArray<DurationDelta>>(
+                    [](DynamicArray<DurationDelta>&& parts) { return move(parts); },
+                    [](DynamicArray<DurationDelta>&& date, lexy::nullopt) { return move(date); },
+                    [](DynamicArray<DurationDelta>&& date, DynamicArray<DurationDelta>&& time) {
                         for (U64 i = 0; i < time.length; i++) {
                             push_back(date, time[i]);
                         }
@@ -695,15 +670,23 @@ namespace cql::parsers {
                 auto is_iso_alt  = dsl::peek(LEXY_LIT_CI("p") + dsl::n_digits<4> + dsl::lit_c<'-'>);
                 return (is_duration >> dsl::p<components>) | (is_iso_alt >> dsl::p<iso_alternative>) | (is_iso >> dsl::p<iso_components>);
             }();
-            static constexpr auto value = lexy::callback<Duration>(
-                [](DynamicArray<Duration>&& deltas) -> Duration {
-                    Duration result{};
+            static constexpr auto value = lexy::callback<Literal>(
+                [](DynamicArray<DurationDelta>&& deltas) -> Literal {
+                    DurationDelta total{};
                     for (U64 i = 0; i < deltas.length; i++) {
-                        result.months += deltas[i].months;
-                        result.days += deltas[i].days;
-                        result.nanoseconds += deltas[i].nanoseconds;
+                        total.months += deltas[i].months;
+                        total.days += deltas[i].days;
+                        total.nanoseconds += deltas[i].nanoseconds;
                     }
-                    return result;
+                    const char* invalid = total.months > MAX_S32      ? "Invalid duration. The total number of months must be less or equal to 2147483647"
+                                        : total.days > MAX_S32        ? "Invalid duration. The total number of days must be less or equal to 2147483647"
+                                        : total.nanoseconds > MAX_S64 ? "Invalid duration. The total number of nanoseconds must be less or equal to 9223372036854775807"
+                                                                      : nullptr;
+                    Duration    d{};
+                    if (invalid == nullptr) {
+                        d = Duration{.months = S32(total.months), .days = S32(total.days), .nanoseconds = S64(total.nanoseconds)};
+                    }
+                    return Literal{.value = d, .invalid = invalid};
                 }
             );
         };
@@ -728,8 +711,7 @@ namespace cql::parsers {
                 [](Null n) -> Literal { return {.value = n}; },
                 [](F64 f) -> Literal { return {.value = f}; },
                 [](Literal&& i) -> Literal { return move(i); },
-                [](UUID&& u) -> Literal { return {.value = move(u)}; },
-                [](Duration&& d) -> Literal { return {.value = move(d)}; }
+                [](UUID&& u) -> Literal { return {.value = move(u)}; }
             );
         };
 

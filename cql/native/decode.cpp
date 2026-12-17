@@ -239,9 +239,11 @@ namespace cql::native {
             reader_fail_invalid(r, "Invalid duration value: unexpected trailing bytes");
             return false;
         }
-        if (parts[0] < MIN_S32 || parts[0] > MAX_S32 || parts[1] < MIN_S32 || parts[1] > MAX_S32) {
-            reader_fail_invalid(r, "Invalid duration value: months and days must fit in a 32-bit integer");
-            return false;
+        for (U64 i = 0; i < 2; i++) {
+            if (parts[i] < MIN_S32 || parts[i] > MAX_S32) {
+                reader_fail_invalid_owned(r, fmt("The duration %s must be a 32 bit integer, but got %lld", i == 0 ? "months" : "days", (long long)parts[i]));
+                return false;
+            }
         }
         bool any_neg = parts[0] < 0 || parts[1] < 0 || parts[2] < 0;
         bool any_pos = parts[0] > 0 || parts[1] > 0 || parts[2] > 0;

@@ -2338,6 +2338,19 @@ TEST_CASE("Conformance: Duration literals", "[cql.conformance.parser]") {
         auto& dur = get<Duration>(get<Literal>(nv.values[1].value).value);
         REQUIRE(dur.nanoseconds == 2 * 3'600'000'000'000LL + 30 * 60'000'000'000LL);
     }
+    SECTION("a duration whose fields overflow parses, carrying why it is invalid") {
+        auto invalid_of = [](String8 literal) -> String8 {
+            auto r = parse(AutoString8("INSERT INTO ks.t (k, d) VALUES (1, ") + literal + ");").statement;
+            REQUIRE(r.has_value());
+            auto&       nv      = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
+            const char* invalid = get<Literal>(nv.values[1].value).invalid;
+            return invalid ? String8(invalid) : String8("");
+        };
+        CHECK(invalid_of("9223372036854775807d") == String8("Invalid duration. The total number of days must be less or equal to 2147483647"));
+        CHECK(invalid_of("2147483648mo") == String8("Invalid duration. The total number of months must be less or equal to 2147483647"));
+        CHECK(invalid_of("9223372036854775807h") == String8("Invalid duration. The total number of nanoseconds must be less or equal to 9223372036854775807"));
+        CHECK(invalid_of("2147483647d") == String8(""));
+    }
     SECTION("ISO 8601 durations, where M is months before T and minutes after it") {
         auto duration_of = [](String8 literal) {
             auto r = parse(AutoString8("INSERT INTO ks.t (k, d) VALUES (1, ") + literal + ");").statement;

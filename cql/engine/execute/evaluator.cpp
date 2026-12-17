@@ -250,6 +250,12 @@ namespace cql {
     static Evaluated evaluate_term_content(const V& v, const EvalContext& ctx) {
         using T = Decay<V>;
         if constexpr (SameAs<T, Literal>) {
+            if (v.invalid != nullptr) {
+                if (ctx.call_error != nullptr && !*ctx.call_error) {
+                    *ctx.call_error = AutoString8(v.invalid);
+                }
+                return Evaluated{Literal{Null{}}};
+            }
             return {v};
         } else if constexpr (SameAs<T, BindMarker>) {
             if (const Literal* c = lookup_positional_binding(v.identifier, ctx)) {

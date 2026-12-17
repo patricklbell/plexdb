@@ -331,26 +331,56 @@ namespace cql::engine {
         return type_matches_tag<type::Basic>(t.value) && get<type::Basic>(t.value) == basic;
     }
 
-    static bool ast_contains_counter(const type::ast::Type& t) {
+    static bool ast_contains_basic(const type::ast::Type& t, type::Basic basic) {
         return visit(t.value, [&](const auto& v) -> bool {
             using T = RemoveCVRef<decltype(v)>;
             if constexpr (SameAs<T, type::Basic>) {
-                return v == type::Basic::counter;
+                return v == basic;
             } else if constexpr (SameAs<T, type::ast::ListAst> || SameAs<T, type::ast::VectorAst>) {
-                return ast_contains_counter(v.element);
+                return ast_contains_basic(v.element, basic);
             } else if constexpr (SameAs<T, type::ast::SetAst>) {
-                return ast_contains_counter(v.key);
+                return ast_contains_basic(v.key, basic);
             } else if constexpr (SameAs<T, type::ast::MapAst>) {
-                return ast_contains_counter(v.key) || ast_contains_counter(v.value);
+                return ast_contains_basic(v.key, basic) || ast_contains_basic(v.value, basic);
             } else if constexpr (SameAs<T, type::ast::TupleAst>) {
                 for (const auto& e : v.elements) {
-                    if (ast_contains_counter(e)) {
+                    if (ast_contains_basic(e, basic)) {
                         return true;
                     }
                 }
                 return false;
             } else {
                 static_assert(SameAs<T, type::ast::UdtRef>, "unhandled ast::Type variant");
+                return false;
+            }
+        });
+    }
+
+    static bool contains_duration(const type::Type& t) {
+        return visit(t.value, [](const auto& v) -> bool {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, type::Basic>) {
+                return v == type::Basic::duration;
+            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
+                return contains_duration(v.element);
+            } else if constexpr (SameAs<T, type::Set>) {
+                return contains_duration(v.key);
+            } else if constexpr (SameAs<T, type::Map>) {
+                return contains_duration(v.key) || contains_duration(v.value);
+            } else if constexpr (SameAs<T, type::Tuple>) {
+                for (const auto& e : v.elements) {
+                    if (contains_duration(e)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else {
+                static_assert(SameAs<T, type::UdtRef>, "unhandled type variant");
+                for (const auto& f : v.udt->field_types) {
+                    if (contains_duration(f)) {
+                        return true;
+                    }
+                }
                 return false;
             }
         });
@@ -441,15 +471,20 @@ namespace cql::engine {
     }
 
     // Rejects a key, counter or static column Cassandra rejects, or one the engine cannot store.
-    static Optional<Failure> check_columns(const CreateTable& create, const PrimaryKeyDefs& keys) {
+    static Optional<Failure> check_columns(const CreateTable& create, String8 ks_name, const PrimaryKeyDefs& keys) {
         bool any_counter = false, any_non_counter = false;
         for (U64 i = 0; i < create.column_definitions.length; i++) {
             const ColumnDefinition& def    = create.column_definitions[i];
             bool                    is_key = position_in(keys.partition, i) || position_in(keys.clustering, i);
+            // @note a type that is invalid in itself is reported before its use as a key; user types
+            // resolve later, against the keyspace
+            if (auto type = schema::resolve_type_ast(static_cast<const schema::UserTypes*>(nullptr), ks_name, def.type); type.error == schema::Error::InvalidOptions) {
+                return invalid(AutoString8(type.message));
+            }
             if (is_key && ast_is_basic(def.type, type::Basic::counter)) {
                 return invalid(AutoString8("counter type is not supported for PRIMARY KEY column '") + String8(def.name.identifier) + "'");
             }
-            if (is_key && ast_is_basic(def.type, type::Basic::duration)) {
+            if (is_key && ast_contains_basic(def.type, type::Basic::duration)) {
                 return invalid(AutoString8("duration type is not supported for PRIMARY KEY column '") + String8(def.name.identifier) + "'");
             }
             if (is_key && ast_is_non_frozen_collection(def.type)) {
@@ -458,7 +493,7 @@ namespace cql::engine {
             if (is_key && ast_is_non_frozen_udt(def.type)) {
                 return invalid(AutoString8("Invalid non-frozen user-defined type for PRIMARY KEY component ") + String8(def.name.identifier));
             }
-            if (!ast_is_basic(def.type, type::Basic::counter) && ast_contains_counter(def.type)) {
+            if (!ast_is_basic(def.type, type::Basic::counter) && ast_contains_basic(def.type, type::Basic::counter)) {
                 return invalid("Counters are not allowed inside collections");
             }
             if (def.mask) {
@@ -516,7 +551,7 @@ namespace cql::engine {
         if (!keys) {
             co_return invalid("No PRIMARY KEY specified (exactly one required)");
         }
-        if (auto bad = check_columns(stmt, *keys)) {
+        if (auto bad = check_columns(stmt, ks_name, *keys)) {
             co_return move(*bad);
         }
 
@@ -577,10 +612,14 @@ namespace cql::engine {
 
         DynamicArray<type::Type> types;
         reserve(types, stmt.column_definitions.length);
-        for (const ColumnDefinition& def : stmt.column_definitions) {
-            auto type = schema::resolve_type_ast(&*ks->types, ks_name, def.type);
+        for (U64 i = 0; i < stmt.column_definitions.length; i++) {
+            const ColumnDefinition& def  = stmt.column_definitions[i];
+            auto                    type = schema::resolve_type_ast(&*ks->types, ks_name, def.type);
             if (type.error != schema::Error::None) {
                 co_return invalid(AutoString8(type.message));
+            }
+            if ((position_in(keys->partition, i) || position_in(keys->clustering, i)) && contains_duration(type.value)) {
+                co_return invalid(AutoString8("duration type is not supported for PRIMARY KEY column '") + String8(def.name.identifier) + "'");
             }
             if (non_frozen_udt_with_collection(type.value)) {
                 co_return invalid(AutoString8("Non-frozen UDTs with nested non-frozen collections are not supported for column ") + String8(def.name.identifier));
@@ -813,35 +852,6 @@ namespace cql::engine {
         return "values";
     }
 
-    static bool contains_duration(const type::Type& type) {
-        return visit(type.value, [](const auto& v) -> bool {
-            using T = RemoveCVRef<decltype(v)>;
-            if constexpr (SameAs<T, type::Basic>) {
-                return v == type::Basic::duration;
-            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
-                return contains_duration(v.element);
-            } else if constexpr (SameAs<T, type::Set>) {
-                return contains_duration(v.key);
-            } else if constexpr (SameAs<T, type::Map>) {
-                return contains_duration(v.key) || contains_duration(v.value);
-            } else if constexpr (SameAs<T, type::Tuple>) {
-                for (const auto& e : v.elements) {
-                    if (contains_duration(e)) {
-                        return true;
-                    }
-                }
-                return false;
-            } else {
-                for (const auto& f : v.udt->field_types) {
-                    if (contains_duration(f)) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        });
-    }
-
     // Why a column cannot take an index of `selector` (none for a plain `CREATE INDEX ON t (c)`).
     static Optional<AutoString8> index_target_error(const schema::Table& tbl, U64 col_idx, Optional<schema::IndexKind> selector) {
         const schema::Column& col  = tbl.cols[col_idx];
@@ -1049,7 +1059,7 @@ namespace cql::engine {
                     co_return type_failure(ks_name, AutoString8("Duplicate field name ") + String8(fd.name.identifier) + " in type " + String8(stmt.name.table_name));
                 }
             }
-            if (ast_contains_counter(fd.type)) {
+            if (ast_contains_basic(fd.type, type::Basic::counter)) {
                 co_return type_failure(ks_name, "A user type cannot contain counters");
             }
             auto type = resolve_field_type(*ks, ks_name, fd.type);
@@ -1095,7 +1105,7 @@ namespace cql::engine {
                         co_return type_failure(ks_name, AutoString8("Cannot add new field ") + String8(fd.name.identifier) + " to type " + String8(stmt.name.table_name) + ": a field of the same name already exists");
                     }
                 }
-                if (ast_contains_counter(fd.type)) {
+                if (ast_contains_basic(fd.type, type::Basic::counter)) {
                     co_return type_failure(ks_name, "A user type cannot contain counters");
                 }
                 auto type = resolve_field_type(*ks, ks_name, fd.type);

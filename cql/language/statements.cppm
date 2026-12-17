@@ -39,6 +39,9 @@ export namespace cql {
     using LiteralTypes = TypeList<AutoString8, S64, bool, F64, Null, UUID, Hex, Blob, Duration, VarInt, Unset>;
     struct Literal {
         ExpandTaggedUnion<LiteralTypes> value;
+        // Why a constant that parsed is out of range for its type; reported when the statement is
+        // prepared or run.
+        const char* invalid = nullptr;
     };
 
     struct BindMarker {
