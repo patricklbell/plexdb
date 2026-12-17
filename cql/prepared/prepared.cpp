@@ -106,6 +106,12 @@ namespace cql::prepared {
                     }
                 } else if (type_matches_tag<Literal>(arg.value)) {
                     a.literal = &get<Literal>(arg.value);
+                } else if (type_matches_tag<ArithmeticOperation>(arg.value)) {
+                    // a negated constant has the constant's type
+                    const auto& op = get<ArithmeticOperation>(arg.value).value;
+                    if (type_matches_tag<UnaryMinusArithmeticOperation>(op) && type_matches_tag<Literal>(get<UnaryMinusArithmeticOperation>(op).operand.value)) {
+                        a.literal = &get<Literal>(get<UnaryMinusArithmeticOperation>(op).operand.value);
+                    }
                 }
                 push_back(args, move(a));
             }

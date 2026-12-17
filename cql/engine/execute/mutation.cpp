@@ -145,6 +145,19 @@ namespace cql::engine {
     // ========================================================================
     // column updates
     // ========================================================================
+    // A non-frozen collection holds no empty value: an empty one reads as null.
+    static bool is_multi_cell(const type::Type& t) {
+        return (type_matches_tag<type::List>(t.value) && !get<type::List>(t.value).frozen)
+            || (type_matches_tag<type::Set>(t.value) && !get<type::Set>(t.value).frozen)
+            || (type_matches_tag<type::Map>(t.value) && !get<type::Map>(t.value).frozen);
+    }
+
+    static bool is_empty_collection(const ColumnValue& cv) {
+        return (type_matches_tag<DynamicArray<NestedColumnValue>>(cv) && get<DynamicArray<NestedColumnValue>>(cv).length == 0)
+            || (type_matches_tag<DynamicSet<NestedColumnValue>>(cv) && length(get<DynamicSet<NestedColumnValue>>(cv)) == 0)
+            || (type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv) && length(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv)) == 0);
+    }
+
     static coroutine::Task<ColumnValue> materialize_as_column_value(
         const Evaluated& eval, const type::Type& cdtype, const EvalContext& ctx
     ) {
@@ -792,6 +805,9 @@ namespace cql::engine {
                 col_values[idx]  = move(*resolved);
                 touch_cell(idx);
             }
+            if (col_present[idx] && is_multi_cell(tbl->cols[idx].type) && is_empty_collection(col_values[idx])) {
+                col_present[idx] = false;
+            }
         }
         co_return Optional<AutoString8>{};
     }
@@ -1142,7 +1158,12 @@ namespace cql::engine {
                         continue;
                     }
                     row.values[ci] = co_await materialize_as_column_value(eval, col.type, ctx);
-                    row.cells[ci]  = cells::live_cell(stamp.ts_us, stamp.expiry_ms);
+                    if (is_multi_cell(col.type) && is_empty_collection(row.values[ci])) {
+                        row.values[ci] = ColumnValue{Null{}};
+                        row.cells[ci]  = cells::tombstone_cell(stamp.ts_us, stamp.now_ms);
+                        continue;
+                    }
+                    row.cells[ci] = cells::live_cell(stamp.ts_us, stamp.expiry_ms);
                 }
 
                 PartitionWrite write{.pk = move(pk_bytes), .key_values = cells::empty_row(tbl->cols.length).values, .deletions = {}, .static_row = {}, .rows = {}};
@@ -1425,19 +1446,6 @@ namespace cql::engine {
             }
         }
         return false;
-    }
-
-    // A non-frozen collection holds no empty value: an empty one reads as null.
-    static bool is_multi_cell(const type::Type& t) {
-        return (type_matches_tag<type::List>(t.value) && !get<type::List>(t.value).frozen)
-            || (type_matches_tag<type::Set>(t.value) && !get<type::Set>(t.value).frozen)
-            || (type_matches_tag<type::Map>(t.value) && !get<type::Map>(t.value).frozen);
-    }
-
-    static bool is_empty_collection(const ColumnValue& cv) {
-        return (type_matches_tag<DynamicArray<NestedColumnValue>>(cv) && get<DynamicArray<NestedColumnValue>>(cv).length == 0)
-            || (type_matches_tag<DynamicSet<NestedColumnValue>>(cv) && length(get<DynamicSet<NestedColumnValue>>(cv)) == 0)
-            || (type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv) && length(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv)) == 0);
     }
 
     static Optional<Failure> resolve_condition_value(const Evaluated& eval, const type::Type& type, const ResolvedCondition& c, String8 col_name, const EvalContext& ctx, DynamicArray<ColumnValue>& out) {

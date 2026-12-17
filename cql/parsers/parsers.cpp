@@ -604,7 +604,7 @@ namespace cql::parsers {
                 static constexpr auto value = as_dyn_arr<Duration>;
             };
             static constexpr auto rule = [] {
-                auto dur_start   = dsl::lit_c<'y'> | dsl::lit_c<'m'> | dsl::lit_c<'w'> | dsl::lit_c<'d'> | dsl::lit_c<'h'> | dsl::lit_c<'s'> | dsl::lit_c<'u'> | dsl::lit_c<'n'>;
+                auto dur_start   = dsl::lit_c<'y'> | dsl::lit_c<'m'> | dsl::lit_c<'w'> | dsl::lit_c<'d'> | dsl::lit_c<'h'> | dsl::lit_c<'s'> | dsl::lit_c<'u'> | dsl::lit_c<'n'> | LEXY_LIT("\xC2\xB5") | LEXY_LIT("\xCE\xBC");
                 auto is_duration = dsl::peek(dsl::while_one(dsl::digit<>) + dur_start);
                 return is_duration >> dsl::p<components>;
             }();
@@ -2004,13 +2004,13 @@ namespace cql::parsers {
             }();
             static constexpr auto value = lexy::callback<Insert::JsonClause>(
                 [](AutoString8&& json, lexy::nullopt) -> Insert::JsonClause {
-                    return {.value = Term{.value = Literal{.value = move(json)}}, .default_ = Insert::JsonClause::Default::UNSET};
+                    return {.value = Term{.value = Literal{.value = move(json)}}, .default_ = Insert::JsonClause::Default::NUL};
                 },
                 [](AutoString8&& json, Insert::JsonClause::Default d) -> Insert::JsonClause {
                     return {.value = Term{.value = Literal{.value = move(json)}}, .default_ = d};
                 },
                 [](Term&& marker, lexy::nullopt) -> Insert::JsonClause {
-                    return {.value = move(marker), .default_ = Insert::JsonClause::Default::UNSET};
+                    return {.value = move(marker), .default_ = Insert::JsonClause::Default::NUL};
                 },
                 [](Term&& marker, Insert::JsonClause::Default d) -> Insert::JsonClause {
                     return {.value = move(marker), .default_ = d};

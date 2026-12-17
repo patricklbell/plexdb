@@ -1904,6 +1904,16 @@ TEST_CASE("Conformance: SELECT WHERE operators", "[cql.conformance.parser]") {
         auto& s = get<Select>(r->value);
         CHECK(get<ColumnName>(s.select.clauses[0].column.value).identifier == "a\"b");
     }
+    SECTION("INSERT JSON takes a bind marker and defaults missing columns to null") {
+        auto r = parse("INSERT INTO ks.t JSON ?;").statement;
+        REQUIRE(r.has_value());
+        auto& jc = get<Insert::JsonClause>(get<Insert>(r->value).insert_clause);
+        CHECK(type_matches_tag<BindMarker>(jc.value.value));
+        CHECK(jc.default_ == Insert::JsonClause::Default::NUL);
+    }
+    SECTION("a duration may use the micro sign") {
+        CHECK(parse("INSERT INTO ks.t (k, d) VALUES (0, 12\xC2\xB5s);").statement.has_value());
+    }
     SECTION("token() takes no IN or CONTAINS") {
         CHECK(!parse("SELECT k FROM ks.t WHERE token(k) IN (token(1));").statement.has_value());
         CHECK(!parse("SELECT k FROM ks.t WHERE token(k) CONTAINS 1;").statement.has_value());

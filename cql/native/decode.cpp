@@ -338,7 +338,8 @@ namespace cql::native {
                 }
                 return Term{.value = Literal{.value = S64(S8(v))}};
             } else if constexpr (SameAs<T, S16> || SameAs<T, S32> || SameAs<T, S64>) {
-                return Term{.value = Literal{.value = S64(v)}};
+                // @note a date is its days since the epoch plus 2^31, unsigned
+                return Term{.value = Literal{.value = b == type::Basic::date ? S64(U32(v)) : S64(v)}};
             } else if constexpr (SameAs<T, F32> || SameAs<T, F64>) {
                 return Term{.value = Literal{.value = F64(v)}};
             } else if constexpr (SameAs<T, Blob>) {

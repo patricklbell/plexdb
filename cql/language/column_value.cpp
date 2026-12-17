@@ -16,8 +16,8 @@ using namespace cql::column_types;
 
 namespace plexdb {
     AutoString8 to_str(const cql::column_types::ColumnValue& value, const cql::type::Type& cdtype) {
-        if (type_matches_tag<cql::type::Basic>(cdtype.value)) {
-            return to_str(value, get<cql::type::Basic>(cdtype.value));
+        if (type_matches_tag<cql::type::Basic>(cdtype.value) || type_matches_tag<Null>(value)) {
+            return type_matches_tag<Null>(value) ? AutoString8("null") : to_str(value, get<cql::type::Basic>(cdtype.value));
         }
         return visit(value, [&cdtype](auto& v) -> AutoString8 {
             using T = Decay<decltype(v)>;

@@ -425,7 +425,7 @@ export namespace cql {
                 UNSET
             };
             Term    value;    // a string constant or a bind marker
-            Default default_; // @note if not in query, defaults to UNSET
+            Default default_; // @note if not in query, defaults to NUL
         };
 
         TableName                            table;

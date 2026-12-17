@@ -371,8 +371,8 @@ namespace cql::functions {
         AutoString8 out{};
         for (U64 i = 0; i < 8; i++) {
             char group[8];
-            snprintf(group, sizeof(group), "%x", (unsigned)(U32(v.v6[i * 2]) << 8 | v.v6[i * 2 + 1]));
-            out = out + (i > 0 ? ":" : "") + group;
+            int  n = snprintf(group, sizeof(group), "%x", (unsigned)(U32(v.v6[i * 2]) << 8 | v.v6[i * 2 + 1]));
+            out    = out + (i > 0 ? ":" : "") + String8(group, U64(n));
         }
         return out;
     }
@@ -463,8 +463,8 @@ namespace cql::functions {
                 out = out + "\\t";
             } else if (c < 0x20) {
                 char escaped[8];
-                snprintf(escaped, sizeof(escaped), "\\u%04x", unsigned(c));
-                out = out + escaped;
+                int  n = snprintf(escaped, sizeof(escaped), "\\u%04x", unsigned(c));
+                out    = out + String8(escaped, U64(n));
             } else {
                 out = out + String8(s.data + i, 1);
             }
