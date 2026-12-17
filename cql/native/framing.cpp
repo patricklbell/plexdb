@@ -10,6 +10,7 @@ import plexdb.os;
 import plexdb.coroutine;
 import plexdb.tcp;
 
+import cql.column_types;
 import cql.crc;
 import cql.log;
 import cql.lz4;
@@ -102,12 +103,13 @@ namespace cql::native {
         ZoneScopedN("send_frame");
         Connection& c = *f.conn;
 
-        assert_true(f.body.length <= MAX_U32, "body length too large");
-        U32 body_len = U32(f.body.length);
+        const U64 prefix = f.tracing_id != nullptr ? column_types::UUID::length : 0;
+        assert_true(f.body.length + prefix <= MAX_U32, "body length too large");
+        U32 body_len = U32(f.body.length + prefix);
         // @note responses are never envelope-compressed on v3/v4 (the flag is per envelope and
         // clients honour it); v5 compresses at the outer-frame level.
         U8 header[V4_FRAME_HEADER_BYTE_COUNT] = {
-            U8(0x80u | c.version), 0x00,
+            U8(0x80u | c.version), U8(f.tracing_id != nullptr ? envelope_flags::TRACING : 0),
             U8(U16(f.stream) >> 8), U8(f.stream),
             f.op,
             U8(body_len >> 24), U8(body_len >> 16), U8(body_len >> 8), U8(body_len)
@@ -118,8 +120,11 @@ namespace cql::native {
         DynamicArray<U8> env{};
         resize(env, V4_FRAME_HEADER_BYTE_COUNT + body_len);
         os::memory_copy(env.ptr, header, V4_FRAME_HEADER_BYTE_COUNT);
-        if (body_len > 0) {
-            os::memory_copy(env.ptr + V4_FRAME_HEADER_BYTE_COUNT, f.body.ptr, body_len);
+        if (prefix > 0) {
+            os::memory_copy(env.ptr + V4_FRAME_HEADER_BYTE_COUNT, &f.tracing_id->value[0], prefix);
+        }
+        if (f.body.length > 0) {
+            os::memory_copy(env.ptr + V4_FRAME_HEADER_BYTE_COUNT + prefix, f.body.ptr, f.body.length);
         }
 
         DynamicArray<U8> framed{};

@@ -16,6 +16,9 @@ import cql.engine.execute.evaluator;
 import cql.engine.execute.mutation;
 import cql.engine.execute.select;
 import cql.engine.schema.store;
+import cql.engine.schema.builtin;
+import cql.engine.storage.row_store;
+import cql.column_types;
 
 namespace cql::engine {
     // @note every statement type is in exactly one list; an unlisted type does not compile
@@ -119,5 +122,33 @@ namespace cql::engine {
                 co_return co_await execute_schema_change(database, stmt, keyspace);
             }
         });
+    }
+
+    coroutine::Task<void> record_trace(Database& database, const TraceSession& trace) {
+        using S = schema::builtin::system_traces::sessions;
+        using column_types::ColumnValue;
+        using column_types::NestedColumnValue;
+
+        pager::WriteTx       tx     = co_await pager::begin_write(*database.pager);
+        SchemaPin            schema = pin(database.schemas);
+        const schema::Table& tbl    = schema::store::builtin_table(schema.version->schema, S::TABLE);
+        row_store::Row       row    = row_store::empty_row(tbl);
+        column_types::Inet   coordinator;
+        coordinator.v4 = Array<U8, 4>{127, 0, 0, 1};
+        DynamicMap<NestedColumnValue, NestedColumnValue> parameters;
+        for (const auto& p : trace.parameters) {
+            insert(parameters, NestedColumnValue{ColumnValue{AutoString8(p.first)}}, NestedColumnValue{ColumnValue{AutoString8(p.second)}});
+        }
+        row[S::session_id]       = ColumnValue{trace.id};
+        row[S::client]           = ColumnValue{coordinator};
+        row[S::command]          = ColumnValue{AutoString8("QUERY")};
+        row[S::coordinator]      = ColumnValue{move(coordinator)};
+        row[S::coordinator_port] = ColumnValue{S32(database.node.native_port)};
+        row[S::duration]         = ColumnValue{trace.duration_us};
+        row[S::parameters]       = ColumnValue{move(parameters)};
+        row[S::request]          = ColumnValue{AutoString8(trace.request)};
+        row[S::started_at]       = ColumnValue{trace.started_at_ms};
+        co_await row_store::put_row(tx.handle, tbl, row);
+        co_await pager::commit(move(tx));
     }
 }

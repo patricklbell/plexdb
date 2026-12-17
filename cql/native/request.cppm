@@ -21,6 +21,7 @@ export namespace cql::native {
     };
 
     // QUERY, PREPARE, EXECUTE or BATCH, or an unknown opcode: decodes the request, runs it and
-    // sends its response. `keyspace` resolves unqualified names unless the request names one.
-    coroutine::Task<RequestOutcome> handle_request(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 keyspace, S16 stream, U8 op, Reader& r);
+    // sends its response. `keyspace` resolves unqualified names unless the request names one. A
+    // `traced` statement is recorded in system_traces and its response carries the session id.
+    coroutine::Task<RequestOutcome> handle_request(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 keyspace, S16 stream, U8 op, Reader& r, bool traced);
 }

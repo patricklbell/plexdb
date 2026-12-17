@@ -111,3 +111,33 @@ CQL_NATIVE_TEST_CASE("Dropping a keyspace drops its user types and the schema st
         signal_notify_safe(interrupt);
     });
 }
+
+CQL_NATIVE_TEST_CASE("A traced query is recorded in system_traces.sessions under the id its response carries", "[cql.native][semantics]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE tr;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE tr.t (k int PRIMARY KEY, v text);").opcode == op::RESULT);
+
+        Frame untraced = send_query(s, "SELECT * FROM tr.t;");
+        CHECK((untraced.flags & 0x02) == 0);
+
+        DynamicArray<U8> request = build_query("INSERT INTO tr.t (k, v) VALUES (1, 'traced');");
+        request[1] |= 0x02;
+        send_frame(s, request);
+        Frame traced = recv_frame(s);
+        REQUIRE(traced.opcode == op::RESULT);
+        CHECK((traced.flags & 0x02) != 0);
+        REQUIRE(traced.body.length >= 20);
+        const U8* id = traced.body.ptr;
+        CHECK(traced.body[16] == 0);
+        CHECK(traced.body[17] == 0);
+        CHECK(traced.body[18] == 0);
+        CHECK(traced.body[19] == U8(result::VOID));
+
+        AutoString8 select  = AutoString8(fmt("SELECT parameters, request, duration FROM system_traces.sessions WHERE session_id = %02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x;", id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7], id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15]));
+        Frame       session = send_query(s, select);
+        CHECK(result_kind(session) == result::ROWS);
+        CHECK(body_contains(session, "INSERT INTO tr.t (k, v) VALUES (1, 'traced');"));
+        CHECK(body_contains(session, "Execute CQL3 query"));
+        signal_notify_safe(interrupt);
+    });
+}

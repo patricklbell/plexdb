@@ -213,7 +213,8 @@ namespace cql::native {
             c->closing = true;
             co_return;
         }
-        RequestOutcome outcome = co_await handle_request(c->transport, database, cache, String8(keyspace), stream, op, body->reader);
+        const bool     traced  = (envelope.ptr[1] & envelope_flags::TRACING) != 0;
+        RequestOutcome outcome = co_await handle_request(c->transport, database, cache, String8(keyspace), stream, op, body->reader, traced);
         if (outcome.keyspace) {
             c->session.keyspace = move(*outcome.keyspace);
         }

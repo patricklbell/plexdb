@@ -21,6 +21,108 @@ import cql.native.protocol;
 import cql.prepared;
 
 namespace cql::native {
+    using column_types::Blob;
+    using column_types::Hex;
+    using column_types::Null;
+    using column_types::Unset;
+    using column_types::UUID;
+
+    // A request the client asked to trace.
+    struct Tracing {
+        engine::TraceSession session;
+        S64                  started_us = 0;
+    };
+
+    // @note longer bound values are cut, as Cassandra does
+    constexpr U64 TRACED_VALUE_MAX_LENGTH = 1000;
+
+    static void append_traced_term(AutoString8& out, const Term& term);
+
+    static void append_traced_terms(AutoString8& out, const char* open, const DynamicArray<Term>& terms, const char* close) {
+        out += String8(open);
+        for (U64 i = 0; i < terms.length; i++) {
+            out += String8(i > 0 ? ", " : "");
+            append_traced_term(out, terms[i]);
+        }
+        out += String8(close);
+    }
+
+    static void append_traced_term(AutoString8& out, const Term& term) {
+        visit(term.value, [&out]<typename T>(const T& v) {
+            if constexpr (SameAs<T, Literal>) {
+                visit(v.value, [&out]<typename L>(const L& l) {
+                    if constexpr (SameAs<L, AutoString8>) {
+                        out += String8("'") + l + String8("'");
+                    } else if constexpr (SameAs<L, S64>) {
+                        out += plexdb::to_str(l);
+                    } else if constexpr (SameAs<L, F64>) {
+                        out += String8(fmt("%g", l));
+                    } else if constexpr (SameAs<L, bool>) {
+                        out += String8(l ? "true" : "false");
+                    } else if constexpr (SameAs<L, Null>) {
+                        out += String8("null");
+                    } else if constexpr (SameAs<L, Unset>) {
+                        out += String8("<unset>");
+                    } else if constexpr (SameAs<L, UUID>) {
+                        const U8* b = &l.value[0];
+                        out += String8(fmt("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]));
+                    } else if constexpr (SameAs<L, Hex> || SameAs<L, Blob>) {
+                        out += String8("0x");
+                        for (U8 byte : l.value) {
+                            out += String8(fmt("%02x", byte));
+                        }
+                    } else {
+                        out += String8("...");
+                    }
+                });
+            } else if constexpr (SameAs<T, ListOrVectorLiteral>) {
+                append_traced_terms(out, "[", v.elements, "]");
+            } else if constexpr (SameAs<T, SetLiteral>) {
+                append_traced_terms(out, "{", v.keys, "}");
+            } else if constexpr (SameAs<T, TupleLiteral>) {
+                append_traced_terms(out, "(", v.elements, ")");
+            } else if constexpr (SameAs<T, MapLiteral>) {
+                out += String8("{");
+                for (U64 i = 0; i < v.key_values.length; i++) {
+                    out += String8(i > 0 ? ", " : "");
+                    append_traced_term(out, v.key_values[i].first);
+                    out += String8(": ");
+                    append_traced_term(out, v.key_values[i].second);
+                }
+                out += String8("}");
+            } else if constexpr (SameAs<T, UdtLiteral>) {
+                out += String8("{");
+                for (U64 i = 0; i < v.identifier_values.length; i++) {
+                    out += String8(i > 0 ? ", " : "") + v.identifier_values[i].first + String8(": ");
+                    append_traced_term(out, v.identifier_values[i].second);
+                }
+                out += String8("}");
+            } else {
+                out += String8("...");
+            }
+        });
+    }
+
+    static AutoString8 traced_value(const Term& term) {
+        AutoString8 out;
+        append_traced_term(out, term);
+        if (out.length > TRACED_VALUE_MAX_LENGTH) {
+            out = AutoString8(String8(out.c_str, TRACED_VALUE_MAX_LENGTH)) + String8("...");
+        }
+        return out;
+    }
+
+    static Tracing begin_tracing(String8 request) {
+        Tracing trace{
+            .session    = {.id = {}, .request = AutoString8(request), .started_at_ms = S64(os::unix_ms_now()), .duration_us = 0, .parameters = {}},
+            .started_us = os::monotonic_us()
+        };
+        os::random_bytes(&trace.session.id.value[0], UUID::length);
+        trace.session.id.value[6] = U8((trace.session.id.value[6] & 0x0f) | 0x40);
+        trace.session.id.value[8] = U8((trace.session.id.value[8] & 0x3f) | 0x80);
+        return trace;
+    }
+
     // A SELECT has already written its rows into `rows` while it executed.
     static coroutine::Task<> send_execution_result(Connection& c, S16 stream, const engine::ExecutionResult& result, RowsFrame& rows) {
         if (type_matches_tag<engine::Failure>(result)) {
@@ -34,7 +136,7 @@ namespace cql::native {
             co_return;
         }
 
-        Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+        Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream, .tracing_id = rows.frame->tracing_id};
         visit(result, [&frame]<typename T>(const T& r) {
             if constexpr (SameAs<T, engine::Done>) {
                 append_result_void(frame);
@@ -50,11 +152,17 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    static coroutine::Task<RequestOutcome> execute_and_respond(Connection& c, engine::Database& database, S16 stream, const Statement& stmt, String8 keyspace, Optional<S64> timestamp_us) {
-        Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+    static coroutine::Task<RequestOutcome> execute_and_respond(Connection& c, engine::Database& database, S16 stream, const Statement& stmt, String8 keyspace, Optional<S64> timestamp_us, Tracing* trace) {
+        Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream, .tracing_id = trace != nullptr ? &trace->session.id : nullptr};
         RowsFrame rows{.frame = &rows_frame};
         ZoneScopedN("engine::execute");
         engine::ExecutionResult result = co_await engine::execute(database, stmt, keyspace, rows_sink(rows), engine::RequestOptions{.timestamp_us = timestamp_us});
+        if (trace != nullptr) {
+            trace->session.duration_us = S32(min(os::monotonic_us() - trace->started_us, S64(MAX_S32)));
+            // @note recorded before the response, so a client that reads the trace once it has
+            // the response finds it complete
+            co_await engine::record_trace(database, trace->session);
+        }
         co_await send_execution_result(c, stream, result, rows);
 
         RequestOutcome outcome{};
@@ -69,11 +177,16 @@ namespace cql::native {
 
     // Decodes the request's values for `parsed` and binds them. Returns false once a response has
     // been sent.
-    static coroutine::Task<bool> decode_and_bind(Connection& c, S16 stream, Reader& r, const RawQueryParameters& raw, prepared::ParsedStatement& parsed) {
+    static coroutine::Task<bool> decode_and_bind(Connection& c, S16 stream, Reader& r, const RawQueryParameters& raw, prepared::ParsedStatement& parsed, Tracing* trace) {
         DynamicArray<Term> values = decode_bound_values(r, raw, parsed.bind_variables, c.version);
         if (!reader_ok(r)) {
             co_await send_reader_error(c, stream, r);
             co_return false;
+        }
+        if (trace != nullptr) {
+            for (U64 i = 0; i < values.length; i++) {
+                push_back(trace->session.parameters, Pair<AutoString8, AutoString8>{AutoString8(fmt("param[%llu]", (unsigned long long)i)), traced_value(values[i])});
+            }
         }
         if (auto failure = prepared::bind(parsed.statement, values)) {
             co_await send_failure(c, stream, *failure);
@@ -103,7 +216,7 @@ namespace cql::native {
         co_return true;
     }
 
-    static coroutine::Task<RequestOutcome> handle_query(Connection& c, engine::Database& database, String8 session_keyspace, S16 stream, Reader& r) {
+    static coroutine::Task<RequestOutcome> handle_query(Connection& c, engine::Database& database, String8 session_keyspace, S16 stream, Reader& r, Tracing* trace) {
         String8 query = read_long_string(r);
         auto    raw   = read_raw_query_parameters(r, c.version);
         if (!reader_ok(r)) {
@@ -121,10 +234,13 @@ namespace cql::native {
             co_return {};
         }
         auto& statement = get<prepared::ParsedStatement>(parsed);
-        if (!co_await decode_and_bind(c, stream, r, raw, statement)) {
+        if (trace != nullptr) {
+            push_back(trace->session.parameters, Pair<AutoString8, AutoString8>{AutoString8("query"), AutoString8(query)});
+        }
+        if (!co_await decode_and_bind(c, stream, r, raw, statement, trace)) {
             co_return {};
         }
-        co_return co_await execute_and_respond(c, database, stream, statement.statement, keyspace, raw.params.timestamp);
+        co_return co_await execute_and_respond(c, database, stream, statement.statement, keyspace, raw.params.timestamp, trace);
     }
 
     static coroutine::Task<> handle_prepare(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 session_keyspace, S16 stream, Reader& r) {
@@ -158,7 +274,7 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    static coroutine::Task<RequestOutcome> handle_execute(Connection& c, engine::Database& database, prepared::PreparedCache& cache, S16 stream, Reader& r) {
+    static coroutine::Task<RequestOutcome> handle_execute(Connection& c, engine::Database& database, prepared::PreparedCache& cache, S16 stream, Reader& r, Tracing* trace) {
         TArrayView<const U8> id = read_short_bytes(r);
         if (c.version >= 5) {
             (void)read_short_bytes(r); // result_metadata_id
@@ -183,10 +299,13 @@ namespace cql::native {
             co_return {};
         }
         auto& bound = get<prepared::ParsedStatement>(parsed);
-        if (!co_await decode_and_bind(c, stream, r, raw, bound)) {
+        if (trace != nullptr) {
+            push_back(trace->session.parameters, Pair<AutoString8, AutoString8>{AutoString8("query"), AutoString8(statement->query)});
+        }
+        if (!co_await decode_and_bind(c, stream, r, raw, bound, trace)) {
             co_return {};
         }
-        co_return co_await execute_and_respond(c, database, stream, bound.statement, String8(statement->keyspace), raw.params.timestamp);
+        co_return co_await execute_and_respond(c, database, stream, bound.statement, String8(statement->keyspace), raw.params.timestamp, trace);
     }
 
     struct BatchChild {
@@ -208,7 +327,7 @@ namespace cql::native {
         return prepared::reparse(*statement);
     }
 
-    static coroutine::Task<RequestOutcome> handle_batch(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 session_keyspace, S16 stream, Reader& r) {
+    static coroutine::Task<RequestOutcome> handle_batch(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 session_keyspace, S16 stream, Reader& r, Tracing* trace) {
         U8 batch_type = read_u8(r);
         if (reader_ok(r) && batch_type > 2) {
             reader_fail_protocol(r, "Invalid BATCH type");
@@ -277,7 +396,7 @@ namespace cql::native {
             RawQueryParameters raw{};
             raw.has_values = true;
             raw.raw_values = move(child.values);
-            if (!co_await decode_and_bind(c, stream, r, raw, bound)) {
+            if (!co_await decode_and_bind(c, stream, r, raw, bound, nullptr)) {
                 co_return {};
             }
             if (auto failure = prepared::add_to_batch(batch, move(bound.statement))) {
@@ -288,24 +407,28 @@ namespace cql::native {
 
         Statement stmt;
         stmt.value = move(batch);
-        co_return co_await execute_and_respond(c, database, stream, stmt, keyspace, batch_timestamp);
+        co_return co_await execute_and_respond(c, database, stream, stmt, keyspace, batch_timestamp, trace);
     }
 
-    coroutine::Task<RequestOutcome> handle_request(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 keyspace, S16 stream, U8 op, Reader& r) {
+    coroutine::Task<RequestOutcome> handle_request(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 keyspace, S16 stream, U8 op, Reader& r, bool traced) {
         S64            t0      = os::monotonic_us();
         RequestOutcome outcome = {};
+        const char*    request = op == op_codes::QUERY ? "Execute CQL3 query" : op == op_codes::EXECUTE ? "Execute CQL3 prepared query"
+                                                                                                        : "Execute batch of CQL3 queries";
+        Tracing        tracing = traced ? begin_tracing(request) : Tracing{};
+        Tracing* const trace   = traced ? &tracing : nullptr;
         switch (op) {
             case op_codes::QUERY:
-                outcome = co_await handle_query(c, database, keyspace, stream, r);
+                outcome = co_await handle_query(c, database, keyspace, stream, r, trace);
                 break;
             case op_codes::PREPARE:
                 co_await handle_prepare(c, database, cache, keyspace, stream, r);
                 break;
             case op_codes::EXECUTE:
-                outcome = co_await handle_execute(c, database, cache, stream, r);
+                outcome = co_await handle_execute(c, database, cache, stream, r, trace);
                 break;
             case op_codes::BATCH:
-                outcome = co_await handle_batch(c, database, cache, keyspace, stream, r);
+                outcome = co_await handle_batch(c, database, cache, keyspace, stream, r, trace);
                 break;
             default:
                 co_await send_error(c, stream, error_codes::PROTOCOL_ERROR, String8(fmt("Unknown or unexpected opcode 0x%02x", (unsigned)op)));

@@ -8,6 +8,7 @@ import plexdb.dynamic.containers;
 import plexdb.coroutine;
 import plexdb.tcp;
 
+import cql.column_types;
 import cql.native.connection;
 
 using namespace plexdb;
@@ -22,6 +23,9 @@ export namespace cql::native {
         Connection*      conn;
         U8               op;
         S16              stream;
+        // Set on the response to a traced request: the envelope carries the tracing flag and the
+        // body starts with this trace session id.
+        const column_types::UUID* tracing_id = nullptr;
     };
 
     // reading envelopes: each returns false once the connection is closed or failed

@@ -14,10 +14,14 @@
       "name": "system_schema",
       "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}
     },
+    {
+      "name": "system_traces",
+      "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}
+    },
     {"name": "system_views", "virtual": true},
     {"name": "system_virtual_schema", "virtual": true}
   ],
-  "reserved_keyspaces": ["system_auth", "system_distributed", "system_traces"],
+  "reserved_keyspaces": ["system_auth", "system_distributed"],
   "tables": [
     {
       "keyspace": "system_schema",
@@ -295,6 +299,39 @@
         ["table_name", "text"],
         ["index_name", "text"],
         ["value", "blob"]
+      ]
+    },
+    {
+      "keyspace": "system_traces",
+      "name": "sessions",
+      "source": "stored",
+      "partition_key": ["session_id"],
+      "columns": [
+        ["session_id", "uuid"],
+        ["client", "inet"],
+        ["command", "text"],
+        ["coordinator", "inet"],
+        ["coordinator_port", "int"],
+        ["duration", "int"],
+        ["parameters", "map<text, text>"],
+        ["request", "text"],
+        ["started_at", "timestamp"]
+      ]
+    },
+    {
+      "keyspace": "system_traces",
+      "name": "events",
+      "source": "stored",
+      "partition_key": ["session_id"],
+      "clustering": ["event_id"],
+      "columns": [
+        ["session_id", "uuid"],
+        ["event_id", "timeuuid"],
+        ["activity", "text"],
+        ["source", "inet"],
+        ["source_elapsed", "int"],
+        ["source_port", "int"],
+        ["thread", "text"]
       ]
     },
     {
