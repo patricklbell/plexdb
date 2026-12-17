@@ -465,12 +465,7 @@ namespace cql::native {
                     return Term{.value = move(lit)};
                 }
             } else if constexpr (SameAs<T, type::Vector>) {
-                if (!type_matches_tag<type::Basic>(v.element.value)) {
-                    reader_fail_invalid(r, "Vectors of non-scalar elements are not supported as bind values");
-                    return Term{.value = Literal{.value = Null{}}};
-                }
-                const type::Basic   eb    = get<type::Basic>(v.element.value);
-                U64                 width = codec::fixed_width(eb);
+                U64                 width = codec::fixed_width(v.element);
                 const U8*           p     = data;
                 const U8*           end   = data + len;
                 ListOrVectorLiteral lit{};

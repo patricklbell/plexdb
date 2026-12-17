@@ -90,6 +90,9 @@ namespace cql::schema {
                 bool unfrozen = is_unfrozen_udt(key.value) || is_unfrozen_udt(value.value);
                 return collection(type::create_map(move(key.value), move(value.value), v.frozen), frozen, unfrozen);
             } else if constexpr (SameAs<T, type::ast::VectorAst>) {
+                if (v.count == 0) {
+                    return Result<type::Type>{{}, Error::InvalidOptions, "vectors may only have positive dimensions; given 0"};
+                }
                 auto sub = resolve(types, keyspace, v.element, true);
                 if (sub.error != Error::None) {
                     return sub;

@@ -269,8 +269,10 @@ namespace cql::prepared {
                         return;
                     }
                 }
+                // @note Cassandra names an argument by its position and function, so it never binds a column
                 for (U64 i = 0; i < v.arguments.length; i++) {
-                    walk_term(v.arguments[i], resolving() ? parameters[i] : unknown(), name);
+                    AutoString8 arg_name = fmt("arg%llu(", (unsigned long long)i) + String8(find(String8(lowered), '.') ? "" : "system.") + lowered + ")";
+                    walk_term(v.arguments[i], resolving() ? parameters[i] : unknown(), arg_name);
                 }
             } else if constexpr (SameAs<T, ArithmeticOperation>) {
                 visit(v.value, [&](auto& op) {

@@ -157,3 +157,51 @@ TEST_CASE("Column types that cannot be stored are rejected", "[cql][engine][vali
     CHECK(failure_of(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int) WITH default_time_to_live = -1;") == String8("default_time_to_live must be greater than or equal to 0 (got -1)"));
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v set<frozen<set<int>>>);");
 }
+
+TEST_CASE("A user type in a partition key takes no new fields", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TYPE ks.u (a int);");
+    exec(d, "CREATE TABLE ks.p (k frozen<u> PRIMARY KEY, v int);");
+    CHECK(failure_of(d, "ALTER TYPE ks.u ADD b int;") == String8("Cannot add new field to type ks.u because it is used in the partition key column k of table ks.p"));
+    exec(d, "DROP TABLE ks.p;");
+    exec(d, "CREATE TABLE ks.c (k int, c frozen<u>, PRIMARY KEY (k, c));");
+    exec(d, "ALTER TYPE ks.u ADD b int;");
+}
+
+TEST_CASE("Table definitions are validated as Cassandra validates them", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.counts (k int PRIMARY KEY, c counter);");
+    CHECK(failure_of(d, "ALTER TABLE ks.counts ADD t text;") == String8("Cannot have a non counter column (\"t\") in a counter table"));
+    exec(d, "CREATE TABLE ks.plain (k int PRIMARY KEY, t text);");
+    CHECK(failure_of(d, "ALTER TABLE ks.plain ADD c counter;") == String8("Cannot have a counter column (\"c\") in a non counter table"));
+
+    CHECK(failure_of(d, "CREATE TABLE ks.\"d-3\" (k int PRIMARY KEY);") == String8("ks.d-3: Table name must not be empty or not contain non-alphanumeric-underscore characters (got \"d-3\")"));
+    CHECK(failure_of(d, "CREATE TABLE ks.b (k int PRIMARY KEY) WITH bloom_filter_fp_chance = 0.0000001;") == String8("bloom_filter_fp_chance must be larger than 6.71e-05 and less than or equal to 1 (got 1e-07)"));
+    CHECK(failure_of(d, "CREATE TABLE ks.z (k int PRIMARY KEY) WITH compression = {'sstable_compressor': 'DeflateCompressor'};") == String8("Unknown compression options (sstable_compressor)"));
+    CHECK(failure_of(d, "CREATE TABLE ks.v (k int PRIMARY KEY, v vector<float, 0>);") == String8("vectors may only have positive dimensions; given 0"));
+    exec(d, "CREATE TABLE ks.ok (k int PRIMARY KEY) WITH compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 16};");
+}
+
+TEST_CASE("A value must have the column's type", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, i int, v vector<int, 2>);");
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, i) VALUES (0, (bigint) 1);") == String8("Cannot assign value of type bigint to column i of type int"));
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, v) VALUES (0, [(bigint) 1, (bigint) 2]);") == String8("Invalid vector literal: value of type bigint is not of type int"));
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, v) VALUES (0, [1]);") == String8("Invalid vector literal for v of type vector<int, 2>"));
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, v) VALUES (0, 0x);") == String8("Invalid HEX constant (0x) for \"v\" of type vector<int, 2>"));
+}
+
+TEST_CASE("A string constant for a tuple is the tuple's string form", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int, c int, t frozen<tuple<int, text>>, PRIMARY KEY (k, c));");
+    exec(d, "INSERT INTO ks.t (k, c, t) VALUES (0, 0, '0:0');");
+    exec(d, "INSERT INTO ks.t (k, c, t) VALUES (0, 1, '1');");
+    exec(d, "INSERT INTO ks.t (k, c, t) VALUES (0, 2, '1:1\\:1');");
+    exec(d, "INSERT INTO ks.t (k, c, t) VALUES (0, 3, '@:1');");
+    CHECK(rows_of(d, "SELECT t FROM ks.t;") == "(0, 0) | (1, null) | (1, 1:1) | (null, 1)");
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, c, t) VALUES (1, 0, '1:2:3');") == String8("Invalid tuple literal: too many elements. Type frozen<tuple<int, text>> expects 2 but got 3"));
+}

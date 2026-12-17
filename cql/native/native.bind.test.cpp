@@ -221,3 +221,39 @@ CQL_NATIVE_TEST_CASE("A tuple literal of the wrong shape names what is wrong", "
         signal_notify_safe(interrupt);
     });
 }
+
+CQL_NATIVE_TEST_CASE("A marker inside a function call is named for its argument", "[cql.native][bind]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE b.t (k int PRIMARY KEY, v int);").opcode == op::RESULT);
+        Frame sel = send_prepare(s, "SELECT * FROM b.t WHERE k = blobAsInt(?);");
+        REQUIRE(result_kind(sel) == result::PREPARED);
+        CHECK(body_contains(sel, "arg0(system.blobasint)"));
+        signal_notify_safe(interrupt);
+    });
+}
+
+CQL_NATIVE_TEST_CASE("A vector of user type values binds", "[cql.native][bind]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TYPE b.u (y int);").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE b.t (k int PRIMARY KEY, v vector<frozen<u>, 2>);").opcode == op::RESULT);
+        Frame ins = send_prepare(s, "INSERT INTO b.t (k, v) VALUES (0, ?);");
+        REQUIRE(result_kind(ins) == result::PREPARED);
+
+        // each element is a vint length, then the user type value: one [bytes] field
+        DynamicArray<U8> body;
+        for (S32 y : {7, 9}) {
+            append_u8(body, 8);
+            append_cql_bind_s32(body, y);
+        }
+        DynamicArray<U8> value;
+        append_be_s32(value, S32(body.length));
+        append_bytes(value, body.ptr, body.length);
+        DynamicArray<DynamicArray<U8>> values;
+        push_back(values, move(value));
+        CHECK(execute(s, read_prepared_id(ins), values).opcode == op::RESULT);
+        CHECK(body_contains(send_query(s, "SELECT JSON v FROM b.t;"), "[{\"y\": 7}, {\"y\": 9}]"));
+        signal_notify_safe(interrupt);
+    });
+}

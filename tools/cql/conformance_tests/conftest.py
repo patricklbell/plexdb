@@ -22,6 +22,7 @@ import pytest
 # run.sh copies tools/conformance_common/server_crash.py next to this file.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server_crash  # noqa: E402
+from cassandra.auth import PlainTextAuthProvider
 from cassandra.cluster import (
     EXEC_PROFILE_DEFAULT,
     Cluster,
@@ -281,11 +282,14 @@ def _create_cluster(host, port):
         consistency_level=ConsistencyLevel.ONE,
         request_timeout=30,
     )
+    # The server never asks for authentication; tests that open their own
+    # sessions copy these credentials from the cluster, as with Scylla's defaults.
     return Cluster(
         contact_points=[host],
         port=port,
         protocol_version=4,
         execution_profiles={EXEC_PROFILE_DEFAULT: profile},
+        auth_provider=PlainTextAuthProvider(username="cassandra", password="cassandra"),
         connect_timeout=30,
         control_connection_timeout=30,
     )

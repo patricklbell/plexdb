@@ -21,6 +21,10 @@ export namespace cql::json {
     // `text` as a term of type `type`.
     Converted term_from_json(String8 text, const type::Type& type);
 
+    // A tuple's string form, as Cassandra reads a string constant given for a tuple: components
+    // separated by ':', with '\:' a literal colon, '@' null, and missing trailing components null.
+    Converted term_from_tuple_string(String8 text, const type::Type& tuple);
+
     struct InsertValues {
         DynamicArray<ColumnName> names;
         DynamicArray<Term>       values;

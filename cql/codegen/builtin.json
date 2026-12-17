@@ -365,7 +365,7 @@
     "options": [
       {"name": "additional_write_policy", "default": "99p"},
       {"name": "allow_auto_snapshot", "default": true},
-      {"name": "bloom_filter_fp_chance", "default": 0.01, "above": 0, "max": 1},
+      {"name": "bloom_filter_fp_chance", "default": 0.01, "above": 6.71e-05, "max": 1},
       {
         "name": "caching",
         "default": {"keys": "ALL", "rows_per_partition": "NONE"}

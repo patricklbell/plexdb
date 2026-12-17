@@ -66,7 +66,7 @@ namespace cql::engine {
             return plexdb::to_str(get<S64>(value));
         }
         if (type_matches_tag<F64>(value)) {
-            return plexdb::to_str(get<F64>(value));
+            return AutoString8(fmt("%g", get<F64>(value)));
         }
         if (type_matches_tag<bool>(value)) {
             return AutoString8(get<bool>(value) ? "true" : "false");
@@ -104,12 +104,24 @@ namespace cql::engine {
         return f64_from_str(*text);
     }
 
+    static bool valid_schema_name(String8 name) {
+        bool valid = name.length > 0;
+        for (U64 i = 0; i < name.length; i++) {
+            char c = name[i];
+            valid  = valid && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');
+        }
+        return valid;
+    }
+
     // a bound as Cassandra prints it: without a fraction when it is whole
     static AutoString8 bound_text(F64 v) {
-        return v == F64(S64(v)) ? plexdb::to_str(S64(v)) : plexdb::to_str(v);
+        return v == F64(S64(v)) ? plexdb::to_str(S64(v)) : AutoString8(fmt("%g", v));
     }
 
     static Optional<Failure> check_bounds(const schema::builtin::TableOptionSpec& o, F64 value, String8 text) {
+        if (o.has_min && o.min_exclusive && o.has_max && (value <= o.min || value > o.max)) {
+            return config_error(AutoString8(cstr(o.name)) + " must be larger than " + bound_text(o.min) + " and less than or equal to " + bound_text(o.max) + " (got " + text + ")");
+        }
         if (o.has_min && (o.min_exclusive ? value <= o.min : value < o.min)) {
             return config_error(AutoString8(cstr(o.name)) + " must be greater than " + String8(o.min_exclusive ? "" : "or equal to ") + bound_text(o.min) + " (got " + text + ")");
         }
@@ -141,6 +153,20 @@ namespace cql::engine {
         }
         if (cstr(o.name) == "compaction" && !has_class) {
             return config_error("Missing sub-option 'class' for the 'compaction' option.");
+        }
+        if (cstr(o.name) == "compression") {
+            // @note the sub-options of every compressor Cassandra ships, and the legacy spellings Scylla accepts
+            const char* known[] = {"class", "chunk_length_in_kb", "chunk_length_kb", "enabled", "min_compress_ratio", "crc_check_chance", "lz4_compressor_type", "lz4_high_compressor_level", "compression_level", "sstable_compression"};
+            for (const auto& [key, value] : m) {
+                String8 name     = get<AutoString8>(key.value);
+                bool    is_known = false;
+                for (const char* k : known) {
+                    is_known = is_known || cstr(k) == name;
+                }
+                if (!is_known) {
+                    return config_error(AutoString8("Unknown compression options (") + name + ")");
+                }
+            }
         }
         // @note Cassandra stores an empty compression map as compression disabled
         if (cstr(o.name) == "compression" && length(m) == 0) {
@@ -462,6 +488,9 @@ namespace cql::engine {
             co_return move(*resolved.failure);
         }
         schema::Keyspace* ks = resolved.keyspace;
+        if (!valid_schema_name(stmt.name.table_name)) {
+            co_return invalid(AutoString8(ks_name) + "." + String8(stmt.name.table_name) + ": Table name must not be empty or not contain non-alphanumeric-underscore characters (got \"" + String8(stmt.name.table_name) + "\")");
+        }
         if (schema::read_table(*ks, stmt.name.table_name).value != nullptr) {
             if (stmt.if_not_exists) {
                 co_return Done{};
@@ -604,6 +633,14 @@ namespace cql::engine {
             }
             if (def._static && !schema::has_clustering_keys(tbl)) {
                 co_return invalid("Static columns are only useful (and thus allowed) if the table has at least one clustering column");
+            }
+            bool counter_table = false;
+            for (const schema::Column& col : tbl.cols) {
+                counter_table = counter_table || (!col.dropped && col.key_kind == schema::KeyKind::None && type_matches_tag<type::Basic>(col.type.value) && get<type::Basic>(col.type.value) == type::Basic::counter);
+            }
+            bool counter_column = ast_is_basic(def.type, type::Basic::counter);
+            if (counter_table != counter_column) {
+                co_return config_error(AutoString8(counter_column ? "Cannot have a counter column (\"" : "Cannot have a non counter column (\"") + String8(def.name.identifier) + (counter_column ? "\") in a non counter table" : "\") in a counter table"));
             }
             // @note a re-added column takes its old slot back, so its cells written after the drop reappear
             Optional<U64> dropped;
@@ -1045,6 +1082,13 @@ namespace cql::engine {
             push_back(field_types, udt->field_types[i]);
         }
         if (type_matches_tag<AlterType::AddFieldInstruction>(stmt.instruction)) {
+            for (const schema::Table& tbl : ks->tbls) {
+                for (const schema::Column& col : tbl.cols) {
+                    if (!col.dropped && col.key_kind == schema::KeyKind::PartitionKey && schema::type_references_udt(col.type, udt)) {
+                        co_return type_failure(ks_name, AutoString8("Cannot add new field to type ") + ks_name + "." + String8(stmt.name.table_name) + " because it is used in the partition key column " + col.name + " of table " + ks_name + "." + tbl.name);
+                    }
+                }
+            }
             for (const auto& fd : get<AlterType::AddFieldInstruction>(stmt.instruction).fields) {
                 for (const AutoString8& seen : field_names) {
                     if (seen == fd.name.identifier) {

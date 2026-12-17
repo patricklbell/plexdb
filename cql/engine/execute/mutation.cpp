@@ -1051,6 +1051,25 @@ namespace cql::engine {
         } else {
             names_values = &get<Insert::NamesValues>(stmt.insert_clause);
         }
+        // @note a string constant for a tuple column is the tuple's string form
+        Insert::NamesValues from_strings{};
+        for (U64 i = 0; i < names_values->values.length && i < names_values->names.length; i++) {
+            Optional<U64>  ci  = schema::find_column(*tbl, names_values->names[i].identifier);
+            const Term&    val = names_values->values[i];
+            const Literal* lit = type_matches_tag<Literal>(val.value) ? &get<Literal>(val.value) : nullptr;
+            if (!ci || !type_matches_tag<type::Tuple>(tbl->cols[*ci].type.value) || !lit || !type_matches_tag<AutoString8>(lit->value)) {
+                continue;
+            }
+            json::Converted converted = json::term_from_tuple_string(get<AutoString8>(lit->value), tbl->cols[*ci].type);
+            if (!converted.term) {
+                co_return invalid(move(converted.error));
+            }
+            if (names_values != &from_strings) {
+                from_strings = *names_values;
+                names_values = &from_strings;
+            }
+            from_strings.values[i] = move(*converted.term);
+        }
 
         co_return co_await [tx, ks, tbl, &stmt, ctx, time, target](const Insert::NamesValues& v) -> coroutine::Task<ExecutionResult> {
             {
@@ -1091,6 +1110,9 @@ namespace cql::engine {
                         if (col.dropped) {
                             continue; // shadowed by re-added column later in the list
                         }
+                        if (Optional<type::Basic> hint = outer_type_hint_basic(v.values[*names_idx_opt]); hint && type_matches_tag<type::Basic>(col.type.value) && !type_compatible_for_assignment(*hint, get<type::Basic>(col.type.value))) {
+                            co_return invalid(AutoString8("Cannot assign value of type ") + plexdb::to_str(*hint) + " to column " + col.name + " of type " + plexdb::to_str(get<type::Basic>(col.type.value)));
+                        }
                         const auto& eval = evaluate(v.values[*names_idx_opt], ctx);
                         if (eval_is_unset(eval)) {
                             if (col.key_kind != schema::KeyKind::None) {
@@ -1111,6 +1133,14 @@ namespace cql::engine {
                             co_return invalid(move(*nested_error));
                         }
                         if (!io::can_write_evaluated_as_column_value(eval, col.type, ctx)) {
+                            if (type_matches_tag<type::Vector>(col.type.value)) {
+                                const Literal* lit = type_matches_tag<Literal>(eval.value) ? &get<Literal>(eval.value) : nullptr;
+                                if (lit && (type_matches_tag<Hex>(lit->value) || type_matches_tag<Blob>(lit->value))) {
+                                    const auto& hex = type_matches_tag<Hex>(lit->value) ? get<Hex>(lit->value).value : get<Blob>(lit->value).value;
+                                    co_return invalid(AutoString8("Invalid HEX constant (0x") + bytes_to_hex(hex.ptr, hex.length) + ") for \"" + col.name + "\" of type " + plexdb::to_str(col.type));
+                                }
+                                co_return invalid(AutoString8("Invalid vector literal for ") + col.name + " of type " + plexdb::to_str(col.type));
+                            }
                             co_return insert_incompatible_literal(ks->name, tbl->name);
                         }
                         // @note clustering columns are capped on the whole encoded key below

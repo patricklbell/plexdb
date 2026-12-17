@@ -543,6 +543,45 @@ namespace cql::json {
         return term_from_value(*parsed.value, type);
     }
 
+    Converted term_from_tuple_string(String8 text, const type::Type& tuple) {
+        const type::Tuple&        t = get<type::Tuple>(tuple.value);
+        DynamicArray<AutoString8> parts;
+        AutoString8               part{""};
+        for (U64 i = 0; i < text.length; i++) {
+            if (text[i] == '\\' && i + 1 < text.length && (text[i + 1] == ':' || text[i + 1] == '@')) {
+                part = part + String8(&text.c_str()[i + 1], 1);
+                i++;
+            } else if (text[i] == ':') {
+                push_back(parts, move(part));
+                part = AutoString8("");
+            } else {
+                part = part + String8(&text.c_str()[i], 1);
+            }
+        }
+        push_back(parts, move(part));
+        if (parts.length > t.elements.length) {
+            AutoString8 printed = to_str(tuple);
+            printed             = t.frozen ? move(printed) : AutoString8("frozen<") + printed + ">";
+            return conversion_error(AutoString8("Invalid tuple literal: too many elements. Type ") + printed + " expects " + to_str(S64(t.elements.length)) + " but got " + to_str(S64(parts.length)));
+        }
+        DynamicArray<Term> elements;
+        for (U64 i = 0; i < parts.length; i++) {
+            if (parts[i] == String8("@")) {
+                push_back(elements, literal_term(Literal{.value = Null{}}));
+                continue;
+            }
+            if (!type_matches_tag<type::Basic>(t.elements[i].value)) {
+                return conversion_error(AutoString8("Invalid tuple literal: component ") + to_str(S64(i)) + " of type " + to_str(t.elements[i]) + " has no string form");
+            }
+            Converted c = basic_term(Value{.kind = Value::Kind::String, .text = move(parts[i])}, get<type::Basic>(t.elements[i].value), t.elements[i]);
+            if (!c.term) {
+                return c;
+            }
+            push_back(elements, move(*c.term));
+        }
+        return converted(Term{.value = TupleLiteral{.elements = move(elements)}});
+    }
+
     InsertValues insert_values(String8 text, const schema::Table& table, bool missing_as_null) {
         InsertValues out{};
         Parsed       parsed = parse(text);

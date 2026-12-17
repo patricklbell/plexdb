@@ -784,7 +784,14 @@ namespace cql {
     }
 
     Optional<AutoString8> nested_literal_error(const Evaluated& value, const type::Type& type, const EvalContext& ctx) {
-        auto nested = [&](const Term& t, const type::Type* sub) -> Optional<AutoString8> {
+        const char* kind   = type_matches_tag<type::Vector>(type.value) ? "vector" : type_matches_tag<type::Set>(type.value) ? "set"
+                                                                               : type_matches_tag<type::Map>(type.value)     ? "map"
+                                                                                                                             : "list";
+        auto        nested = [&](const Term& t, const type::Type* sub) -> Optional<AutoString8> {
+            Optional<type::Basic> hint = outer_type_hint_basic(t);
+            if (hint && sub && type_matches_tag<type::Basic>(sub->value) && !type_compatible_for_assignment(*hint, get<type::Basic>(sub->value))) {
+                return AutoString8("Invalid ") + kind + " literal: value of type " + to_str(*hint) + " is not of type " + to_str(get<type::Basic>(sub->value));
+            }
             Evaluated e = evaluate_term(t, ctx);
             if (is_unset_eval(e)) {
                 return AutoString8("Unset values are not allowed inside collections, tuples or user types");
@@ -831,9 +838,10 @@ namespace cql {
             }
             return {};
         }
-        const type::Type* element = type_matches_tag<type::List>(type.value) ? &get<type::List>(type.value).element
-                                  : type_matches_tag<type::Set>(type.value)  ? &get<type::Set>(type.value).key
-                                                                             : nullptr;
+        const type::Type* element = type_matches_tag<type::List>(type.value)   ? &get<type::List>(type.value).element
+                                  : type_matches_tag<type::Vector>(type.value) ? &get<type::Vector>(type.value).element
+                                  : type_matches_tag<type::Set>(type.value)    ? &get<type::Set>(type.value).key
+                                                                               : nullptr;
         if (type_matches_tag<ListOrVectorLiteral>(value.value)) {
             for (const Term& t : get<ListOrVectorLiteral>(value.value).elements) {
                 if (Optional<AutoString8> err = nested(t, element)) {
