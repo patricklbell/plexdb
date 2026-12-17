@@ -1,28 +1,25 @@
 ## CQL conformance status
 
-Snapshot of **2026-12-16**: plexdb with last-write-wins timestamps and stored tombstones, against
-the pinned refs of both suites, with [deferred features](#deferred-features) skipped.
+Snapshot of **2026-12-17**: plexdb against the pinned refs of both suites, with
+[deferred features](#deferred-features) skipped.
 
 | Suite | Upstream ref | Collected | Pass | Fail + error | Skip | xfail / xpass | Crashes |
 |-------|--------------|----------:|-----:|-------------:|-----:|--------------:|--------:|
-| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **411** | 401 + 35 | 594 | 166 / 27 | 6 |
-| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **177** | ~110 | 99 | — | 0 |
-
-The driver row is from the 2026-12-14 run (108 + 13 fail + error), less the 11 materialized-view
-tests now deselected.
+| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **754** | 73 + 25 | 589 | 138 / 55 | 0 |
+| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **210** | 66 + 7 | 103 + 11 deselected | — | 0 |
 
 Reproduce with `bash tools/cql/conformance_tests/run.sh -b <server>` and
 `bash tools/cql/driver_tests/run_python_driver.sh -b <server>`. Both are pinned to the refs above,
-and each `mustpass.txt` is the passing set of these runs. The 27 xpasses (features ScyllaDB
-lacks, such as `ALTER ... IF [NOT] EXISTS` and `DISTINCT` over static columns) are in the
-mustpass list like any other pass.
+and each `mustpass.txt` is the passing set of these runs. The xpasses (features ScyllaDB lacks,
+such as `ALTER ... IF [NOT] EXISTS` and `DISTINCT` over static columns) are in the mustpass list
+like any other pass.
 
 ## Overview
 
-This page lists the work left to do. Nearly every gap can be closed on the current single-node,
-single-shard architecture. Multiple shards change how some of these features are built (see
-[Multiple shards](#multiple-shards)), but nothing needs to wait for them. Only replication,
-topology and cross-node consensus need multiple nodes.
+This page lists the work left to do. Every conformance failure is in a subsystem that does not
+exist yet (user-defined functions, roles) or is a [deliberate divergence](#deliberate-divergences).
+The open work on the current architecture is the tests both ScyllaDB and plexdb fail, which the
+suite marks xfail, and the driver suite's protocol features.
 
 Counts are failing tests (fail + error) in the current runs. Features that are
 [deferred](#deferred-features) are skipped by both suites, so they are not counted as failures and
@@ -30,134 +27,64 @@ are not listed here.
 
 | Area | Needs | Conformance | Driver |
 |------|-------|------------:|-------:|
-| [Crashes](#crashes) | Fix now | 6 | — |
-| [`system_schema` metadata](#system_schema-metadata) | Fix now | — | ~2 |
-| [Literals and grammar](#literals-and-grammar) | Fix now | ~50 | ~25 |
-| [Lightweight transactions](#lightweight-transactions) | Fix now | 68 | 7 |
-| [Functions and aggregates](#functions-and-aggregates) | Fix now | ~5 | — |
-| [System tables](#system-tables) | Fix now | ≤ 11 | — |
-| [Secondary indexes](#secondary-indexes) | Fix now | 36 | 1 |
-| [Validation and error wording](#validation-and-error-wording) | Fix now; wording as a class is a redesign | ~75 | ~10 |
-| [Native protocol](#native-protocol-and-observability) | Fix now | ~4 | ~25 |
-| [Query planning](#query-planning) (empty restrictions) | Fix now | ~10 | — |
-| [User-defined functions](#user-defined-functions-and-aggregates) | New subsystem | 62 | ~15 |
-| [Roles and permissions](#roles-and-permissions) | New subsystem | 15 + setup errors | — |
-| [Multiple nodes](#multiple-nodes) | Distributed database | — | ~10 |
+| [Expected failures](#expected-failures) | Fix now | ~110 xfail | — |
+| [Native protocol](#native-protocol) | Fix now | — | ~20 |
+| [Types and literals](#types-and-literals) | Fix now | — | 9 |
+| [User-defined functions](#user-defined-functions-and-aggregates) | New subsystem | 63 | 16 |
+| [Roles and permissions](#roles-and-permissions) | New subsystem | 9 + 25 setup errors | 11 (harness) |
+| [Stored key size](#deliberate-divergences) | Overflow keys | 1 | — |
+| [Multiple nodes](#multiple-nodes) | Distributed database | — | ~13 |
 
 ---
 
 ## Fixes on the current architecture
 
-### Crashes
+### Expected failures
 
-Each crash is an assert; the shared server restarts after it, which destabilises the next test.
-A frozen collection, tuple or UDT as a partition or clustering key column is rejected at
-`CREATE TABLE` with `InvalidRequest`; the full fix, a canonical comparable encoding, is
-[frozen values in keys](cql-conformance-plan.md#frozen-values-in-keys).
+Tests ScyllaDB also fails are marked xfail upstream, so they do not count as failures, but each
+one is Cassandra behaviour plexdb lacks. Excluding user-defined functions and roles:
 
-- **3 tests:** filtering on a list, map or tuple containing a duration reaches
-  `compare_column_value` (`select_test::testFilteringOn{List,Map,Tuple}ContainingDurations`).
-  Reject the comparison in the planner.
+- **Arithmetic operators** (`operation_fcts_test`, 13): `+ - * / %` on numbers, durations and
+  dates, string concatenation, precedence, overflow and division by zero.
+- **Collection functions** (`collection_fcts_test`, 12): `map_keys`, `map_values`,
+  `collection_count`, `collection_min/max/sum/avg`.
+- **Collection element and slice selection** (`collections_test`, 13): `m[k]`, `l[i]`,
+  `s[a..b]`, nested access into frozen collections and UDTs, and their result metadata.
+- **`writetime`/`ttl`/`maxwritetime` of collections and UDTs** (`writetime_or_ttl_test`, 14;
+  `timestamp_test`, 2).
+- **Multi-column relations** (`select_multi_column_relation_test`, 8), including with indexes
+  and `ALLOW FILTERING`.
+- **Literals as selectors** (`term_selection_test`, 6) and `CAST` outside the selection
+  (`cast_fcts_test`, 5).
+- `ALTER TABLE` type compatibility and compression options (`alter_test`, 6;
+  `testCreateTableWithCompression`, `testInvalidCompactionOptions`).
+- Range deletes over two clustering columns (`delete_test`, 4); `GROUP BY` without paging and
+  time ranges (3); default TTLs (`insert_test`, `update_test`, 3); index edge cases (5); prepared
+  statement warnings (2); and single tests in `user_types_test`, `json_test`, `tuple_type_test`,
+  `keywords_test` and `cql_vector_test`.
 
-### `system_schema` metadata
+### Native protocol
 
-These affect every driver, not only the tests. The schema is rows in the `system_schema` tables,
-so `keyspaces`, `tables`, `columns`, `indexes`, `types` and `dropped_columns` read back what DDL
-wrote, with Cassandra's table options and defaults.
-
-- `test_refresh_schema_metadata` reaches `CREATE FUNCTION` ([user-defined functions](#user-defined-functions-and-aggregates)).
-- `test_collection_indexes`: `keys()`/`entries()` index targets on a map are rejected.
-
-### Literals and grammar
-
-- **Non-ASCII string literals do not parse.** The parser reads input as
-  `lexy::ascii_encoding` (`parsers.cpp` `parse`), so `'é'` fails in `primary_term`. Read UTF-8
-  and validate on decode (5 driver tests including `test_unicode`).
-- The remaining exponent form in `testFloatWithExponent`.
-- A duration literal whose months, days or nanoseconds overflow is not rejected
-  (`testCreateTableWithDurationColumns`): the parser has no way to report an invalid constant.
-- **`vector<T, N>`** parses in DDL. Remaining vector failures are in functions, literals of
-  nested vectors and validation.
-- Nested frozen literals inside map and set (`testFrozenMapInSet`, `testFrozenSetInMap`).
-- `ALTER TABLE … RENAME` of an empty name (`testrenameToEmptyTest`).
-- Reserved-keyword and identifier validation (`overflow_test::testReservedKeywords`,
-  `testIdentifiers`, `keywords_test`).
-
-### Lightweight transactions
-
-On one node an LWT is a compare-and-set under the shard's single writer, which is all Paxos per
-partition needs there ([`concurrency-isolation-plan.md`](concurrency-isolation-plan.md),
-[`multithreading-prep-plan.md`](multithreading-prep-plan.md)). Strict serializability already
-holds, so `IF`/`IF NOT EXISTS`/`IF EXISTS` is a read and a conditional write in one write
-transaction, returning `[applied]` and the current values. A conditional BATCH must already
-touch one partition, so it is the same single-shard write. Accept `SERIAL`/`LOCAL_SERIAL` as
-no-ops.
-
-Closes most of `insert_update_if_condition*` (59) and the conditional-BATCH tests
-(`testBatch*TTLConditionalInteraction`, `testInvalidCustomTimestamp`). Paxos across replicas is
-[multiple-node](#multiple-nodes) work with the same CQL surface.
-
-### Functions and aggregates
-
-Selection is lowered to typed nodes (`plan_select`) and calls resolve against the native
-function library in `functions.cpp`, which overloads by argument type.
-- Collection functions (`map_keys`, `collection_count`, …; 12 xfail).
-- Arithmetic operators and functions (13 xfail).
-- `writetime`/`maxwritetime` of collections and UDT fields.
-- `testInfinity` in `cast_fcts_test`.
-
-### System tables
-
-Built-in tables are generated from `cql/codegen/builtin.json`. Stored ones are ordinary
-B-trees; `system.local`, `system_views.*` and `system_virtual_schema.*` are computed on read.
-
-- `system_views.clients` and the rest of `settings` (`testImprovedMaxTTL`).
-- `system_schema.views`, `triggers`, `functions` and `aggregates` are empty, filled by the
-  features that own them.
-
-### Secondary indexes
-
-- Index validation: unknown options (`testUnknownCompressionOptions`).
-- Filtering on a UDT containing a duration aborts the server
-  (`testFilteringOnUdtContainingDurations`, skiplisted).
-
-### Validation and error wording
-
-- **Statements Cassandra rejects but plexdb accepts** (`DID NOT RAISE`, 44):
-  - Planner shapes: `token()` misuse.
-  - Counter and non-counter BATCH mixing, oversized batches.
-  - Table options (`bloom_filter_fp_chance`, `default_time_to_live` ≤ max TTL, table `id`).
-- **Wrong error message** (18): `testAdderNonCounter`, `testAllowFilteringOnPartitionKeyWithCounters`,
-  `testAlias`, `testAlterTypeUsedInPartitionKey`, `testBatchWithInRestriction`, `CLUSTERING
-  ORDER` wording (`testMultiOrderingValidation`, `testCreateTable*`), collection-relation,
-  invalid-input and `token()` argument messages. Individual strings can be fixed now;
-  [structured errors](cql-conformance-plan.md#structured-errors) fixes them as a class.
-- **Null and unset literals** (10): `null` inside tuples, UDTs and collection conditions, and
-  date/time string literals (`testDate`, `testDateCompatibility`), currently rejected as
-  "Incompatible literal for column type".
-
-### Query planning
-
-Extensions to the SELECT pipeline (source → filter → output):
-- `IN` with `ORDER BY`: re-check `testOrderByForInClause*`, `testInOrderByWithoutSelecting` and
-  `testINWithDuplicateValue` now that sorted IN merges partitions.
-- Filtering on durations (`testFilteringOnDurationColumn`, `…TupleContainingDurations`), which
-  return wrong rows.
-- Shapes that reach the "planner should have rejected" `assert_not_implemented` backstops in
-  `engine.cpp` and `evaluator.cpp`: reject them in the planner.
-
-### Native protocol and observability
-
+From the driver suite:
 - **Result paging** (`TODO.md`): `test_fetch_size`, `test_paging_state`,
-  `test_paging_callbacks`, `test_execute_concurrent_paged_result`, Cython paged results,
-  `paging_query_test`. See [multiple shards](#multiple-shards) for the paging-state format.
-- **Tracing** (`TODO.md`): the tracing flag and `system_traces.sessions`/`events` (`test_trace*`:
-  7 driver; `trace_cql_test`: 2).
-- **Client warnings** (batch-size warning; `test_client_warnings`).
+  `test_paging_callbacks`, `test_execute_concurrent_paged_result`. See
+  [multiple shards](#multiple-shards) for the paging-state format.
+- **Client warnings** (batch-size warning; `test_client_warnings`, 2).
 - **v5 `result_metadata_id`** and prepared-statement invalidation on `ALTER`/`DROP`
-  (`PreparedStatementInvalidationTest`: 4; the `prepared_statements_test` invalidation tests).
+  (`PreparedStatementInvalidationTest`, 4; `test_prepared_metadata_generation`).
+- Prepare-time rejection of a missing primary key column and of too many bind values (3), and
+  preparing a BATCH (2).
 - `test_protocol_v5_uses_flag_int`. A v6-beta request (`test_valid_protocol_version_beta…`)
   should downgrade cleanly instead of returning a ProtocolError.
+
+Tracing records a session row and two events (`Executing statement`, `Request complete`) per
+traced request; there are no per-step events from the planner or storage.
+
+### Types and literals
+
+From the driver suite: long collection literals (`test_can_insert_collection_datatypes`
+fails to parse), nested tuples and tuples of varying length, vector round trips of integers,
+dates and nested vectors (3), and `DynamicCompositeType`/`CompositeType` columns (2).
 
 ---
 
@@ -170,12 +97,12 @@ Described in [`cql-conformance-plan.md`](cql-conformance-plan.md).
 | Redesign | Tests it closes |
 |----------|-----------------|
 | [Message spec](cql-conformance-plan.md#message-spec) | v5 metadata id and flags, unless fixed by hand first |
-| [Structured errors](cql-conformance-plan.md#structured-errors) | The 18 wording mismatches |
-| [Frozen values in keys](cql-conformance-plan.md#frozen-values-in-keys) | The 31 key crashes, element validation, `FULL()` index targets |
+| [Structured errors](cql-conformance-plan.md#structured-errors) | None today: each message is matched by hand, which the class-wide fix would replace |
 
 ### User-defined functions and aggregates
 
-62 conformance tests, ~15 driver metadata tests.
+63 conformance tests (`uf_*`, `aggregation_test`, and the tests elsewhere that create a
+function), 16 driver metadata tests.
 - `CREATE/DROP FUNCTION|AGGREGATE` and `CREATE OR REPLACE`.
 - `system_schema.functions` and `aggregates`.
 - Overload resolution against the built-in functions.
@@ -184,8 +111,8 @@ Described in [`cql-conformance-plan.md`](cql-conformance-plan.md).
 
 ### Roles and permissions
 
-`auth/*`, `role_syntax_test`, and `uf_auth_test` setup: 15 fail, plus most of the 35 setup
-errors.
+`auth/*` and `role_syntax_test`: 9 fail, plus the 25 setup errors of `uf_auth_test`, which also
+needs user-defined functions.
 - `CREATE/ALTER/DROP ROLE|USER`, `GRANT`/`REVOKE`, `LIST ROLES/PERMISSIONS`.
 - `system_auth` tables and a permission check per statement.
 
@@ -260,7 +187,7 @@ To pick one up, delete its skip, then fix the tests that fail.
 
 | Feature | Skipped tests | How they are skipped |
 |---------|---------------|----------------------|
-| [Materialized views](#materialized-views) | 121 conformance, 11 driver | `view_*` files in the conformance skiplist; `MaterializedView*`, `test_refresh_metadata_for_mv` and `test_table_extensions` in the driver skiplist |
+| [Materialized views](#materialized-views) | 123 conformance, 11 driver | `view_*` files and the two other tests that create a view in the conformance skiplist; `MaterializedView*`, `test_refresh_metadata_for_mv` and `test_table_extensions` in the driver skiplist |
 | [Vector search](#vector-search) | 66 conformance | Search tests in `vector_*_test` and `vector_fcts_test` in the conformance skiplist. `vector` type tests still run. |
 | [Cassandra 6 features](#cassandra-6-features) | 225 conformance | `conftest.py` skips every test that requests upstream's `new_to_cassandra_6` fixture |
 
@@ -311,3 +238,5 @@ These fail tests without saying anything about the server.
   that expect `PasswordAuthenticator` to reject bad credentials cannot pass. Needs a second
   server configured with credentials.
 - `createFunctionOverload` is missing from the porting shim (3 tests, UDFs).
+- `test_trace_cl` expects consistency `THREE` to be unavailable, which needs
+  [multiple nodes](#multiple-nodes).

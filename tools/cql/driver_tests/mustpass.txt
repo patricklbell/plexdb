@@ -1,8 +1,11 @@
 # Mustpass list -- tests that must pass to prevent regressions.
-# Generated: 2026-12-06
+# Generated: 2026-12-17
 # Regenerate: tools/cql/driver_tests/run_python_driver.sh -o tools/cql/driver_tests/mustpass.txt
 #
+tests/integration/standard/column_encryption/test_policies.py::ColumnEncryptionPolicyTest::test_end_to_end_different_cle_contexts_different_ivs
+tests/integration/standard/column_encryption/test_policies.py::ColumnEncryptionPolicyTest::test_end_to_end_different_cle_contexts_different_policies
 tests/integration/standard/column_encryption/test_policies.py::ColumnEncryptionPolicyTest::test_end_to_end_prepared
+tests/integration/standard/column_encryption/test_policies.py::ColumnEncryptionPolicyTest::test_end_to_end_simple
 tests/integration/standard/test_authentication.py::SaslAuthenticatorTests::test_host_passthrough
 tests/integration/standard/test_authentication.py::SaslAuthenticatorTests::test_host_rejected
 tests/integration/standard/test_cluster.py::BetaProtocolTest::test_invalid_protocol_version_beta_option
@@ -18,6 +21,7 @@ tests/integration/standard/test_cluster.py::ClusterTests::test_idle_heartbeat_di
 tests/integration/standard/test_cluster.py::ClusterTests::test_invalid_protocol_negotation
 tests/integration/standard/test_cluster.py::ClusterTests::test_missing_exec_prof
 tests/integration/standard/test_cluster.py::ClusterTests::test_one_returns_none
+tests/integration/standard/test_cluster.py::ClusterTests::test_pool_management
 tests/integration/standard/test_cluster.py::ClusterTests::test_profile_lb_swap
 tests/integration/standard/test_cluster.py::ClusterTests::test_protocol_negotiation
 tests/integration/standard/test_cluster.py::ClusterTests::test_refresh_schema
@@ -29,6 +33,8 @@ tests/integration/standard/test_cluster.py::ClusterTests::test_set_keyspace_twic
 tests/integration/standard/test_cluster.py::ClusterTests::test_setting_lbp_legacy
 tests/integration/standard/test_cluster.py::ClusterTests::test_string_coverage
 tests/integration/standard/test_cluster.py::ClusterTests::test_ta_lbp
+tests/integration/standard/test_cluster.py::ClusterTests::test_trace
+tests/integration/standard/test_cluster.py::ClusterTests::test_trace_unavailable
 tests/integration/standard/test_cluster.py::ClusterTests::test_v2_auth_provider
 tests/integration/standard/test_cluster.py::DeprecationWarningTest::test_deprecation_warning_default_consistency_level
 tests/integration/standard/test_cluster.py::DeprecationWarningTest::test_deprecation_warnings_legacy_parameters
@@ -52,6 +58,7 @@ tests/integration/standard/test_connection.py::AsyncoreConnectionTests::test_sin
 tests/integration/standard/test_connection.py::AsyncoreConnectionTests::test_subclasses_share_loop
 tests/integration/standard/test_connection.py::ConnectionTimeoutTest::test_in_flight_timeout
 tests/integration/standard/test_control_connection.py::ControlConnectionTests::test_drop_keyspace
+tests/integration/standard/test_custom_protocol_handler.py::CustomProtocolHandlerTest::test_custom_raw_row_results_all_types
 tests/integration/standard/test_custom_protocol_handler.py::CustomProtocolHandlerTest::test_custom_raw_uuid_row_results
 tests/integration/standard/test_custom_protocol_handler.py::CustomProtocolHandlerTest::test_protocol_divergence_v4_fail_by_flag_uses_int
 tests/integration/standard/test_custom_protocol_handler.py::CustomProtocolHandlerTest::test_protocol_divergence_v5_fail_by_continuous_paging
@@ -68,6 +75,7 @@ tests/integration/standard/test_metadata.py::IndexMapTests::test_index_updates
 tests/integration/standard/test_metadata.py::KeyspaceAlterMetadata::test_keyspace_alter
 tests/integration/standard/test_metadata.py::SchemaMetadataTests::test_basic_table_meta_properties
 tests/integration/standard/test_metadata.py::SchemaMetadataTests::test_cluster_column_ordering_reversed_metadata
+tests/integration/standard/test_metadata.py::SchemaMetadataTests::test_collection_indexes
 tests/integration/standard/test_metadata.py::SchemaMetadataTests::test_composite_in_compound_primary_key
 tests/integration/standard/test_metadata.py::SchemaMetadataTests::test_composite_in_compound_primary_key_compact
 tests/integration/standard/test_metadata.py::SchemaMetadataTests::test_composite_in_compound_primary_key_ordering
@@ -97,6 +105,9 @@ tests/integration/standard/test_metadata.py::TestCodeCoverage::test_export_schem
 tests/integration/standard/test_metadata.py::VirtualKeypaceTest::test_existing_keyspaces_have_correct_virtual_tags
 tests/integration/standard/test_metrics.py::MetricsNamespaceTest::test_duplicate_metrics_per_cluster
 tests/integration/standard/test_metrics.py::MetricsRequestSize::test_metrics_per_cluster
+tests/integration/standard/test_prepared_statements.py::PreparedStatementInvalidationTest::test_id_is_not_updated_conditional_v4
+tests/integration/standard/test_prepared_statements.py::PreparedStatementInvalidationTest::test_id_is_not_updated_conditional_v5
+tests/integration/standard/test_prepared_statements.py::PreparedStatementInvalidationTest::test_not_reprepare_invalid_statements
 tests/integration/standard/test_prepared_statements.py::PreparedStatementTests::test_async_binding
 tests/integration/standard/test_prepared_statements.py::PreparedStatementTests::test_async_binding_dicts
 tests/integration/standard/test_prepared_statements.py::PreparedStatementTests::test_basic
@@ -117,11 +128,13 @@ tests/integration/standard/test_query.py::BatchStatementTests::test_prepared_sta
 tests/integration/standard/test_query.py::BatchStatementTests::test_simple_statements
 tests/integration/standard/test_query.py::BatchStatementTests::test_string_statements
 tests/integration/standard/test_query.py::BatchStatementTests::test_too_many_statements
+tests/integration/standard/test_query.py::BatchStatementTests::test_unicode
 tests/integration/standard/test_query.py::BatchWithKeyspaceTests::test_setting_keyspace
 tests/integration/standard/test_query.py::BatchWithKeyspaceTests::test_setting_keyspace_and_same_session
 tests/integration/standard/test_query.py::BatchWithKeyspaceTests::test_setting_keyspace_and_session
 tests/integration/standard/test_query.py::BatchWithKeyspaceTests::test_setting_keyspace_and_session_after_created
 tests/integration/standard/test_query.py::LightweightTransactionTests::test_empty_batch_statement
+tests/integration/standard/test_query.py::LightweightTransactionTests::test_was_applied_batch_stmt
 tests/integration/standard/test_query.py::PreparedStatementTests::test_bound_keyspace
 tests/integration/standard/test_query.py::PreparedStatementTests::test_empty_routing_key_indexes
 tests/integration/standard/test_query.py::PreparedStatementTests::test_multiple_routing_key_indexes
@@ -133,16 +146,21 @@ tests/integration/standard/test_query.py::PreparedWithKeyspaceTests::test_prepar
 tests/integration/standard/test_query.py::PreparedWithKeyspaceTests::test_prepared_with_keyspace_explicit
 tests/integration/standard/test_query.py::PrintStatementTests::test_prepared_statement
 tests/integration/standard/test_query.py::PrintStatementTests::test_simple_statement
+tests/integration/standard/test_query.py::QueryTests::test_basic_json_query
 tests/integration/standard/test_query.py::QueryTests::test_column_names
 tests/integration/standard/test_query.py::QueryTests::test_host_targeting_query
 tests/integration/standard/test_query.py::QueryTests::test_query
 tests/integration/standard/test_query.py::QueryTests::test_query_by_id
 tests/integration/standard/test_query.py::QueryTests::test_row_error_message
 tests/integration/standard/test_query.py::SerialConsistencyTests::test_bad_consistency_level
+tests/integration/standard/test_query.py::SerialConsistencyTests::test_conditional_update
+tests/integration/standard/test_query.py::SerialConsistencyTests::test_conditional_update_with_batch_statements
+tests/integration/standard/test_query.py::SerialConsistencyTests::test_conditional_update_with_prepared_statements
 tests/integration/standard/test_query.py::SimpleWithKeyspaceTests::test_setting_keyspace
 tests/integration/standard/test_query.py::SimpleWithKeyspaceTests::test_setting_keyspace_and_same_session
 tests/integration/standard/test_query.py::SimpleWithKeyspaceTests::test_setting_keyspace_and_session
 tests/integration/standard/test_query.py::SimpleWithKeyspaceTests::test_setting_keyspace_and_session_after_created
+tests/integration/standard/test_query.py::UnicodeQueryTest::test_unicode
 tests/integration/standard/test_query_paging.py::QueryPagingTests::test_async_paging
 tests/integration/standard/test_query_paging.py::QueryPagingTests::test_async_paging_verify_writes
 tests/integration/standard/test_query_paging.py::QueryPagingTests::test_concurrent_with_paging
@@ -160,11 +178,24 @@ tests/integration/standard/test_row_factories.py::RowFactoryTests::test_generato
 tests/integration/standard/test_row_factories.py::RowFactoryTests::test_named_tuple_factory
 tests/integration/standard/test_row_factories.py::RowFactoryTests::test_ordered_dict_factory
 tests/integration/standard/test_row_factories.py::RowFactoryTests::test_tuple_factory
+tests/integration/standard/test_types.py::TypeTests::test_can_insert_blob_type_as_bytearray
+tests/integration/standard/test_types.py::TypeTests::test_can_insert_blob_type_as_string
+tests/integration/standard/test_types.py::TypeTests::test_can_insert_empty_strings_and_nulls
+tests/integration/standard/test_types.py::TypeTests::test_can_insert_empty_values_for_int32
+tests/integration/standard/test_types.py::TypeTests::test_can_insert_primitive_datatypes
+tests/integration/standard/test_types.py::TypeTests::test_can_insert_tuples
+tests/integration/standard/test_types.py::TypeTests::test_can_insert_tuples_all_primitive_datatypes
 tests/integration/standard/test_types.py::TypeTests::test_can_insert_tuples_with_nulls
+tests/integration/standard/test_types.py::TypeTests::test_can_insert_unicode_query_string
 tests/integration/standard/test_types.py::TypeTests::test_smoke_duration_values
+tests/integration/standard/test_types.py::TypeTests::test_special_float_cql_encoding
 tests/integration/standard/test_types.py::TypeTests::test_timezone_aware_datetimes_are_timestamps
+tests/integration/standard/test_types.py::TypeTestsVector::test_round_trip_collections
 tests/integration/standard/test_types.py::TypeTestsVector::test_round_trip_floating_point
+tests/integration/standard/test_types.py::TypeTestsVector::test_round_trip_miscellany
 tests/integration/standard/test_types.py::TypeTestsVector::test_round_trip_text
+tests/integration/standard/test_types.py::TypeTestsVector::test_round_trip_tuples
+tests/integration/standard/test_types.py::TypeTestsVector::test_round_trip_udts
 tests/integration/standard/test_types.py::TypeTestsVector::test_round_trip_uuid
 tests/integration/standard/test_udts.py::UDTTests::test_can_insert_nested_collections
 tests/integration/standard/test_udts.py::UDTTests::test_can_insert_nested_registered_udts
@@ -178,4 +209,6 @@ tests/integration/standard/test_udts.py::UDTTests::test_can_insert_udts_with_nul
 tests/integration/standard/test_udts.py::UDTTests::test_can_insert_udts_with_varying_lengths
 tests/integration/standard/test_udts.py::UDTTests::test_can_insert_unprepared_registered_udts
 tests/integration/standard/test_udts.py::UDTTests::test_can_register_udt_before_connecting
+tests/integration/standard/test_udts.py::UDTTests::test_non_alphanum_identifiers
+tests/integration/standard/test_udts.py::UDTTests::test_non_frozen_udts
 tests/integration/standard/test_udts.py::UDTTests::test_raise_error_on_nonexisting_udts

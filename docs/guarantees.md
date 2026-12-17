@@ -68,5 +68,8 @@ Each item is a property a client might assume that the code does not provide.
   committed after it.
 - On `CQL`, that a deletion keeps hiding late writes with older timestamps forever. Its tombstone
   may be purged once `gc_grace_seconds` have passed, the next time its partition is written.
+- On `CQL`, that a request with the tracing flag writes nothing beyond its own effects. Its trace
+  rows in `system_traces` are a separate commit, made before its response whether or not it
+  succeeds (G1 and G4 apply to the request without them).
 - Any data surviving a `KV` process exit.
 - Replication, or anything across more than one process.
