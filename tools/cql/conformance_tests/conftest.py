@@ -79,7 +79,8 @@ def pytest_collection_modifyitems(config, items):
     ]
     for item in items:
         for substr, mark in skip_marks:
-            if substr in item.nodeid:
+            # A trailing '$' anchors the entry to the end of the node id.
+            if substr.endswith("$") and item.nodeid.endswith(substr[:-1]) or not substr.endswith("$") and substr in item.nodeid:
                 item.add_marker(mark)
                 break
         for fixture, reason in _DEFERRED_FIXTURES.items():

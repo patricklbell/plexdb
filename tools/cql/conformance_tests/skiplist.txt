@@ -1,7 +1,8 @@
 # Skiplist — upstream conformance tests deselected for one of two reasons.
 #
-# Format: one pytest nodeid substring per line (matched with `in item.nodeid`),
-# optionally followed by `# reason`. Blank lines and `#` comments are ignored.
+# Format: one pytest nodeid substring per line (matched with `in item.nodeid`,
+# or against its end when the entry ends with `$`), optionally followed by
+# `# reason`. Blank lines and `#` comments are ignored.
 #
 # (1) Permissive parser: plexdb's parser intentionally accepts a shape Cassandra
 #     rejects with SyntaxException, and bespoke rejection logic is not justified.
@@ -23,6 +24,7 @@ create_test.py::testDoubleWith   # permissive parser: accepts `CREATE KEYSPACE W
 # (2) deferred subsystem: materialized views
 cassandra_tests/view_    # materialized views not implemented
 user_types_test.py::testAlteringUserTypeNestedWithinSetWithView    # creates a materialized view
+keywords_test.py::test$    # creates a materialized view of every unreserved keyword
 
 # (2) deferred subsystem: vector search
 functions/vector_fcts_test.py        # similarity_* functions

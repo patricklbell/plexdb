@@ -257,3 +257,42 @@ CQL_NATIVE_TEST_CASE("A vector of user type values binds", "[cql.native][bind]")
         signal_notify_safe(interrupt);
     });
 }
+
+CQL_NATIVE_TEST_CASE("A marker in a parenthesized multi-column IN binds one tuple", "[cql.native][bind]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE b.t (a int, b int, c int, PRIMARY KEY (a, b, c));").opcode == op::RESULT);
+        CHECK(send_query(s, "INSERT INTO b.t (a, b, c) VALUES (0, 4, 7);").opcode == op::RESULT);
+        Frame sel = send_prepare(s, "SELECT c FROM b.t WHERE a = ? AND (b, c) IN (?);");
+        REQUIRE(result_kind(sel) == result::PREPARED);
+
+        DynamicArray<U8> tuple;
+        append_cql_bind_s32(tuple, 4);
+        append_cql_bind_s32(tuple, 7);
+        DynamicArray<U8> value;
+        append_be_s32(value, S32(tuple.length));
+        append_bytes(value, tuple.ptr, tuple.length);
+        DynamicArray<DynamicArray<U8>> values;
+        push_back(values, int_value(0));
+        push_back(values, move(value));
+        Frame rows = execute(s, read_prepared_id(sel), values);
+        CHECK(result_kind(rows) == result::ROWS);
+        signal_notify_safe(interrupt);
+    });
+}
+
+CQL_NATIVE_TEST_CASE("Statements Cassandra rejects at prepare time are rejected there", "[cql.native][bind]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE b.t (k int PRIMARY KEY, v int, s frozen<set<tuple<int, text>>>);").opcode == op::RESULT);
+
+        Frame not_null = send_prepare(s, "SELECT * FROM b.t WHERE v IS NOT NULL;");
+        CHECK(result_kind(not_null) == ERR_INVALID);
+        CHECK(body_contains(not_null, "v IS NOT NULL is only supported in materialized view creation"));
+
+        Frame long_element = send_prepare(s, "INSERT INTO b.t (k, s) VALUES (0, {(1, 'a', 1.0)});");
+        CHECK(result_kind(long_element) == ERR_INVALID);
+        CHECK(body_contains(long_element, "Invalid set literal for s: value (1, 'a', 1.0) is not of type frozen<tuple<int, text>>"));
+        signal_notify_safe(interrupt);
+    });
+}

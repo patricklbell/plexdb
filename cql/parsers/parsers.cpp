@@ -1420,7 +1420,7 @@ namespace cql::parsers {
                     DynamicArray<Term> vals;
                     push_back(vals, move(val));
                     return {
-                        .value = WhereClause::TupleExpressionRelation{.columns = move(cols), .operator_ = op, .values = move(vals)}
+                        .value = WhereClause::TupleExpressionRelation{.columns = move(cols), .operator_ = op, .values = move(vals), .values_bound_as_list = op == Operator::in}
                     };
                 }
             );

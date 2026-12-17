@@ -175,25 +175,78 @@ namespace cql::prepared {
             });
         }
 
+        // @note a tuple is always frozen, as Cassandra prints it
+        static AutoString8 frozen_tuple_text(const type::Type& tt) {
+            AutoString8 printed = plexdb::to_str(tt);
+            return get<type::Tuple>(tt.value).frozen ? move(printed) : AutoString8("frozen<") + printed + ">";
+        }
+
+        static bool too_long(const Term& e, const type::Type& et) {
+            return type_matches_tag<TupleLiteral>(e.value) && type_matches_tag<type::Tuple>(et.value) && get<TupleLiteral>(e.value).elements.length > get<type::Tuple>(et.value).elements.length;
+        }
+
+        // A constant or tuple of constants as a statement spells it, for messages.
+        static AutoString8 literal_text(const Term& term) {
+            if (type_matches_tag<TupleLiteral>(term.value)) {
+                AutoString8 out{"("};
+                String8     separator = "";
+                for (const Term& e : get<TupleLiteral>(term.value).elements) {
+                    out       = out + separator + literal_text(e);
+                    separator = ", ";
+                }
+                return out + ")";
+            }
+            if (!type_matches_tag<Literal>(term.value)) {
+                return AutoString8("?");
+            }
+            const auto& value = get<Literal>(term.value).value;
+            if (type_matches_tag<AutoString8>(value)) {
+                return AutoString8("'") + get<AutoString8>(value) + "'";
+            }
+            if (type_matches_tag<S64>(value)) {
+                return plexdb::to_str(get<S64>(value));
+            }
+            if (type_matches_tag<F64>(value)) {
+                F64 f = get<F64>(value);
+                return AutoString8(f == F64(S64(f)) ? fmt("%.1f", f) : fmt("%g", f));
+            }
+            if (type_matches_tag<bool>(value)) {
+                return AutoString8(get<bool>(value) ? "true" : "false");
+            }
+            return AutoString8("?");
+        }
+
+        // A collection element that is a tuple literal longer than the element's tuple type.
+        void check_element(const Term& e, const type::Type& et, const char* kind, const char* role, String8 name) {
+            if (resolving() && too_long(e, et)) {
+                fail(AutoString8("Invalid ") + kind + " literal for " + name + ": " + role + " " + literal_text(e) + " is not of type " + frozen_tuple_text(et));
+            }
+        }
+
         // Shared by Term and TermWithIdentifiers: the composite (non-marker) variants.
         template<typename V>
         void walk_composite(V& v, const type::Type& t, String8 name) {
             using T = RemoveCVRef<V>;
             if constexpr (SameAs<T, ListOrVectorLiteral>) {
-                type::Type elem = t;
+                type::Type  elem = t;
+                const char* kind = "list";
                 if (type_matches_tag<type::List>(t.value)) {
                     elem = get<type::List>(t.value).element;
                 } else if (type_matches_tag<type::Vector>(t.value)) {
                     elem = get<type::Vector>(t.value).element;
+                    kind = "vector";
                 } else if (type_matches_tag<type::Set>(t.value)) {
                     elem = get<type::Set>(t.value).key;
+                    kind = "set";
                 }
                 for (auto& e : v.elements) {
+                    check_element(e, elem, kind, "value", name);
                     walk_term(e, elem, name);
                 }
             } else if constexpr (SameAs<T, SetLiteral>) {
                 type::Type elem = type_matches_tag<type::Set>(t.value) ? get<type::Set>(t.value).key : t;
                 for (auto& e : v.keys) {
+                    check_element(e, elem, "set", "value", name);
                     walk_term(e, elem, name);
                 }
             } else if constexpr (SameAs<T, MapLiteral>) {
@@ -203,19 +256,13 @@ namespace cql::prepared {
                     vt = get<type::Map>(t.value).value;
                 }
                 for (auto& kv : v.key_values) {
+                    check_element(kv.first, kt, "map", "key", name);
+                    check_element(kv.second, vt, "map", "value", name);
                     walk_term(kv.first, kt, name);
                     walk_term(kv.second, vt, name);
                 }
             } else if constexpr (SameAs<T, TupleLiteral>) {
                 const bool is_tuple = type_matches_tag<type::Tuple>(t.value);
-                // @note a tuple is always frozen, as Cassandra prints it
-                auto frozen_tuple_text = [](const type::Type& tt) {
-                    AutoString8 printed = plexdb::to_str(tt);
-                    return get<type::Tuple>(tt.value).frozen ? move(printed) : AutoString8("frozen<") + printed + ">";
-                };
-                auto too_long = [](const Term& e, const type::Type& et) {
-                    return type_matches_tag<TupleLiteral>(e.value) && type_matches_tag<type::Tuple>(et.value) && get<TupleLiteral>(e.value).elements.length > get<type::Tuple>(et.value).elements.length;
-                };
                 if (is_tuple && v.elements.length > get<type::Tuple>(t.value).elements.length && resolving()) {
                     fail(AutoString8("Invalid tuple literal for ") + name + ": too many elements. Type " + frozen_tuple_text(t) + " expects " + plexdb::to_str(S64(get<type::Tuple>(t.value).elements.length)) + " but got " + plexdb::to_str(S64(v.elements.length)));
                 }
@@ -406,6 +453,9 @@ namespace cql::prepared {
                     if constexpr (SameAs<R, WhereClause::ColumnExpressionRelation>) {
                         String8    col   = String8(rel.column.identifier);
                         type::Type col_t = column_type(col);
+                        if (rel.operator_ == Operator::is_not && resolving() && tbl != nullptr && schema::find_column(*tbl, col)) {
+                            fail(AutoString8(col) + " IS NOT NULL is only supported in materialized view creation");
+                        }
                         if (rel.operator_ == Operator::in) {
                             if (type_matches_tag<BindMarker>(rel.value.value)) {
                                 found(BindSlot{.term = &rel.value}, get<BindMarker>(rel.value.value), type::create_list(col_t), String8(AutoString8("in(") + col + ")"));
@@ -434,7 +484,7 @@ namespace cql::prepared {
                         };
                         const bool single_bind = rel.values.length == 1 && type_matches_tag<BindMarker>(rel.values[0].value);
                         if (rel.operator_ == Operator::in) {
-                            if (single_bind) {
+                            if (single_bind && rel.values_bound_as_list) {
                                 found(BindSlot{.term = &rel.values[0]}, get<BindMarker>(rel.values[0].value), type::create_list(tuple_of()), String8(AutoString8("in") + String8(names)));
                                 return;
                             }
