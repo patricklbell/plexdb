@@ -1,12 +1,12 @@
 ## CQL conformance status
 
-Snapshot of **2026-12-17**: plexdb against the pinned refs of both suites, with
+Snapshot of **2026-12-21**: plexdb against the pinned refs of both suites, with
 [deferred features](#deferred-features) skipped.
 
 | Suite | Upstream ref | Collected | Pass | Fail + error | Skip | xfail / xpass | Crashes |
 |-------|--------------|----------:|-----:|-------------:|-----:|--------------:|--------:|
-| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **754** | 73 + 25 | 589 | 138 / 55 | 0 |
-| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **210** | 66 + 7 | 103 + 11 deselected | — | 0 |
+| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **763** | 89 + 0 | 589 | 132 / 61 | 0 |
+| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **212** | 64 + 7 | 103 + 11 deselected | — | 0 |
 
 Reproduce with `bash tools/cql/conformance_tests/run.sh -b <server>` and
 `bash tools/cql/driver_tests/run_python_driver.sh -b <server>`. Both are pinned to the refs above,
@@ -17,7 +17,7 @@ like any other pass.
 ## Overview
 
 This page lists the work left to do. Every conformance failure is in a subsystem that does not
-exist yet (user-defined functions, roles) or is a [deliberate divergence](#deliberate-divergences).
+exist yet (user-defined functions) or is a [deliberate divergence](#deliberate-divergences).
 The open work on the current architecture is the tests both ScyllaDB and plexdb fail, which the
 suite marks xfail, and the driver suite's protocol features.
 
@@ -30,8 +30,7 @@ are not listed here.
 | [Expected failures](#expected-failures) | Fix now | ~110 xfail | — |
 | [Native protocol](#native-protocol) | Fix now | — | ~20 |
 | [Types and literals](#types-and-literals) | Fix now | — | 9 |
-| [User-defined functions](#user-defined-functions-and-aggregates) | New subsystem | 63 | 16 |
-| [Roles and permissions](#roles-and-permissions) | New subsystem | 9 + 25 setup errors | 11 (harness) |
+| [User-defined functions](#user-defined-functions-and-aggregates) | New subsystem | 88 | 16 |
 | [Stored key size](#deliberate-divergences) | Overflow keys | 1 | — |
 | [Multiple nodes](#multiple-nodes) | Distributed database | — | ~13 |
 
@@ -42,7 +41,7 @@ are not listed here.
 ### Expected failures
 
 Tests ScyllaDB also fails are marked xfail upstream, so they do not count as failures, but each
-one is Cassandra behaviour plexdb lacks. Excluding user-defined functions and roles:
+one is Cassandra behaviour plexdb lacks. Excluding user-defined functions:
 
 - **Arithmetic operators** (`operation_fcts_test`, 13): `+ - * / %` on numbers, durations and
   dates, string concatenation, precedence, overflow and division by zero.
@@ -56,6 +55,9 @@ one is Cassandra behaviour plexdb lacks. Excluding user-defined functions and ro
   and `ALLOW FILTERING`.
 - **Literals as selectors** (`term_selection_test`, 6) and `CAST` outside the selection
   (`cast_fcts_test`, 5).
+- **Roles** (`create_and_alter_role_test`, 2; `grant_and_revoke_test`, 1): `HASHED PASSWORD`
+  takes only plexdb's own PBKDF2 hashes, not Cassandra's bcrypt, and `GRANT`/`REVOKE` that change
+  nothing return no client warning.
 - `ALTER TABLE` type compatibility and compression options (`alter_test`, 6;
   `testCreateTableWithCompression`, `testInvalidCompactionOptions`).
 - Range deletes over two clustering columns (`delete_test`, 4); `GROUP BY` without paging and
@@ -101,22 +103,14 @@ Described in [`cql-conformance-plan.md`](cql-conformance-plan.md).
 
 ### User-defined functions and aggregates
 
-63 conformance tests (`uf_*`, `aggregation_test`, and the tests elsewhere that create a
-function), 16 driver metadata tests.
+88 conformance tests (`uf_*`, `aggregation_test`, and the tests elsewhere that create a
+function, among them the 25 of `uf_auth_test`, whose roles and grants already work), 16 driver
+metadata tests.
 - `CREATE/DROP FUNCTION|AGGREGATE` and `CREATE OR REPLACE`.
 - `system_schema.functions` and `aggregates`.
 - Overload resolution against the built-in functions.
 - A sandboxed language runtime. ScyllaDB uses Lua and WASM; most upstream bodies are
   `LANGUAGE java` and stay xfail on ScyllaDB, as they would here.
-
-### Roles and permissions
-
-`auth/*` and `role_syntax_test`: 9 fail, plus the 25 setup errors of `uf_auth_test`, which also
-needs user-defined functions.
-- `CREATE/ALTER/DROP ROLE|USER`, `GRANT`/`REVOKE`, `LIST ROLES/PERMISSIONS`.
-- `system_auth` tables and a permission check per statement.
-
-Today `PasswordAuthenticator` checks a static credential list from the config.
 
 ---
 

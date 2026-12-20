@@ -17,7 +17,7 @@ extra conditions, only the simpler, weaker statement is given.
 
 ## Assumptions
 
-- A1. Only plexdb opens its files (`<db>`, `<db>.wal`, `<db>.wal2`). A second server on the
+- A1. Only plexdb opens its files (`<db>`, `<db>.wal1`, `<db>.wal2`). A second server on the
   same `<db>` refuses to start (it is locked), but other programs are not stopped.
 - A2. A completed `fdatasync` means the written data survives power loss, and synced data is
   never altered afterwards except as covered by G6.
@@ -71,5 +71,8 @@ Each item is a property a client might assume that the code does not provide.
 - On `CQL`, that a request with the tracing flag writes nothing beyond its own effects. Its trace
   rows in `system_traces` are a separate commit, made before its response whether or not it
   succeeds (G1 and G4 apply to the request without them).
+- On `CQL` with `--auth-file`, that a `REVOKE` stops statements already running. A statement is
+  authorized against the roles and permissions of the state it reads before it runs, so one
+  authorized just before a `REVOKE` commits may still run after it.
 - Any data surviving a `KV` process exit.
 - Replication, or anything across more than one process.

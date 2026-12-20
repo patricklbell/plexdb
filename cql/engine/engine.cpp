@@ -9,6 +9,7 @@ import plexdb.pager.types;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
+import cql.engine.execute.auth;
 import cql.engine.execute.ddl;
 import cql.engine.schema;
 import cql.language;
@@ -28,6 +29,7 @@ namespace cql::engine {
         Read,
         Write,
         SchemaChange,
+        Roles,
     };
 
     using SessionStatements      = TypeList<UseKeyspace>;
@@ -38,6 +40,7 @@ namespace cql::engine {
         CreateTable, AlterTable, DropTable, TruncateTable,
         CreateIndex, DropIndex,
         CreateType, AlterType, DropType>;
+    using RoleStatements = TypeList<CreateRole, AlterRole, DropRole, RoleGrant, PermissionGrant, ListRoles, ListPermissions>;
 
     template<typename T>
     static constexpr StatementAccess access_of() {
@@ -47,6 +50,8 @@ namespace cql::engine {
             return StatementAccess::Read;
         } else if constexpr (IsInTypeList<T, WriteStatements>) {
             return StatementAccess::Write;
+        } else if constexpr (IsInTypeList<T, RoleStatements>) {
+            return StatementAccess::Roles;
         } else {
             static_assert(IsInTypeList<T, SchemaChangeStatements>, "statement type has no access class");
             return StatementAccess::SchemaChange;
@@ -88,7 +93,7 @@ namespace cql::engine {
     }
 
     template<typename T>
-    static coroutine::Task<ExecutionResult> execute_schema_change(Database& database, const T& stmt, String8 keyspace) {
+    static coroutine::Task<ExecutionResult> execute_schema_change(Database& database, const Statement& statement, const T& stmt, String8 keyspace, RequestOptions options) {
         pager::WriteTx         tx      = co_await pager::begin_write(*database.pager);
         SchemaPin              current = pin(database.schemas);
         schema::store::Changes changes;
@@ -102,6 +107,7 @@ namespace cql::engine {
         // next writer begins after this commit. A changed schema always writes pages, so the commit
         // takes next_commit_seq.
         if (schema::store::any(changes)) {
+            co_await auth::update_permissions(current.version->schema, tx.handle, options.user, keyspace, statement);
             SchemaPin next = make_version(co_await schema::store::refresh(tx.handle, current.version->schema, changes));
             publish(database.schemas, move(next), pager::next_commit_seq(tx));
         }
@@ -109,8 +115,34 @@ namespace cql::engine {
         co_return result;
     }
 
+    static coroutine::Task<ExecutionResult> execute_role_statement(Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options) {
+        pager::WriteTx  tx     = co_await pager::begin_write(*database.pager);
+        SchemaPin       schema = pin(database.schemas);
+        ExecutionResult result = co_await auth::execute_role_statement(schema.version->schema, tx.handle, options.user, keyspace, sink, statement);
+        if (type_matches_tag<Failure>(result)) {
+            co_await pager::abort(move(tx));
+        } else {
+            co_await pager::commit(move(tx));
+        }
+        co_return result;
+    }
+
+    // @note checked in a transaction of its own: a permission revoked while the statement runs may
+    // still let it through, as Cassandra's permission cache does
+    static coroutine::Task<Optional<Failure>> authorize(Database& database, const Statement& statement, String8 keyspace, String8 user) {
+        pager::ReadTx tx = co_await pager::begin_read(*database.pager);
+        prune(database.schemas, pager::oldest_snapshot(*database.pager));
+        SchemaPin schema = pin_at(database.schemas, pager::read_snapshot(tx));
+        co_return co_await auth::authorize(schema.version->schema, tx.handle, user, keyspace, statement);
+    }
+
     coroutine::Task<ExecutionResult> execute(Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options) {
-        co_return co_await visit(statement.value, [&database, keyspace, sink, options]<typename T>(const T& stmt) -> coroutine::Task<ExecutionResult> {
+        if (options.user) {
+            if (Optional<Failure> failure = co_await authorize(database, statement, keyspace, *options.user)) {
+                co_return move(*failure);
+            }
+        }
+        co_return co_await visit(statement.value, [&database, &statement, keyspace, sink, options]<typename T>(const T& stmt) -> coroutine::Task<ExecutionResult> {
             constexpr StatementAccess access = access_of<T>();
             if constexpr (access == StatementAccess::Session) {
                 SchemaPin schema = pin_durable(database);
@@ -119,8 +151,10 @@ namespace cql::engine {
                 co_return co_await execute_read(database, stmt, keyspace, sink);
             } else if constexpr (access == StatementAccess::Write) {
                 co_return co_await execute_write(database, stmt, keyspace, sink, options);
+            } else if constexpr (access == StatementAccess::Roles) {
+                co_return co_await execute_role_statement(database, statement, keyspace, sink, options);
             } else {
-                co_return co_await execute_schema_change(database, stmt, keyspace);
+                co_return co_await execute_schema_change(database, statement, stmt, keyspace, options);
             }
         });
     }
@@ -167,6 +201,23 @@ namespace cql::engine {
             co_await row_store::put_row(tx.handle, table, e);
         }
         co_await pager::commit(move(tx));
+    }
+
+    coroutine::Task<bool> authenticate(Database& database, String8 role, String8 password) {
+        pager::ReadTx tx = co_await pager::begin_read(*database.pager);
+        prune(database.schemas, pager::oldest_snapshot(*database.pager));
+        SchemaPin schema = pin_at(database.schemas, pager::read_snapshot(tx));
+        co_return co_await auth::authenticate(schema.version->schema, tx.handle, role, password);
+    }
+
+    coroutine::Task<void> create_superuser_if_missing(Database& database, String8 role, String8 password) {
+        pager::WriteTx tx     = co_await pager::begin_write(*database.pager);
+        SchemaPin      schema = pin(database.schemas);
+        if (co_await auth::create_superuser_if_missing(schema.version->schema, tx.handle, role, password)) {
+            co_await pager::commit(move(tx));
+        } else {
+            co_await pager::abort(move(tx));
+        }
     }
 
     column_types::UUID new_timeuuid() {

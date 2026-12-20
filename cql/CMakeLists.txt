@@ -53,10 +53,12 @@ target_sources(plexdb_cql
             column_types/twos_complement.cppm
             column_types/vint.cppm
             crc/crc.cppm
+            password/password.cppm
             engine/database.cppm
             language/language.cppm
             engine/engine.cppm
             engine/execute/ddl.cppm
+            engine/execute/auth.cppm
             engine/execute/mutation.cppm
             engine/execute/name_resolution.cppm
             engine/storage/indexes.cppm
@@ -110,7 +112,9 @@ target_sources(plexdb_cql
         column_types/vint.cpp
         engine/database.cpp
         engine/engine.cpp
+        password/password.cpp
         engine/execute/ddl.cpp
+        engine/execute/auth.cpp
         engine/execute/mutation.cpp
         engine/execute/name_resolution.cpp
         engine/storage/indexes.cpp

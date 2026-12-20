@@ -38,6 +38,8 @@ export namespace cql::test {
     void reopen(Database& d);
 
     engine::ExecutionResult run(Database& d, String8 cql, engine::RowSink sink);
+    // As a client logged in as the role `user`.
+    engine::ExecutionResult run_as(Database& d, String8 user, String8 cql, engine::RowSink sink);
     // Requires the statement to succeed.
     void exec(Database& d, String8 cql);
     // Requires the statement to return rows.

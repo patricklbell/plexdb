@@ -26,6 +26,7 @@ export namespace cql::engine {
         Invalid,
         ConfigError,
         AlreadyExists,
+        Unauthorized,
     };
 
     String8 to_str(FailureKind kind);

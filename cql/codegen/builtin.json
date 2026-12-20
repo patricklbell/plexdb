@@ -18,10 +18,14 @@
       "name": "system_traces",
       "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}
     },
+    {
+      "name": "system_auth",
+      "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}
+    },
     {"name": "system_views", "virtual": true},
     {"name": "system_virtual_schema", "virtual": true}
   ],
-  "reserved_keyspaces": ["system_auth", "system_distributed"],
+  "reserved_keyspaces": ["system_distributed"],
   "tables": [
     {
       "keyspace": "system_schema",
@@ -299,6 +303,31 @@
         ["table_name", "text"],
         ["index_name", "text"],
         ["value", "blob"]
+      ]
+    },
+    {
+      "keyspace": "system_auth",
+      "name": "roles",
+      "source": "stored",
+      "partition_key": ["role"],
+      "columns": [
+        ["role", "text"],
+        ["can_login", "boolean"],
+        ["is_superuser", "boolean"],
+        ["member_of", "set<text>"],
+        ["salted_hash", "text"]
+      ]
+    },
+    {
+      "keyspace": "system_auth",
+      "name": "role_permissions",
+      "source": "stored",
+      "partition_key": ["role"],
+      "clustering": ["resource"],
+      "columns": [
+        ["role", "text"],
+        ["resource", "text"],
+        ["permissions", "set<text>"]
       ]
     },
     {

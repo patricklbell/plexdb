@@ -186,7 +186,11 @@ class ServerManager:
         if self._log_file is not None:
             self._log_file.close()
             self._log_file = None
-        cmd = [self.binary, self._db, "--port", str(self.port)]
+        # The cluster logs in as the superuser cassandra/cassandra, as Cassandra's default role.
+        auth_file = self._db + ".auth"
+        with open(auth_file, "w") as f:
+            f.write("cassandra:cassandra\n")
+        cmd = [self.binary, self._db, "--port", str(self.port), "--auth-file", auth_file]
         self._log_file = self.log.open()
         if self.plugins:
             # Run stdbuf without LD_PRELOAD so it doesn't try to load the plugin
@@ -234,7 +238,7 @@ class ServerManager:
         # The server keeps its WAL beside the database as <db>.wal1 and <db>.wal2.
         if not self._db:
             return
-        for path in (self._db, self._db + ".wal1", self._db + ".wal2"):
+        for path in (self._db, self._db + ".wal1", self._db + ".wal2", self._db + ".auth"):
             if os.path.exists(path):
                 os.remove(path)
 

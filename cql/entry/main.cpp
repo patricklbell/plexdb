@@ -54,7 +54,7 @@ int main(int argc, char* argv[]) {
     U64 max_connection_requests_arg = argparse::add_option(arg_parser, "--max-connection-requests", "", "Maximum requests of one connection executing concurrently", "128");
     U64 no_uring_arg                = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
     U64 wal_initial_bytes_arg       = argparse::add_option(arg_parser, "--wal-initial-bytes", "", "WAL size preallocated on create; it doubles whenever a commit does not fit", "4194304");
-    U64 auth_file_arg               = argparse::add_option(arg_parser, "--auth-file", "-a", "Enable PasswordAuthenticator with credentials read from a file of 'username:password' lines", "");
+    U64 auth_file_arg               = argparse::add_option(arg_parser, "--auth-file", "-a", "Enable PasswordAuthenticator; each 'username:password' line of the file becomes a superuser role unless it exists", "");
 
     U64 net_buffer_size_arg   = argparse::add_option(arg_parser, "--net-buffer-size", "", "Override io_uring network ring buffer size in bytes");
     U64 net_buffer_count_arg  = argparse::add_option(arg_parser, "--net-buffer-count", "", "Override io_uring network ring buffer count");

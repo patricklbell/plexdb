@@ -42,12 +42,12 @@ export namespace cql::schema::builtin {
         {               "system", false, "org.apache.cassandra.locator.LocalStrategy"},
         {        "system_schema", false, "org.apache.cassandra.locator.LocalStrategy"},
         {        "system_traces", false, "org.apache.cassandra.locator.LocalStrategy"},
+        {          "system_auth", false, "org.apache.cassandra.locator.LocalStrategy"},
         {         "system_views",  true,                                           ""},
         {"system_virtual_schema",  true,                                           ""},
     };
 
     inline constexpr const char* RESERVED_KEYSPACES[] = {
-        "system_auth",
         "system_distributed",
     };
 
@@ -228,6 +228,18 @@ export namespace cql::schema::builtin {
         {     "value", "blob",      ColumnRole::Regular, 0, false},
     };
     inline constexpr ColumnSpec COLUMNS_15[] = {
+        {        "role",      "text", ColumnRole::PartitionKey, 0, false},
+        {   "can_login",   "boolean",      ColumnRole::Regular, 0, false},
+        {"is_superuser",   "boolean",      ColumnRole::Regular, 0, false},
+        {   "member_of", "set<text>",      ColumnRole::Regular, 0, false},
+        { "salted_hash",      "text",      ColumnRole::Regular, 0, false},
+    };
+    inline constexpr ColumnSpec COLUMNS_16[] = {
+        {       "role",      "text", ColumnRole::PartitionKey, 0, false},
+        {   "resource",      "text",   ColumnRole::Clustering, 0, false},
+        {"permissions", "set<text>",      ColumnRole::Regular, 0, false},
+    };
+    inline constexpr ColumnSpec COLUMNS_17[] = {
         {      "session_id",            "uuid", ColumnRole::PartitionKey, 0, false},
         {          "client",            "inet",      ColumnRole::Regular, 0, false},
         {         "command",            "text",      ColumnRole::Regular, 0, false},
@@ -238,7 +250,7 @@ export namespace cql::schema::builtin {
         {         "request",            "text",      ColumnRole::Regular, 0, false},
         {      "started_at",       "timestamp",      ColumnRole::Regular, 0, false},
     };
-    inline constexpr ColumnSpec COLUMNS_16[] = {
+    inline constexpr ColumnSpec COLUMNS_18[] = {
         {    "session_id",     "uuid", ColumnRole::PartitionKey, 0, false},
         {      "event_id", "timeuuid",   ColumnRole::Clustering, 0, false},
         {      "activity",     "text",      ColumnRole::Regular, 0, false},
@@ -247,7 +259,7 @@ export namespace cql::schema::builtin {
         {   "source_port",      "int",      ColumnRole::Regular, 0, false},
         {        "thread",     "text",      ColumnRole::Regular, 0, false},
     };
-    inline constexpr ColumnSpec COLUMNS_17[] = {
+    inline constexpr ColumnSpec COLUMNS_19[] = {
         {      "keyspace_name",   "text", ColumnRole::PartitionKey, 0, false},
         {         "table_name",   "text",   ColumnRole::Clustering, 0, false},
         {        "range_start",   "text",   ColumnRole::Clustering, 1, false},
@@ -255,19 +267,19 @@ export namespace cql::schema::builtin {
         {"mean_partition_size", "bigint",      ColumnRole::Regular, 0, false},
         {   "partitions_count", "bigint",      ColumnRole::Regular, 0, false},
     };
-    inline constexpr ColumnSpec COLUMNS_18[] = {
+    inline constexpr ColumnSpec COLUMNS_20[] = {
         { "name", "text", ColumnRole::PartitionKey, 0, false},
         {"value", "text",      ColumnRole::Regular, 0, false},
     };
-    inline constexpr ColumnSpec COLUMNS_19[] = {
+    inline constexpr ColumnSpec COLUMNS_21[] = {
         {"keyspace_name", "text", ColumnRole::PartitionKey, 0, false},
     };
-    inline constexpr ColumnSpec COLUMNS_20[] = {
+    inline constexpr ColumnSpec COLUMNS_22[] = {
         {"keyspace_name", "text", ColumnRole::PartitionKey, 0, false},
         {   "table_name", "text",   ColumnRole::Clustering, 0, false},
         {      "comment", "text",      ColumnRole::Regular, 0, false},
     };
-    inline constexpr ColumnSpec COLUMNS_21[] = {
+    inline constexpr ColumnSpec COLUMNS_23[] = {
         {    "keyspace_name", "text", ColumnRole::PartitionKey, 0, false},
         {       "table_name", "text",   ColumnRole::Clustering, 0, false},
         {      "column_name", "text",   ColumnRole::Clustering, 1, false},
@@ -279,31 +291,33 @@ export namespace cql::schema::builtin {
     };
 
     inline constexpr TableSpec TABLES[] = {
-        {        "system_schema",       "keyspaces", false, {171, 172, 86, 130, 222, 166, 49, 197, 181, 53, 179, 214, 207, 253, 15, 182},  COLUMNS_0,  3},
-        {        "system_schema",          "tables", false,    {175, 221, 251, 157, 188, 30, 48, 104, 128, 86, 238, 214, 195, 2, 186, 9},  COLUMNS_1, 25},
-        {        "system_schema",         "columns", false,    {36, 16, 28, 37, 162, 174, 58, 247, 135, 193, 180, 14, 225, 172, 163, 63},  COLUMNS_2,  8},
-        {        "system_schema", "dropped_columns", false, {94, 117, 131, 181, 243, 244, 58, 241, 154, 57, 183, 225, 214, 245, 241, 31},  COLUMNS_3,  6},
-        {        "system_schema",         "indexes", false,       {15, 235, 87, 172, 49, 31, 56, 47, 186, 109, 144, 36, 211, 5, 112, 47},  COLUMNS_4,  5},
-        {        "system_schema",        "triggers", false,        {77, 247, 11, 102, 107, 5, 50, 81, 149, 161, 50, 181, 64, 5, 253, 72},  COLUMNS_5,  4},
-        {        "system_schema",           "types", false,     {90, 139, 28, 168, 102, 2, 63, 119, 160, 69, 146, 115, 211, 8, 145, 122},  COLUMNS_6,  4},
-        {        "system_schema",           "views", false,    {151, 134, 172, 28, 221, 88, 50, 1, 167, 205, 173, 85, 100, 16, 201, 133},  COLUMNS_7, 26},
-        {        "system_schema",       "functions", false,    {150, 72, 155, 121, 128, 190, 62, 20, 167, 1, 102, 160, 185, 21, 148, 80},  COLUMNS_8,  8},
-        {        "system_schema",      "aggregates", false,      {146, 76, 85, 135, 46, 58, 52, 91, 177, 12, 18, 243, 124, 27, 168, 149},  COLUMNS_9,  8},
-        {        "system_schema",  "plexdb_storage", false,     {100, 179, 173, 58, 121, 143, 54, 8, 163, 109, 212, 57, 14, 97, 98, 228}, COLUMNS_10,  6},
-        {               "system",           "local",  true,    {122, 213, 67, 146, 188, 221, 53, 166, 132, 23, 78, 4, 120, 96, 179, 119}, COLUMNS_11, 19},
-        {               "system",           "peers", false,      {55, 247, 26, 202, 125, 194, 56, 59, 167, 6, 114, 82, 138, 240, 77, 79}, COLUMNS_12,  9},
-        {               "system",        "peers_v2", false,     {196, 50, 95, 187, 142, 94, 59, 175, 189, 7, 15, 146, 80, 237, 129, 142}, COLUMNS_13, 12},
-        {               "system",       "IndexInfo", false,   {159, 92, 99, 116, 212, 133, 50, 41, 154, 10, 80, 148, 175, 154, 209, 227}, COLUMNS_14,  3},
-        {        "system_traces",        "sessions", false,      {197, 233, 159, 22, 134, 119, 57, 20, 177, 126, 150, 6, 19, 81, 35, 69}, COLUMNS_15,  9},
-        {        "system_traces",          "events", false,    {136, 38, 232, 233, 225, 106, 55, 40, 135, 83, 59, 193, 252, 113, 60, 37}, COLUMNS_16,  7},
-        {               "system",  "size_estimates", false,    {97, 143, 129, 123, 0, 95, 54, 120, 184, 164, 83, 243, 147, 11, 142, 134}, COLUMNS_17,  6},
-        {         "system_views",        "settings",  true,        {90, 223, 202, 219, 68, 7, 60, 31, 185, 126, 50, 39, 53, 8, 144, 115}, COLUMNS_18,  2},
-        {"system_virtual_schema",       "keyspaces",  true,    {137, 67, 40, 122, 180, 43, 63, 38, 162, 178, 49, 161, 168, 203, 42, 154}, COLUMNS_19,  1},
-        {"system_virtual_schema",          "tables",  true,   {222, 139, 41, 87, 61, 225, 53, 112, 135, 147, 109, 203, 206, 46, 93, 110}, COLUMNS_20,  3},
-        {"system_virtual_schema",         "columns",  true,      {211, 5, 118, 233, 2, 169, 55, 53, 141, 175, 171, 69, 228, 152, 1, 131}, COLUMNS_21,  8},
+        {        "system_schema",        "keyspaces", false,  {171, 172, 86, 130, 222, 166, 49, 197, 181, 53, 179, 214, 207, 253, 15, 182},  COLUMNS_0,  3},
+        {        "system_schema",           "tables", false,     {175, 221, 251, 157, 188, 30, 48, 104, 128, 86, 238, 214, 195, 2, 186, 9},  COLUMNS_1, 25},
+        {        "system_schema",          "columns", false,     {36, 16, 28, 37, 162, 174, 58, 247, 135, 193, 180, 14, 225, 172, 163, 63},  COLUMNS_2,  8},
+        {        "system_schema",  "dropped_columns", false,  {94, 117, 131, 181, 243, 244, 58, 241, 154, 57, 183, 225, 214, 245, 241, 31},  COLUMNS_3,  6},
+        {        "system_schema",          "indexes", false,        {15, 235, 87, 172, 49, 31, 56, 47, 186, 109, 144, 36, 211, 5, 112, 47},  COLUMNS_4,  5},
+        {        "system_schema",         "triggers", false,         {77, 247, 11, 102, 107, 5, 50, 81, 149, 161, 50, 181, 64, 5, 253, 72},  COLUMNS_5,  4},
+        {        "system_schema",            "types", false,      {90, 139, 28, 168, 102, 2, 63, 119, 160, 69, 146, 115, 211, 8, 145, 122},  COLUMNS_6,  4},
+        {        "system_schema",            "views", false,     {151, 134, 172, 28, 221, 88, 50, 1, 167, 205, 173, 85, 100, 16, 201, 133},  COLUMNS_7, 26},
+        {        "system_schema",        "functions", false,     {150, 72, 155, 121, 128, 190, 62, 20, 167, 1, 102, 160, 185, 21, 148, 80},  COLUMNS_8,  8},
+        {        "system_schema",       "aggregates", false,       {146, 76, 85, 135, 46, 58, 52, 91, 177, 12, 18, 243, 124, 27, 168, 149},  COLUMNS_9,  8},
+        {        "system_schema",   "plexdb_storage", false,      {100, 179, 173, 58, 121, 143, 54, 8, 163, 109, 212, 57, 14, 97, 98, 228}, COLUMNS_10,  6},
+        {               "system",            "local",  true,     {122, 213, 67, 146, 188, 221, 53, 166, 132, 23, 78, 4, 120, 96, 179, 119}, COLUMNS_11, 19},
+        {               "system",            "peers", false,       {55, 247, 26, 202, 125, 194, 56, 59, 167, 6, 114, 82, 138, 240, 77, 79}, COLUMNS_12,  9},
+        {               "system",         "peers_v2", false,      {196, 50, 95, 187, 142, 94, 59, 175, 189, 7, 15, 146, 80, 237, 129, 142}, COLUMNS_13, 12},
+        {               "system",        "IndexInfo", false,    {159, 92, 99, 116, 212, 133, 50, 41, 154, 10, 80, 148, 175, 154, 209, 227}, COLUMNS_14,  3},
+        {          "system_auth",            "roles", false,     {91, 197, 40, 2, 222, 37, 53, 237, 174, 171, 24, 142, 236, 235, 176, 144}, COLUMNS_15,  5},
+        {          "system_auth", "role_permissions", false, {58, 251, 231, 159, 33, 148, 49, 167, 173, 215, 245, 171, 144, 216, 236, 156}, COLUMNS_16,  3},
+        {        "system_traces",         "sessions", false,       {197, 233, 159, 22, 134, 119, 57, 20, 177, 126, 150, 6, 19, 81, 35, 69}, COLUMNS_17,  9},
+        {        "system_traces",           "events", false,     {136, 38, 232, 233, 225, 106, 55, 40, 135, 83, 59, 193, 252, 113, 60, 37}, COLUMNS_18,  7},
+        {               "system",   "size_estimates", false,     {97, 143, 129, 123, 0, 95, 54, 120, 184, 164, 83, 243, 147, 11, 142, 134}, COLUMNS_19,  6},
+        {         "system_views",         "settings",  true,         {90, 223, 202, 219, 68, 7, 60, 31, 185, 126, 50, 39, 53, 8, 144, 115}, COLUMNS_20,  2},
+        {"system_virtual_schema",        "keyspaces",  true,     {137, 67, 40, 122, 180, 43, 63, 38, 162, 178, 49, 161, 168, 203, 42, 154}, COLUMNS_21,  1},
+        {"system_virtual_schema",           "tables",  true,    {222, 139, 41, 87, 61, 225, 53, 112, 135, 147, 109, 203, 206, 46, 93, 110}, COLUMNS_22,  3},
+        {"system_virtual_schema",          "columns",  true,       {211, 5, 118, 233, 2, 169, 55, 53, 141, 175, 171, 69, 228, 152, 1, 131}, COLUMNS_23,  8},
     };
 
-    inline constexpr U16 TABLE_COUNT = 22;
+    inline constexpr U16 TABLE_COUNT = 24;
 
     // A WITH option of CREATE and ALTER TABLE: the system_schema.tables column it sets.
     struct TableOptionSpec {
@@ -448,7 +462,7 @@ export namespace cql::schema::builtin {
             };
         };
         struct size_estimates {
-            static constexpr U16 TABLE = 17;
+            static constexpr U16 TABLE = 19;
             enum Column : U16 {
                 keyspace_name,
                 table_name,
@@ -633,7 +647,7 @@ export namespace cql::schema::builtin {
     }
     namespace system_traces {
         struct sessions {
-            static constexpr U16 TABLE = 15;
+            static constexpr U16 TABLE = 17;
             enum Column : U16 {
                 session_id,
                 client,
@@ -648,7 +662,7 @@ export namespace cql::schema::builtin {
             };
         };
         struct events {
-            static constexpr U16 TABLE = 16;
+            static constexpr U16 TABLE = 18;
             enum Column : U16 {
                 session_id,
                 event_id,
@@ -661,9 +675,31 @@ export namespace cql::schema::builtin {
             };
         };
     }
+    namespace system_auth {
+        struct roles {
+            static constexpr U16 TABLE = 15;
+            enum Column : U16 {
+                role,
+                can_login,
+                is_superuser,
+                member_of,
+                salted_hash,
+                COLUMN_COUNT,
+            };
+        };
+        struct role_permissions {
+            static constexpr U16 TABLE = 16;
+            enum Column : U16 {
+                role,
+                resource,
+                permissions,
+                COLUMN_COUNT,
+            };
+        };
+    }
     namespace system_views {
         struct settings {
-            static constexpr U16 TABLE = 18;
+            static constexpr U16 TABLE = 20;
             enum Column : U16 {
                 name,
                 value,
@@ -673,14 +709,14 @@ export namespace cql::schema::builtin {
     }
     namespace system_virtual_schema {
         struct keyspaces {
-            static constexpr U16 TABLE = 19;
+            static constexpr U16 TABLE = 21;
             enum Column : U16 {
                 keyspace_name,
                 COLUMN_COUNT,
             };
         };
         struct tables {
-            static constexpr U16 TABLE = 20;
+            static constexpr U16 TABLE = 22;
             enum Column : U16 {
                 keyspace_name,
                 table_name,
@@ -689,7 +725,7 @@ export namespace cql::schema::builtin {
             };
         };
         struct columns {
-            static constexpr U16 TABLE = 21;
+            static constexpr U16 TABLE = 23;
             enum Column : U16 {
                 keyspace_name,
                 table_name,

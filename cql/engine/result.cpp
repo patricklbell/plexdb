@@ -20,6 +20,8 @@ namespace cql::engine {
                 return "CONFIG_ERROR";
             case FailureKind::AlreadyExists:
                 return "ALREADY_EXISTS";
+            case FailureKind::Unauthorized:
+                return "UNAUTHORIZED";
         }
         return "UNKNOWN";
     }

@@ -18,11 +18,18 @@ using namespace plexdb;
 
 export namespace cql::engine {
     struct RequestOptions {
-        Optional<S64> timestamp_us;
+        Optional<S64>     timestamp_us;
+        Optional<String8> user; // the role the client logged in as; absent without authentication
     };
 
     // `keyspace` resolves unqualified names. USE returns the new keyspace in KeyspaceSet.
     coroutine::Task<ExecutionResult> execute(Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options = {});
+
+    // Whether `role` may log in with `password`.
+    coroutine::Task<bool> authenticate(Database& database, String8 role, String8 password);
+
+    // Creates `role` as a superuser that logs in with `password`, unless a role of that name exists.
+    coroutine::Task<void> create_superuser_if_missing(Database& database, String8 role, String8 password);
 
     // A step of a traced request, as recorded in system_traces.events.
     struct TraceEvent {

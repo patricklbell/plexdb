@@ -552,6 +552,106 @@ export namespace cql {
     };
 
     // ========================================================================
+    // roles and permissions
+    // ========================================================================
+    struct RoleOption {
+        enum class Kind : U8 {
+            Password,
+            HashedPassword,
+            Login,
+            Superuser,
+            Options,
+            Access,
+        };
+        Kind        kind;
+        AutoString8 text; // the password or hash
+        bool        flag = false;
+    };
+
+    // The `USER` statements are the `ROLE` ones with fixed options.
+    struct CreateRole {
+        bool                     user_syntax;
+        bool                     if_not_exists;
+        AutoString8              name;
+        DynamicArray<RoleOption> options;
+    };
+
+    struct AlterRole {
+        bool                     user_syntax;
+        bool                     if_exists;
+        AutoString8              name;
+        DynamicArray<RoleOption> options;
+    };
+
+    struct DropRole {
+        bool        user_syntax;
+        bool        if_exists;
+        AutoString8 name;
+    };
+
+    // Cassandra's permissions, as bits.
+    namespace permission {
+        constexpr U16 CREATE        = 1 << 0;
+        constexpr U16 ALTER         = 1 << 1;
+        constexpr U16 DROP          = 1 << 2;
+        constexpr U16 SELECT        = 1 << 3;
+        constexpr U16 MODIFY        = 1 << 4;
+        constexpr U16 AUTHORIZE     = 1 << 5;
+        constexpr U16 DESCRIBE      = 1 << 6;
+        constexpr U16 EXECUTE       = 1 << 7;
+        constexpr U16 UNMASK        = 1 << 8;
+        constexpr U16 SELECT_MASKED = 1 << 9;
+        constexpr U16 COUNT         = 10;
+    }
+
+    // What a permission is held on. A table without a keyspace takes the session's.
+    struct AuthResource {
+        enum class Kind : U8 {
+            AllKeyspaces,
+            Keyspace,
+            Table,
+            AllRoles,
+            Role,
+            AllFunctions,
+            KeyspaceFunctions,
+            Function,
+        };
+        Kind                          kind;
+        TableName                     name; // the keyspace, table, role or function
+        DynamicArray<type::ast::Type> arguments;
+    };
+
+    // GRANT or REVOKE of a role.
+    struct RoleGrant {
+        bool        revoke;
+        AutoString8 role;
+        AutoString8 grantee;
+    };
+
+    // GRANT or REVOKE of permissions; `ALL` is every permission the resource takes.
+    struct PermissionGrant {
+        bool         revoke;
+        U16          permissions;
+        bool         all;
+        AuthResource resource;
+        AutoString8  grantee;
+    };
+
+    struct ListRoles {
+        bool                  user_syntax;
+        Optional<AutoString8> of;
+        bool                  recursive;
+    };
+
+    struct ListPermissions {
+        U16                    permissions;
+        bool                   all;
+        Optional<AuthResource> resource;
+        Optional<AutoString8>  of;
+        bool                   recursive;
+    };
+
+    // ========================================================================
     // statement
     // ========================================================================
     struct Statement {
@@ -573,7 +673,14 @@ export namespace cql {
             Insert,
             Update,
             Delete,
-            Batch>
+            Batch,
+            CreateRole,
+            AlterRole,
+            DropRole,
+            RoleGrant,
+            PermissionGrant,
+            ListRoles,
+            ListPermissions>
             value;
     };
 }

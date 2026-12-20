@@ -1,5 +1,5 @@
 # Mustpass list -- tests that must pass to prevent regressions.
-# Generated: 2026-12-17
+# Generated: 2026-12-21
 # Regenerate: tools/cql/driver_tests/run_python_driver.sh -o tools/cql/driver_tests/mustpass.txt
 #
 tests/integration/standard/column_encryption/test_policies.py::ColumnEncryptionPolicyTest::test_end_to_end_different_cle_contexts_different_ivs
@@ -149,9 +149,11 @@ tests/integration/standard/test_query.py::PrintStatementTests::test_simple_state
 tests/integration/standard/test_query.py::QueryTests::test_basic_json_query
 tests/integration/standard/test_query.py::QueryTests::test_column_names
 tests/integration/standard/test_query.py::QueryTests::test_host_targeting_query
+tests/integration/standard/test_query.py::QueryTests::test_incomplete_query_trace
 tests/integration/standard/test_query.py::QueryTests::test_query
 tests/integration/standard/test_query.py::QueryTests::test_query_by_id
 tests/integration/standard/test_query.py::QueryTests::test_row_error_message
+tests/integration/standard/test_query.py::QueryTests::test_trace_ignores_row_factory
 tests/integration/standard/test_query.py::SerialConsistencyTests::test_bad_consistency_level
 tests/integration/standard/test_query.py::SerialConsistencyTests::test_conditional_update
 tests/integration/standard/test_query.py::SerialConsistencyTests::test_conditional_update_with_batch_statements

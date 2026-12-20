@@ -51,7 +51,7 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    static coroutine::Task<> handle_startup(Connection& c, Session& session, TArrayView<const AuthCredential> credentials, S16 stream, Reader& r) {
+    static coroutine::Task<> handle_startup(Connection& c, Session& session, bool authentication, S16 stream, Reader& r) {
         if (session.started) {
             co_await send_error(c, stream, error_codes::PROTOCOL_ERROR, "STARTUP sent after the connection was already started");
             co_return;
@@ -90,7 +90,7 @@ namespace cql::native {
         }
 
         session.started       = true;
-        session.authenticated = credentials.length == 0;
+        session.authenticated = !authentication;
         c.compressed          = want_lz4;
 
         if (session.authenticated) {
@@ -105,7 +105,7 @@ namespace cql::native {
         c.framed = c.version >= 5;
     }
 
-    static coroutine::Task<> handle_auth_response(Connection& c, Session& session, TArrayView<const AuthCredential> credentials, S16 stream, Reader& r) {
+    static coroutine::Task<> handle_auth_response(Connection& c, Session& session, engine::Database& database, S16 stream, Reader& r) {
         if (session.authenticated) {
             co_await send_error(c, stream, error_codes::PROTOCOL_ERROR, "Unexpected AUTH_RESPONSE: the connection is already authenticated");
             co_return;
@@ -121,11 +121,12 @@ namespace cql::native {
             co_await send_error(c, stream, error_codes::BAD_CREDENTIALS, "Malformed SASL PLAIN authentication token");
             co_return;
         }
-        if (!authenticate(credentials, plain->username, plain->password)) {
+        if (!co_await engine::authenticate(database, plain->username, plain->password)) {
             co_await send_error(c, stream, error_codes::BAD_CREDENTIALS, String8(fmt("Provided username %s and/or password are incorrect", (const char*)AutoString8(plain->username).c_str)));
             co_return;
         }
         session.authenticated = true;
+        session.user          = AutoString8(plain->username);
         Frame frame{.body = {}, .conn = &c, .op = op_codes::AUTH_SUCCESS, .stream = stream};
         append_be_s32(frame, -1);
         co_await send_frame(frame);
@@ -160,16 +161,16 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    coroutine::Task<> handle_session_message(Connection& c, Session& session, TArrayView<const AuthCredential> credentials, S16 stream, U8 op, Reader& r) {
+    coroutine::Task<> handle_session_message(Connection& c, Session& session, engine::Database& database, bool authentication, S16 stream, U8 op, Reader& r) {
         switch (op) {
             case op_codes::OPTIONS:
                 co_await handle_options(c, stream);
                 break;
             case op_codes::STARTUP:
-                co_await handle_startup(c, session, credentials, stream, r);
+                co_await handle_startup(c, session, authentication, stream, r);
                 break;
             case op_codes::AUTH_RESPONSE:
-                co_await handle_auth_response(c, session, credentials, stream, r);
+                co_await handle_auth_response(c, session, database, stream, r);
                 break;
             case op_codes::REGISTER:
                 co_await handle_register(c, session, stream, r);

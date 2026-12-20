@@ -67,24 +67,4 @@ namespace cql::native {
         }
         return SaslPlain{.username = parts[1], .password = parts[2]};
     }
-
-    static bool constant_time_equals(String8 a, String8 b) {
-        U8  diff = U8(a.length != b.length);
-        U64 n    = max(a.length, b.length);
-        for (U64 i = 0; i < n; i++) {
-            U8 x = i < a.length ? U8(a.data[i]) : 0;
-            U8 y = i < b.length ? U8(b.data[i]) : 0;
-            diff |= U8(x ^ y);
-        }
-        return diff == 0;
-    }
-
-    bool authenticate(TArrayView<const AuthCredential> credentials, String8 username, String8 password) {
-        for (U64 i = 0; i < credentials.length; i++) {
-            if (String8(credentials[i].username) == username) {
-                return constant_time_equals(String8(credentials[i].password), password);
-            }
-        }
-        return false;
-    }
 }

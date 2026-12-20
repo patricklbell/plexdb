@@ -271,6 +271,8 @@ namespace cql::native {
                 return error_codes::CONFIG_ERROR;
             case engine::FailureKind::AlreadyExists:
                 return error_codes::ALREADY_EXISTS;
+            case engine::FailureKind::Unauthorized:
+                return error_codes::UNAUTHORIZED;
         }
         return error_codes::SERVER_ERROR;
     }

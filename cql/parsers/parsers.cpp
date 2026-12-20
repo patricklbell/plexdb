@@ -2454,9 +2454,420 @@ namespace cql::parsers {
         // ====================================================================
         // top-level
         // ====================================================================
+        // ====================================================================
+        // roles and permissions
+        // ====================================================================
+        constexpr auto word_end        = dsl::peek_not(dsl::ascii::alpha_digit_underscore);
+        constexpr auto w_role          = LEXY_LIT_CI("role") + word_end;
+        constexpr auto w_roles         = LEXY_LIT_CI("roles") + word_end;
+        constexpr auto w_user          = LEXY_LIT_CI("user") + word_end;
+        constexpr auto w_users         = LEXY_LIT_CI("users") + word_end;
+        constexpr auto w_with          = LEXY_LIT_CI("with") + word_end;
+        constexpr auto w_and           = LEXY_LIT_CI("and") + word_end;
+        constexpr auto w_password      = LEXY_LIT_CI("password") + word_end;
+        constexpr auto w_hashed        = LEXY_LIT_CI("hashed") + word_end;
+        constexpr auto w_login         = LEXY_LIT_CI("login") + word_end;
+        constexpr auto w_superuser     = LEXY_LIT_CI("superuser") + word_end;
+        constexpr auto w_nosuperuser   = LEXY_LIT_CI("nosuperuser") + word_end;
+        constexpr auto w_options       = LEXY_LIT_CI("options") + word_end;
+        constexpr auto w_access        = LEXY_LIT_CI("access") + word_end;
+        constexpr auto w_to            = LEXY_LIT_CI("to") + word_end;
+        constexpr auto w_from          = LEXY_LIT_CI("from") + word_end;
+        constexpr auto w_all           = LEXY_LIT_CI("all") + word_end;
+        constexpr auto w_datacenters   = LEXY_LIT_CI("datacenters") + word_end;
+        constexpr auto w_grant         = LEXY_LIT_CI("grant") + word_end;
+        constexpr auto w_revoke        = LEXY_LIT_CI("revoke") + word_end;
+        constexpr auto w_list          = LEXY_LIT_CI("list") + word_end;
+        constexpr auto w_of            = LEXY_LIT_CI("of") + word_end;
+        constexpr auto w_on            = LEXY_LIT_CI("on") + word_end;
+        constexpr auto w_in            = LEXY_LIT_CI("in") + word_end;
+        constexpr auto w_norecursive   = LEXY_LIT_CI("norecursive") + word_end;
+        constexpr auto w_permission    = LEXY_LIT_CI("permission") + word_end;
+        constexpr auto w_permissions   = LEXY_LIT_CI("permissions") + word_end;
+        constexpr auto w_keyspace      = LEXY_LIT_CI("keyspace") + word_end;
+        constexpr auto w_keyspaces     = LEXY_LIT_CI("keyspaces") + word_end;
+        constexpr auto w_table         = LEXY_LIT_CI("table") + word_end;
+        constexpr auto w_function      = LEXY_LIT_CI("function") + word_end;
+        constexpr auto w_functions     = LEXY_LIT_CI("functions") + word_end;
+        constexpr auto w_create        = LEXY_LIT_CI("create") + word_end;
+        constexpr auto w_alter         = LEXY_LIT_CI("alter") + word_end;
+        constexpr auto w_drop          = LEXY_LIT_CI("drop") + word_end;
+        constexpr auto w_select        = LEXY_LIT_CI("select") + word_end;
+        constexpr auto w_select_masked = LEXY_LIT_CI("select_masked") + word_end;
+        constexpr auto w_modify        = LEXY_LIT_CI("modify") + word_end;
+        constexpr auto w_authorize     = LEXY_LIT_CI("authorize") + word_end;
+        constexpr auto w_describe      = LEXY_LIT_CI("describe") + word_end;
+        constexpr auto w_execute       = LEXY_LIT_CI("execute") + word_end;
+        constexpr auto w_unmask        = LEXY_LIT_CI("unmask") + word_end;
+
+        // A role's name: an identifier, a quoted name, or a string constant.
+        struct role_name {
+            static constexpr auto rule  = dsl::p<quoted_identifier> | dsl::peek(dsl::lit_c<'\''>) >> dsl::p<string_literal> | dsl::peek(LEXY_LIT("$$")) >> dsl::p<dollar_string_literal> | dsl::p<unquoted_identifier>;
+            static constexpr auto value = lexy::forward<AutoString8>;
+        };
+
+        // A user's name, which may not be a quoted name.
+        struct user_name {
+            static constexpr auto rule  = dsl::peek(dsl::lit_c<'\''>) >> dsl::p<string_literal> | dsl::peek(LEXY_LIT("$$")) >> dsl::p<dollar_string_literal> | dsl::p<unquoted_identifier>;
+            static constexpr auto value = lexy::forward<AutoString8>;
+        };
+
+        struct string_constant {
+            static constexpr auto rule  = dsl::peek(dsl::lit_c<'\''>) >> dsl::p<string_literal> | dsl::peek(LEXY_LIT("$$")) >> dsl::p<dollar_string_literal>;
+            static constexpr auto value = lexy::forward<AutoString8>;
+        };
+
+        struct role_option {
+            struct password {
+                static constexpr auto rule  = dsl::peek(w_password) >> w_password + dsl::p<ws> + dsl::lit_c<'='> + dsl::p<ws> + dsl::p<string_constant>;
+                static constexpr auto value = lexy::callback<RoleOption>([](AutoString8&& text) { return RoleOption{.kind = RoleOption::Kind::Password, .text = move(text), .flag = false}; });
+            };
+            struct hashed_password {
+                static constexpr auto rule  = dsl::peek(w_hashed) >> w_hashed + dsl::p<ws> + w_password + dsl::p<ws> + dsl::lit_c<'='> + dsl::p<ws> + dsl::p<string_constant>;
+                static constexpr auto value = lexy::callback<RoleOption>([](AutoString8&& text) { return RoleOption{.kind = RoleOption::Kind::HashedPassword, .text = move(text), .flag = false}; });
+            };
+            struct login {
+                static constexpr auto rule  = dsl::peek(w_login) >> w_login + dsl::p<ws> + dsl::lit_c<'='> + dsl::p<ws> + dsl::p<boolean_literal>;
+                static constexpr auto value = lexy::callback<RoleOption>([](bool flag) { return RoleOption{.kind = RoleOption::Kind::Login, .text = {}, .flag = flag}; });
+            };
+            struct superuser {
+                static constexpr auto rule  = dsl::peek(w_superuser) >> w_superuser + dsl::p<ws> + dsl::lit_c<'='> + dsl::p<ws> + dsl::p<boolean_literal>;
+                static constexpr auto value = lexy::callback<RoleOption>([](bool flag) { return RoleOption{.kind = RoleOption::Kind::Superuser, .text = {}, .flag = flag}; });
+            };
+            struct options {
+                static constexpr auto rule = [] {
+                    auto entries = dsl::opt(dsl::peek_not(dsl::lit_c<'}'>) >> dsl::p<map_literal_inner>);
+                    return dsl::peek(w_options) >> w_options + dsl::p<ws> + dsl::lit_c<'='> + dsl::p<ws> + dsl::lit_c<'{'> + dsl::p<ws> + entries + dsl::p<ws> + dsl::lit_c<'}'>;
+                }();
+                static constexpr auto value = lexy::callback<RoleOption>(
+                    [](lexy::nullopt) { return RoleOption{.kind = RoleOption::Kind::Options, .text = {}, .flag = false}; },
+                    [](DynamicArray<Pair<Term, Term>>&&) { return RoleOption{.kind = RoleOption::Kind::Options, .text = {}, .flag = false}; }
+                );
+            };
+            // @note accepted and ignored: one node has one datacenter
+            struct access {
+                static constexpr auto rule = [] {
+                    auto all     = dsl::peek(w_all) >> w_all + dsl::p<ws> + w_datacenters;
+                    auto entries = dsl::opt(dsl::peek_not(dsl::lit_c<'}'>) >> dsl::p<set_literal_inner>);
+                    auto some    = dsl::peek(w_datacenters) >> w_datacenters + dsl::p<ws> + dsl::lit_c<'{'> + dsl::p<ws> + entries + dsl::p<ws> + dsl::lit_c<'}'>;
+                    return dsl::peek(w_access) >> w_access + dsl::p<ws> + w_to + dsl::p<ws> + (all | some);
+                }();
+                static constexpr auto value = lexy::callback<RoleOption>(
+                    []() { return RoleOption{.kind = RoleOption::Kind::Access, .text = {}, .flag = false}; },
+                    [](lexy::nullopt) { return RoleOption{.kind = RoleOption::Kind::Access, .text = {}, .flag = false}; },
+                    [](DynamicArray<Term>&&) { return RoleOption{.kind = RoleOption::Kind::Access, .text = {}, .flag = false}; }
+                );
+            };
+            static constexpr auto rule  = dsl::p<password> | dsl::p<hashed_password> | dsl::p<login> | dsl::p<superuser> | dsl::p<options> | dsl::p<access>;
+            static constexpr auto value = lexy::forward<RoleOption>;
+        };
+
+        struct role_option_list {
+            static constexpr auto rule  = dsl::list(dsl::p<role_option> + dsl::p<ws>, dsl::sep(dsl::peek(w_and) >> w_and + dsl::p<ws>));
+            static constexpr auto value = as_dyn_arr<RoleOption>;
+        };
+
+        struct role_with {
+            static constexpr auto rule  = dsl::opt(dsl::peek(w_with) >> w_with + dsl::p<ws> + dsl::p<role_option_list>);
+            static constexpr auto value = lexy::callback<DynamicArray<RoleOption>>(
+                [](lexy::nullopt) { return DynamicArray<RoleOption>{}; },
+                [](DynamicArray<RoleOption>&& options) { return move(options); }
+            );
+        };
+
+        // `[WITH [HASHED] PASSWORD 'p'] [SUPERUSER | NOSUPERUSER]`, the options of a USER statement
+        struct user_options {
+            struct hashed {
+                static constexpr auto rule  = dsl::peek(w_hashed) >> w_hashed + dsl::p<ws> + w_password + dsl::p<ws> + dsl::p<string_constant>;
+                static constexpr auto value = lexy::callback<RoleOption>([](AutoString8&& text) { return RoleOption{.kind = RoleOption::Kind::HashedPassword, .text = move(text), .flag = false}; });
+            };
+            struct plain {
+                static constexpr auto rule  = dsl::peek(w_password) >> w_password + dsl::p<ws> + dsl::p<string_constant>;
+                static constexpr auto value = lexy::callback<RoleOption>([](AutoString8&& text) { return RoleOption{.kind = RoleOption::Kind::Password, .text = move(text), .flag = false}; });
+            };
+            struct password {
+                static constexpr auto rule  = dsl::opt(dsl::peek(w_with) >> w_with + dsl::p<ws> + (dsl::p<hashed> | dsl::p<plain>));
+                static constexpr auto value = lexy::callback<Optional<RoleOption>>(
+                    [](lexy::nullopt) { return Optional<RoleOption>{}; },
+                    [](RoleOption&& option) { return Optional<RoleOption>{move(option)}; }
+                );
+            };
+            struct superuser {
+                struct yes : lexy::transparent_production {
+                    static constexpr auto rule  = w_superuser;
+                    static constexpr auto value = lexy::constant(true);
+                };
+                struct no : lexy::transparent_production {
+                    static constexpr auto rule  = w_nosuperuser;
+                    static constexpr auto value = lexy::constant(false);
+                };
+                static constexpr auto rule  = dsl::opt(dsl::peek(w_superuser) >> dsl::p<yes> | dsl::peek(w_nosuperuser) >> dsl::p<no>);
+                static constexpr auto value = lexy::callback<Optional<RoleOption>>(
+                    [](lexy::nullopt) { return Optional<RoleOption>{}; },
+                    [](bool flag) { return Optional<RoleOption>{
+                                        RoleOption{.kind = RoleOption::Kind::Superuser, .text = {}, .flag = flag}
+ }; }
+                );
+            };
+            static constexpr auto rule  = dsl::p<password> + dsl::p<ws> + dsl::p<superuser>;
+            static constexpr auto value = lexy::callback<DynamicArray<RoleOption>>(
+                [](Optional<RoleOption>&& password, Optional<RoleOption>&& superuser) {
+                    DynamicArray<RoleOption> options;
+                    if (password) {
+                        push_back(options, move(*password));
+                    }
+                    if (superuser) {
+                        push_back(options, move(*superuser));
+                    }
+                    return options;
+                }
+            );
+        };
+
+        struct create_role_stmt {
+            static constexpr auto rule = [] {
+                auto key = kw_create + dsl::p<ws> + w_role;
+                return dsl::peek(key) >> key + dsl::p<ws> + dsl::p<if_not_exists> + dsl::p<ws> + dsl::p<role_name> + dsl::p<ws> + dsl::p<role_with>;
+            }();
+            static constexpr auto value = lexy::callback<CreateRole>([](bool if_not_exists, AutoString8&& name, DynamicArray<RoleOption>&& options) {
+                return CreateRole{.user_syntax = false, .if_not_exists = if_not_exists, .name = move(name), .options = move(options)};
+            });
+        };
+
+        struct create_user_stmt {
+            static constexpr auto rule = [] {
+                auto key = kw_create + dsl::p<ws> + w_user;
+                return dsl::peek(key) >> key + dsl::p<ws> + dsl::p<if_not_exists> + dsl::p<ws> + dsl::p<user_name> + dsl::p<ws> + dsl::p<user_options>;
+            }();
+            static constexpr auto value = lexy::callback<CreateRole>([](bool if_not_exists, AutoString8&& name, DynamicArray<RoleOption>&& options) {
+                return CreateRole{.user_syntax = true, .if_not_exists = if_not_exists, .name = move(name), .options = move(options)};
+            });
+        };
+
+        struct alter_role_stmt {
+            static constexpr auto rule = [] {
+                auto key = kw_alter + dsl::p<ws> + w_role;
+                return dsl::peek(key) >> key + dsl::p<ws> + dsl::p<if_exists> + dsl::p<ws> + dsl::p<role_name> + dsl::p<ws> + dsl::p<role_with>;
+            }();
+            static constexpr auto value = lexy::callback<AlterRole>([](bool if_exists, AutoString8&& name, DynamicArray<RoleOption>&& options) {
+                return AlterRole{.user_syntax = false, .if_exists = if_exists, .name = move(name), .options = move(options)};
+            });
+        };
+
+        struct alter_user_stmt {
+            static constexpr auto rule = [] {
+                auto key = kw_alter + dsl::p<ws> + w_user;
+                return dsl::peek(key) >> key + dsl::p<ws> + dsl::p<if_exists> + dsl::p<ws> + dsl::p<user_name> + dsl::p<ws> + dsl::p<user_options>;
+            }();
+            static constexpr auto value = lexy::callback<AlterRole>([](bool if_exists, AutoString8&& name, DynamicArray<RoleOption>&& options) {
+                return AlterRole{.user_syntax = true, .if_exists = if_exists, .name = move(name), .options = move(options)};
+            });
+        };
+
+        struct drop_role_stmt {
+            static constexpr auto rule = [] {
+                auto key = kw_drop + dsl::p<ws> + w_role;
+                return dsl::peek(key) >> key + dsl::p<ws> + dsl::p<if_exists> + dsl::p<ws> + dsl::p<role_name>;
+            }();
+            static constexpr auto value = lexy::callback<DropRole>([](bool if_exists, AutoString8&& name) {
+                return DropRole{.user_syntax = false, .if_exists = if_exists, .name = move(name)};
+            });
+        };
+
+        struct drop_user_stmt {
+            static constexpr auto rule = [] {
+                auto key = kw_drop + dsl::p<ws> + w_user;
+                return dsl::peek(key) >> key + dsl::p<ws> + dsl::p<if_exists> + dsl::p<ws> + dsl::p<user_name>;
+            }();
+            static constexpr auto value = lexy::callback<DropRole>([](bool if_exists, AutoString8&& name) {
+                return DropRole{.user_syntax = true, .if_exists = if_exists, .name = move(name)};
+            });
+        };
+
+        struct permission_name {
+            template<U16 Bit, typename Word>
+            struct named : lexy::transparent_production {
+                static constexpr auto rule  = Word{};
+                static constexpr auto value = lexy::constant(Bit);
+            };
+            static constexpr auto rule = [] {
+                auto name = dsl::peek(w_create) >> dsl::p<named<permission::CREATE, decltype(w_create)>>
+                          | dsl::peek(w_alter) >> dsl::p<named<permission::ALTER, decltype(w_alter)>>
+                          | dsl::peek(w_drop) >> dsl::p<named<permission::DROP, decltype(w_drop)>>
+                          | dsl::peek(w_select_masked) >> dsl::p<named<permission::SELECT_MASKED, decltype(w_select_masked)>>
+                          | dsl::peek(w_select) >> dsl::p<named<permission::SELECT, decltype(w_select)>>
+                          | dsl::peek(w_modify) >> dsl::p<named<permission::MODIFY, decltype(w_modify)>>
+                          | dsl::peek(w_authorize) >> dsl::p<named<permission::AUTHORIZE, decltype(w_authorize)>>
+                          | dsl::peek(w_describe) >> dsl::p<named<permission::DESCRIBE, decltype(w_describe)>>
+                          | dsl::peek(w_execute) >> dsl::p<named<permission::EXECUTE, decltype(w_execute)>>
+                          | dsl::peek(w_unmask) >> dsl::p<named<permission::UNMASK, decltype(w_unmask)>>;
+                return name + dsl::p<ws> + dsl::opt(dsl::peek(w_permission) >> w_permission);
+            }();
+            static constexpr auto value = lexy::callback<U16>(
+                [](U16 bit, lexy::nullopt) { return bit; },
+                [](U16 bit) { return bit; }
+            );
+        };
+
+        struct permission_list {
+            static constexpr auto rule  = dsl::list(dsl::p<permission_name> + dsl::p<ws>, dsl::sep(dsl::lit_c<','> >> dsl::p<ws>));
+            static constexpr auto value = lexy::fold_inplace<U16>(U16(0), [](U16& bits, U16 bit) { bits |= bit; });
+        };
+
+        // A permission list, or ALL [PERMISSIONS]: `all` with no bits.
+        struct permissions_or_all {
+            static constexpr auto rule = [] {
+                auto all = dsl::peek(w_all) >> w_all + dsl::p<ws> + dsl::opt(dsl::peek(w_permissions) >> w_permissions);
+                return all | dsl::else_ >> dsl::p<permission_list>;
+            }();
+            static constexpr auto value = lexy::callback<Pair<U16, bool>>(
+                [](lexy::nullopt) { return Pair<U16, bool>{U16(0), true}; },
+                []() { return Pair<U16, bool>{U16(0), true}; },
+                [](U16 bits) { return Pair<U16, bool>{bits, false}; }
+            );
+        };
+
+        struct function_argument_types {
+            static constexpr auto rule  = dsl::list(dsl::p<data_type> + dsl::p<ws>, dsl::sep(dsl::lit_c<','> >> dsl::p<ws>));
+            static constexpr auto value = as_dyn_arr<type::ast::Type>;
+        };
+
+        static AuthResource make(AuthResource::Kind kind, TableName&& name, DynamicArray<type::ast::Type>&& arguments) {
+            return AuthResource{.kind = kind, .name = move(name), .arguments = move(arguments)};
+        }
+
+        struct auth_resource {
+            struct all_resource {
+                struct keyspaces : lexy::transparent_production {
+                    static constexpr auto rule  = w_keyspaces;
+                    static constexpr auto value = lexy::constant(AuthResource::Kind::AllKeyspaces);
+                };
+                struct roles : lexy::transparent_production {
+                    static constexpr auto rule  = w_roles;
+                    static constexpr auto value = lexy::constant(AuthResource::Kind::AllRoles);
+                };
+                static constexpr auto rule = [] {
+                    auto in_keyspace = dsl::opt(dsl::peek(dsl::p<ws> + w_in) >> dsl::p<ws> + w_in + dsl::p<ws> + w_keyspace + dsl::p<ws> + dsl::p<identifier>);
+                    auto functions   = dsl::peek(w_functions) >> w_functions + in_keyspace;
+                    return dsl::peek(w_all) >> w_all + dsl::p<ws> + (dsl::peek(w_keyspaces) >> dsl::p<keyspaces> | dsl::peek(w_roles) >> dsl::p<roles> | functions);
+                }();
+                static constexpr auto value = lexy::callback<AuthResource>(
+                    [](AuthResource::Kind kind) { return make(kind, {}, {}); },
+                    [](lexy::nullopt) { return make(AuthResource::Kind::AllFunctions, {}, {}); },
+                    [](AutoString8&& keyspace) { return make(AuthResource::Kind::KeyspaceFunctions, TableName{.keyspace_name = move(keyspace), .table_name = {}}, {}); }
+                );
+            };
+            struct keyspace {
+                static constexpr auto rule  = dsl::peek(w_keyspace) >> w_keyspace + dsl::p<ws> + dsl::p<identifier>;
+                static constexpr auto value = lexy::callback<AuthResource>([](AutoString8&& name) {
+                    return make(AuthResource::Kind::Keyspace, TableName{.keyspace_name = move(name), .table_name = {}}, {});
+                });
+            };
+            struct role {
+                static constexpr auto rule  = dsl::peek(w_role) >> w_role + dsl::p<ws> + dsl::p<role_name>;
+                static constexpr auto value = lexy::callback<AuthResource>([](AutoString8&& name) {
+                    return make(AuthResource::Kind::Role, TableName{.keyspace_name = {}, .table_name = move(name)}, {});
+                });
+            };
+            struct function {
+                static constexpr auto rule = [] {
+                    auto arguments = dsl::opt(dsl::peek_not(dsl::lit_c<')'>) >> dsl::p<function_argument_types>);
+                    return dsl::peek(w_function) >> w_function + dsl::p<ws> + dsl::p<table_name> + dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + arguments + dsl::p<ws> + dsl::lit_c<')'>;
+                }();
+                static constexpr auto value = lexy::callback<AuthResource>(
+                    [](TableName&& name, lexy::nullopt) { return make(AuthResource::Kind::Function, move(name), {}); },
+                    [](TableName&& name, DynamicArray<type::ast::Type>&& arguments) { return make(AuthResource::Kind::Function, move(name), move(arguments)); }
+                );
+            };
+            struct table {
+                static constexpr auto rule  = dsl::opt(dsl::peek(w_table) >> w_table + dsl::p<ws>) + dsl::p<table_name>;
+                static constexpr auto value = lexy::callback<AuthResource>(
+                    [](lexy::nullopt, TableName&& name) { return make(AuthResource::Kind::Table, move(name), {}); },
+                    [](TableName&& name) { return make(AuthResource::Kind::Table, move(name), {}); }
+                );
+            };
+            static constexpr auto rule  = dsl::p<all_resource> | dsl::p<keyspace> | dsl::p<role> | dsl::p<function> | dsl::else_ >> dsl::p<table>;
+            static constexpr auto value = lexy::forward<AuthResource>;
+        };
+
+        struct permission_grant_stmt {
+            static constexpr auto rule = [] {
+                auto grant  = dsl::peek(w_grant + dsl::p<ws> + dsl::p<permissions_or_all> + dsl::p<ws> + w_on) >> w_grant + dsl::p<ws> + dsl::p<permissions_or_all> + dsl::p<ws> + w_on + dsl::p<ws> + dsl::p<auth_resource> + dsl::p<ws> + w_to + dsl::p<ws> + dsl::p<role_name> + dsl::nullopt;
+                auto revoke = dsl::peek(w_revoke + dsl::p<ws> + dsl::p<permissions_or_all> + dsl::p<ws> + w_on) >> w_revoke + dsl::p<ws> + dsl::p<permissions_or_all> + dsl::p<ws> + w_on + dsl::p<ws> + dsl::p<auth_resource> + dsl::p<ws> + w_from + dsl::p<ws> + dsl::p<role_name>;
+                return grant | revoke;
+            }();
+            static constexpr auto value = lexy::callback<PermissionGrant>(
+                [](Pair<U16, bool>&& permissions, AuthResource&& resource, AutoString8&& grantee, lexy::nullopt) {
+                    return PermissionGrant{.revoke = false, .permissions = permissions.first, .all = permissions.second, .resource = move(resource), .grantee = move(grantee)};
+                },
+                [](Pair<U16, bool>&& permissions, AuthResource&& resource, AutoString8&& grantee) {
+                    return PermissionGrant{.revoke = true, .permissions = permissions.first, .all = permissions.second, .resource = move(resource), .grantee = move(grantee)};
+                }
+            );
+        };
+
+        struct role_grant_stmt {
+            static constexpr auto rule = [] {
+                auto grant  = dsl::peek(w_grant) >> w_grant + dsl::p<ws> + dsl::p<role_name> + dsl::p<ws> + w_to + dsl::p<ws> + dsl::p<role_name> + dsl::nullopt;
+                auto revoke = dsl::peek(w_revoke) >> w_revoke + dsl::p<ws> + dsl::p<role_name> + dsl::p<ws> + w_from + dsl::p<ws> + dsl::p<role_name>;
+                return grant | revoke;
+            }();
+            static constexpr auto value = lexy::callback<RoleGrant>(
+                [](AutoString8&& role, AutoString8&& grantee, lexy::nullopt) { return RoleGrant{.revoke = false, .role = move(role), .grantee = move(grantee)}; },
+                [](AutoString8&& role, AutoString8&& grantee) { return RoleGrant{.revoke = true, .role = move(role), .grantee = move(grantee)}; }
+            );
+        };
+
+        struct of_role {
+            static constexpr auto rule  = dsl::opt(dsl::peek(w_of) >> w_of + dsl::p<ws> + dsl::p<role_name>);
+            static constexpr auto value = lexy::callback<Optional<AutoString8>>(
+                [](lexy::nullopt) { return Optional<AutoString8>{}; },
+                [](AutoString8&& name) { return Optional<AutoString8>{move(name)}; }
+            );
+        };
+
+        struct recursive {
+            static constexpr auto rule  = dsl::opt(dsl::peek(w_norecursive) >> w_norecursive);
+            static constexpr auto value = lexy::callback<bool>(
+                [](lexy::nullopt) { return true; },
+                []() { return false; }
+            );
+        };
+
+        struct list_roles_stmt {
+            static constexpr auto rule = [] {
+                auto roles = dsl::peek(w_list + dsl::p<ws> + w_roles) >> w_list + dsl::p<ws> + w_roles + dsl::p<ws> + dsl::p<of_role> + dsl::p<ws> + dsl::p<recursive>;
+                auto users = dsl::peek(w_list + dsl::p<ws> + w_users) >> w_list + dsl::p<ws> + w_users;
+                return roles | users;
+            }();
+            static constexpr auto value = lexy::callback<ListRoles>(
+                [](Optional<AutoString8>&& of, bool recursive) { return ListRoles{.user_syntax = false, .of = move(of), .recursive = recursive}; },
+                []() { return ListRoles{.user_syntax = true, .of = {}, .recursive = true}; }
+            );
+        };
+
+        struct on_resource {
+            static constexpr auto rule  = dsl::opt(dsl::peek(w_on) >> w_on + dsl::p<ws> + dsl::p<auth_resource>);
+            static constexpr auto value = lexy::callback<Optional<AuthResource>>(
+                [](lexy::nullopt) { return Optional<AuthResource>{}; },
+                [](AuthResource&& resource) { return Optional<AuthResource>{move(resource)}; }
+            );
+        };
+
+        struct list_permissions_stmt {
+            static constexpr auto rule = [] {
+                return dsl::peek(w_list) >> w_list + dsl::p<ws> + dsl::p<permissions_or_all> + dsl::p<ws> + dsl::p<on_resource> + dsl::p<ws> + dsl::p<of_role> + dsl::p<ws> + dsl::p<recursive>;
+            }();
+            static constexpr auto value = lexy::callback<ListPermissions>(
+                [](Pair<U16, bool>&& permissions, Optional<AuthResource>&& resource, Optional<AutoString8>&& of, bool recursive) {
+                    return ListPermissions{.permissions = permissions.first, .all = permissions.second, .resource = move(resource), .of = move(of), .recursive = recursive};
+                }
+            );
+        };
+
         struct statement {
             static constexpr auto rule = [] {
-                auto stmt = dsl::p<use_stmt> | dsl::p<create_keyspace_stmt> | dsl::p<alter_keyspace_stmt> | dsl::p<drop_keyspace_stmt> | dsl::p<create_table_stmt> | dsl::p<create_index_stmt> | dsl::p<drop_index_stmt> | dsl::p<create_type_stmt> | dsl::p<alter_type_stmt> | dsl::p<drop_type_stmt> | dsl::p<alter_table_stmt> | dsl::p<drop_table_stmt> | dsl::p<truncate_stmt> | dsl::p<batch_stmt> | dsl::p<insert_stmt> | dsl::p<update_stmt> | dsl::p<delete_stmt> | dsl::p<select_stmt>;
+                auto stmt = dsl::p<use_stmt> | dsl::p<create_keyspace_stmt> | dsl::p<alter_keyspace_stmt> | dsl::p<drop_keyspace_stmt> | dsl::p<create_table_stmt> | dsl::p<create_index_stmt> | dsl::p<drop_index_stmt> | dsl::p<create_type_stmt> | dsl::p<alter_type_stmt> | dsl::p<drop_type_stmt> | dsl::p<alter_table_stmt> | dsl::p<drop_table_stmt> | dsl::p<truncate_stmt> | dsl::p<batch_stmt> | dsl::p<insert_stmt> | dsl::p<update_stmt> | dsl::p<delete_stmt> | dsl::p<select_stmt> | dsl::p<create_role_stmt> | dsl::p<create_user_stmt> | dsl::p<alter_role_stmt> | dsl::p<alter_user_stmt> | dsl::p<drop_role_stmt> | dsl::p<drop_user_stmt> | dsl::p<permission_grant_stmt> | dsl::p<role_grant_stmt> | dsl::p<list_roles_stmt> | dsl::p<list_permissions_stmt>;
                 return dsl::p<ws> + stmt + dsl::p<ws> + (dsl::lit_c<';'> | dsl::eof);
             }();
 
@@ -2478,7 +2889,14 @@ namespace cql::parsers {
                 [](Insert&& s) -> Statement { return {.value = move(s)}; },
                 [](Update&& s) -> Statement { return {.value = move(s)}; },
                 [](Delete&& s) -> Statement { return {.value = move(s)}; },
-                [](Batch&& s) -> Statement { return {.value = move(s)}; }
+                [](Batch&& s) -> Statement { return {.value = move(s)}; },
+                [](CreateRole&& s) -> Statement { return {.value = move(s)}; },
+                [](AlterRole&& s) -> Statement { return {.value = move(s)}; },
+                [](DropRole&& s) -> Statement { return {.value = move(s)}; },
+                [](RoleGrant&& s) -> Statement { return {.value = move(s)}; },
+                [](PermissionGrant&& s) -> Statement { return {.value = move(s)}; },
+                [](ListRoles&& s) -> Statement { return {.value = move(s)}; },
+                [](ListPermissions&& s) -> Statement { return {.value = move(s)}; }
             );
         };
 

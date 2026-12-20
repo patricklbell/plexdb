@@ -319,7 +319,8 @@ with open(output_file) as f:
 exit_code = 0
 
 if output_mustpass:
-    passing = sorted(nid for nid, st in results.items() if st == 'PASSED')
+    # an xpass is a pass of a test ScyllaDB fails, so it guards against regressions too
+    passing = sorted(nid for nid, st in results.items() if st in ('PASSED', 'XPASS', 'XPASSED'))
     with open(output_mustpass, 'w') as f:
         f.write('# Mustpass list — tests that must pass to prevent regressions.\n')
         f.write('# Generated: ' + datetime.now().strftime('%Y-%m-%d') + '\n')
@@ -336,7 +337,7 @@ if mustpass_file:
         print(f'Warning: mustpass file not found: {mustpass_file}', file=sys.stderr)
         mustpass = []
 
-    regressions = [(nid, results[nid]) for nid in mustpass if results.get(nid) in ('FAILED', 'ERROR')]
+    regressions = [(nid, results[nid]) for nid in mustpass if results.get(nid) in ('FAILED', 'ERROR', 'XFAIL', 'XFAILED')]
     # a mustpass test that was never collected (e.g. its module failed to import) is a regression too
     if not filtered:
         regressions += [(nid, 'NOT RUN') for nid in mustpass if nid not in results]

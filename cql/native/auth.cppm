@@ -23,6 +23,4 @@ export namespace cql::native {
 
     // `[authzid] NUL authcid NUL passwd`; views into `token`
     Optional<SaslPlain> parse_sasl_plain(TArrayView<const U8> token);
-
-    bool authenticate(TArrayView<const AuthCredential> credentials, String8 username, String8 password);
 }

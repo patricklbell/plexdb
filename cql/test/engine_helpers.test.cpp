@@ -80,16 +80,20 @@ namespace cql::test {
         load(d);
     }
 
-    static coroutine::Task<engine::ExecutionResult> execute(Database* d, String8 cql, engine::RowSink sink) {
+    static coroutine::Task<engine::ExecutionResult> execute(Database* d, String8 cql, engine::RowSink sink, Optional<String8> user) {
         auto pr = parsers::parse(cql);
         if (!pr.statement) {
             co_return engine::Failure{.kind = engine::FailureKind::SyntaxError, .message = AutoString8(cql)};
         }
-        co_return co_await engine::execute(d->database, *pr.statement, "", sink);
+        co_return co_await engine::execute(d->database, *pr.statement, "", sink, engine::RequestOptions{.timestamp_us = {}, .user = user});
     }
 
     engine::ExecutionResult run(Database& d, String8 cql, engine::RowSink sink) {
-        return run_test_task(execute(&d, cql, sink));
+        return run_test_task(execute(&d, cql, sink, {}));
+    }
+
+    engine::ExecutionResult run_as(Database& d, String8 user, String8 cql, engine::RowSink sink) {
+        return run_test_task(execute(&d, cql, sink, user));
     }
 
     void exec(Database& d, String8 cql) {
