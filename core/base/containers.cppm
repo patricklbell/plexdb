@@ -248,13 +248,13 @@ export namespace plexdb {
         // ====================================================================
         template<typename I>
         constexpr T& operator[](I i) noexcept {
-            assert_true(i < cap, "out of range");
+            assert_true(U64(i) < cap, "out of range");
             return Base::operator[](i);
         }
 
         template<typename I>
         constexpr const T& operator[](I i) const noexcept {
-            assert_true(i < cap, "out of range");
+            assert_true(U64(i) < cap, "out of range");
             return Base::operator[](i);
         }
 

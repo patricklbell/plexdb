@@ -4,7 +4,7 @@ module;
 module cql.engine.schema;
 
 import plexdb.os;
-import plexdb.support.sort;
+import plexdb.sort;
 
 import cql.engine.schema.builtin;
 import cql.log;
@@ -86,10 +86,10 @@ namespace cql::schema {
             S32            cmp = lim > 0 ? os::memory_compare(na.data, nb.data, lim) : 0;
             return cmp != 0 ? cmp < 0 : na.length < nb.length;
         };
-        support::sort::small_sort<U64, U64>(tbl.partition_key_col_indices, by_key_position);
-        support::sort::small_sort<U64, U64>(tbl.clustering_key_col_indices, by_key_position);
-        support::sort::small_sort<U64, U64>(tbl.static_col_indices, by_name);
-        support::sort::sort<U64, U64>(tbl.regular_col_indices, by_name);
+        sort::small_sort<U64, U64>(tbl.partition_key_col_indices, by_key_position);
+        sort::small_sort<U64, U64>(tbl.clustering_key_col_indices, by_key_position);
+        sort::small_sort<U64, U64>(tbl.static_col_indices, by_name);
+        sort::sort<U64, U64>(tbl.regular_col_indices, by_name);
 
         for (U64 ci : tbl.clustering_key_col_indices) {
             push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{.type = tbl.cols[ci].type, .direction = tbl.cols[ci].clustering_order});

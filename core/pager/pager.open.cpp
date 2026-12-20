@@ -10,6 +10,7 @@ import :internal;
 
 import plexdb.base;
 import plexdb.os;
+import plexdb.sort;
 import plexdb.aio;
 import plexdb.coroutine;
 import plexdb.pager.wal;
@@ -34,10 +35,9 @@ namespace plexdb::pager {
         co_await aio::file_sync(*storage.io, storage.db);
         storage.page_size = page_size;
 
-        // @note the inactive WAL's generation is always ahead of the active one's
-        co_await wal::create(storage.wals[0], *storage.io, page_size, 1);
-        if (wal::has_file(storage.wals[1])) {
-            co_await wal::create(storage.wals[1], *storage.io, page_size, 2);
+        // @todo group awaits
+        for (U64 idx = 0; idx < storage.wals.cap; idx++) {
+            co_await wal::create(storage.wals[idx], *storage.io, page_size, idx + 1);
         }
         storage.active = 0;
     }
@@ -60,51 +60,60 @@ namespace plexdb::pager {
     }
 
     static coroutine::Task<> recover(Storage& storage) {
-        aio::FileIOContext& io        = *storage.io;
-        U32                 wal_count = 1 + U32(wal::has_file(storage.wals[1]));
-        bool                loaded[2] = {};
-        for (U32 w = 0; w < wal_count; w++) {
-            wal::LoadResult res = co_await wal::load(storage.wals[w], io, storage.page_size);
+        aio::FileIOContext& io = *storage.io;
+
+        struct Key {
+            Optional<U64> generation; // absent for a file still to create
+            U32           wal_idx;
+        };
+        Array<Key, MAX_WAL_FILE_COUNT> keys{};
+        for (U32 wal_idx = 0; wal_idx < storage.wals.cap; wal_idx++) {
+            Wal&            wal = storage.wals[wal_idx];
+            wal::LoadResult res = co_await wal::load(wal, io, storage.page_size);
             assert_true_always(res != wal::LoadResult::Unsupported, "WAL was written by another format version: checkpoint it with the build that wrote it, or delete it if the database was shut down cleanly");
             assert_true_always(res != wal::LoadResult::Corrupt, "WAL is corrupt: committed records or its current header were damaged after they were written");
-            loaded[w] = res == wal::LoadResult::Loaded;
+            keys[wal_idx] = {.generation = res == wal::LoadResult::Loaded ? Optional<U64>{wal.header.generation} : Optional<U64>{}, .wal_idx = wal_idx};
         }
-        // @note each reset moves a file past both files' generations, so two never share one
-        assert_true_always(!(loaded[0] && loaded[1] && storage.wals[0].header.generation == storage.wals[1].header.generation), "WAL is corrupt: both WAL files have the same generation");
 
-        // lower generation first: the newer file's frames overwrite it; a file still to create is last
-        bool second_first = wal_count == 2 && loaded[1] && (!loaded[0] || storage.wals[1].header.generation < storage.wals[0].header.generation);
-        U32  first        = U32(second_first);
-        U32  order[2]     = {first, 1 - first};
-        bool replayed     = false;
-        U64  newest       = 0;
-        for (U32 i = 0; i < wal_count; i++) {
-            Wal& wal = storage.wals[order[i]];
-            if (!loaded[order[i]]) {
+        // lowest generation first, so newer frames overwrite older; files still to create last
+        sort::sort(TArrayView<Key, U64>{keys.values, storage.wals.cap}, [](const Key& a, const Key& b) {
+            return a.generation && (!b.generation || *a.generation < *b.generation);
+        });
+
+        U64  generation = 0;
+        bool needs_sync = false;
+        for (U32 key_idx = 0; key_idx < storage.wals.cap; key_idx++) {
+            Key& key = keys[key_idx];
+            if (!key.generation) {
                 continue;
             }
-            newest = max(newest, wal.header.generation);
+            // @note each reset moves a file past every file's generation, so two never share one
+            assert_true_always(key_idx == 0 || keys[key_idx - 1].generation != key.generation, "WAL is corrupt: two WAL files have the same generation");
+            generation = max(generation, *key.generation);
+
+            Wal& wal = storage.wals[key.wal_idx];
             if (length(wal.wal_index) > 0) {
                 co_await replay(storage, wal);
-                replayed = true;
+                needs_sync = true;
             }
         }
-        if (replayed) {
+        if (needs_sync) {
             co_await aio::file_sync(io, storage.db);
         }
 
         // @note always reset, even with nothing committed, so a new generation never follows stale
-        // records; older first, so a crash in between cannot leave it to replay over the newer one
-        U64 generation = newest;
-        for (U32 i = 0; i < wal_count; i++) {
-            Wal& wal = storage.wals[order[i]];
-            if (loaded[order[i]]) {
-                co_await wal::reset(wal, io, ++generation);
+        // records; oldest first, so a crash in between cannot leave it to replay over a newer one
+        for (U32 key_idx = 0; key_idx < storage.wals.cap; key_idx++) {
+            Key& key = keys[key_idx];
+            Wal& wal = storage.wals[key.wal_idx];
+            generation += 1;
+            if (key.generation) {
+                co_await wal::reset(wal, io, generation);
             } else {
-                co_await wal::create(wal, io, storage.page_size, ++generation);
+                co_await wal::create(wal, io, storage.page_size, generation);
             }
         }
-        storage.active = order[0];
+        storage.active = keys[0].wal_idx;
     }
 
     // @note after recovery, so the db file holds the newest committed extent
@@ -121,8 +130,9 @@ namespace plexdb::pager {
         p.config           = config;
         p.storage.io       = &io;
         p.storage.db       = files.db;
-        p.storage.wals[0]  = Wal{.file = files.wal[0], .sizing = sizing};
-        p.storage.wals[1]  = Wal{.file = files.wal[1], .sizing = sizing};
+        for (os::Handle wal : files.wal) {
+            emplace_back(p.storage.wals, Wal{.file = wal, .sizing = sizing});
+        }
 
         bool created = aio::file_size(io, files.db) == 0;
         if (created) {

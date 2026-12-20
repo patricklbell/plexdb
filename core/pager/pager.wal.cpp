@@ -167,10 +167,6 @@ namespace plexdb::wal {
         co_return false;
     }
 
-    bool has_file(const Wal& wal) {
-        return !os::is_zero_handle(wal.file);
-    }
-
     coroutine::Task<> create(Wal& wal, aio::FileIOContext& ctx, U64 page_size, U64 generation) {
         assert_true(!os::is_zero_handle(wal.file), "wal::create requires valid file handle");
         assert_true(page_size >= sizeof(Header) && page_size >= sizeof(RecordHeader), "wal: page size too small for a header block");

@@ -60,10 +60,10 @@ namespace {
 
     // the disk's files: the db file, then the WAL files
     pager::PagerFiles crash_files(bool two_segments) {
-        return pager::PagerFiles{
-            .db  = os::Handle{.u64 = {0}},
-            .wal = {os::Handle{.u64 = {1}}, two_segments ? os::Handle{.u64 = {2}} : os::zero_handle()},
-        };
+        os::Handle db{.u64 = {0}};
+        os::Handle wal1{.u64 = {1}};
+        os::Handle wal2{.u64 = {2}};
+        return two_segments ? pager::pager_files(db, wal1, wal2) : pager::pager_files(db, wal1);
     }
 
     constexpr pager::Config CRASH_CONFIG{

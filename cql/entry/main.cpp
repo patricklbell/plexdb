@@ -47,14 +47,14 @@ int main(int argc, char* argv[]) {
 
     auto arg_parser = argparse::create_parser("cql", "Object store database server");
 
-    U64 db_path_arg             = argparse::add_positional(arg_parser, "db_path", "Path to the database file");
-    U64 port_arg                = argparse::add_option(arg_parser, "--port", "-p", "TCP port to listen on", "9042");
-    U64 checkpoint_interval_arg = argparse::add_option(arg_parser, "--checkpoint-interval", "-c", "Maximum number of transactions held in-memory before writing to database", "1000");
-    U64 page_cache_pages_arg    = argparse::add_option(arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536");
-    U64 max_in_flight_arg       = argparse::add_option(arg_parser, "--max-in-flight-per-connection", "", "Maximum requests of one connection executing concurrently", "128");
-    U64 no_uring_arg            = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
-    U64 wal_initial_bytes_arg   = argparse::add_option(arg_parser, "--wal-initial-bytes", "", "WAL size preallocated on create; it doubles whenever a commit does not fit", "4194304");
-    U64 auth_file_arg           = argparse::add_option(arg_parser, "--auth-file", "-a", "Enable PasswordAuthenticator with credentials read from a file of 'username:password' lines", "");
+    U64 db_path_arg                 = argparse::add_positional(arg_parser, "db_path", "Path to the database file");
+    U64 port_arg                    = argparse::add_option(arg_parser, "--port", "-p", "TCP port to listen on", "9042");
+    U64 checkpoint_interval_arg     = argparse::add_option(arg_parser, "--checkpoint-interval", "-c", "Maximum number of transactions held in-memory before writing to database", "1000");
+    U64 page_cache_pages_arg        = argparse::add_option(arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536");
+    U64 max_connection_requests_arg = argparse::add_option(arg_parser, "--max-connection-requests", "", "Maximum requests of one connection executing concurrently", "128");
+    U64 no_uring_arg                = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
+    U64 wal_initial_bytes_arg       = argparse::add_option(arg_parser, "--wal-initial-bytes", "", "WAL size preallocated on create; it doubles whenever a commit does not fit", "4194304");
+    U64 auth_file_arg               = argparse::add_option(arg_parser, "--auth-file", "-a", "Enable PasswordAuthenticator with credentials read from a file of 'username:password' lines", "");
 
     U64 net_buffer_size_arg   = argparse::add_option(arg_parser, "--net-buffer-size", "", "Override io_uring network ring buffer size in bytes");
     U64 net_buffer_count_arg  = argparse::add_option(arg_parser, "--net-buffer-count", "", "Override io_uring network ring buffer count");
@@ -106,7 +106,7 @@ int main(int argc, char* argv[]) {
     };
 
     native::ServerConfig server_config{};
-    server_config.max_in_flight_per_connection = u64_from_str(argparse::get_option(args, max_in_flight_arg));
+    server_config.max_in_flight_per_connection = u64_from_str(argparse::get_option(args, max_connection_requests_arg));
     if (String8 auth_file_path = argparse::get_option(args, auth_file_arg); auth_file_path.length > 0) {
         Optional<String8> err = native::load_credentials(auth_file_path, server_config.credentials);
         if (err) {
@@ -134,11 +134,13 @@ int main(int argc, char* argv[]) {
             println("error: database \"", db_path, "\" is in use by another process");
             return 1;
         }
-        // two WAL files, so checkpoints run while commits continue
-        os::File wal_file{os::file_open(db_path + ".wal"_as)};
-        os::File wal2_file{os::file_open(db_path + ".wal2"_as)};
-        os::file_try_disable_cow(wal_file);
-        os::file_try_disable_cow(wal2_file);
+
+        os::File          wal1{os::file_open(db_path + ".wal1"_as)};
+        os::File          wal2{os::file_open(db_path + ".wal2"_as)};
+        pager::PagerFiles files = pager::pager_files(db_file, wal1, wal2);
+        for (os::Handle wal : files.wal) {
+            os::file_try_disable_cow(wal);
+        }
 
         Pager         pager;
         pager::Config pager_config{
@@ -149,9 +151,6 @@ int main(int argc, char* argv[]) {
         engine::Database        database{.pager = &pager, .schemas = {}, .node = {.native_port = port}, .timestamp_clock = {}};
         prepared::PreparedCache prepared_statements;
 
-        pager::PagerFiles files{
-            .db = db_file, .wal = {os::Handle(wal_file), os::Handle(wal2_file)}
-        };
         if (aio::run(io_poll, open_database(database, file_io_ctx, files, pager_config), file_io_consumer)) {
             println("created new database \"", db_path, "\"");
         }

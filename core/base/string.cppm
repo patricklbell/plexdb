@@ -63,6 +63,9 @@ export namespace plexdb {
 
     bool operator==(const String8& a, const String8& b);
     bool operator==(const char* a, const String8& b);
+    // Byte-wise lexicographic, a prefix first.
+    // @note declared so that `<` does not compare the strings' pointers through `const char*`
+    bool operator<(const String8& a, const String8& b);
 
     Optional<U64> find(const String8& str, char c);
     bool          contains(String8 haystack, String8 needle);

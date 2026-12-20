@@ -199,3 +199,13 @@ TEST_CASE("a C string equals a String8 only with the same length", "[plexdb.stri
     CHECK_FALSE(longer == String8("system"));
     CHECK_FALSE("system" == String8("system_schema"));
 }
+
+TEST_CASE("String8 orders byte-wise with a prefix first", "[plexdb.string]") {
+    char a[] = "beta";
+    char b[] = "alpha";
+    CHECK(String8(b, 5) < String8(a, 4));
+    CHECK_FALSE(String8(a, 4) < String8(b, 5));
+    CHECK(String8(a, 3) < String8(a, 4));
+    CHECK_FALSE(String8(a, 4) < String8(a, 4));
+    CHECK(String8("a") < String8("\xff"));
+}

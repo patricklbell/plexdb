@@ -6,9 +6,9 @@ cmake_minimum_required(VERSION 3.28)
 project(plexdb_core)
 
 if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
-  add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../core)
-  add_subdirectory(../support/lexy)
-  add_subdirectory(../support/tracy)
+  add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../core core)
+  add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/sort sort)
+  add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/tracy tracy)
 endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/compiler_config.cmake)
@@ -106,6 +106,7 @@ target_sources(plexdb_core
             shard/shard.cppm
             shard/spsc.cppm
             shard/token.cppm
+            sort/sort.cppm
             tagged_union/tagged_union.cppm
             tcp/tcp.types.cppm
             tcp/tcp.detail.cppm
@@ -155,6 +156,7 @@ target_link_libraries(plexdb_core
         plexdb::compiler_config
         plexdb::core::macros
         plexdb::core::plugin_abi
+        plexdb::support::sort
         plexdb::support::tracy
         $<$<BOOL:${PLEXDB_CORE_ENABLE_IO_URING}>:PkgConfig::liburing>
         stdc++exp # std::stacktrace may require linking experimental c++ library

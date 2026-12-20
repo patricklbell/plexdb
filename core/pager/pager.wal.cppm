@@ -82,9 +82,6 @@ export namespace plexdb::wal {
         DynamicMap<U64, FrameRef> pending   = {}; // written, not yet committed
     };
 
-    // false for an unused WAL slot
-    bool has_file(const Wal& wal);
-
     enum class LoadResult : U8 {
         Loaded,
         Empty,       // no WAL yet (empty or all-zero file)

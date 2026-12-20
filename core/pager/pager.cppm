@@ -10,12 +10,20 @@ import plexdb.aio;
 import plexdb.coroutine;
 
 export namespace plexdb::pager {
-    // The db file and one or two WAL files, owned by the caller. With two WAL files a checkpoint
-    // runs while commits continue; with one, commits wait for it.
+    // @note files are owned by the caller
     struct PagerFiles {
-        os::Handle           db  = os::zero_handle();
-        Array<os::Handle, 2> wal = {os::zero_handle(), os::zero_handle()}; // wal[1] optional
+        os::Handle db = os::zero_handle();
+        // @note more than one hides a checkpoint's latency from commits
+        CappedArray<os::Handle, MAX_WAL_FILE_COUNT> wal;
     };
+
+    template<typename... Wal>
+    PagerFiles pager_files(os::Handle db, const Wal&... wal) {
+        static_assert(sizeof...(Wal) >= 1 && sizeof...(Wal) <= MAX_WAL_FILE_COUNT, "a pager takes one WAL file up to MAX_WAL_FILE_COUNT");
+        PagerFiles files{.db = db, .wal = {}};
+        (push_back(files.wal, os::Handle(wal)), ...);
+        return files;
+    }
 
     // Opens the database, recovering the WAL, or formats `files.db` as a new database when it is
     // empty. Returns true when it formatted one.

@@ -71,15 +71,29 @@ namespace plexdb::pager {
         }
     }
 
+    U64 next_generation(const Storage& storage) {
+        U64 newest = 0;
+        for (const Wal& wal : storage.wals) {
+            newest = max(newest, wal.header.generation);
+        }
+        return newest + 1;
+    }
+
     U32 begin_checkpoint(Pager& pager) {
         CheckpointState& state   = pager.checkpoint;
         Storage&         storage = pager.storage;
         assert_true(!state.in_progress, "checkpoint already running");
+
+        // the next WAL is the oldest of the others
         U32 segment = storage.active;
-        if (wal::has_file(storage.wals[1])) {
-            storage.active = 1 - segment;
-            assert_true(storage.wals[storage.active].frame_count == 0, "checkpoint: next WAL is not empty");
+        for (U32 w = 0; w < storage.wals.cap; w++) {
+            U64 oldest = storage.active == segment ? ~U64(0) : storage.wals[storage.active].header.generation;
+            if (w != segment && storage.wals[w].header.generation < oldest) {
+                storage.active = w;
+            }
         }
+        assert_true(storage.wals.cap == 1 || storage.wals[storage.active].frame_count == 0, "checkpoint: next WAL is not empty");
+
         state.in_progress   = true;
         state.requested     = false;
         state.segment       = segment;
@@ -150,8 +164,7 @@ namespace plexdb::pager {
         while (storage.reads_in_flight[segment] > 0) {
             co_await coroutine::wait(storage.read_waiters);
         }
-        // @note ahead of the active WAL, which replays after it; with one WAL it is the active one
-        co_await wal::reset(wal, *storage.io, storage.wals[storage.active].header.generation + 1);
+        co_await wal::reset(wal, *storage.io, next_generation(storage));
 
         state.in_progress        = false;
         pager.marks.checkpointed = snap;

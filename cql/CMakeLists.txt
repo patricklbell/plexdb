@@ -8,7 +8,6 @@ project(cql)
 if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../core core)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/lexy lexy)
-  add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/sort sort)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/tracy tracy)
 endif()
 
@@ -168,7 +167,6 @@ target_link_libraries(plexdb_cql
         plexdb::compiler_config
         plexdb::core::macros
         plexdb::support::lexy
-        plexdb::support::sort
         plexdb::support::tracy
         foonathan::lexy::core # @note pulled in by support
         foonathan::lexy::ext

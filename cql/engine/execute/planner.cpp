@@ -2,10 +2,10 @@ module cql.engine.execute.planner;
 
 import plexdb.base;
 import plexdb.os;
+import plexdb.sort;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
-import plexdb.support.sort;
 
 import cql.language.column_value;
 import cql.engine.execute.evaluator;
@@ -812,7 +812,7 @@ namespace cql::planner {
     // Orders the partitions of a partition key IN by their key values, as Cassandra returns them,
     // rather than by token or by the order of the IN list.
     static void sort_partition_keys(const schema::Table& tbl, DynamicArray<DynamicArray<U8>>& keys) {
-        support::sort::sort<DynamicArray<U8>, U64>(keys, [&tbl](const DynamicArray<U8>& a, const DynamicArray<U8>& b) {
+        sort::sort<DynamicArray<U8>, U64>(keys, [&tbl](const DynamicArray<U8>& a, const DynamicArray<U8>& b) {
             DynamicArray<ColumnValue> av = key::decode_partition_key(tbl, TArrayView<const U8, U16>(a.ptr, U16(a.length)));
             DynamicArray<ColumnValue> bv = key::decode_partition_key(tbl, TArrayView<const U8, U16>(b.ptr, U16(b.length)));
             for (U64 i = 0; i < av.length && i < bv.length; i++) {

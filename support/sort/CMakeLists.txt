@@ -46,5 +46,4 @@ target_link_libraries(plexdb_support_sort
         cpp-sort::cpp-sort
     PRIVATE
         plexdb::compiler_config
-        plexdb::core
 )

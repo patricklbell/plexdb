@@ -8,7 +8,7 @@ module cql.engine.execute.select;
 import plexdb.btree;
 import plexdb.btree.types;
 import plexdb.os;
-import plexdb.support.sort;
+import plexdb.sort;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 import plexdb.dynamic.containers;
@@ -362,7 +362,7 @@ namespace cql::engine {
             case SelectOutput::Sorted: {
                 const schema::Table* tbl     = p.table;
                 bool                 reverse = p.plan->locator.reverse_clustering;
-                support::sort::sort<SortedRow, U64>(p.sorted, [tbl, reverse](const SortedRow& x, const SortedRow& y) {
+                sort::sort<SortedRow, U64>(p.sorted, [tbl, reverse](const SortedRow& x, const SortedRow& y) {
                     // a partition's static row alone has no clustering key, which orders first
                     if (x.clustering_key.length == 0 || y.clustering_key.length == 0) {
                         bool x_first = x.clustering_key.length == 0 && y.clustering_key.length != 0;
@@ -562,7 +562,7 @@ namespace cql::engine {
             return TArrayView<const U8, U16>(bytes.ptr, U16(bytes.length));
         };
         bool reverse = locator.reverse_clustering;
-        support::sort::sort<Keyed, U64>(keyed, [&](const Keyed& a, const Keyed& b) {
+        sort::sort<Keyed, U64>(keyed, [&](const Keyed& a, const Keyed& b) {
             Ordering o = partition_compare(view(a.partition), view(b.partition));
             if (o != Ordering::Equal) {
                 return o == Ordering::Less;

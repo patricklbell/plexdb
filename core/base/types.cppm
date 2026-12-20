@@ -1071,6 +1071,19 @@ export namespace plexdb {
         constexpr const T* operator->() const noexcept {
             return ptr();
         }
+
+        // @note an empty optional orders before every value
+        // @todo define all with spaceship operator
+        constexpr bool operator<(const Optional<T>& other) const noexcept {
+            return other.engaged && (!engaged || (**this) < *other);
+        }
+
+        constexpr bool operator==(const Optional<T>& other) const noexcept {
+            return (engaged && other.engaged) ? (**this) == *other : engaged == other.engaged;
+        }
+        constexpr bool operator!=(const Optional<T>& other) const noexcept {
+            return !(*this == other);
+        }
     };
 
     // ========================================================================

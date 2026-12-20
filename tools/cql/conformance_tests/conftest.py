@@ -231,10 +231,10 @@ class ServerManager:
             return None
 
     def _remove_db_files(self):
-        # The server keeps its WAL beside the database as <db>.wal and <db>.wal2.
+        # The server keeps its WAL beside the database as <db>.wal1 and <db>.wal2.
         if not self._db:
             return
-        for path in (self._db, self._db + ".wal", self._db + ".wal2"):
+        for path in (self._db, self._db + ".wal1", self._db + ".wal2"):
             if os.path.exists(path):
                 os.remove(path)
 

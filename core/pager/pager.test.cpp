@@ -1009,10 +1009,7 @@ namespace {
     constexpr U64 CACHE_TEST_PAGE_SIZE = 128;
 
     coroutine::Task<> cache_test_pager(Pager& p, os::Handle db, os::Handle wal_f, pager::Config config) {
-        co_await create_test_pager(p, pager::PagerFiles{
-                                          .db = db, .wal = {wal_f, os::zero_handle()}
-        },
-                                   CACHE_TEST_PAGE_SIZE, config);
+        co_await create_test_pager(p, pager::pager_files(db, wal_f), CACHE_TEST_PAGE_SIZE, config);
     }
 
     coroutine::Task<U64> cache_test_write(Pager& p, U64 pidx, U8 fill) {
@@ -2275,10 +2272,7 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
         .checkpoint_max_write_bytes      = 2 * SEGMENT_TEST_PAGE_SIZE,
     };
     Pager p;
-    co_await create_test_pager(p, pager::PagerFiles{
-                                      .db = db, .wal = {os::Handle(w1), os::Handle(w2)}
-    },
-                               SEGMENT_TEST_PAGE_SIZE, config);
+    co_await create_test_pager(p, pager::pager_files(db, os::Handle(w1), os::Handle(w2)), SEGMENT_TEST_PAGE_SIZE, config);
     GatedIO io{};
     io.gated                     = db;
     aio::FileIOContext gated_ctx = make_gated_io_context(&io);
@@ -2324,17 +2318,15 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
         os::File w1_copy{copy_to_tmp(w1)};
         os::File w2_copy{copy_to_tmp(w2)};
         Pager    recovered;
-        co_await open_test_pager(recovered, pager::PagerFiles{
-                                                .db = db_copy, .wal = {os::Handle(w1_copy), os::Handle(w2_copy)}
-        },
-                                 config);
+        co_await open_test_pager(recovered, pager::pager_files(db_copy, os::Handle(w1_copy), os::Handle(w2_copy)), config);
         co_await require_page(recovered, pages[0], 0xEE);
         for (U64 i = 1; i + 1 < PAGE_COUNT; i++) {
             co_await require_page(recovered, pages[i], U8(0x10 + i));
         }
         co_await require_page(recovered, pages[PAGE_COUNT - 1], 0xDD);
-        REQUIRE(recovered.storage.wals[0].frame_count == 0);
-        REQUIRE(recovered.storage.wals[1].frame_count == 0);
+        for (const auto& wal : recovered.storage.wals) {
+            REQUIRE(wal.frame_count == 0);
+        }
         co_await close_test_pager(recovered);
     }
 
@@ -2356,10 +2348,7 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
 
     Pager reopened;
 
-    co_await open_test_pager(reopened, pager::PagerFiles{
-                                           .db = db, .wal = {os::Handle(w1), os::Handle(w2)}
-    },
-                             config);
+    co_await open_test_pager(reopened, pager::pager_files(db, os::Handle(w1), os::Handle(w2)), config);
     co_await require_page(reopened, pages[0], 0xEE);
     co_await require_page(reopened, pages[PAGE_COUNT - 1], 0xDD);
     co_await close_test_pager(reopened);
@@ -2372,10 +2361,7 @@ PAGER_TEST_CASE("two WAL segments alternate across checkpoints and recover the l
 
     pager::Config config{.checkpoint_interval = 3};
     Pager         p;
-    co_await create_test_pager(p, pager::PagerFiles{
-                                      .db = db, .wal = {os::Handle(w1), os::Handle(w2)}
-    },
-                               SEGMENT_TEST_PAGE_SIZE, config);
+    co_await create_test_pager(p, pager::pager_files(db, os::Handle(w1), os::Handle(w2)), SEGMENT_TEST_PAGE_SIZE, config);
     U64 page;
     {
         pager::WriteTx tx = co_await pager::begin_write(p);
@@ -2399,10 +2385,7 @@ PAGER_TEST_CASE("two WAL segments alternate across checkpoints and recover the l
 
     Pager reopened;
 
-    co_await open_test_pager(reopened, pager::PagerFiles{
-                                           .db = db, .wal = {os::Handle(w1), os::Handle(w2)}
-    },
-                             config);
+    co_await open_test_pager(reopened, pager::pager_files(db, os::Handle(w1), os::Handle(w2)), config);
     co_await require_page(reopened, page, 19);
     co_await close_test_pager(reopened);
 }
@@ -2419,10 +2402,7 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
         .wal_initial_bytes   = 8 * SEGMENT_TEST_PAGE_SIZE,
     };
     Pager p;
-    co_await create_test_pager(p, pager::PagerFiles{
-                                      .db = db, .wal = {os::Handle(w1), os::Handle(w2)}
-    },
-                               SEGMENT_TEST_PAGE_SIZE, config);
+    co_await create_test_pager(p, pager::pager_files(db, os::Handle(w1), os::Handle(w2)), SEGMENT_TEST_PAGE_SIZE, config);
     GatedIO io{};
     io.gated                     = db;
     aio::FileIOContext gated_ctx = make_gated_io_context(&io);
@@ -2473,8 +2453,9 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
     REQUIRE(!coroutine::running(explicit_checkpoint));
     REQUIRE(!p.checkpoint.in_progress);
     REQUIRE(p.marks.checkpointed == p.marks.durable);
-    REQUIRE(length(p.storage.wals[0].wal_index) == 0);
-    REQUIRE(length(p.storage.wals[1].wal_index) == 0);
+    for (const auto& wal : p.storage.wals) {
+        REQUIRE(length(wal.wal_index) == 0);
+    }
     for (U64 c = 0; c < COMMITS; c++) {
         require_db_page(db, pages[c], U8(0x40 + c));
     }
@@ -2484,10 +2465,7 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
 
     Pager reopened;
 
-    co_await open_test_pager(reopened, pager::PagerFiles{
-                                           .db = db, .wal = {os::Handle(w1), os::Handle(w2)}
-    },
-                             config);
+    co_await open_test_pager(reopened, pager::pager_files(db, os::Handle(w1), os::Handle(w2)), config);
     co_await require_page(reopened, first, 0x01);
     co_await require_page(reopened, pages[COMMITS - 1], U8(0x40 + COMMITS - 1));
     co_await close_test_pager(reopened);
@@ -2502,10 +2480,7 @@ PAGER_TEST_CASE("two WAL files recover in generation order, and a new second fil
     U64           page;
     {
         Pager single;
-        co_await create_test_pager(single, pager::PagerFiles{
-                                               .db = db, .wal = {os::Handle(w1), os::zero_handle()}
-        },
-                                   SEGMENT_TEST_PAGE_SIZE, config);
+        co_await create_test_pager(single, pager::pager_files(db, os::Handle(w1)), SEGMENT_TEST_PAGE_SIZE, config);
         pager::WriteTx tx = co_await pager::begin_write(single);
         page              = co_await new_page(tx.handle);
         os::memory_set(co_await rwpage(tx.handle, page), 0x31, SEGMENT_TEST_PAGE_SIZE);
@@ -2515,12 +2490,11 @@ PAGER_TEST_CASE("two WAL files recover in generation order, and a new second fil
 
     // the second file is empty, so it is created ahead of the first
     Pager p;
-    co_await open_test_pager(p, pager::PagerFiles{
-                                    .db = db, .wal = {os::Handle(w1), os::Handle(w2)}
-    },
-                             config);
+    co_await open_test_pager(p, pager::pager_files(db, os::Handle(w1), os::Handle(w2)), config);
     REQUIRE(p.storage.active == 0);
-    REQUIRE(p.storage.wals[0].header.generation < p.storage.wals[1].header.generation);
+    for (U32 wal_idx = 1; wal_idx < p.storage.wals.cap; wal_idx++) {
+        REQUIRE(p.storage.wals[wal_idx - 1].header.generation < p.storage.wals[wal_idx].header.generation);
+    }
     co_await require_page(p, page, 0x31);
 
     {
@@ -2543,12 +2517,14 @@ PAGER_TEST_CASE("two WAL files recover in generation order, and a new second fil
     os::File w1_copy{copy_to_tmp(w1)};
     os::File w2_copy{copy_to_tmp(w2)};
     Pager    recovered;
-    co_await open_test_pager(recovered, pager::PagerFiles{
-                                            .db = db_copy, .wal = {os::Handle(w1_copy), os::Handle(w2_copy)}
-    },
-                             config);
+    co_await open_test_pager(recovered, pager::pager_files(db_copy, os::Handle(w1_copy), os::Handle(w2_copy)), config);
     co_await require_page(recovered, page, 0x33);
-    REQUIRE(recovered.storage.wals[recovered.storage.active].header.generation < recovered.storage.wals[1 - recovered.storage.active].header.generation);
+
+    {
+        U32 wal_idx      = recovered.storage.active;
+        U32 next_wal_idx = (recovered.storage.active + 1) % recovered.storage.wals.cap;
+        REQUIRE(recovered.storage.wals[wal_idx].header.generation < recovered.storage.wals[next_wal_idx].header.generation);
+    }
     co_await close_test_pager(recovered);
 
     p.storage.active = older;

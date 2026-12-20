@@ -2,10 +2,10 @@ module cql.language.column_value;
 
 import plexdb.base;
 import plexdb.os;
+import plexdb.sort;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
-import plexdb.support.sort;
 
 import cql.column_types;
 
@@ -111,7 +111,7 @@ namespace cql {
 
     template<typename T, typename Less>
     static DynamicArray<const T*> sorted_refs(DynamicArray<SortRef<T>>& refs, Less less) {
-        support::sort::sort<SortRef<T>, U64>(TArrayView<SortRef<T>, U64>(refs.ptr, refs.length), [&](const SortRef<T>& a, const SortRef<T>& b) {
+        sort::sort<SortRef<T>, U64>(TArrayView<SortRef<T>, U64>(refs.ptr, refs.length), [&](const SortRef<T>& a, const SortRef<T>& b) {
             return less(*a.ptr, *b.ptr);
         });
         DynamicArray<const T*> out;

@@ -57,6 +57,16 @@ namespace plexdb {
         }
         return true;
     }
+    bool operator<(const String8& a, const String8& b) {
+        U64 n = min(a.length, b.length);
+        for (U64 i = 0; i < n; i++) {
+            if (a.data[i] != b.data[i]) {
+                return U8(a.data[i]) < U8(b.data[i]);
+            }
+        }
+        return a.length < b.length;
+    }
+
     bool operator==(const char* a, const String8& b) {
         U64 i = 0;
         for (; a[i] != '\0' && i < b.length; i++) {

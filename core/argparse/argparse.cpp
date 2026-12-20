@@ -141,18 +141,18 @@ namespace plexdb::argparse {
 #else
         print(fmt("usage: %s", parser.prog_name));
 #endif
-        for (U64 i = 0; i < parser.positionals.cap; i++) {
-            if (parser.positionals[i].optional) {
-                print(fmt(" [<%s>]", parser.positionals[i].name));
+        for (const auto& positional : parser.positionals) {
+            if (positional.optional) {
+                print(fmt(" [<%s>]", positional.name));
             } else {
-                print(fmt(" <%s>", parser.positionals[i].name));
+                print(fmt(" <%s>", positional.name));
             }
         }
-        for (U64 i = 0; i < parser.options.cap; i++) {
-            print(fmt(" [--%s <%s>]", parser.options[i].long_name + 2, parser.options[i].long_name + 2));
+        for (const auto& opt : parser.options) {
+            print(fmt(" [--%s <%s>]", opt.long_name + 2, opt.long_name + 2));
         }
-        for (U64 i = 0; i < parser.flags.cap; i++) {
-            print(fmt(" [%s]", parser.flags[i].long_name));
+        for (const auto& flag : parser.flags) {
+            print(fmt(" [%s]", flag.long_name));
         }
         print(" [-h]\n");
 
@@ -162,36 +162,34 @@ namespace plexdb::argparse {
 
         if (parser.positionals.cap > 0) {
             print("\nArguments:\n");
-            for (U64 i = 0; i < parser.positionals.cap; i++) {
-                auto display = parser.positionals[i].optional
-                                 ? fmt("[<%s>]", parser.positionals[i].name)
-                                 : fmt("<%s>", parser.positionals[i].name);
-                print(fmt("  %-20s  %s\n", display.c_str, parser.positionals[i].description));
+            for (const auto& positional : parser.positionals) {
+                auto display = positional.optional
+                                 ? fmt("[<%s>]", positional.name)
+                                 : fmt("<%s>", positional.name);
+                print(fmt("  %-28s  %s\n", display.c_str, positional.description));
             }
         }
 
         if (parser.options.cap > 0 || parser.flags.cap > 0) {
             print("\nOptions:\n");
-            for (U64 i = 0; i < parser.options.cap; i++) {
-                const OptionDef& opt      = parser.options[i];
-                auto             name_val = fmt("%s <%s>", opt.long_name, opt.long_name + 2);
+            for (const auto& opt : parser.options) {
+                auto name_val = fmt("%s", opt.long_name);
                 if (opt.short_name[0] != '\0') {
-                    print(fmt("  %s, %-20s  %s (default: %s)\n", opt.short_name, name_val.c_str, opt.description, opt.default_value));
+                    print(fmt("  %s, %-24s  %s (default: %s)\n", opt.short_name, name_val.c_str, opt.description, opt.default_value));
                 } else {
-                    print(fmt("  %-24s  %s (default: %s)\n", name_val.c_str, opt.description, opt.default_value));
+                    print(fmt("  %-28s  %s (default: %s)\n", name_val.c_str, opt.description, opt.default_value));
                 }
             }
-            for (U64 i = 0; i < parser.flags.cap; i++) {
-                const FlagDef& flag = parser.flags[i];
+            for (const auto& flag : parser.flags) {
                 if (flag.short_name[0] != '\0') {
-                    print(fmt("  %s, %-20s  %s\n", flag.short_name, flag.long_name, flag.description));
+                    print(fmt("  %s, %-24s  %s\n", flag.short_name, flag.long_name, flag.description));
                 } else {
-                    print(fmt("  %-24s  %s\n", flag.long_name, flag.description));
+                    print(fmt("  %-28s  %s\n", flag.long_name, flag.description));
                 }
             }
         }
 
-        print(fmt("\n  -h, %-20s  Show this help message\n", "--help"));
+        print(fmt("\n  -h, %-24s  Show this help message\n", "--help"));
     }
 
     String8 get_positional(const ParseResult& result, U64 index) {

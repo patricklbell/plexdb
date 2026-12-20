@@ -18,7 +18,6 @@ import cql.engine.execute.functions;
 import cql.engine.schema;
 import cql.language.statements;
 import cql.language.types;
-import plexdb.support.sort;
 
 using namespace plexdb;
 using namespace cql::column_types;

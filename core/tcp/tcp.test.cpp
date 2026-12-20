@@ -437,9 +437,10 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
     });
 
     coroutine::Waker parked{};
-    auto             handler = [&](Request req) -> coroutine::Task<> {
-        DynamicArray<U8> first{};
-        if (co_await tcp::receive(req, first) != Error::None) {
+    // @note one read may return both requests, so they share one buffer
+    auto handler = [&](Request req) -> coroutine::Task<> {
+        DynamicArray<U8> received{};
+        if (co_await tcp::receive(req, received) != Error::None) {
             co_return;
         }
         co_await coroutine::Awaitable{
@@ -447,13 +448,12 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
             []() {
             }
         };
-        DynamicArray<U8> second{};
-        while (second.length < 3) {
-            if (co_await tcp::receive(req, second) != Error::None) {
+        while (received.length < 6) {
+            if (co_await tcp::receive(req, received) != Error::None) {
                 co_return;
             }
         }
-        co_await tcp::send(req, second.ptr, second.length);
+        co_await tcp::send(req, received.ptr + 3, 3);
     };
 
     Poll           poll{};
