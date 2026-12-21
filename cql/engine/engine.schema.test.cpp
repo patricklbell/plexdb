@@ -7,6 +7,8 @@ import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
 import cql.engine;
+import cql.prepared;
+import cql.language.statements;
 import cql.test.engine_helpers;
 
 using namespace plexdb;
@@ -111,6 +113,13 @@ TEST_CASE("Generated tables are computed on read and filtered by key", "[cql][en
     auto virtual_tables = select(d, "SELECT table_name FROM system_virtual_schema.tables WHERE keyspace_name = 'system_views';");
     CHECK(has_row(virtual_tables, "settings"));
     CHECK(select(d, "SELECT value FROM system_views.settings WHERE name = 'cluster_name';").rows.length == 1);
+    const char* disabled_settings[] = {"user_defined_functions_enabled", "materialized_views_enabled"};
+    for (const char* name : disabled_settings) {
+        INFO(name);
+        auto setting = select(d, AutoString8(fmt("SELECT value FROM system_views.settings WHERE name = '%s';", name)));
+        REQUIRE(setting.rows.length == 1);
+        CHECK(setting.rows[0] == "false");
+    }
 
     // a schema change changes the schema version clients watch
     AutoString8 before = select(d, "SELECT schema_version FROM system.local;").rows[0];
@@ -278,4 +287,25 @@ TEST_CASE("Changing one table leaves the rest of its keyspace intact", "[cql][en
     auto a = select(d, "SELECT k, v, w FROM ks.a;");
     REQUIRE(a.rows.length == 1);
     CHECK(a.rows[0] == "1, 1, null");
+}
+
+TEST_CASE("Statements of unsupported features fail as invalid requests", "[cql][engine][schema]") {
+    Database d;
+    exec(d, "CREATE KEYSPACE ks;");
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v vector<float, 2>);");
+    const char* statements[] = {
+        "CREATE FUNCTION ks.f (a int) CALLED ON NULL INPUT RETURNS int LANGUAGE lua AS 'return a';",
+        "CREATE MATERIALIZED VIEW ks.mv AS SELECT * FROM ks.t WHERE k IS NOT NULL PRIMARY KEY (k);",
+        "CREATE CUSTOM INDEX ON ks.t (v) USING 'StorageAttachedIndex';",
+        "SELECT k FROM ks.t ORDER BY v ANN OF [1.0, 2.0] LIMIT 1;",
+    };
+    for (const char* cql : statements) {
+        INFO(cql);
+        auto result = prepared::parse(d.database, cql, "");
+        REQUIRE(type_matches_tag<engine::Failure>(result));
+        CHECK(get<engine::Failure>(result).kind == engine::FailureKind::Invalid);
+    }
+    auto similarity = run(d, "SELECT similarity_cosine(v, v) FROM ks.t;", discard_rows());
+    REQUIRE(type_matches_tag<engine::Failure>(similarity));
+    CHECK(String8(get<engine::Failure>(similarity).message) == String8(UNSUPPORTED_VECTOR_SEARCH));
 }

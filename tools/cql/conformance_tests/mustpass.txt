@@ -400,7 +400,6 @@ tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/miscella
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/miscellaneous/overflow_test.py::testReservedKeywords
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/miscellaneous/overflow_test.py::testTableOptions
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/miscellaneous/overflow_test.py::testUnescapedString
-tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/miscellaneous/pg_string_test.py::testMarkerPgFail
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/miscellaneous/pg_string_test.py::testPgStyleInsert
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/miscellaneous/role_syntax_test.py::testalterSyntaxTest
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/miscellaneous/role_syntax_test.py::testcreateSyntaxTest

@@ -71,8 +71,9 @@ Each item is a property a client might assume that the code does not provide.
 - On `CQL`, that a request with the tracing flag writes nothing beyond its own effects. Its trace
   rows in `system_traces` are a separate commit, made before its response whether or not it
   succeeds (G1 and G4 apply to the request without them).
-- On `CQL` with `--auth-file`, that a `REVOKE` stops statements already running. A statement is
-  authorized against the roles and permissions of the state it reads before it runs, so one
-  authorized just before a `REVOKE` commits may still run after it.
+- On `CQL` with `--auth-file`, that authorization is part of the request in G1. A statement's
+  permissions are checked in a read of their own, before the statement reads or writes, so a
+  `REVOKE` or `DROP ROLE` that commits between the two does not stop it, and the statement takes
+  effect after the `REVOKE` in the order of G1.
 - Any data surviving a `KV` process exit.
 - Replication, or anything across more than one process.

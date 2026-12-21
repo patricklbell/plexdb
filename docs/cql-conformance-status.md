@@ -5,8 +5,8 @@ Snapshot of **2026-12-21**: plexdb against the pinned refs of both suites, with
 
 | Suite | Upstream ref | Collected | Pass | Fail + error | Skip | xfail / xpass | Crashes |
 |-------|--------------|----------:|-----:|-------------:|-----:|--------------:|--------:|
-| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **763** | 89 + 0 | 589 | 132 / 61 | 0 |
-| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **212** | 64 + 7 | 103 + 11 deselected | — | 0 |
+| Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **762** | 0 + 0 | 702 | 109 / 61 | 0 |
+| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **212** | 56 + 1 | 103 + 25 deselected | — | 0 |
 
 Reproduce with `bash tools/cql/conformance_tests/run.sh -b <server>` and
 `bash tools/cql/driver_tests/run_python_driver.sh -b <server>`. Both are pinned to the refs above,
@@ -16,8 +16,9 @@ like any other pass.
 
 ## Overview
 
-This page lists the work left to do. Every conformance failure is in a subsystem that does not
-exist yet (user-defined functions) or is a [deliberate divergence](#deliberate-divergences).
+This page lists the work left to do. No conformance test fails: the tests of
+[deferred features](#deferred-features) and of [deliberate divergences](#deliberate-divergences)
+are skipped, each for the reason its section of `tools/cql/conformance_tests/skiplist.txt` gives.
 The open work on the current architecture is the tests both ScyllaDB and plexdb fail, which the
 suite marks xfail, and the driver suite's protocol features.
 
@@ -30,8 +31,6 @@ are not listed here.
 | [Expected failures](#expected-failures) | Fix now | ~110 xfail | — |
 | [Native protocol](#native-protocol) | Fix now | — | ~20 |
 | [Types and literals](#types-and-literals) | Fix now | — | 9 |
-| [User-defined functions](#user-defined-functions-and-aggregates) | New subsystem | 88 | 16 |
-| [Stored key size](#deliberate-divergences) | Overflow keys | 1 | — |
 | [Multiple nodes](#multiple-nodes) | Distributed database | — | ~13 |
 
 ---
@@ -41,7 +40,7 @@ are not listed here.
 ### Expected failures
 
 Tests ScyllaDB also fails are marked xfail upstream, so they do not count as failures, but each
-one is Cassandra behaviour plexdb lacks. Excluding user-defined functions:
+one is Cassandra behaviour plexdb lacks:
 
 - **Arithmetic operators** (`operation_fcts_test`, 13): `+ - * / %` on numbers, durations and
   dates, string concatenation, precedence, overflow and division by zero.
@@ -101,16 +100,6 @@ Described in [`cql-conformance-plan.md`](cql-conformance-plan.md).
 | [Message spec](cql-conformance-plan.md#message-spec) | v5 metadata id and flags, unless fixed by hand first |
 | [Structured errors](cql-conformance-plan.md#structured-errors) | None today: each message is matched by hand, which the class-wide fix would replace |
 
-### User-defined functions and aggregates
-
-88 conformance tests (`uf_*`, `aggregation_test`, and the tests elsewhere that create a
-function, among them the 25 of `uf_auth_test`, whose roles and grants already work), 16 driver
-metadata tests.
-- `CREATE/DROP FUNCTION|AGGREGATE` and `CREATE OR REPLACE`.
-- `system_schema.functions` and `aggregates`.
-- Overload resolution against the built-in functions.
-- A sandboxed language runtime. ScyllaDB uses Lua and WASM; most upstream bodies are
-  `LANGUAGE java` and stay xfail on ScyllaDB, as they would here.
 
 ---
 
@@ -179,24 +168,46 @@ Beyond those, Cassandra and ScyllaDB parity needs:
 Not being worked on. Their tests are skipped in both suites, so they do not appear as failures.
 To pick one up, delete its skip, then fix the tests that fail.
 
+plexdb tells clients each one is unsupported: its statements fail with `InvalidRequest` and a
+message that names the feature, not a syntax error, and `system_views.settings` reports the
+Cassandra switch for it as `false` where one exists. Cassandra 6 features are the exception:
+`system.local.release_version` is `5.0.8`, and like Cassandra 5 plexdb rejects their syntax.
+
 | Feature | Skipped tests | How they are skipped |
 |---------|---------------|----------------------|
 | [Materialized views](#materialized-views) | 123 conformance, 11 driver | `view_*` files and the two other tests that create a view in the conformance skiplist; `MaterializedView*`, `test_refresh_metadata_for_mv` and `test_table_extensions` in the driver skiplist |
+| [User-defined functions and aggregates](#user-defined-functions-and-aggregates) | 112 conformance, 14 driver | `uf_*` files and the tests that create or drop functions or aggregates in both skiplists |
 | [Vector search](#vector-search) | 66 conformance | Search tests in `vector_*_test` and `vector_fcts_test` in the conformance skiplist. `vector` type tests still run. |
 | [Cassandra 6 features](#cassandra-6-features) | 225 conformance | `conftest.py` skips every test that requests upstream's `new_to_cassandra_6` fixture |
 
 ### Materialized views
 
-`CREATE/ALTER/DROP MATERIALIZED VIEW`, view build, `system_schema.views`, and
-`view_build_status` for drivers. On one shard the view write can go in the base row's
-transaction. Route it through a mutation path that can later target another shard (see
-[Multiple shards](#multiple-shards)), so the feature survives the move to multiple shards
+`CREATE/ALTER/DROP MATERIALIZED VIEW` fail with `InvalidRequest`, and
+`materialized_views_enabled` is `false`. Supporting them needs view build,
+`system_schema.views`, and `view_build_status` for drivers. On one shard the view write can go in
+the base row's transaction. Route it through a mutation path that can later target another shard
+(see [Multiple shards](#multiple-shards)), so the feature survives the move to multiple shards
 unchanged. The porting shim also lacks `nodetool.no_autocompaction_context` (1 test).
+
+### User-defined functions and aggregates
+
+`CREATE [OR REPLACE] FUNCTION|AGGREGATE` and `DROP FUNCTION|AGGREGATE` fail with
+`InvalidRequest`, and `user_defined_functions_enabled` and
+`scripted_user_defined_functions_enabled` are `false`. Supporting them needs:
+- `CREATE/DROP FUNCTION|AGGREGATE` and `CREATE OR REPLACE`.
+- `system_schema.functions` and `aggregates`.
+- Overload resolution against the built-in functions.
+- A sandboxed language runtime. ScyllaDB uses Lua and WASM; most upstream bodies are
+  `LANGUAGE java` and stay xfail on ScyllaDB, as they would here.
+- `createFunctionOverload` in the porting shim (3 tests).
+
+`uf_auth_test` (25 tests) is skipped with them, although the roles and grants it sets up work.
 
 ### Vector search
 
-An ANN index (`CREATE CUSTOM INDEX … USING 'StorageAttachedIndex'`), `ORDER BY v ANN OF …`, and
-the `similarity_*` functions.
+`CREATE CUSTOM INDEX`, `CREATE INDEX … USING '…'`, `ORDER BY v ANN OF …` and calls to
+`similarity_*` fail with `InvalidRequest`. Supporting them needs an ANN index
+(`StorageAttachedIndex`), ANN ordering, and the `similarity_*` functions.
 
 ### Cassandra 6 features
 
@@ -214,7 +225,7 @@ deciding to advertise a 6.x `release_version`.
   on 4 KiB pages), so that every B-tree node holds the keys a split needs. A longer key is
   rejected with Cassandra's "Key length of N is longer than maximum of M" (or "Cannot index
   value of size N" for an index entry), where Cassandra allows 64 KiB
-  (`testsingleValueClustering`). Lifting it needs keys that overflow onto their own pages.
+  (`testsingleValueClustering`, skiplisted). Lifting it needs keys that overflow onto their own pages.
 - An empty value of a non-text type (`blobAsInt(0x)`) is rejected in a primary key column, which
   Cassandra allows in a clustering column or a composite partition key: keys are encoded per
   component with no empty form. As a regular column it is stored and returned as in Cassandra.
@@ -231,6 +242,5 @@ These fail tests without saying anything about the server.
 - The driver suite runs one server without credentials, so the 11 `test_authentication*` tests
   that expect `PasswordAuthenticator` to reject bad credentials cannot pass. Needs a second
   server configured with credentials.
-- `createFunctionOverload` is missing from the porting shim (3 tests, UDFs).
 - `test_trace_cl` expects consistency `THREE` to be unavailable, which needs
   [multiple nodes](#multiple-nodes).

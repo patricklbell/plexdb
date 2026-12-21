@@ -1676,7 +1676,9 @@ namespace cql::planner {
             });
         }
         if (!functions::is_known(name)) {
-            return fail_selection(l, PlanError::Invalid, AutoString8("Unknown function ") + AutoString8(fn.function_name));
+            const String8 similarity = "similarity_";
+            bool          is_vector  = name.length >= similarity.length && String8(name.c_str, similarity.length) == similarity;
+            return fail_selection(l, PlanError::Invalid, is_vector ? AutoString8(UNSUPPORTED_VECTOR_SEARCH) : AutoString8("Unknown function ") + AutoString8(fn.function_name));
         }
         AutoString8 lowered = AutoString8(name);
         to_lowercase_inplace(lowered);

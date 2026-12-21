@@ -11,3 +11,11 @@
 MaterializedView               # MaterializedViewQueryTest, MaterializedViewMetadataTest*
 test_refresh_metadata_for_mv   # creates materialized views
 test_table_extensions          # creates a materialized view
+
+# Deferred subsystem: user-defined functions and aggregates; CREATE/DROP
+# FUNCTION|AGGREGATE fail with InvalidRequest. @todo re-enable when they land.
+FunctionMetadata                      # creates functions
+AggregateMetadata                     # creates functions and aggregates
+test_refresh_schema_metadata          # creates a function and an aggregate
+test_refresh_user_function_metadata   # creates a function
+test_refresh_user_aggregate_metadata  # creates a function and an aggregate

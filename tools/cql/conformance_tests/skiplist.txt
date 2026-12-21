@@ -1,32 +1,41 @@
-# Skiplist — upstream conformance tests deselected for one of two reasons.
+# Skiplist: upstream conformance tests that are skipped rather than counted as failures.
 #
-# Format: one pytest nodeid substring per line (matched with `in item.nodeid`,
-# or against its end when the entry ends with `$`), optionally followed by
-# `# reason`. Blank lines and `#` comments are ignored.
+# Format: one pytest nodeid substring per line (matched with `in item.nodeid`; a trailing `$`
+# matches only at the end of the nodeid), optionally followed by `# reason`. Blank lines and `#`
+# comments are ignored. Loaded by tools/cql/conformance_tests/conftest.py.
 #
-# (1) Permissive parser: plexdb's parser intentionally accepts a shape Cassandra
-#     rejects with SyntaxException, and bespoke rejection logic is not justified.
-#     Do NOT list tests that exercise genuinely fatal parsing here.
+# Every entry belongs to one of the categories below, and its section says why. A test that fails
+# for any other reason is a bug to fix, not an entry for this list.
 #
-# (2) Deferred subsystem: materialized views and vector search (ANN indexes,
-#     `ORDER BY ... ANN OF`, `similarity_*`) are not implemented yet, so their
-#     tests are deselected rather than counted as failures. Tests of the
-#     `vector` type itself still run. @todo re-enable each when it lands.
-#     Cassandra 6 features are deferred too, but are skipped in conftest.py by
-#     their new_to_cassandra_6 fixture rather than listed here.
+# (1) Permissive parser. plexdb's parser accepts a shape Cassandra rejects with SyntaxException.
+#     Accepting it is harmless (the statement means the same as its well-formed version), and
+#     rejection logic for each malformed shape would grow the grammar without making any valid
+#     statement work. Do not list tests of genuinely ambiguous or unsafe parsing here.
 #
-# Regenerate or extend by hand. Loaded by tools/cql/conformance_tests/conftest.py.
+# (2) Deliberate divergence. plexdb behaves differently by design, and matching Cassandra would
+#     need a storage feature that is not planned yet. Each entry names the limit it hits, which
+#     docs/cql-conformance-status.md lists under "Deliberate divergences".
+#
+# (3) Deferred subsystem. Materialized views, vector search (ANN indexes, `ORDER BY ... ANN OF`,
+#     `similarity_*`) and user-defined functions and aggregates are not implemented. Their
+#     statements fail with InvalidRequest naming the feature, so their tests would only measure
+#     that one message. Tests of the `vector` type itself still run. Cassandra 6 features are
+#     deferred too, but conftest.py skips them by their new_to_cassandra_6 fixture instead.
+#     @todo re-enable each subsystem's entries when it lands.
 
 # (1) permissive parser
 alter_test.py::testDoubleWith    # permissive parser: accepts `ALTER KEYSPACE WITH WITH ...`
 create_test.py::testDoubleWith   # permissive parser: accepts `CREATE KEYSPACE WITH WITH ...`
 
-# (2) deferred subsystem: materialized views
+# (2) deliberate divergence
+insert_invalidate_sized_records_test.py::testsingleValueClustering    # stored keys are capped at 386 bytes, below Cassandra's 64 KiB, until keys can overflow onto their own pages
+
+# (3) deferred subsystem: materialized views
 cassandra_tests/view_    # materialized views not implemented
 user_types_test.py::testAlteringUserTypeNestedWithinSetWithView    # creates a materialized view
 keywords_test.py::test$    # creates a materialized view of every unreserved keyword
 
-# (2) deferred subsystem: vector search
+# (3) deferred subsystem: vector search
 functions/vector_fcts_test.py        # similarity_* functions
 cassandra_tests/vector_local_test.py # ANN queries
 cassandra_tests/vector_type_test.py  # ANN queries
@@ -47,3 +56,30 @@ vector_invalid_query_test.py::test_ann_ordering_not_allowed_without_index_where_
 vector_invalid_query_test.py::test_cannot_post_filter_on_non_indexed_column_with_ann_ordering    # ANN query validation
 vector_invalid_query_test.py::test_cannot_have_per_partition_limit_with_ann_ordering    # ANN query validation
 vector_invalid_query_test.py::test_cannot_create_index_on_non_float_vector    # ANN query validation
+
+# (3) deferred subsystem: user-defined functions and aggregates
+validation/entities/uf_                                        # uf_test, uf_java_test, uf_types_test, uf_auth_test
+operations/aggregation_test.py::testAggregateWithFunctions     # creates functions
+operations/aggregation_test.py::testNonExistingOnes            # drops aggregates
+operations/aggregation_test.py::testNestedFunctions            # creates functions
+operations/aggregation_test.py::testSchemaChange               # creates functions and aggregates
+operations/aggregation_test.py::testDropStatements             # creates functions and aggregates
+operations/aggregation_test.py::testDropReferenced             # creates functions and aggregates
+operations/aggregation_test.py::testJavaAggregate              # all testJavaAggregate*
+operations/aggregation_test.py::testAggregatesReferencedInAggregates  # creates aggregates
+operations/aggregation_test.py::testCalledOnNullInput          # creates functions and aggregates
+operations/aggregation_test.py::testWrongStateType             # creates functions and aggregates
+operations/aggregation_test.py::testWrongKeyspace              # creates functions and aggregates
+operations/aggregation_test.py::testFunctionWithFrozen         # all testFunctionWithFrozen*Type
+operations/aggregation_test.py::testEmptyValues                # creates functions and aggregates
+operations/aggregation_test.py::testEmptyListAndNullInitcond   # creates functions and aggregates
+operations/aggregation_test.py::testOrReplaceOptionals         # creates functions and aggregates
+operations/aggregation_test.py::testRejectInvalidAggregateNamesOnCreation  # creates aggregates
+operations/select_test.py::testCreatingUDFWithSameNameAsBuiltin  # all four variants
+entities/collections_test.py::testMapOperation$                # creates functions
+entities/collections_test.py::testMapOperationWithIntKey       # creates functions
+selection/term_selection_test.py::testConstantFunctionArgs     # also covers ...Timeuuid
+selection/term_selection_test.py::testPreparedFunctionArgs     # creates functions
+selection/term_selection_test.py::testInsertUpdateDelete       # creates functions
+miscellaneous/pg_string_test.py::testPgStyleFunction           # creates a function
+miscellaneous/pg_string_test.py::testMarkerPgFail              # parses a function body

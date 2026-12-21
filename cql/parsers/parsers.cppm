@@ -14,6 +14,8 @@ export namespace cql::parsers {
     struct ParseResult {
         Optional<Statement> statement;
         AutoString8         err;
+        // `err` rejects a statement plexdb recognises but does not support; it is not a syntax error
+        bool unsupported = false;
     };
 
     ParseResult parse(String8 bytes);
