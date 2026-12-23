@@ -23,6 +23,10 @@
 #     reset_io_buffer then discards them. Any read that ends inside a 6-byte
 #     segment header misaligns the stream into a spurious "CRC mismatch on
 #     header" and a defunct connection. Rewinding keeps the partial header.
+#   - the authentication tests (AUTH_TESTS) expect the external cluster to
+#     be configured with PasswordAuthenticator and a cassandra/cassandra
+#     superuser, as CCM would configure it. They run in a second pass against
+#     a server started with --auth-file; every other test runs without auth.
 #   - a two-line ccmlib/hcd_cluster.py stub, because the pip-published `ccm`
 #     package predates HCD (Hyper-Converged Database) support that the
 #     driver's test/integration/__init__.py imports unconditionally at
@@ -175,17 +179,29 @@ if [ -f "$SKIPLIST_FILE" ]; then
     done < "$SKIPLIST_FILE"
 fi
 
-# ── Start server ──────────────────────────────────────────────────────────
+# ── Server ────────────────────────────────────────────────────────────────
 DB_DIR="$(mktemp -d)"
-"$BINARY" "$DB_DIR/test.db" --port "$PORT" --no-uring > "$DB_DIR/server.log" 2>&1 &
-SERVER_PID=$!
-cleanup() {
+SERVER_PID=""
+# start_server <name> [server options...]: a fresh database per pass
+start_server() {
+    local name="$1"
+    shift
+    "$BINARY" "$DB_DIR/$name.db" --port "$PORT" --no-uring "$@" > "$DB_DIR/$name.log" 2>&1 &
+    SERVER_PID=$!
+    sleep 1
+}
+stop_server() {
+    [ -n "$SERVER_PID" ] || return 0
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+}
+cleanup() {
+    stop_server
     rm -rf "$DB_DIR"
 }
 trap cleanup EXIT
-sleep 1
+echo "cassandra:cassandra" > "$DB_DIR/credentials"
 
 # ── Run the driver's own integration suite, unmodified ───────────────────
 export USE_CASS_EXTERNAL=1
@@ -195,10 +211,27 @@ export CLUSTER_IP=127.0.0.1
 
 cd "$DRIVER_DIR"
 
-run_pytest() {
-    python3 -m pytest "tests/integration/${TEST_PATH}" -v --tb=short --no-header -p no:warnings \
+# Tests that need a server with PasswordAuthenticator, relative to tests/integration/.
+AUTH_TESTS="standard/test_authentication.py"
+
+pytest_pass() {
+    python3 -m pytest "$@" -v --tb=short --no-header -p no:warnings \
         --continue-on-collection-errors \
         ${K_EXPR:+-k "$K_EXPR"}
+}
+
+run_pytest() {
+    local rc=0
+    start_server main
+    pytest_pass "tests/integration/${TEST_PATH}" --ignore="tests/integration/$AUTH_TESTS" || rc=$?
+    stop_server
+    if [[ "$AUTH_TESTS" == "$TEST_PATH" || "$AUTH_TESTS" == "${TEST_PATH%/}/"* ]]; then
+        start_server auth --auth-file "$DB_DIR/credentials"
+        # exit code 5: the -k filter selected nothing in this pass
+        pytest_pass "tests/integration/$AUTH_TESTS" || { local auth_rc=$?; [ "$auth_rc" = 5 ] || rc=$auth_rc; }
+        stop_server
+    fi
+    return $rc
 }
 
 if [ -n "$MUSTPASS_FILE" ] || [ -n "$OUTPUT_MUSTPASS" ]; then

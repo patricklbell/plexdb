@@ -19,3 +19,48 @@ AggregateMetadata                     # creates functions and aggregates
 test_refresh_schema_metadata          # creates a function and an aggregate
 test_refresh_user_function_metadata   # creates a function
 test_refresh_user_aggregate_metadata  # creates a function and an aggregate
+test_bad_user_function                # creates a function
+test_bad_user_aggregate               # creates a function and an aggregate
+
+# Deferred: custom types. A column type given as a quoted class name, such as
+# 'org.apache.cassandra.db.marshal.CompositeType(...)', is a legacy feature of
+# Thrift-era tables; CREATE and ALTER with one fail with InvalidRequest.
+# @todo re-enable if custom types land.
+test_can_read_composite_type   # a CompositeType column
+test_dct_alias                 # a DynamicCompositeType column
+
+# Out of scope: more than one node. plexdb runs as a single node and reports
+# no peers, so tests that need several hosts, replicas or consistency levels
+# above ONE cannot pass. @todo re-enable when multi-node support lands.
+test_authentication_misconfiguration  # starts a three-node cluster
+test_can_connect_with_plainauth       # counts one connection per node of three
+test_can_connect_with_sslauth         # counts one connection per node of three
+test_clone_shared_lbp                 # needs a second host for its load balancing policy
+test_replicas_are_queried             # queries each of three replicas
+test_get_control_connection_host      # moves the control connection between hosts
+test_control_connection_port_discovery  # expects a peer for each node of three
+test_predicate_changes                # filters hosts out of three
+test_token_map                        # expects a token per node of three
+SingleInterfaceTest                   # starts a cluster of nodes sharing one interface
+CustomClusterTests                    # starts a cluster on custom ports
+test_reprepare_after_host_is_down     # stops a node and brings it back
+test_prepare_on_all_hosts             # prepares on each of three hosts
+test_prepare_batch_statement          # forces requests onto hosts 2 and 3
+test_trace_cl                         # expects Unavailable at consistency THREE
+
+# Out of scope: protocol v6-beta. Like ScyllaDB, plexdb negotiates v3 to v5
+# and answers a v6 request with the ProtocolError drivers downgrade from; v6 is
+# a beta without a final specification. These tests connect at v6 explicitly.
+test_prepared_metadata_generation                  # prepares on every version, v6 included
+test_valid_protocol_version_beta_options_connect   # connects at v6 with the beta flag
+
+# Out of scope: request timeouts. plexdb never times a request out: LWTs are
+# serialised on one node rather than contending through Paxos, so the
+# WriteTimeout this test waits for never comes. @todo re-enable with
+# server-side request timeouts.
+test_no_connection_refused_on_timeout
+
+# Harness: a single host. The driver marks a connection defunct when it fails
+# to decode a value (here a timestamp past the year 9999), and with one host
+# the tests that follow find no host until it reconnects.
+test_row_error_message

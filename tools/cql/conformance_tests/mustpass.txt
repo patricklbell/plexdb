@@ -1,5 +1,5 @@
 # Mustpass list — tests that must pass to prevent regressions.
-# Generated: 2026-12-21
+# Generated: 2026-12-23
 # Regenerate: tools/cql/conformance_tests/run.sh -o tools/cql/conformance_tests/mustpass.txt
 #
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/auth/batch_auth_test.py::testconditionalStatementAfterUnconditionalRequiresSelect

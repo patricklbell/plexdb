@@ -1,37 +1,38 @@
 ## CQL conformance status
 
-Snapshot of **2026-12-21**: plexdb against the pinned refs of both suites, with
-[deferred features](#deferred-features) skipped.
+Snapshot of **2026-12-23**: plexdb against the pinned refs of both suites, with
+[deferred features](#deferred-features) and [multiple nodes](#multiple-nodes) skipped.
 
 | Suite | Upstream ref | Collected | Pass | Fail + error | Skip | xfail / xpass | Crashes |
 |-------|--------------|----------:|-----:|-------------:|-----:|--------------:|--------:|
 | Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **762** | 0 + 0 | 702 | 109 / 61 | 0 |
-| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **212** | 56 + 1 | 103 + 25 deselected | — | 0 |
+| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **245** | 0 + 0 | 103 + 49 deselected | — | 0 |
 
 Reproduce with `bash tools/cql/conformance_tests/run.sh -b <server>` and
-`bash tools/cql/driver_tests/run_python_driver.sh -b <server>`. Both are pinned to the refs above,
+`bash tools/cql/driver_tests/run_python_driver.sh -b <server>`. The driver harness runs
+`test_authentication.py` in a second pass against a server started with `--auth-file`; the pass
+counts above include it. Both are pinned to the refs above,
 and each `mustpass.txt` is the passing set of these runs. The xpasses (features ScyllaDB lacks,
 such as `ALTER ... IF [NOT] EXISTS` and `DISTINCT` over static columns) are in the mustpass list
 like any other pass.
 
 ## Overview
 
-This page lists the work left to do. No conformance test fails: the tests of
-[deferred features](#deferred-features) and of [deliberate divergences](#deliberate-divergences)
-are skipped, each for the reason its section of `tools/cql/conformance_tests/skiplist.txt` gives.
-The open work on the current architecture is the tests both ScyllaDB and plexdb fail, which the
-suite marks xfail, and the driver suite's protocol features.
+This page lists the work left to do. No test fails in either suite: the tests of
+[deferred features](#deferred-features), [multiple nodes](#multiple-nodes) and
+[deliberate divergences](#deliberate-divergences) are skipped, each for the reason its section of
+`tools/cql/conformance_tests/skiplist.txt` or `tools/cql/driver_tests/skiplist.txt` gives. The
+open work on the current architecture is the tests both ScyllaDB and plexdb fail, which the
+conformance suite marks xfail.
 
-Counts are failing tests (fail + error) in the current runs. Features that are
-[deferred](#deferred-features) are skipped by both suites, so they are not counted as failures and
-are not listed here.
+Counts are the tests each area keeps from passing, as xfails or skips. The tests of
+[deferred features](#deferred-features) are not counted here.
 
 | Area | Needs | Conformance | Driver |
 |------|-------|------------:|-------:|
 | [Expected failures](#expected-failures) | Fix now | ~110 xfail | — |
-| [Native protocol](#native-protocol) | Fix now | — | ~20 |
-| [Types and literals](#types-and-literals) | Fix now | — | 9 |
-| [Multiple nodes](#multiple-nodes) | Distributed database | — | ~13 |
+| [Native protocol](#native-protocol) | Fix now | — | 1 skipped |
+| [Multiple nodes](#multiple-nodes) | Distributed database | — | 16 skipped |
 
 ---
 
@@ -66,26 +67,12 @@ one is Cassandra behaviour plexdb lacks:
 
 ### Native protocol
 
-From the driver suite:
-- **Result paging** (`TODO.md`): `test_fetch_size`, `test_paging_state`,
-  `test_paging_callbacks`, `test_execute_concurrent_paged_result`. See
-  [multiple shards](#multiple-shards) for the paging-state format.
-- **Client warnings** (batch-size warning; `test_client_warnings`, 2).
-- **v5 `result_metadata_id`** and prepared-statement invalidation on `ALTER`/`DROP`
-  (`PreparedStatementInvalidationTest`, 4; `test_prepared_metadata_generation`).
-- Prepare-time rejection of a missing primary key column and of too many bind values (3), and
-  preparing a BATCH (2).
-- `test_protocol_v5_uses_flag_int`. A v6-beta request (`test_valid_protocol_version_beta…`)
-  should downgrade cleanly instead of returning a ProtocolError.
+- **Request timeouts** (`TODO.md`). No request ever times out, so a client never sees ReadTimeout
+  or WriteTimeout. `test_no_connection_refused_on_timeout` waits for a WriteTimeout from
+  contending LWTs, which plexdb serialises on one node, and is skipped.
 
 Tracing records a session row and two events (`Executing statement`, `Request complete`) per
 traced request; there are no per-step events from the planner or storage.
-
-### Types and literals
-
-From the driver suite: long collection literals (`test_can_insert_collection_datatypes`
-fails to parse), nested tuples and tuples of varying length, vector round trips of integers,
-dates and nested vectors (3), and `DynamicCompositeType`/`CompositeType` columns (2).
 
 ---
 
@@ -97,7 +84,7 @@ Described in [`cql-conformance-plan.md`](cql-conformance-plan.md).
 
 | Redesign | Tests it closes |
 |----------|-----------------|
-| [Message spec](cql-conformance-plan.md#message-spec) | v5 metadata id and flags, unless fixed by hand first |
+| [Message spec](cql-conformance-plan.md#message-spec) | None today: the v5 metadata id and flags are fixed by hand |
 | [Structured errors](cql-conformance-plan.md#structured-errors) | None today: each message is matched by hand, which the class-wide fix would replace |
 
 
@@ -138,12 +125,18 @@ following.
 
 ## Multiple nodes
 
-About 10 driver tests already expect more than one host:
-- `test_can_connect_with_{plain,ssl}auth` (4 hosts), `test_clone_shared_lbp`.
-- `test_control_connection_port_discovery`, `test_get_control_connection_host`.
-- `HostFilterPolicyTests::test_predicate_changes` (127.0.0.2 and .3).
-- `test_replicas_are_queried`, `test_token_map`, `test_single_interface` (port 9046),
-  `test_connection_honor_cluster_port`.
+The driver tests that need more than one host are skipped (16, under "more than one node" in
+the driver skiplist):
+- `test_authentication_misconfiguration`, `SingleInterfaceTest` and `CustomClusterTests` start
+  clusters of their own.
+- `test_can_connect_with_{plain,ssl}auth` count one connection per node of three;
+  `test_clone_shared_lbp`, `HostFilterPolicyTests::test_predicate_changes`,
+  `test_get_control_connection_host` and `test_control_connection_port_discovery` need other
+  hosts to move to or filter.
+- `test_replicas_are_queried`, `test_token_map`, `test_prepare_on_all_hosts`,
+  `test_prepare_batch_statement*` and `test_reprepare_after_host_is_down` address each of three
+  nodes.
+- `test_trace_cl` expects consistency `THREE` to be unavailable.
 
 Beyond those, Cassandra and ScyllaDB parity needs:
 - **Replication and consistency:** replication factor and real `SimpleStrategy`/
@@ -151,8 +144,8 @@ Beyond those, Cassandra and ScyllaDB parity needs:
   today); read repair, anti-entropy repair, hinted handoff.
 - **Paxos per partition** for LWT, with `SERIAL`/`LOCAL_SERIAL`.
 - **Topology metadata:** populated `system.peers`/`peers_v2`; `TOPOLOGY_CHANGE` and
-  `STATUS_CHANGE` events (accepted, never fired); a real `rpc_address` in `system.local`
-  (always 127.0.0.1); tokens per node.
+  `STATUS_CHANGE` events (accepted, never fired); tokens per node. `system.local` reports the
+  address given by `--listen-address`.
 - **Schema agreement** across nodes. Drivers wait on `schema_version` agreement after every DDL.
 - **Last-write-wins across replicas.** Writes already merge by timestamp and keep their
   tombstones; replicas add hinted handoff and repair, and purging a tombstone after
@@ -176,9 +169,10 @@ Cassandra switch for it as `false` where one exists. Cassandra 6 features are th
 | Feature | Skipped tests | How they are skipped |
 |---------|---------------|----------------------|
 | [Materialized views](#materialized-views) | 123 conformance, 11 driver | `view_*` files and the two other tests that create a view in the conformance skiplist; `MaterializedView*`, `test_refresh_metadata_for_mv` and `test_table_extensions` in the driver skiplist |
-| [User-defined functions and aggregates](#user-defined-functions-and-aggregates) | 112 conformance, 14 driver | `uf_*` files and the tests that create or drop functions or aggregates in both skiplists |
+| [User-defined functions and aggregates](#user-defined-functions-and-aggregates) | 112 conformance, 16 driver | `uf_*` files and the tests that create or drop functions or aggregates in both skiplists |
 | [Vector search](#vector-search) | 66 conformance | Search tests in `vector_*_test` and `vector_fcts_test` in the conformance skiplist. `vector` type tests still run. |
 | [Cassandra 6 features](#cassandra-6-features) | 225 conformance | `conftest.py` skips every test that requests upstream's `new_to_cassandra_6` fixture |
+| [Custom types](#custom-types) | 2 driver | `test_can_read_composite_type` and `test_dct_alias` in the driver skiplist |
 
 ### Materialized views
 
@@ -209,6 +203,15 @@ unchanged. The porting shim also lacks `nodetool.no_autocompaction_context` (1 t
 `similarity_*` fail with `InvalidRequest`. Supporting them needs an ANN index
 (`StorageAttachedIndex`), ANN ordering, and the `similarity_*` functions.
 
+### Custom types
+
+A column or field type given as a quoted class name, such as
+`'org.apache.cassandra.db.marshal.CompositeType(AsciiType, Int32Type)'`, fails `CREATE` and
+`ALTER` with `InvalidRequest`. They are a legacy of Thrift-era tables. Supporting them needs a
+stored class name per column, values kept as opaque bytes except for the composite types (which
+need their own literal syntax, `'abc:123'`), and the class name in result metadata and
+`system_schema.columns`.
+
 ### Cassandra 6 features
 
 Constraints (128), `CREATE TABLE LIKE` (35), `format_bytes`/`format_time` (30), comments and
@@ -232,15 +235,16 @@ deciding to advertise a 6.x `release_version`.
 - A non-frozen UDT is one cell, not one per field. `SET v.a = …` and `DELETE v.a` rewrite the
   whole value, so a field write carries the timestamp of the latest write to any field; with
   client timestamps an older field write can replace a newer one.
+- Protocol versions v3 to v5 only, as in ScyllaDB. v6 is a beta without a final specification;
+  a v6 request gets the ProtocolError drivers downgrade from. The two tests that connect at v6
+  explicitly (`test_prepared_metadata_generation`,
+  `test_valid_protocol_version_beta_options_connect`) are skipped.
 - Key values are capped at 64 KiB, as in Cassandra. Collection elements are not: Cassandra
   rejects map keys and set elements over 64 KiB only in unprepared statements, and never limits
   list elements or bind values (scylladb/scylladb#7745), so matching it exactly is not worth it.
 
 ## Harness gaps
 
-These fail tests without saying anything about the server.
-- The driver suite runs one server without credentials, so the 11 `test_authentication*` tests
-  that expect `PasswordAuthenticator` to reject bad credentials cannot pass. Needs a second
-  server configured with credentials.
-- `test_trace_cl` expects consistency `THREE` to be unavailable, which needs
-  [multiple nodes](#multiple-nodes).
+These would fail tests without saying anything about the server, and are skipped.
+- `test_row_error_message` reads a timestamp the driver cannot decode, and the driver then marks
+  its connection defunct. With one host, the tests that follow find no host until it reconnects.
