@@ -107,6 +107,11 @@ TEST_CASE("Generated tables are computed on read and filtered by key", "[cql][en
     CHECK(local.rows[0] == "local, 5.0.8");
     CHECK(select(d, "SELECT key FROM system.local WHERE key = 'other';").rows.length == 0);
 
+    d.database.node.address = Array<U8, 4>{10, 1, 2, 3};
+    auto addresses          = select(d, "SELECT rpc_address, broadcast_address, listen_address FROM system.local;");
+    REQUIRE(addresses.rows.length == 1);
+    CHECK(addresses.rows[0] == "10.1.2.3, 10.1.2.3, 10.1.2.3");
+
     auto virtual_keyspaces = select(d, "SELECT keyspace_name FROM system_virtual_schema.keyspaces;");
     CHECK(has_row(virtual_keyspaces, "system_views"));
     CHECK(has_row(virtual_keyspaces, "system_virtual_schema"));

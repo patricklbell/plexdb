@@ -37,7 +37,7 @@ namespace {
             : port(static_cast<U16>(p)) {
             socket = socket_open();
             socket_set_option(socket, SocketOption::Reuse, true);
-            socket_bind(socket, port);
+            socket_bind(socket, Array<U8, 4>{127, 0, 0, 1}, port);
             socket_listen(socket, 128);
         }
 

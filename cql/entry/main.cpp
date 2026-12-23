@@ -49,6 +49,7 @@ int main(int argc, char* argv[]) {
 
     U64 db_path_arg                 = argparse::add_positional(arg_parser, "db_path", "Path to the database file");
     U64 port_arg                    = argparse::add_option(arg_parser, "--port", "-p", "TCP port to listen on", "9042");
+    U64 listen_address_arg          = argparse::add_option(arg_parser, "--listen-address", "-l", "IPv4 address to listen on, which system.local reports to clients", "127.0.0.1");
     U64 checkpoint_interval_arg     = argparse::add_option(arg_parser, "--checkpoint-interval", "-c", "Maximum number of transactions held in-memory before writing to database", "1000");
     U64 page_cache_pages_arg        = argparse::add_option(arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536");
     U64 max_connection_requests_arg = argparse::add_option(arg_parser, "--max-connection-requests", "", "Maximum requests of one connection executing concurrently", "128");
@@ -74,12 +75,17 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    String8 db_path             = argparse::get_positional(args, db_path_arg);
-    U16     port                = u16_from_str(argparse::get_option(args, port_arg));
-    U64     checkpoint_interval = u64_from_str(argparse::get_option(args, checkpoint_interval_arg));
-    U64     page_cache_pages    = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
-    bool    no_uring            = argparse::has_flag(args, no_uring_arg);
-    U64     wal_initial_bytes   = u64_from_str(argparse::get_option(args, wal_initial_bytes_arg));
+    String8                db_path             = argparse::get_positional(args, db_path_arg);
+    U16                    port                = u16_from_str(argparse::get_option(args, port_arg));
+    U64                    checkpoint_interval = u64_from_str(argparse::get_option(args, checkpoint_interval_arg));
+    U64                    page_cache_pages    = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
+    bool                   no_uring            = argparse::has_flag(args, no_uring_arg);
+    U64                    wal_initial_bytes   = u64_from_str(argparse::get_option(args, wal_initial_bytes_arg));
+    Optional<Array<U8, 4>> listen_address      = os::parse_ipv4(AutoString8(argparse::get_option(args, listen_address_arg)).c_str);
+    if (!listen_address) {
+        println("Invalid listen address");
+        return 1;
+    }
     if (port == 0) {
         println("Invalid port");
         return 1;
@@ -148,7 +154,11 @@ int main(int argc, char* argv[]) {
             .page_cache_pages    = page_cache_pages,
             .wal_initial_bytes   = wal_initial_bytes,
         };
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {.native_port = port}, .timestamp_clock = {}};
+        engine::Database database{
+            .pager = &pager, .schemas = {},
+                 .node = {.address = *listen_address, .native_port = port},
+                 .timestamp_clock = {}
+        };
         prepared::PreparedCache prepared_statements;
 
         if (aio::run(io_poll, open_database(database, file_io_ctx, files, pager_config), file_io_consumer)) {

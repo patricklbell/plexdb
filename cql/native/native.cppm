@@ -76,7 +76,7 @@ export namespace cql::native {
             if (!os::socket_set_option(socket, os::SocketOption::Reuse, true)) {
                 return {"failed to set reuse on server socket"};
             }
-            if (!os::socket_bind(socket, port)) {
+            if (!os::socket_bind(socket, database.node.address, port)) {
                 return {"failed to bind server socket"};
             }
             if (!os::socket_listen(socket, 128)) {

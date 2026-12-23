@@ -30,9 +30,12 @@ export namespace plexdb::os {
     bool   socket_set_option(Handle socket, SocketOption option, bool enabled);
     bool   socket_set_timeout(Handle socket, int timeout_ms);
     bool   socket_connect(Handle socket, const char* host, U16 port);
-    bool   socket_bind(Handle socket, U16 port);
-    bool   socket_listen(Handle socket, int backlog);
-    Handle socket_accept(Handle socket);
+    // `address` is an IPv4 address, most significant byte first
+    bool socket_bind(Handle socket, Array<U8, 4> address, U16 port);
+    // Parses a dotted-quad IPv4 address such as "127.0.0.1".
+    Optional<Array<U8, 4>> parse_ipv4(const char* text);
+    bool                   socket_listen(Handle socket, int backlog);
+    Handle                 socket_accept(Handle socket);
 
     SocketResult socket_send(Handle socket, const void* data, U32 length);
     SocketResult socket_receive(Handle socket, void* data, U32 length);

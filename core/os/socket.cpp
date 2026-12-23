@@ -98,17 +98,26 @@ namespace plexdb::os {
         return ::connect(fd, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
 
-    bool socket_bind(Handle socket, U16 port) {
+    bool socket_bind(Handle socket, Array<U8, 4> address, U16 port) {
         int         fd = handle_to_fd(socket);
         sockaddr_in addr{};
         addr.sin_family      = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_addr.s_addr = htonl(U32(address[0]) << 24 | U32(address[1]) << 16 | U32(address[2]) << 8 | U32(address[3]));
         addr.sin_port        = htons(port);
         return ::bind(fd, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
 
     bool socket_listen(Handle socket, int backlog) {
         return ::listen(handle_to_fd(socket), backlog) == 0;
+    }
+
+    Optional<Array<U8, 4>> parse_ipv4(const char* text) {
+        in_addr addr{};
+        if (inet_pton(AF_INET, text, &addr) != 1) {
+            return {};
+        }
+        U32 host = ntohl(addr.s_addr);
+        return Array<U8, 4>{U8(host >> 24), U8(host >> 16), U8(host >> 8), U8(host)};
     }
 
     Handle socket_accept(Handle socket) {
@@ -283,17 +292,26 @@ namespace plexdb::os {
         return ::connect(s, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
 
-    bool socket_bind(Handle socket, U16 port) {
+    bool socket_bind(Handle socket, Array<U8, 4> address, U16 port) {
         SOCKET      s = handle_to_sock(socket);
         sockaddr_in addr{};
         addr.sin_family      = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_addr.s_addr = htonl(U32(address[0]) << 24 | U32(address[1]) << 16 | U32(address[2]) << 8 | U32(address[3]));
         addr.sin_port        = htons(port);
         return ::bind(s, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
 
     bool socket_listen(Handle socket, int backlog) {
         return ::listen(handle_to_sock(socket), backlog) == 0;
+    }
+
+    Optional<Array<U8, 4>> parse_ipv4(const char* text) {
+        in_addr addr{};
+        if (InetPtonA(AF_INET, text, &addr) != 1) {
+            return {};
+        }
+        U32 host = ntohl(addr.s_addr);
+        return Array<U8, 4>{U8(host >> 24), U8(host >> 16), U8(host >> 8), U8(host)};
     }
 
     Handle socket_accept(Handle socket) {

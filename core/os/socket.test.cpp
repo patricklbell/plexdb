@@ -19,6 +19,34 @@ namespace {
     }
 }
 
+TEST_CASE("IPv4 addresses parse most significant byte first", "[plexdb.os.socket]") {
+    Optional<Array<U8, 4>> a = parse_ipv4("10.1.2.254");
+    REQUIRE(a);
+    CHECK((*a)[0] == 10);
+    CHECK((*a)[1] == 1);
+    CHECK((*a)[2] == 2);
+    CHECK((*a)[3] == 254);
+    CHECK_FALSE(parse_ipv4("10.1.2"));
+    CHECK_FALSE(parse_ipv4("256.0.0.1"));
+    CHECK_FALSE(parse_ipv4("localhost"));
+    CHECK_FALSE(parse_ipv4("::1"));
+}
+
+TEST_CASE("A socket bound to one address does not accept connections to another", "[plexdb.os.socket]") {
+    int    port = get_unique_port();
+    Socket listen_sock{socket_open()};
+    socket_set_option(listen_sock, SocketOption::Reuse, true);
+    REQUIRE(socket_bind(listen_sock, Array<U8, 4>{127, 0, 0, 1}, (U16)port));
+    REQUIRE(socket_listen(listen_sock, 1));
+
+    Socket other{socket_open()};
+    socket_set_timeout(other, 1000);
+    CHECK_FALSE(socket_connect(other, "127.1.2.9", (U16)port));
+    Socket same{socket_open()};
+    socket_set_timeout(same, 1000);
+    CHECK(socket_connect(same, "127.0.0.1", (U16)port));
+}
+
 TEST_CASE("Socket simple client-server exchange", "[plexdb.os.socket]") {
     int port = get_unique_port();
 
@@ -27,7 +55,7 @@ TEST_CASE("Socket simple client-server exchange", "[plexdb.os.socket]") {
 
     Socket listen_sock{socket_open()};
     socket_set_option(listen_sock, SocketOption::Reuse, true);
-    socket_bind(listen_sock, (U16)port);
+    socket_bind(listen_sock, Array<U8, 4>{127, 0, 0, 1}, (U16)port);
     socket_listen(listen_sock, 1);
     socket_set_timeout(listen_sock, 2000);
 
@@ -80,7 +108,7 @@ TEST_CASE("Socket recv timeout", "[plexdb.os.socket]") {
 
     Socket listen_sock{socket_open()};
     socket_set_option(listen_sock, SocketOption::Reuse, true);
-    socket_bind(listen_sock, (U16)port);
+    socket_bind(listen_sock, Array<U8, 4>{127, 0, 0, 1}, (U16)port);
     socket_listen(listen_sock, 1);
     socket_set_timeout(listen_sock, 3000);
 
@@ -113,7 +141,7 @@ TEST_CASE("Socket multiple rapid connections", "[plexdb.os.socket]") {
 
     Socket listen_sock{socket_open()};
     socket_set_option(listen_sock, SocketOption::Reuse, true);
-    socket_bind(listen_sock, (U16)port);
+    socket_bind(listen_sock, Array<U8, 4>{127, 0, 0, 1}, (U16)port);
     socket_listen(listen_sock, 32);
     socket_set_option(listen_sock, SocketOption::NonBlocking, true);
 
@@ -155,7 +183,7 @@ TEST_CASE("Socket send_all sends complete data", "[plexdb.os.socket]") {
 
     Socket listen_sock{socket_open()};
     socket_set_option(listen_sock, SocketOption::Reuse, true);
-    socket_bind(listen_sock, (U16)port);
+    socket_bind(listen_sock, Array<U8, 4>{127, 0, 0, 1}, (U16)port);
     socket_listen(listen_sock, 1);
     socket_set_timeout(listen_sock, 2000);
 
@@ -202,7 +230,7 @@ TEST_CASE("Socket handles empty connection (connect and close)", "[plexdb.os.soc
 
     Socket listen_sock{socket_open()};
     socket_set_option(listen_sock, SocketOption::Reuse, true);
-    socket_bind(listen_sock, (U16)port);
+    socket_bind(listen_sock, Array<U8, 4>{127, 0, 0, 1}, (U16)port);
     socket_listen(listen_sock, 1);
     socket_set_timeout(listen_sock, 2000);
 
@@ -233,7 +261,7 @@ TEST_CASE("Socket handles partial data", "[plexdb.os.socket]") {
 
     Socket listen_sock{socket_open()};
     socket_set_option(listen_sock, SocketOption::Reuse, true);
-    socket_bind(listen_sock, (U16)port);
+    socket_bind(listen_sock, Array<U8, 4>{127, 0, 0, 1}, (U16)port);
     socket_listen(listen_sock, 1);
     socket_set_timeout(listen_sock, 2000);
 
@@ -279,7 +307,7 @@ TEST_CASE("Socket handles binary data with null bytes", "[plexdb.os.socket]") {
 
     Socket listen_sock{socket_open()};
     socket_set_option(listen_sock, SocketOption::Reuse, true);
-    socket_bind(listen_sock, (U16)port);
+    socket_bind(listen_sock, Array<U8, 4>{127, 0, 0, 1}, (U16)port);
     socket_listen(listen_sock, 1);
     socket_set_timeout(listen_sock, 2000);
 

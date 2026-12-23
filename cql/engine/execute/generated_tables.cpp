@@ -18,9 +18,9 @@ namespace cql::engine {
         return ColumnValue{AutoString8(s)};
     }
 
-    static ColumnValue loopback() {
+    static ColumnValue address_of(const LocalNode& node) {
         Inet address;
-        address.v4 = Array<U8, 4>{127, 0, 0, 1};
+        address.v4 = node.address;
         return ColumnValue{move(address)};
     }
 
@@ -30,13 +30,13 @@ namespace cql::engine {
 
         row[L::key]                     = text("local");
         row[L::bootstrapped]            = text("COMPLETED");
-        row[L::broadcast_address]       = loopback();
+        row[L::broadcast_address]       = address_of(node);
         row[L::broadcast_port]          = ColumnValue{S32(node.native_port)};
         row[L::cluster_name]            = text("cql");
         row[L::cql_version]             = text("3.4.7");
         row[L::data_center]             = text("datacenter1");
         row[L::host_id]                 = ColumnValue{UUID{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}};
-        row[L::listen_address]          = loopback();
+        row[L::listen_address]          = address_of(node);
         row[L::listen_port]             = ColumnValue{S32(node.native_port)};
         row[L::native_protocol_version] = text("5");
         row[L::partitioner]             = text("org.apache.cassandra.dht.Murmur3Partitioner");
@@ -44,7 +44,7 @@ namespace cql::engine {
         // @note must be consistent with the advertised protocol (v5) and CQL (3.4.7) versions:
         // drivers ignore a host offering v5 that reports a release before 4.0
         row[L::release_version] = text("5.0.8");
-        row[L::rpc_address]     = loopback();
+        row[L::rpc_address]     = address_of(node);
         row[L::rpc_port]        = ColumnValue{S32(node.native_port)};
         row[L::schema_version]  = ColumnValue{schema.digest};
         DynamicSet<NestedColumnValue> tokens{};

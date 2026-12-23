@@ -38,6 +38,7 @@ int main(int argc, char* argv[]) {
     auto arg_parser = argparse::create_parser("resp", "Redis serialization protocol (RESP) compatible key-value server");
 
     U64 port_arg      = argparse::add_option(arg_parser, "--port", "-p", "TCP port to listen on", "6379");
+    U64 address_arg   = argparse::add_option(arg_parser, "--listen-address", "-l", "IPv4 address to listen on", "127.0.0.1");
     U64 no_uring_arg  = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
     U64 in_memory_arg = argparse::add_flag(arg_parser, "--in-memory", "", "Run without persistence (no database file)");
     U64 path_arg      = argparse::add_optional_positional(arg_parser, "path", "Database file path (required without --in-memory)");
@@ -62,8 +63,13 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    U16  port     = u16_from_str(argparse::get_option(args, port_arg));
-    bool no_uring = argparse::has_flag(args, no_uring_arg);
+    U16                    port           = u16_from_str(argparse::get_option(args, port_arg));
+    bool                   no_uring       = argparse::has_flag(args, no_uring_arg);
+    Optional<Array<U8, 4>> listen_address = os::parse_ipv4(AutoString8(argparse::get_option(args, address_arg)).c_str);
+    if (!listen_address) {
+        println("Invalid listen address");
+        return 1;
+    }
     if (port == 0) {
         println("Invalid port");
         return 1;
@@ -77,7 +83,7 @@ int main(int argc, char* argv[]) {
 
     if (in_memory) {
         engine::InMemoryEngine engine{};
-        Optional<String8>      err = resp::run(port, engine, on_ready, !no_uring, interrupt, io_poll);
+        Optional<String8>      err = resp::run(*listen_address, port, engine, on_ready, !no_uring, interrupt, io_poll);
         if (err) {
             println(*err);
         }

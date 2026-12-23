@@ -58,9 +58,11 @@ export namespace cql::engine {
     // database
     //   @todo guard publishing once requests run on more than one thread
     // ========================================================================
-    // What system.local reports about the node serving the database.
+    // The node serving the database: the address and port it listens on, which system.local
+    // reports.
     struct LocalNode {
-        U16 native_port = 9042;
+        Array<U8, 4> address     = {127, 0, 0, 1};
+        U16          native_port = 9042;
     };
 
     // Hands out write timestamps, in microseconds, each greater than the last: with one writer at a
