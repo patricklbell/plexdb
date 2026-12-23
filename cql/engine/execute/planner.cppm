@@ -218,9 +218,11 @@ export namespace cql::planner {
     // Non-key predicates go to filter.predicates and set needs_allow_filtering.
     Pair<RowLocator, FilterPlan> build_row_locator(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx);
 
-    SelectPlan   plan_select(const Select& stmt, const schema::Table& tbl, const EvalContext& ctx);
-    MutationPlan plan_update(const Update& stmt, const schema::Table& tbl, const EvalContext& ctx);
-    MutationPlan plan_delete(const Delete& stmt, const schema::Table& tbl, const EvalContext& ctx);
+    SelectPlan plan_select(const Select& stmt, const schema::Table& tbl, const EvalContext& ctx);
+    // The selection alone; empty when it is invalid or cannot be lowered without bind values.
+    Optional<ProjectionPlan> plan_projection(const Select& stmt, const schema::Table& tbl, const EvalContext& ctx);
+    MutationPlan             plan_update(const Update& stmt, const schema::Table& tbl, const EvalContext& ctx);
+    MutationPlan             plan_delete(const Delete& stmt, const schema::Table& tbl, const EvalContext& ctx);
 
     bool table_has_counter(const schema::Table& tbl);
 

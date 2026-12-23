@@ -62,7 +62,8 @@ export namespace cql::engine {
 
     // A SELECT's rows went to the request's RowSink.
     struct Rows {
-        U64 count = 0;
+        U64              count        = 0;
+        DynamicArray<U8> paging_state = {}; // where the next page starts; empty after the last page
     };
 
     struct KeyspaceSet {

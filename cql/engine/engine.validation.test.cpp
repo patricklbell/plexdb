@@ -255,3 +255,80 @@ TEST_CASE("A batch is held to its size limit by the cells it writes", "[cql][eng
     exec(d, same_row);
     CHECK(failure_of(d, many_rows) == String8("Batch too large"));
 }
+
+TEST_CASE("A batch past the warning threshold warns the client and is applied", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v text);");
+    exec(d, "CREATE TABLE ks.u (k int PRIMARY KEY, v text);");
+    AutoString8 value(U64(100));
+    for (U64 i = 0; i < value.length; i++) {
+        value.c_str[i] = 'x';
+    }
+    auto batch = [&](U64 rows, bool two_tables) {
+        AutoString8 out("BEGIN BATCH ");
+        for (U64 i = 0; i < rows; i++) {
+            String8 table = two_tables && i % 2 == 1 ? String8("ks.u") : String8("ks.t");
+            out           = out + String8("INSERT INTO ") + table + String8(fmt(" (k, v) VALUES (%llu, '", (unsigned long long)i)) + value + String8("'); ");
+        }
+        return out + String8("APPLY BATCH;");
+    };
+    auto warnings_of = [&](String8 cql) {
+        CollectedRows           collected;
+        engine::ExecutionResult result = run(d, cql, collect_rows(collected));
+        CHECK(!type_matches_tag<engine::Failure>(result));
+        return move(collected.warnings);
+    };
+
+    // under 5 KiB of values: no warning
+    CHECK(warnings_of(batch(10, false)).length == 0);
+
+    DynamicArray<AutoString8> warned = warnings_of(batch(60, true));
+    REQUIRE(warned.length == 1);
+    CHECK(contains(String8(warned[0]), "Batch for [ks.t, ks.u] is of size "));
+    CHECK(contains(String8(warned[0]), "exceeding specified threshold of 5120 bytes"));
+    // the even rows of the second batch and rows 0 to 9 of the first
+    CHECK(rows_of(d, "SELECT count(*) FROM ks.t;") == "35");
+    CHECK(rows_of(d, "SELECT count(*) FROM ks.u;") == "30");
+
+    // one statement is never held to the batch thresholds
+    AutoString8 big(U64(6000));
+    for (U64 i = 0; i < big.length; i++) {
+        big.c_str[i] = 'y';
+    }
+    CHECK(warnings_of(AutoString8("BEGIN BATCH INSERT INTO ks.t (k, v) VALUES (0, '") + big + String8("'); APPLY BATCH;")).length == 0);
+}
+
+TEST_CASE("Parentheses around one term make a tuple where a tuple is expected and group otherwise", "[cql][engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, one frozen<tuple<int>>, two frozen<tuple<int, int>>, nested frozen<tuple<tuple<tuple<int>>>>, b frozen<tuple<boolean>>, l list<frozen<tuple<int>>>, v int);");
+
+    exec(d, "INSERT INTO ks.t (k, one, two, nested, b, l, v) VALUES (0, (1), (2), (((3))), (True), [(4), (5)], (6));");
+    CHECK(rows_of(d, "SELECT one, two, nested, b, l, v FROM ks.t WHERE k = 0;") == "(1), (2, null), (((3))), (1), [(4), (5)], 6"); // the helper prints true as 1
+
+    // spaces inside the parentheses; parentheses inside a tuple group an element that is not one
+    exec(d, "UPDATE ks.t SET two = ( ( 7 ) , 8 ) WHERE k = (1);");
+    CHECK(rows_of(d, "SELECT two FROM ks.t WHERE k = 1;") == "(7, 8)");
+    exec(d, "UPDATE ks.t SET one = ( 9 ) WHERE k = 1;");
+    CHECK(rows_of(d, "SELECT one FROM ks.t WHERE k = 1;") == "(9)");
+    CHECK(rows_of(d, "SELECT k FROM ks.t WHERE one = (9) ALLOW FILTERING;") == "1");
+
+    // a tuple that does not fit its column
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, one) VALUES (2, (1, 2));").length > 0);
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, nested) VALUES (2, ((3)));").length > 0);
+    CHECK(rows_of(d, "SELECT k FROM ks.t WHERE k = 2;") == "");
+
+    // a string in parentheses is a tuple of that string, not the tuple's string form
+    exec(d, "CREATE TABLE ks.s (k int PRIMARY KEY, t frozen<tuple<text>>, u frozen<tuple<text, int>>);");
+    exec(d, "INSERT INTO ks.s (k, t, u) VALUES (0, ('a:b:c'), 'x:1');");
+    CHECK(rows_of(d, "SELECT t, u FROM ks.s;") == "(a:b:c), (x, 1)");
+
+    exec(d, "CREATE TABLE ks.m (k int PRIMARY KEY, m map<boolean, boolean>, t frozen<tuple<map<boolean, int>>>);");
+    exec(d, "INSERT INTO ks.m (k, m, t) VALUES (0, {True: False}, ({false: 1}));");
+    CHECK(rows_of(d, "SELECT m, t FROM ks.m;") == "{1: 0}, ({0: 1})"); // the helper prints booleans as 0 and 1
+
+    // a cast still reads as one, and `(true)` is a term, not a cast to a type named true
+    exec(d, "INSERT INTO ks.t (k, v) VALUES (3, (int) 4);");
+    CHECK(rows_of(d, "SELECT v FROM ks.t WHERE k = 3;") == "4");
+}

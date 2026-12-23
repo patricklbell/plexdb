@@ -58,6 +58,9 @@ export namespace cql {
                 MapLiteral, SetLiteral, ListOrVectorLiteral, UdtLiteral, TupleLiteral,
                 FunctionCall, ArithmeticOperation, TypeHint, ColumnValue>>
             value;
+        // How many pairs of parentheses enclose the term alone: `(x)` groups `x`, except where
+        // a tuple is expected, where it is the tuple of `x`.
+        U8 parentheses = 0;
     };
 
     struct TermWithIdentifiers {
@@ -71,7 +74,8 @@ export namespace cql {
 
         // this custom constructor unwraps a term -> twi, used to unify the parsing
         // @warn requires that type index needs to match term
-        explicit TermWithIdentifiers(Term&& t) noexcept {
+        explicit TermWithIdentifiers(Term&& t) noexcept
+            : parentheses(t.parentheses) {
             value.index = t.value.index;
             if (t.value.index < decltype(t.value)::static_count) {
                 visit(t.value, [&](auto& v) {
@@ -93,6 +97,7 @@ export namespace cql {
                 FunctionCall, ArithmeticOperation, TypeHint,
                 TOIArithmeticOperation, AutoString8>>
             value;
+        U8  parentheses = 0; // as in Term
     };
 
     // ========================================================================
@@ -661,6 +666,8 @@ export namespace cql {
         "Materialized views are not supported (materialized_views_enabled is false)";
     inline constexpr const char* UNSUPPORTED_CUSTOM_INDEXES =
         "Custom and storage-attached indexes, including vector indexes, are not supported";
+    inline constexpr const char* UNSUPPORTED_CUSTOM_TYPES =
+        "Custom types (a column type given as a quoted class name) are not supported";
     inline constexpr const char* UNSUPPORTED_VECTOR_SEARCH =
         "Vector search (ORDER BY ... ANN OF and similarity_* functions) is not supported";
 

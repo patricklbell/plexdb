@@ -2295,6 +2295,38 @@ TEST_CASE("Conformance: INSERT tuple literal", "[cql.conformance.parser]") {
     }
 }
 
+TEST_CASE("Parentheses around one term are counted on the term, and a cast needs its operand", "[cql.conformance.parser]") {
+    auto r = parse("INSERT INTO ks.t (k, a, b, c, d, e) VALUES (1, (2), ((3)), (true), (text) 'x', (int)(4));").statement;
+    REQUIRE(r.has_value());
+    auto& nv = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
+    REQUIRE(nv.values.length == 6);
+    CHECK(nv.values[0].parentheses == 0);
+    CHECK(nv.values[1].parentheses == 1);
+    CHECK(type_matches_tag<Literal>(nv.values[1].value));
+    CHECK(nv.values[2].parentheses == 2);
+    // a parenthesized term is not a cast to a user type named true
+    CHECK(nv.values[3].parentheses == 1);
+    CHECK(type_matches_tag<Literal>(nv.values[3].value));
+    CHECK(type_matches_tag<TypeHint>(nv.values[4].value));
+    REQUIRE(type_matches_tag<TypeHint>(nv.values[5].value));
+    CHECK(get<TypeHint>(nv.values[5].value).operand.parentheses == 1);
+
+    auto many = parse("INSERT INTO ks.t (k, a) VALUES (1, (1, (2)));").statement;
+    REQUIRE(many.has_value());
+    auto& tuple = get<TupleLiteral>(get<Insert::NamesValues>(get<Insert>(many->value).insert_clause).values[1].value);
+    CHECK(tuple.elements[1].parentheses == 1);
+}
+
+TEST_CASE("A brace literal keyed by a boolean is a map, keyed by a name a user type", "[cql.conformance.parser]") {
+    auto r = parse("INSERT INTO ks.t (k, a, b, c, d) VALUES (1, {True: False}, {false : true}, {trueish: 1}, {\"true\": 1});").statement;
+    REQUIRE(r.has_value());
+    auto& nv = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
+    CHECK(type_matches_tag<MapLiteral>(nv.values[1].value));
+    CHECK(type_matches_tag<MapLiteral>(nv.values[2].value));
+    CHECK(type_matches_tag<UdtLiteral>(nv.values[3].value));
+    CHECK(type_matches_tag<UdtLiteral>(nv.values[4].value));
+}
+
 TEST_CASE("Conformance: UUID literals", "[cql.conformance.parser]") {
     SECTION("UUID in INSERT VALUES (digit-leading)") {
         auto r = parse("INSERT INTO ks.t (k, u) VALUES (1, 4d481800-4c5f-11e1-82e0-3f484de45426);").statement;

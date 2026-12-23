@@ -303,6 +303,9 @@ TEST_CASE("Statements of unsupported features fail as invalid requests", "[cql][
         "CREATE MATERIALIZED VIEW ks.mv AS SELECT * FROM ks.t WHERE k IS NOT NULL PRIMARY KEY (k);",
         "CREATE CUSTOM INDEX ON ks.t (v) USING 'StorageAttachedIndex';",
         "SELECT k FROM ks.t ORDER BY v ANN OF [1.0, 2.0] LIMIT 1;",
+        "CREATE TABLE ks.c (a int PRIMARY KEY, b 'org.apache.cassandra.db.marshal.CompositeType(AsciiType, Int32Type)');",
+        "CREATE TABLE ks.d (k int PRIMARY KEY, \"C1\" 'DynamicCompositeType(s => UTF8Type, i => Int32Type)', c2 text);",
+        "ALTER TABLE ks.t ADD c 'BytesType';",
     };
     for (const char* cql : statements) {
         INFO(cql);
@@ -310,6 +313,11 @@ TEST_CASE("Statements of unsupported features fail as invalid requests", "[cql][
         REQUIRE(type_matches_tag<engine::Failure>(result));
         CHECK(get<engine::Failure>(result).kind == engine::FailureKind::Invalid);
     }
+    auto custom = prepared::parse(d.database, "CREATE TABLE ks.c (a int PRIMARY KEY, b 'BytesType');", "");
+    REQUIRE(type_matches_tag<engine::Failure>(custom));
+    CHECK(String8(get<engine::Failure>(custom).message) == String8(UNSUPPORTED_CUSTOM_TYPES));
+    // quoted strings elsewhere in a table definition are options, not types
+    exec(d, "CREATE TABLE ks.o (a int PRIMARY KEY, b text) WITH comment = 'x' AND compaction = {'class': 'SizeTieredCompactionStrategy'};");
     auto similarity = run(d, "SELECT similarity_cosine(v, v) FROM ks.t;", discard_rows());
     REQUIRE(type_matches_tag<engine::Failure>(similarity));
     CHECK(String8(get<engine::Failure>(similarity).message) == String8(UNSUPPORTED_VECTOR_SEARCH));

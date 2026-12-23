@@ -38,8 +38,12 @@ namespace cql::test {
         push_back(rows.rows, move(text));
     }
 
+    static void collect_warning(void* context, String8 message) {
+        push_back(static_cast<CollectedRows*>(context)->warnings, AutoString8(message));
+    }
+
     engine::RowSink collect_rows(CollectedRows& rows) {
-        return {.context = &rows, .begin = collect_begin, .row = collect_row};
+        return {.context = &rows, .begin = collect_begin, .row = collect_row, .warn = collect_warning};
     }
 
     static void ignore_begin(void*, const engine::ResultSpec&) {
@@ -48,7 +52,7 @@ namespace cql::test {
     }
 
     engine::RowSink discard_rows() {
-        return {.context = nullptr, .begin = ignore_begin, .row = ignore_row};
+        return {.context = nullptr, .begin = ignore_begin, .row = ignore_row, .warn = nullptr};
     }
 
     static void load(Database& d) {
@@ -80,12 +84,12 @@ namespace cql::test {
         load(d);
     }
 
-    static coroutine::Task<engine::ExecutionResult> execute(Database* d, String8 cql, engine::RowSink sink, Optional<String8> user) {
+    static coroutine::Task<engine::ExecutionResult> execute(Database* d, String8 cql, engine::RowSink sink, Optional<String8> user, engine::PageRequest page = {}) {
         auto pr = parsers::parse(cql);
         if (!pr.statement) {
             co_return engine::Failure{.kind = engine::FailureKind::SyntaxError, .message = AutoString8(cql)};
         }
-        co_return co_await engine::execute(d->database, *pr.statement, "", sink, engine::RequestOptions{.timestamp_us = {}, .user = user});
+        co_return co_await engine::execute(d->database, *pr.statement, "", sink, engine::RequestOptions{.timestamp_us = {}, .user = user, .page = page});
     }
 
     engine::ExecutionResult run(Database& d, String8 cql, engine::RowSink sink) {
@@ -94,6 +98,37 @@ namespace cql::test {
 
     engine::ExecutionResult run_as(Database& d, String8 user, String8 cql, engine::RowSink sink) {
         return run_test_task(execute(&d, cql, sink, user));
+    }
+
+    engine::ExecutionResult run_page(Database& d, String8 cql, engine::PageRequest page, engine::RowSink sink) {
+        return run_test_task(execute(&d, cql, sink, {}, page));
+    }
+
+    PagedRows select_pages(Database& d, String8 cql, U64 page_size) {
+        INFO(cql);
+        PagedRows        out;
+        DynamicArray<U8> state;
+        do {
+            CollectedRows page;
+            auto          result = run_page(d, cql, {
+                                                        .size = page_size, .state = {state.ptr, state.length}
+            },
+                                            collect_rows(page));
+            if (type_matches_tag<engine::Failure>(result)) {
+                FAIL(get<engine::Failure>(result).message);
+            }
+            REQUIRE(type_matches_tag<engine::Rows>(result));
+            engine::Rows& rows = get<engine::Rows>(result);
+            REQUIRE(rows.count == page.rows.length);
+            CHECK(rows.count <= page_size);
+            push_back(out.page_lengths, rows.count);
+            for (AutoString8& row : page.rows) {
+                push_back(out.rows, move(row));
+            }
+            state = move(rows.paging_state);
+            REQUIRE(out.page_lengths.length <= 100000);
+        } while (state.length > 0);
+        return out;
     }
 
     void exec(Database& d, String8 cql) {

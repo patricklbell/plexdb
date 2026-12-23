@@ -67,6 +67,7 @@ target_sources(plexdb_cql
             engine/row_sink.cppm
             engine/execute/planner.cppm
             engine/execute/select.cppm
+            engine/execute/paging.cppm
             language/codec.cppm
             language/column_value.cppm
             engine/execute/evaluator.cppm
@@ -122,6 +123,8 @@ target_sources(plexdb_cql
         engine/result.cpp
         engine/execute/planner.cpp
         engine/execute/select.cpp
+        engine/execute/paging.cpp
+        engine/row_sink.cpp
         language/codec.cpp
         language/column_value.cpp
         engine/execute/evaluator.cpp

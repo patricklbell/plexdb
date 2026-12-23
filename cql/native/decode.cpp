@@ -467,7 +467,7 @@ namespace cql::native {
                     return Term{.value = move(lit)};
                 }
             } else if constexpr (SameAs<T, type::Vector>) {
-                U64                 width = codec::fixed_width(v.element);
+                U64                 width = codec::vector_element_width(v.element);
                 const U8*           p     = data;
                 const U8*           end   = data + len;
                 ListOrVectorLiteral lit{};
@@ -575,8 +575,11 @@ namespace cql::native {
             out.params.page_size = read_s32(r);
         }
         if (flags & query_flags::PAGING_STATE) {
-            out.params.has_paging = true;
-            skip_value(r);
+            const U8* data   = nullptr;
+            S32       length = read_bytes(r, data);
+            if (length > 0) {
+                out.params.paging_state = {data, U64(length)};
+            }
         }
         if (flags & query_flags::SERIAL_CONSISTENCY) {
             (void)read_u16(r);

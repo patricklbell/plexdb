@@ -6,6 +6,7 @@ export module cql.engine;
 export import cql.engine.database;
 export import cql.engine.result;
 export import cql.engine.row_sink;
+export import cql.engine.execute.paging;
 
 import cql.column_types;
 import cql.language.statements;
@@ -19,7 +20,8 @@ using namespace plexdb;
 export namespace cql::engine {
     struct RequestOptions {
         Optional<S64>     timestamp_us;
-        Optional<String8> user; // the role the client logged in as; absent without authentication
+        Optional<String8> user;      // the role the client logged in as; absent without authentication
+        PageRequest       page = {}; // which page of a SELECT's rows to return
     };
 
     // `keyspace` resolves unqualified names. USE returns the new keyspace in KeyspaceSet.

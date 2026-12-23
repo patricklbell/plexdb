@@ -1057,7 +1057,9 @@ namespace cql::parsers {
 
         struct curly_literal {
             static constexpr auto rule = [] {
-                auto is_udt  = dsl::peek(dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<':'>);
+                // @note `{true: x}` is a map: a key that reads as a constant is one
+                auto boolean = (kw_true | kw_false) + dsl::peek_not(dsl::ascii::alpha_digit_underscore);
+                auto is_udt  = dsl::peek(dsl::peek_not(boolean) + dsl::p<identifier> + dsl::p<ws> + dsl::lit_c<':'>);
                 auto is_set  = dsl::peek_not(dsl::lit_c<'}'>);
                 auto content = is_udt >> dsl::p<udt_literal_inner> | is_set >> dsl::p<map_or_set_literal_inner>;
                 return dsl::lit_c<'{'> >> dsl::p<ws> + dsl::opt(content) + dsl::p<ws> + dsl::lit_c<'}'>;
@@ -1075,6 +1077,7 @@ namespace cql::parsers {
             static constexpr auto value = lexy::callback<Term>(
                 [](DynamicArray<Term>&& elems) -> Term {
                     if (elems.length == 1) {
+                        elems[0].parentheses = U8(min(U32(elems[0].parentheses) + 1, U32(MAX_U8)));
                         return move(elems[0]);
                     }
                     return Term{.value = TupleLiteral{.elements = move(elems)}};
@@ -1084,7 +1087,10 @@ namespace cql::parsers {
 
         struct type_hint_term {
             static constexpr auto rule = [] {
-                auto cast_head = dsl::peek(dsl::lit_c<'('> + dsl::p<ws> + dsl::p<data_type> + dsl::p<ws> + dsl::lit_c<')'>);
+                // @note `(true)` would read as a cast to a user type named true: a cast is followed by
+                // its operand, a parenthesized term by what follows a term
+                auto term_follows = dsl::peek_not(dsl::lit_c<','> / dsl::lit_c<')'> / dsl::lit_c<']'> / dsl::lit_c<'}'> / dsl::lit_c<':'> / dsl::lit_c<';'>) + dsl::peek_not(dsl::eof);
+                auto cast_head    = dsl::peek(dsl::lit_c<'('> + dsl::p<ws> + dsl::p<data_type> + dsl::p<ws> + dsl::lit_c<')'> + dsl::p<ws> + term_follows);
                 return cast_head >> dsl::lit_c<'('> + dsl::p<ws> + dsl::p<data_type> + dsl::p<ws> + dsl::lit_c<')'> + dsl::p<ws> + dsl::recurse<term_expr>;
             }();
             static constexpr auto value = lexy::callback<Term>(
@@ -2946,6 +2952,16 @@ namespace cql::parsers {
             static constexpr auto value = lexy::noop;
         };
 
+        // A column of a table or field of a type declared as `name 'class'`
+        struct custom_type_stmt {
+            static constexpr auto rule = [] {
+                auto name_end   = dsl::ascii::alnum / dsl::lit_c<'_'> / dsl::lit_c<'"'>;
+                auto class_name = name_end + dsl::ascii::space + dsl::p<ws> + dsl::lit_c<'\''>;
+                return dsl::p<ws> + (kw_create | kw_alter) + dsl::p<ws> + (kw_table | kw_type) + word_end + skip_to(class_name);
+            }();
+            static constexpr auto value = lexy::noop;
+        };
+
         // `ORDER BY ... ANN OF`
         struct vector_search_stmt {
             static constexpr auto rule = [] {
@@ -2974,6 +2990,9 @@ namespace cql::parsers {
         }
         if (lexy::match<grammar::vector_search_stmt>(input)) {
             return UNSUPPORTED_VECTOR_SEARCH;
+        }
+        if (lexy::match<grammar::custom_type_stmt>(input)) {
+            return UNSUPPORTED_CUSTOM_TYPES;
         }
         return nullptr;
     }

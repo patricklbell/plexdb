@@ -280,7 +280,30 @@ namespace cql::io {
         return {};
     }
 
+    // `(x)` for a tuple receiver: the tuple whose first element is `x`, the rest null.
+    static Optional<ColumnValue> resolve_one_element_tuple(const Evaluated& eval, const type::Tuple& tup, const EvalContext& ctx) {
+        if (tup.elements.length == 0) {
+            return {};
+        }
+        Evaluated element           = eval;
+        element.parentheses         = U8(eval.parentheses - 1);
+        Optional<ColumnValue> first = resolve_evaluated(element, tup.elements[0], ctx);
+        if (!first) {
+            return {};
+        }
+        DynamicArray<NestedColumnValue> arr{};
+        push_back(arr, NestedColumnValue{move(*first)});
+        for (U64 i = 1; i < tup.elements.length; i++) {
+            push_back(arr, NestedColumnValue{ColumnValue{Null{}}});
+        }
+        return ColumnValue{move(arr)};
+    }
+
     Optional<ColumnValue> resolve_evaluated(const Evaluated& eval, const type::Type& cdtype, const EvalContext& ctx) {
+        // @note a value that is already typed, such as a bound one, has no parentheses of its own
+        if (eval.parentheses > 0 && type_matches_tag<type::Tuple>(cdtype.value) && !type_matches_tag<ColumnValue>(eval.value)) {
+            return resolve_one_element_tuple(eval, get<type::Tuple>(cdtype.value), ctx);
+        }
         return visit(eval.value, [&](const auto& cv) -> Optional<ColumnValue> {
             using T = Decay<decltype(cv)>;
             if constexpr (SameAs<T, JsonText>) {
@@ -353,7 +376,10 @@ namespace cql::io {
                 if (!type_matches_tag<type::Tuple>(cdtype.value)) {
                     return {};
                 }
-                const auto&                     tup = get<type::Tuple>(cdtype.value);
+                const auto& tup = get<type::Tuple>(cdtype.value);
+                if (cv.elements.length > tup.elements.length) {
+                    return {};
+                }
                 DynamicArray<NestedColumnValue> arr{};
                 for (U64 i = 0; i < tup.elements.length; i++) {
                     if (i < cv.elements.length) {

@@ -1931,6 +1931,38 @@ namespace cql::planner {
         return {};
     }
 
+    // Lowers the selection into `projection`; SELECT * selects the table's columns. False with
+    // `result` set when a selector is invalid.
+    static bool lower_selection(const Select& stmt, const schema::Table& tbl, const EvalContext& ctx, ProjectionPlan& projection, PlanResult& result) {
+        SelectionLowering lowering{.tbl = tbl, .ctx = ctx, .projection = projection, .result = result};
+        for (const auto& sc : stmt.select.clauses) {
+            AutoString8   label;
+            Optional<U32> node = lower_selector(lowering, sc.column, false, label);
+            if (!node) {
+                return false;
+            }
+            push_back(projection.outputs, *node);
+            push_back(projection.labels, move(label));
+        }
+        if (projection.outputs.length == 0) {
+            for (U64 ci : tbl.select_star_col_indices) {
+                push_back(projection.nodes, SelectNode{.value = SelectNode::Column{ci}, .type = tbl.cols[ci].type});
+                push_back(projection.outputs, U32(projection.nodes.length - 1));
+                push_back(projection.labels, AutoString8(tbl.cols[ci].name));
+            }
+        }
+        return true;
+    }
+
+    Optional<ProjectionPlan> plan_projection(const Select& stmt, const schema::Table& tbl, const EvalContext& ctx) {
+        ProjectionPlan projection;
+        PlanResult     result;
+        if (!lower_selection(stmt, tbl, ctx, projection, result)) {
+            return {};
+        }
+        return projection;
+    }
+
     SelectPlan plan_select(const Select& stmt, const schema::Table& tbl, const EvalContext& ctx) {
         SelectPlan plan{};
 
@@ -2094,15 +2126,8 @@ namespace cql::planner {
             }
         }
 
-        SelectionLowering lowering{.tbl = tbl, .ctx = ctx, .projection = plan.projection, .result = plan.result};
-        for (const auto& sc : stmt.select.clauses) {
-            AutoString8   label;
-            Optional<U32> node = lower_selector(lowering, sc.column, false, label);
-            if (!node) {
-                return plan;
-            }
-            push_back(plan.projection.outputs, *node);
-            push_back(plan.projection.labels, move(label));
+        if (!lower_selection(stmt, tbl, ctx, plan.projection, plan.result)) {
+            return plan;
         }
 
         auto add_needed = [&](U64 ci) {

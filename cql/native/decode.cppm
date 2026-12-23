@@ -56,14 +56,14 @@ export namespace cql::native {
     S64 read_be_s64(const U8* p);
 
     struct QueryParameters {
-        U16                consistency   = 0;
-        U32                flags         = 0;
-        DynamicArray<Term> values        = {};
-        bool               skip_metadata = false;
-        S32                page_size     = -1;
-        bool               has_paging    = false;
-        Optional<S64>      timestamp     = {};
-        Optional<String8>  keyspace      = {};
+        U16                  consistency   = 0;
+        U32                  flags         = 0;
+        DynamicArray<Term>   values        = {};
+        bool                 skip_metadata = false;
+        S32                  page_size     = -1;
+        TArrayView<const U8> paging_state  = {nullptr, 0}; // empty for the first page
+        Optional<S64>        timestamp     = {};
+        Optional<String8>    keyspace      = {};
     };
 
     struct RawValue {

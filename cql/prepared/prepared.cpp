@@ -14,6 +14,8 @@ import cql.column_types;
 import cql.engine.execute.name_resolution;
 import cql.engine.schema;
 import cql.engine.execute.planner;
+import cql.engine.execute.select;
+import cql.engine.execute.mutation;
 import cql.engine.execute.functions;
 import cql.engine.schema.types;
 import cql.language;
@@ -50,6 +52,8 @@ namespace cql::prepared {
         Emit&                emit;
         AutoString8          error{""};
         AutoString8          missing_table{""}; // set when a referenced table does not exist
+        U64                  markers           = 0;
+        U64                  selection_markers = 0; // in a SELECT's selection
 
         bool resolving() const {
             return schema != nullptr;
@@ -78,6 +82,7 @@ namespace cql::prepared {
 
         void found(BindSlot slot, const BindMarker& m, const type::Type& t, String8 name) {
             slot.marker = &m;
+            markers++;
             emit(slot, t, m.identifier.length ? String8(m.identifier) : name);
         }
 
@@ -655,9 +660,11 @@ namespace cql::prepared {
 
         void walk_select(Select& s) {
             use_table(s.from);
+            U64 before = markers;
             for (auto& c : s.select.clauses) {
                 walk_selector(c.column);
             }
+            selection_markers = markers - before;
             if (s.where) {
                 walk_where(*s.where);
             }
@@ -698,6 +705,7 @@ namespace cql::prepared {
     struct BindCollection {
         DynamicArray<BindVariable> variables;
         AutoString8                error{""}; // set when a marker cannot be typed (unknown column, uninferable position)
+        bool                       selection_has_markers = false;
     };
 
     static BindCollection collect_bind_variables(schema::Schema& schema, const Statement& statement, String8 current_keyspace) {
@@ -710,6 +718,7 @@ namespace cql::prepared {
         // @note the walker only reads the statement when collecting
         BindWalker<decltype(emit)> walker{.schema = &schema, .keyspace = current_keyspace, .emit = emit};
         walker.walk(const_cast<Statement&>(statement));
+        out.selection_has_markers = walker.selection_markers > 0;
         if (walker.error.length > 0) {
             out.error = move(walker.error);
         } else if (walker.missing_table.length > 0 && marker_count > 0) {
@@ -894,6 +903,82 @@ namespace cql::prepared {
         return out;
     }
 
+    // Fills in what `entry` derives from the schema; `entry.query` and `entry.keyspace` are set.
+    // Fails when the statement does not prepare against `schema`.
+    static Optional<engine::Failure> derive(PreparedStatement& entry, schema::Schema& schema) {
+        auto pr = parsers::parse(String8(entry.query));
+        if (!pr.statement) {
+            return parse_failure(pr);
+        }
+        String8        keyspace = String8(entry.keyspace);
+        BindCollection binds    = collect_bind_variables(schema, *pr.statement, keyspace);
+        if (binds.error.length > 0) {
+            return invalid(move(binds.error));
+        }
+        entry.table_keyspace       = AutoString8("");
+        entry.table                = AutoString8("");
+        bool selection_has_markers = binds.selection_has_markers;
+        entry.bind_variables       = move(binds.variables);
+        entry.pk_indices           = {};
+        entry.result               = {};
+        entry.schema_version       = schema.version;
+
+        // a statement on a table prepares only while the table exists
+        Optional<engine::Failure> failure;
+        visit(pr.statement->value, [&](const auto& stmt) {
+            using T               = RemoveCVRef<decltype(stmt)>;
+            const TableName* name = nullptr;
+            if constexpr (SameAs<T, Insert>) {
+                name    = &stmt.table;
+                failure = engine::insert_prepare_failure(schema, stmt, keyspace);
+            } else if constexpr (SameAs<T, Update> || SameAs<T, Delete>) {
+                name = &stmt.table;
+            } else if constexpr (SameAs<T, Select>) {
+                name = &stmt.from;
+                // @note the selection's values, and so its metadata, may depend on bound values
+                if (!selection_has_markers) {
+                    entry.result = engine::describe_select(schema, stmt, keyspace);
+                }
+            }
+            if (name == nullptr || failure) {
+                return;
+            }
+            ResolvedTable resolved = resolve_table(schema, *name, keyspace, SameAs<T, Select> ? Access::Read : Access::Write);
+            if (resolved.failure) {
+                failure = move(resolved.failure);
+                return;
+            }
+            entry.table_keyspace = AutoString8(resolved.keyspace_name);
+            entry.table          = AutoString8(name->table_name);
+            entry.pk_indices     = partition_key_bind_indices(*resolved.table, entry.bind_variables);
+        });
+        if (failure) {
+            return failure;
+        }
+        engine::ResultSpec spec{
+            .keyspace = "", .table = "", .columns = {nullptr, 0}
+        };
+        if (entry.result) {
+            spec = {
+                .keyspace = String8(entry.result->keyspace), .table = String8(entry.result->table), .columns = {entry.result->columns.ptr, entry.result->columns.length}
+            };
+        }
+        entry.result_metadata_id = engine::result_metadata_id(spec);
+        return {};
+    }
+
+    static bool same_bind_variables(const DynamicArray<BindVariable>& a, const DynamicArray<BindVariable>& b) {
+        if (a.length != b.length) {
+            return false;
+        }
+        for (U64 i = 0; i < a.length; i++) {
+            if (a[i].name != b[i].name || !(a[i].type == b[i].type) || a[i].in_list != b[i].in_list) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     PrepareResult prepare(PreparedCache& cache, engine::Database& database, String8 query, String8 keyspace) {
         ZoneScopedN("prepared::prepare");
         U64             id     = prepared_id_for(query, keyspace);
@@ -908,61 +993,19 @@ namespace cql::prepared {
             return Prepared{.id = id, .statement = existing};
         }
 
-        auto pr = parsers::parse(query);
-        if (!pr.statement) {
-            return parse_failure(pr);
+        PreparedStatement derived{.query = AutoString8(query), .keyspace = AutoString8(keyspace)};
+        if (Optional<engine::Failure> failure = derive(derived, schema)) {
+            return move(*failure);
         }
-
-        BindCollection binds = collect_bind_variables(schema, *pr.statement, keyspace);
-        if (binds.error.length > 0) {
-            return invalid(move(binds.error));
-        }
-
         if (existing == nullptr && cache.count >= MAX_LIVE_PREPARED_STATEMENTS) {
             evict_one_prepared(cache);
         }
         if (existing == nullptr) {
             cache.count++;
         }
-
         // Fresh entry, or a stale one (schema changed since it was derived) refreshed in place.
         auto& entry = (existing != nullptr) ? *existing : insert(cache.entries, id);
-        entry       = PreparedStatement{
-                  .query          = AutoString8(query),
-                  .keyspace       = AutoString8(keyspace),
-                  .table_keyspace = AutoString8(""),
-                  .table          = AutoString8(""),
-                  .bind_variables = move(binds.variables),
-                  .pk_indices     = {},
-                  .schema_version = schema.version,
-        };
-
-        visit(pr.statement->value, [&](const auto& stmt) {
-            using T               = RemoveCVRef<decltype(stmt)>;
-            const TableName* name = nullptr;
-            if constexpr (SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete>) {
-                name = &stmt.table;
-            } else if constexpr (SameAs<T, Select>) {
-                name = &stmt.from;
-            }
-            if (name == nullptr) {
-                return;
-            }
-            String8 ks_name      = statement_keyspace(name->keyspace_name, keyspace);
-            entry.table_keyspace = AutoString8(ks_name);
-            entry.table          = AutoString8(name->table_name);
-
-            auto ks = schema::read_keyspace(schema, ks_name).value;
-            if (ks == nullptr) {
-                return;
-            }
-            auto tbl = schema::read_table(*ks, name->table_name).value;
-            if (tbl == nullptr) {
-                return;
-            }
-            entry.pk_indices = partition_key_bind_indices(*tbl, entry.bind_variables);
-        });
-
+        entry       = move(derived);
         return Prepared{.id = id, .statement = &entry};
     }
 
@@ -971,9 +1014,22 @@ namespace cql::prepared {
             return nullptr;
         }
         PreparedStatement* statement = plexdb::find(cache.entries, id);
-        if (statement == nullptr || statement->schema_version != pin_durable(database).version->schema.version) {
+        if (statement == nullptr) {
             return nullptr;
         }
+        SchemaPin       pinned = pin_durable(database);
+        schema::Schema& schema = pinned.version->schema;
+        if (statement->schema_version == schema.version) {
+            return statement;
+        }
+        // A schema change the statement does not see, such as one to another table, leaves it
+        // prepared; one that changes its bind or result metadata makes the client prepare again,
+        // which is how drivers learn of the new metadata.
+        PreparedStatement derived{.query = AutoString8(statement->query), .keyspace = AutoString8(statement->keyspace)};
+        if (derive(derived, schema) || !same_bind_variables(derived.bind_variables, statement->bind_variables) || derived.result_metadata_id != statement->result_metadata_id) {
+            return nullptr;
+        }
+        *statement = move(derived);
         return statement;
     }
 

@@ -57,6 +57,30 @@ namespace cql::codec {
         return type_matches_tag<type::Basic>(t.value) ? fixed_width(get<type::Basic>(t.value)) : 0;
     }
 
+    U64 vector_element_width(const type::Type& t) {
+        if (type_matches_tag<type::Vector>(t.value)) {
+            const type::Vector& v = get<type::Vector>(t.value);
+            return U64(v.count) * vector_element_width(v.element);
+        }
+        if (!type_matches_tag<type::Basic>(t.value)) {
+            return 0;
+        }
+        switch (get<type::Basic>(t.value)) {
+            case type::Basic::boolean:
+            case type::Basic::int_:
+            case type::Basic::float_:
+            case type::Basic::bigint:
+            case type::Basic::timestamp:
+            case type::Basic::counter:
+            case type::Basic::double_:
+            case type::Basic::uuid:
+            case type::Basic::timeuuid:
+                return fixed_width(get<type::Basic>(t.value));
+            default:
+                return 0;
+        }
+    }
+
     bool holds(const ColumnValue& v, type::Basic b) {
         switch (b) {
             case type::Basic::boolean:
@@ -137,7 +161,7 @@ namespace cql::codec {
 
     static void append_vector_element(DynamicArray<U8>& out, const ColumnValue& v, const type::Type& element) {
         assert_true(!type_matches_tag<Null>(v), "vector elements cannot be null");
-        if (fixed_width(element) != 0) {
+        if (vector_element_width(element) != 0) {
             append_body(out, v, element);
             return;
         }
@@ -413,7 +437,7 @@ namespace cql::codec {
                 assert_true(p == end, "map value has trailing bytes");
                 return ColumnValue{move(out)};
             } else if constexpr (SameAs<T, type::Vector>) {
-                U64                             width = fixed_width(tv.element);
+                U64                             width = vector_element_width(tv.element);
                 DynamicArray<NestedColumnValue> out;
                 for (U64 i = 0; i < tv.count; i++) {
                     U64 element_len = width;

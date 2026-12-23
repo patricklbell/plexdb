@@ -46,6 +46,57 @@ namespace cql::engine {
         return {.kind = FailureKind::Invalid, .message = AutoString8("Missing mandatory PRIMARY KEY part ") + AutoString8(col_name), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
     }
 
+    static bool names_column(const DynamicArray<ColumnName>& names, String8 column) {
+        for (const ColumnName& name : names) {
+            if (name.identifier == column) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // An INSERT that sets a column other than the partition key and the static columns writes a
+    // clustering row, which needs the clustering key.
+    static bool insert_writes_clustering_row(const schema::Table& tbl, const DynamicArray<ColumnName>& names) {
+        for (const ColumnName& name : names) {
+            Optional<U64> ci = schema::find_column(tbl, name.identifier);
+            if (ci && tbl.cols[*ci].key_kind != schema::KeyKind::PartitionKey && !tbl.cols[*ci].is_static) {
+                return schema::has_clustering_keys(tbl);
+            }
+        }
+        return false;
+    }
+
+    // What makes an INSERT's column list invalid for `tbl`, whatever the values.
+    static Optional<Failure> insert_columns_failure(const schema::Keyspace& ks, const schema::Table& tbl, const DynamicArray<ColumnName>& names, U64 value_count) {
+        if (names.length != value_count) {
+            return insert_value_count_mismatch(ks.name, tbl.name);
+        }
+        for (U64 ni = 0; ni < names.length; ni++) {
+            if (!schema::find_column(tbl, names[ni].identifier)) {
+                return insert_unknown_column(ks.name, tbl.name, names[ni].identifier);
+            }
+            for (U64 nj = 0; nj < ni; nj++) {
+                if (names[nj].identifier == names[ni].identifier) {
+                    return insert_duplicate_column(ks.name, tbl.name, names[ni].identifier);
+                }
+            }
+        }
+        for (U64 ci : tbl.partition_key_col_indices) {
+            if (!names_column(names, tbl.cols[ci].name)) {
+                return missing_primary_key_part(ks.name, tbl.name, tbl.cols[ci].name);
+            }
+        }
+        if (insert_writes_clustering_row(tbl, names)) {
+            for (U64 ci : tbl.clustering_key_col_indices) {
+                if (!names_column(names, tbl.cols[ci].name)) {
+                    return missing_primary_key_part(ks.name, tbl.name, tbl.cols[ci].name);
+                }
+            }
+        }
+        return {};
+    }
+
     static Failure unset_on_key_column(String8 keyspace_name, String8 table_name, String8 col_name) {
         return {.kind = FailureKind::Invalid, .message = AutoString8("Invalid unset value for column ") + AutoString8(col_name), .keyspace = AutoString8(keyspace_name), .table = AutoString8(table_name)};
     }
@@ -1061,12 +1112,13 @@ namespace cql::engine {
         } else {
             names_values = &get<Insert::NamesValues>(stmt.insert_clause);
         }
-        // @note a string constant for a tuple column is the tuple's string form
+        // @note a string constant for a tuple column is the tuple's string form; in parentheses it is
+        // a tuple of one string
         Insert::NamesValues from_strings{};
         for (U64 i = 0; i < names_values->values.length && i < names_values->names.length; i++) {
             Optional<U64>  ci  = schema::find_column(*tbl, names_values->names[i].identifier);
             const Term&    val = names_values->values[i];
-            const Literal* lit = type_matches_tag<Literal>(val.value) ? &get<Literal>(val.value) : nullptr;
+            const Literal* lit = type_matches_tag<Literal>(val.value) && val.parentheses == 0 ? &get<Literal>(val.value) : nullptr;
             if (!ci || !type_matches_tag<type::Tuple>(tbl->cols[*ci].type.value) || !lit || !type_matches_tag<AutoString8>(lit->value)) {
                 continue;
             }
@@ -1083,8 +1135,8 @@ namespace cql::engine {
 
         co_return co_await [tx, ks, tbl, &stmt, ctx, time, target](const Insert::NamesValues& v) -> coroutine::Task<ExecutionResult> {
             {
-                if (v.names.length != v.values.length) {
-                    co_return insert_value_count_mismatch(ks->name, tbl->name);
+                if (Optional<Failure> failure = insert_columns_failure(*ks, *tbl, v.names, v.values.length)) {
+                    co_return move(*failure);
                 }
 
                 auto try_get_names_idx = [&v](const String8& q) -> Optional<U64> {
@@ -1095,24 +1147,6 @@ namespace cql::engine {
                     }
                     return {};
                 };
-
-                for (U64 ni = 0; ni < v.names.length; ni++) {
-                    bool found = false;
-                    for (const auto& col : tbl->cols) {
-                        if (!col.dropped && col.name == v.names[ni].identifier) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        co_return insert_unknown_column(ks->name, tbl->name, v.names[ni].identifier);
-                    }
-                    for (U64 nj = 0; nj < ni; nj++) {
-                        if (v.names[nj].identifier == v.names[ni].identifier) {
-                            co_return insert_duplicate_column(ks->name, tbl->name, v.names[ni].identifier);
-                        }
-                    }
-                }
 
                 for (const auto& col : tbl->cols) {
                     auto names_idx_opt = try_get_names_idx(col.name);
@@ -1160,44 +1194,10 @@ namespace cql::engine {
                     }
                 }
 
-                for (U64 pk_ci : tbl->partition_key_col_indices) {
-                    if (!try_get_names_idx(tbl->cols[pk_ci].name)) {
-                        co_return missing_primary_key_part(ks->name, tbl->name, tbl->cols[pk_ci].name);
-                    }
-                }
-
-                auto is_static_col = [tbl](U64 ci) -> bool {
-                    for (U64 si : tbl->static_col_indices) {
-                        if (si == ci) {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-                auto is_pk_col = [tbl](U64 ci) -> bool {
-                    for (U64 pk_ci : tbl->partition_key_col_indices) {
-                        if (pk_ci == ci) {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-
-                bool             needs_clustering_row = false;
+                bool             needs_clustering_row = insert_writes_clustering_row(*tbl, v.names);
                 DynamicArray<U8> ck_bytes;
                 if (schema::has_clustering_keys(*tbl)) {
-                    for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-                        if (!is_pk_col(ci) && !is_static_col(ci) && try_get_names_idx(tbl->cols[ci].name)) {
-                            needs_clustering_row = true;
-                            break;
-                        }
-                    }
                     if (needs_clustering_row) {
-                        for (U64 ck_ci : tbl->clustering_key_col_indices) {
-                            if (!try_get_names_idx(tbl->cols[ck_ci].name)) {
-                                co_return missing_primary_key_part(ks->name, tbl->name, tbl->cols[ck_ci].name);
-                            }
-                        }
                         DynamicArray<Evaluated> clustering_evals;
                         for (U64 ck_ci : tbl->clustering_key_col_indices) {
                             push_back(clustering_evals, evaluate(v.values[*try_get_names_idx(tbl->cols[ck_ci].name)], ctx));
@@ -2108,8 +2108,9 @@ namespace cql::engine {
         co_return Rows{.count = count};
     }
 
-    // Cassandra's default batch_size_fail_threshold.
-    constexpr U64 MAX_BATCH_BYTES = 50_u64 * 1024_u64;
+    // Cassandra's default batch_size_fail_threshold and batch_size_warn_threshold.
+    constexpr U64 MAX_BATCH_BYTES  = 50_u64 * 1024_u64;
+    constexpr U64 WARN_BATCH_BYTES = 5_u64 * 1024_u64;
 
     static U64 term_data_size(const Term& term) {
         return visit(term.value, [](const auto& v) -> U64 {
@@ -2256,6 +2257,30 @@ namespace cql::engine {
         return cells.total;
     }
 
+    static AutoString8 batch_size_warning(String8 current_keyspace, const Batch& stmt, U64 batch_bytes) {
+        DynamicArray<AutoString8> tables;
+        for (const auto& mod : stmt.statements) {
+            const TableName& name      = visit(mod.value, [](const auto& m) -> const TableName& {
+                return m.table;
+            });
+            AutoString8      qualified = AutoString8(statement_keyspace(name.keyspace_name, current_keyspace)) + "." + AutoString8(name.table_name);
+            bool             seen      = false;
+            for (const AutoString8& table : tables) {
+                seen = seen || table == qualified;
+            }
+            if (!seen) {
+                push_back(tables, move(qualified));
+            }
+        }
+        AutoString8 list = AutoString8("[");
+        for (U64 i = 0; i < tables.length; i++) {
+            list += String8(i > 0 ? ", " : "");
+            list += String8(tables[i]);
+        }
+        list += String8("]");
+        return AutoString8(fmt("Batch for %s is of size %llu bytes, exceeding specified threshold of %llu bytes by %llu bytes.", list.c_str, (unsigned long long)batch_bytes, (unsigned long long)WARN_BATCH_BYTES, (unsigned long long)(batch_bytes - WARN_BATCH_BYTES)));
+    }
+
     // A COUNTER batch holds only counter updates; a LOGGED batch none; no batch both kinds.
     static Optional<Failure> validate_batch_kinds(const schema::Schema& schema, String8 current_keyspace, const Batch& stmt) {
         bool any_counter = false;
@@ -2289,6 +2314,18 @@ namespace cql::engine {
         Batch batch{.kind = Batch::Kind::LOGGED, .using_parameters = {}, .statements = {}};
         push_back(batch.statements, Batch::ModificationStatement{.value = stmt});
         return batch;
+    }
+
+    Optional<Failure> insert_prepare_failure(const schema::Schema& schema, const Insert& stmt, String8 current_keyspace) {
+        if (!type_matches_tag<Insert::NamesValues>(stmt.insert_clause)) {
+            return {};
+        }
+        ResolvedTable resolved = resolve_table(schema, stmt.table, current_keyspace, Access::Write);
+        if (resolved.failure) {
+            return move(resolved.failure);
+        }
+        const auto& v = get<Insert::NamesValues>(stmt.insert_clause);
+        return insert_columns_failure(*resolved.keyspace, *resolved.table, v.names, v.values.length);
     }
 
     coroutine::Task<ExecutionResult> execute_mutation(schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 current_keyspace, RowSink sink, const Insert& stmt) {
@@ -2334,9 +2371,13 @@ namespace cql::engine {
         if (auto failure = validate_batch_kinds(schema, current_keyspace, stmt)) {
             co_return move(*failure);
         }
-        // @note as in Cassandra, only a batch of several mutations is held to the limit
-        if (stmt.statements.length > 1 && batch_data_size(schema, current_keyspace, stmt) > MAX_BATCH_BYTES) {
+        // @note as in Cassandra, only a batch of several mutations is held to the limits
+        U64 batch_bytes = stmt.statements.length > 1 ? batch_data_size(schema, current_keyspace, stmt) : 0;
+        if (batch_bytes > MAX_BATCH_BYTES) {
             co_return invalid(AutoString8("Batch too large"));
+        }
+        if (batch_bytes > WARN_BATCH_BYTES) {
+            warn(sink, String8(batch_size_warning(current_keyspace, stmt, batch_bytes)));
         }
 
         Batch children = stmt;

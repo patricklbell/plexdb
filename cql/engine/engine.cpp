@@ -65,11 +65,11 @@ namespace cql::engine {
         return KeyspaceSet{.keyspace = AutoString8(stmt.keyspace)};
     }
 
-    static coroutine::Task<ExecutionResult> execute_read(Database& database, const Select& stmt, String8 keyspace, RowSink sink) {
+    static coroutine::Task<ExecutionResult> execute_read(Database& database, const Select& stmt, String8 keyspace, RowSink sink, PageRequest page) {
         pager::ReadTx tx = co_await pager::begin_read(*database.pager);
         prune(database.schemas, pager::oldest_snapshot(*database.pager));
         SchemaPin schema = pin_at(database.schemas, pager::read_snapshot(tx));
-        co_return co_await execute_select(database.node, schema.version->schema, tx.handle, stmt, EvalContext{}, keyspace, sink);
+        co_return co_await execute_select(database.node, schema.version->schema, tx.handle, stmt, EvalContext{}, keyspace, sink, page);
     }
 
     template<typename T>
@@ -148,7 +148,7 @@ namespace cql::engine {
                 SchemaPin schema = pin_durable(database);
                 co_return execute_use(schema.version->schema, stmt);
             } else if constexpr (access == StatementAccess::Read) {
-                co_return co_await execute_read(database, stmt, keyspace, sink);
+                co_return co_await execute_read(database, stmt, keyspace, sink, options.page);
             } else if constexpr (access == StatementAccess::Write) {
                 co_return co_await execute_write(database, stmt, keyspace, sink, options);
             } else if constexpr (access == StatementAccess::Roles) {

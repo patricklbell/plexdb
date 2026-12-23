@@ -36,6 +36,8 @@ export namespace cql {
     struct Evaluated {
         // @note @warn DO NOT modify without also checking TermWithIdentifier
         ExpandTaggedUnion<EvaluatedTypes> value;
+        // the term's parentheses, which make a one-element tuple of it for a tuple receiver
+        U8 parentheses = 0;
     };
 
     Evaluated evaluate(const Term& term, const EvalContext& ctx);

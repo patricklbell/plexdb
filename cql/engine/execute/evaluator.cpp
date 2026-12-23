@@ -293,9 +293,11 @@ namespace cql {
     }
 
     static Evaluated evaluate_term(const Term& term, const EvalContext& ctx) {
-        return visit(term.value, [&](const auto& v) -> Evaluated {
+        Evaluated out   = visit(term.value, [&](const auto& v) -> Evaluated {
             return evaluate_term_content(v, ctx);
         });
+        out.parentheses = term.parentheses;
+        return out;
     }
 
     // A call's value and its type; empty when the call does not resolve or an argument does not
@@ -371,7 +373,7 @@ namespace cql {
     }
 
     static Evaluated evaluate_toi(const TermWithIdentifiers& twi, const EvalContext& ctx) {
-        return visit(twi.value, [&](const auto& v) -> Evaluated {
+        Evaluated out   = visit(twi.value, [&](const auto& v) -> Evaluated {
             using T = Decay<decltype(v)>;
             if constexpr (SameAs<T, AutoString8>) {
                 return lookup_column_value(v, ctx);
@@ -391,6 +393,8 @@ namespace cql {
                 return evaluate_term_content(v, ctx);
             }
         });
+        out.parentheses = twi.parentheses;
+        return out;
     }
 
     Evaluated evaluate(const Term& term, const EvalContext& ctx) {

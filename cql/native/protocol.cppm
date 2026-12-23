@@ -119,6 +119,14 @@ export namespace cql::native {
         constexpr S32 SCHEMA_CHANGE = 0x0005;
     }
 
+    // <metadata> flags of a ROWS or PREPARED result
+    namespace rows_flags {
+        constexpr S32 GLOBAL_TABLES_SPEC = 0x0001;
+        constexpr S32 HAS_MORE_PAGES     = 0x0002;
+        constexpr S32 NO_METADATA        = 0x0004;
+        constexpr S32 METADATA_CHANGED   = 0x0008;
+    }
+
     namespace type_codes {
         constexpr U16 Custom    = 0x0000;
         constexpr U16 Ascii     = 0x0001;

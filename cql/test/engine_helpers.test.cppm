@@ -18,6 +18,7 @@ export namespace cql::test {
         U64                                begins = 0;
         DynamicArray<engine::ResultColumn> columns;
         DynamicArray<AutoString8>          rows;
+        DynamicArray<AutoString8>          warnings = {};
     };
 
     engine::RowSink collect_rows(CollectedRows& rows);
@@ -44,4 +45,14 @@ export namespace cql::test {
     void exec(Database& d, String8 cql);
     // Requires the statement to return rows.
     CollectedRows select(Database& d, String8 cql);
+
+    // One page of a SELECT's rows, starting where `page.state` says.
+    engine::ExecutionResult run_page(Database& d, String8 cql, engine::PageRequest page, engine::RowSink sink);
+
+    // Every row of a SELECT, read `page_size` rows at a time; requires every page to succeed.
+    struct PagedRows {
+        DynamicArray<AutoString8> rows;
+        DynamicArray<U64>         page_lengths;
+    };
+    PagedRows select_pages(Database& d, String8 cql, U64 page_size);
 }

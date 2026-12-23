@@ -5,6 +5,7 @@ import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 
 import cql.engine;
+import cql.engine.execute.select;
 import cql.language.statements;
 import cql.language.types;
 
@@ -41,13 +42,16 @@ export namespace cql::prepared {
     struct PreparedStatement {
         AutoString8                query;
         AutoString8                keyspace; // unqualified names resolve against it
-        AutoString8                table_keyspace;
-        AutoString8                table;
-        DynamicArray<BindVariable> bind_variables;
+        AutoString8                table_keyspace = {};
+        AutoString8                table          = {};
+        DynamicArray<BindVariable> bind_variables = {};
         // Bind indices of every partition key component, in partition key order; empty unless
         // each component is bound by exactly one marker.
-        DynamicArray<U16> pk_indices;
-        U64               schema_version = 0;
+        DynamicArray<U16> pk_indices = {};
+        // a SELECT's result metadata, when it is known without running the statement
+        Optional<engine::ResultMetadata> result             = {};
+        U64                              result_metadata_id = 0;
+        U64                              schema_version     = 0;
     };
 
     // @todo determine what the correct strategy is here

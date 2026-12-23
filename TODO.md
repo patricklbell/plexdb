@@ -45,11 +45,9 @@
       past it the oldest reader restarts on a fresh snapshot
     - checkpoint by WAL size (`checkpoint_wal_bytes`) as well as by transaction count
     - stats: flush, commit-wait and checkpoint durations
-- CQL native protocol: result paging. `result_page_size` is read but every result is returned in
-  one page and `paging_state` is rejected (`native.cpp` handle_query / handle_execute).
-- CQL native protocol: request tracing (envelope flag 0x02) is ignored; responses carry no tracing id.
 - CQL native protocol: v3/v4 responses are never LZ4-compressed (requests are decompressed).
-- `system.local` reports 127.0.0.1 for rpc/broadcast/listen addresses regardless of the bound interface.
+- CQL: server-side request timeouts (`read_request_timeout`, `write_request_timeout`). No request
+  ever times out, so clients never see ReadTimeout or WriteTimeout.
 - Write timestamps: per-cell timestamp reconciliation and timestamped (range) tombstones, so
   `USING TIMESTAMP` and client default timestamps can be honoured instead of rejected / treated
   as arrival time.

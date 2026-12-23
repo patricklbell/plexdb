@@ -37,16 +37,26 @@ export namespace cql::native {
     void append_result_set_keyspace(Frame& f, String8 keyspace);
     void append_schema_change_body(Frame& f, const engine::SchemaChanged& change);
 
-    // A ROWS result written into `frame` as a SELECT delivers it; `finish_rows` fills in the row count.
+    // A ROWS result written into `frame` as a SELECT delivers it; `finish_rows` fills in the row
+    // count and the paging state.
     struct RowsFrame {
         Frame*                                 frame     = nullptr;
         TArrayView<const engine::ResultColumn> columns   = {nullptr, 0};
+        U64                                    flags_pos = 0;
         U64                                    count_pos = 0;
         S32                                    count     = 0;
+        S32                                    flags     = 0;
+        // v5 EXECUTE: the result metadata id the client holds. The metadata is sent with
+        // METADATA_CHANGED when it differs, and omitted on request when it does not.
+        Optional<U64> client_metadata_id = {};
+        bool          skip_metadata      = false;
+        // what the request warned the client of; the response frame points at them
+        DynamicArray<AutoString8> warnings = {};
     };
 
     engine::RowSink rows_sink(RowsFrame& rows);
-    void            finish_rows(RowsFrame& rows);
+    // `paging_state` is empty after the last page
+    void finish_rows(RowsFrame& rows, TArrayView<const U8> paging_state);
 
     void append_string_list(Frame& f, const String8* items, U16 n);
     void append_result_prepared(Frame& f, U64 id, const prepared::PreparedStatement& statement);

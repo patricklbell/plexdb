@@ -26,6 +26,9 @@ export namespace cql::native {
         // Set on the response to a traced request: the envelope carries the tracing flag and the
         // body starts with this trace session id.
         const column_types::UUID* tracing_id = nullptr;
+        // Warnings for the client, sent from v4 on: the envelope carries the warning flag and the
+        // body starts with them, after the trace session id.
+        const DynamicArray<AutoString8>* warnings = nullptr;
     };
 
     // reading envelopes: each returns false once the connection is closed or failed

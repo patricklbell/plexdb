@@ -134,13 +134,14 @@ namespace cql::native {
             co_return;
         }
         if (type_matches_tag<engine::Rows>(result)) {
-            finish_rows(rows);
+            const auto& paging_state = get<engine::Rows>(result).paging_state;
+            finish_rows(rows, {paging_state.ptr, paging_state.length});
             co_await send_frame(*rows.frame);
             cql::log::db_response_returned_rows(get<engine::Rows>(result).count);
             co_return;
         }
 
-        Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream, .tracing_id = rows.frame->tracing_id};
+        Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream, .tracing_id = rows.frame->tracing_id, .warnings = rows.frame->warnings};
         visit(result, [&frame]<typename T>(const T& r) {
             if constexpr (SameAs<T, engine::Done>) {
                 append_result_void(frame);
@@ -156,14 +157,25 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    static coroutine::Task<RequestOutcome> execute_and_respond(Connection& c, engine::Database& database, S16 stream, const Statement& stmt, String8 keyspace, Optional<String8> user, Optional<S64> timestamp_us, Tracing* trace) {
+    // The page a request asks for: a page size of zero or less asks for every row at once.
+    static engine::PageRequest page_request(const QueryParameters& params) {
+        return {.size = params.page_size > 0 ? U64(params.page_size) : MAX_U64, .state = params.paging_state};
+    }
+
+    // What an EXECUTE says about the result metadata the client holds.
+    struct ClientMetadata {
+        Optional<U64> id   = {}; // v5 only
+        bool          skip = false;
+    };
+
+    static coroutine::Task<RequestOutcome> execute_and_respond(Connection& c, engine::Database& database, S16 stream, const Statement& stmt, String8 keyspace, Optional<String8> user, Optional<S64> timestamp_us, engine::PageRequest page, Tracing* trace, ClientMetadata metadata = {}) {
         Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream, .tracing_id = trace != nullptr ? &trace->session.id : nullptr};
-        RowsFrame rows{.frame = &rows_frame};
+        RowsFrame rows{.frame = &rows_frame, .client_metadata_id = metadata.id, .skip_metadata = metadata.skip};
         ZoneScopedN("engine::execute");
         if (trace != nullptr) {
             trace_event(*trace, "Executing statement");
         }
-        engine::ExecutionResult result = co_await engine::execute(database, stmt, keyspace, rows_sink(rows), engine::RequestOptions{.timestamp_us = timestamp_us, .user = user});
+        engine::ExecutionResult result = co_await engine::execute(database, stmt, keyspace, rows_sink(rows), engine::RequestOptions{.timestamp_us = timestamp_us, .user = user, .page = page});
         if (trace != nullptr) {
             trace_event(*trace, "Request complete");
             trace->session.duration_us = trace_elapsed_us(*trace);
@@ -214,24 +226,11 @@ namespace cql::native {
         return v;
     }
 
-    // Rejects query parameters this server cannot honour. Returns false once a response has been
-    // sent.
-    static coroutine::Task<bool> check_query_parameters(Connection& c, S16 stream, const QueryParameters& params) {
-        if (params.has_paging) {
-            co_await send_error(c, stream, error_codes::INVALID, "Paging state is not supported: this server never returns one");
-            co_return false;
-        }
-        co_return true;
-    }
-
     static coroutine::Task<RequestOutcome> handle_query(Connection& c, engine::Database& database, RequestSession session, S16 stream, Reader& r, Tracing* trace) {
         String8 query = read_long_string(r);
         auto    raw   = read_raw_query_parameters(r, c.version);
         if (!reader_ok(r)) {
             co_await send_reader_error(c, stream, r);
-            co_return {};
-        }
-        if (!co_await check_query_parameters(c, stream, raw.params)) {
             co_return {};
         }
 
@@ -248,7 +247,7 @@ namespace cql::native {
         if (!co_await decode_and_bind(c, stream, r, raw, statement, trace)) {
             co_return {};
         }
-        co_return co_await execute_and_respond(c, database, stream, statement.statement, keyspace, session.user, raw.params.timestamp, trace);
+        co_return co_await execute_and_respond(c, database, stream, statement.statement, keyspace, session.user, raw.params.timestamp, page_request(raw.params), trace);
     }
 
     static coroutine::Task<> handle_prepare(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 session_keyspace, S16 stream, Reader& r) {
@@ -284,15 +283,13 @@ namespace cql::native {
 
     static coroutine::Task<RequestOutcome> handle_execute(Connection& c, engine::Database& database, prepared::PreparedCache& cache, Optional<String8> user, S16 stream, Reader& r, Tracing* trace) {
         TArrayView<const U8> id = read_short_bytes(r);
+        ClientMetadata       metadata{};
         if (c.version >= 5) {
-            (void)read_short_bytes(r); // result_metadata_id
+            metadata.id = prepared_id_from_bytes(read_short_bytes(r));
         }
         auto raw = read_raw_query_parameters(r, c.version);
         if (!reader_ok(r)) {
             co_await send_reader_error(c, stream, r);
-            co_return {};
-        }
-        if (!co_await check_query_parameters(c, stream, raw.params)) {
             co_return {};
         }
 
@@ -313,7 +310,8 @@ namespace cql::native {
         if (!co_await decode_and_bind(c, stream, r, raw, bound, trace)) {
             co_return {};
         }
-        co_return co_await execute_and_respond(c, database, stream, bound.statement, String8(statement->keyspace), user, raw.params.timestamp, trace);
+        metadata.skip = raw.params.skip_metadata;
+        co_return co_await execute_and_respond(c, database, stream, bound.statement, String8(statement->keyspace), user, raw.params.timestamp, page_request(raw.params), trace, metadata);
     }
 
     struct BatchChild {
@@ -415,7 +413,7 @@ namespace cql::native {
 
         Statement stmt;
         stmt.value = move(batch);
-        co_return co_await execute_and_respond(c, database, stream, stmt, keyspace, session.user, batch_timestamp, trace);
+        co_return co_await execute_and_respond(c, database, stream, stmt, keyspace, session.user, batch_timestamp, {}, trace);
     }
 
     coroutine::Task<RequestOutcome> handle_request(Connection& c, engine::Database& database, prepared::PreparedCache& cache, RequestSession session, S16 stream, U8 op, Reader& r, bool traced) {
