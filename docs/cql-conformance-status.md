@@ -1,17 +1,18 @@
 ## CQL conformance status
 
-Snapshot of **2026-12-23**: plexdb against the pinned refs of both suites, with
+Snapshot of **2026-12-24**: plexdb against the pinned refs of both suites, with
 [deferred features](#deferred-features) and [multiple nodes](#multiple-nodes) skipped.
 
 | Suite | Upstream ref | Collected | Pass | Fail + error | Skip | xfail / xpass | Crashes |
 |-------|--------------|----------:|-----:|-------------:|-----:|--------------:|--------:|
 | Conformance (`tools/cql/conformance_tests`, ScyllaDB `test/cqlpy/cassandra_tests`) | scylladb `02c631f` | 1,634 | **762** | 0 + 0 | 702 | 109 / 61 | 0 |
-| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **245** | 0 + 0 | 103 + 49 deselected | — | 0 |
+| Driver (`tools/cql/driver_tests`, python-driver `tests/integration/standard`) | apache/cassandra-python-driver `02c5f8b` | 397 | **246** | 0 + 0 | 103 + 48 deselected | — | 0 |
 
 Reproduce with `bash tools/cql/conformance_tests/run.sh -b <server>` and
 `bash tools/cql/driver_tests/run_python_driver.sh -b <server>`. The driver harness runs
-`test_authentication.py` in a second pass against a server started with `--auth-file`; the pass
-counts above include it. Both are pinned to the refs above,
+`test_authentication.py` in a second pass against a server started with `--auth-file`, and the
+tests in [harness gaps](#harness-gaps) in passes of their own; the pass counts above include
+both. Both are pinned to the refs above,
 and each `mustpass.txt` is the passing set of these runs. The xpasses (features ScyllaDB lacks,
 such as `ALTER ... IF [NOT] EXISTS` and `DISTINCT` over static columns) are in the mustpass list
 like any other pass.
@@ -68,8 +69,11 @@ one is Cassandra behaviour plexdb lacks:
 ### Native protocol
 
 - **Request timeouts** (`TODO.md`). No request ever times out, so a client never sees ReadTimeout
-  or WriteTimeout. `test_no_connection_refused_on_timeout` waits for a WriteTimeout from
-  contending LWTs, which plexdb serialises on one node, and is skipped.
+  or WriteTimeout. `test_no_connection_refused_on_timeout` checks that the driver keeps its
+  connection when requests time out, and asserts that at least one of 2,000 concurrent
+  conditional writes to one row does. In Cassandra they contend through Paxos across three
+  replicas; plexdb serialises them on one node and completes them all. The test is skipped: it
+  would pass only with request timeouts and a load that exceeds them.
 
 Tracing records a session row and two events (`Executing statement`, `Request complete`) per
 traced request; there are no per-step events from the planner or storage.
@@ -207,10 +211,13 @@ unchanged. The porting shim also lacks `nodetool.no_autocompaction_context` (1 t
 
 A column or field type given as a quoted class name, such as
 `'org.apache.cassandra.db.marshal.CompositeType(AsciiType, Int32Type)'`, fails `CREATE` and
-`ALTER` with `InvalidRequest`. They are a legacy of Thrift-era tables. Supporting them needs a
-stored class name per column, values kept as opaque bytes except for the composite types (which
-need their own literal syntax, `'abc:123'`), and the class name in result metadata and
-`system_schema.columns`.
+`ALTER` with `InvalidRequest`. In Cassandra the class name is a Java class (an `AbstractType`)
+that Cassandra loads to validate, order and print the column's values, and Cassandra's
+documentation keeps custom types only for backward compatibility and discourages them. plexdb
+runs no Java, so it could only accept the classes it reimplements. The two driver tests need
+`CompositeType` and `DynamicCompositeType`, which would each need their literal syntax
+(`'abc:123'`), their ordering, a stored class name per column, and the class name in result
+metadata and `system_schema.columns`.
 
 ### Cassandra 6 features
 
@@ -245,6 +252,10 @@ deciding to advertise a 6.x `release_version`.
 
 ## Harness gaps
 
-These would fail tests without saying anything about the server, and are skipped.
-- `test_row_error_message` reads a timestamp the driver cannot decode, and the driver then marks
-  its connection defunct. With one host, the tests that follow find no host until it reconnects.
+Upstream runs the driver suite against three nodes. Tests that leave the driver without a
+connection to one host pass there, because the session's next requests go to another host while
+it reconnects (after 1 s at first). Against one host they fail instead, so the harness runs each
+such test in a pytest process of its own (`ISOLATED_TESTS` in `run_python_driver.sh`):
+- `test_row_error_message` reads a timestamp past year 9999, which the driver cannot decode. The
+  driver marks a connection defunct whenever it fails to decode a response, and the test passes
+  when it sees that failure.
