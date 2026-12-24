@@ -64,6 +64,8 @@ export namespace cql {
         // how many pairs of parentheses enclose the term alone: `(x)` groups `x`, except where
         // a tuple is expected, where it is the tuple of `x`
         U8 parentheses = 0;
+        // a bound value, still named `?` in a column's name
+        bool bound = false;
     };
 
     struct TermWithIdentifiers {
@@ -501,13 +503,14 @@ export namespace cql {
         struct Element;
         struct Negation;
         struct Arithmetic;
+        struct Hint;
         // Static types (ColumnName, Term, Function, Count, Tuple) are stored inline.
         // The others embed Selector, so they are stored out of line
         struct Tuple {
             DynamicArray<Selector> elements;
         };
         struct Selector {
-            HybridTaggedUnion<TypeList<ColumnName, Term, Function, Count, Tuple>, TypeList<Cast, Field, Element, Negation, Arithmetic>> value;
+            HybridTaggedUnion<TypeList<ColumnName, Term, Function, Count, Tuple>, TypeList<Cast, Field, Element, Negation, Arithmetic, Hint>> value;
             // how many pairs of parentheses enclose the selector alone
             U8 parentheses = 0;
         };
@@ -518,6 +521,11 @@ export namespace cql {
             Selector           lhs;
             ArithmeticOperator op;
             Selector           rhs;
+        };
+        // `(type)operand` of anything but a term, whose hint is part of the term
+        struct Hint {
+            type::ast::Type type;
+            Selector        operand;
         };
         struct Cast {
             Selector        column;

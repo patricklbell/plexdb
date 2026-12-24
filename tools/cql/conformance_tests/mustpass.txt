@@ -1,5 +1,5 @@
 # Mustpass list — tests that must pass to prevent regressions.
-# Generated: 2026-12-23
+# Generated: 2026-12-25
 # Regenerate: tools/cql/conformance_tests/run.sh -o tools/cql/conformance_tests/mustpass.txt
 #
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/auth/batch_auth_test.py::testconditionalStatementAfterUnconditionalRequiresSelect
@@ -61,6 +61,15 @@ tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/cast_fcts
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/cast_fcts_test.py::testOtherTypeCastsInSelectionClause
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/cast_fcts_test.py::testTimeCastsInSelectionClause
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/function_factory_test.py::testUnknownFunction
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/operation_fcts_test.py::testDivisionWithDecimals
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/operation_fcts_test.py::testFunctionException
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/operation_fcts_test.py::testInvalidTypes
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/operation_fcts_test.py::testModuloWithDecimals
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/operation_fcts_test.py::testOverflow
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/operation_fcts_test.py::testPrecedenceAndParentheses
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/operation_fcts_test.py::testSingleOperations
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/operation_fcts_test.py::testStringConcatenation
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/functions/operation_fcts_test.py::testWithCounters
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/index/internal/cassandra_index_test.py::testcreateIndexesOnMultipleMapDimensions
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/index/internal/cassandra_index_test.py::testindexBatchStatements
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/index/internal/cassandra_index_test.py::testindexCorrectlyMarkedAsBuildAndRemoved
@@ -164,6 +173,7 @@ tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testList
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testListWithElementsBiggerThan64K
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testListWithUnsetValues
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testLists
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testMap
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testMapBulkRemoval
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testMapOperationOnClustKey
@@ -187,6 +197,7 @@ tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testSetReversed
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testSetWithTwoSStables
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testSetWithUnsetValues
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testSets
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testSetsWithElementsBiggerThan64K
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/collections_test.py::testUpdateStaticList
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/entities/counters_test.py::testCannotAlterWithNonCounterColumn
@@ -443,6 +454,7 @@ tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operatio
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testAlterOnlyColumnBehaviorWithFlush
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testAlterStatementWithAdd
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testAlterTableAddColWithIfNotExists
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testAlterTableAddExistingColumnWithoutIfExists
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testAlterTableDropExistingColWithIfExists
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testAlterTableDropNotExistingColWithIfExists
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testAlterTableRenameExistingColWithIfExists
@@ -462,6 +474,9 @@ tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operatio
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testDropSimpleAddComplex
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testDropStaticWithTimestamp
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testDropWithTimestamp
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testFrozenCollectionsAreNotCompatibleWithBlob
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testInvalidDroppingAndAddingOfCollections
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testNonFrozenCollectionsAreIncompatibleWithBlob
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testRenameColumnWithIndex
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/alter_test.py::testrenameToEmptyTest
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/batch_test.py::testBatch
@@ -531,8 +546,12 @@ tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operatio
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeleteWithOnlyPK
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeleteWithRangeAndOneClusteringColumn[False]
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeleteWithRangeAndOneClusteringColumn[True]
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeleteWithRangeAndTwoClusteringColumns[False]
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeleteWithRangeAndTwoClusteringColumns[True]
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeleteWithSecondaryIndices[False]
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeleteWithSecondaryIndices[True]
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeleteWithTwoClusteringColumns[False]
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeleteWithTwoClusteringColumns[True]
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeletedRowCannotBeSelected
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeletedRowsDoNotResurface
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/delete_test.py::testDeletion
@@ -656,6 +675,7 @@ tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operatio
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/select_multi_column_relation_test.py::testMultiColumnRestrictionsWithIndex
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/select_multi_column_relation_test.py::testMultipleClusteringReversedComponents
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/select_multi_column_relation_test.py::testMultipleClusteringWithIndexAndValueOver64K
+tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/select_multi_column_relation_test.py::testSeveralMultiColumnRelation
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/select_multi_column_relation_test.py::testSimpleTupleQuery
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/select_multi_column_relation_test.py::testSingleClusteringInvalidQueries
 tools/cql/conformance_tests/scylla_cql_tests/cassandra_tests/validation/operations/select_multi_column_relation_test.py::testSinglePartitionInvalidQueries

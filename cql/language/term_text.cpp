@@ -21,6 +21,12 @@ namespace cql {
                 if (constant.digits.length > 0) {
                     return constant.digits;
                 }
+                if (__builtin_isnan(v)) {
+                    return "NaN"_as;
+                }
+                if (!__builtin_isfinite(v)) {
+                    return AutoString8(v < 0 ? "-Infinity" : "Infinity");
+                }
                 AutoString8 text  = fmt("%g", v);
                 bool        whole = v > -1e6 && v < 1e6 && v == F64(S64(v));
                 return whole ? text + ".0" : move(text);
@@ -89,7 +95,7 @@ namespace cql {
     }
 
     AutoString8 term_text(const Term& term) {
-        AutoString8 text = unparenthesized_text(term);
+        AutoString8 text = term.bound ? "?"_as : unparenthesized_text(term);
         for (U8 i = 0; i < term.parentheses; i++) {
             text = "("_as + text + ")";
         }

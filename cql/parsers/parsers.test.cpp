@@ -2629,3 +2629,20 @@ TEST_CASE("changing a type is recognised as unsupported", "[cql.cql]") {
     CHECK(parse("ALTER TABLE ks.t ALTER a TYPE text;").unsupported);
     CHECK(parse("ALTER TYPE ks.u ALTER a TYPE text;").unsupported);
 }
+
+TEST_CASE("nesting is limited", "[cql.cql]") {
+    auto nested = [](U64 depth) {
+        AutoString8 query("SELECT ");
+        for (U64 i = 0; i < depth; i++) {
+            query += "(";
+        }
+        query += "k";
+        for (U64 i = 0; i < depth; i++) {
+            query += ")";
+        }
+        return query + " + 1 FROM t";
+    };
+    CHECK(parse(nested(100)).statement.has_value());
+    CHECK_FALSE(parse(nested(1000)).statement.has_value());
+    CHECK_FALSE(parse(nested(100000)).statement.has_value());
+}

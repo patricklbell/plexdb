@@ -1,10 +1,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 import plexdb.base;
+import plexdb.coroutine;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
+import plexdb.dynamic.tagged_union;
 
 import cql.engine;
+import cql.language;
+import cql.prepared;
 import cql.test.engine_helpers;
 
 using namespace plexdb;
@@ -149,10 +153,69 @@ TEST_CASE("arithmetic runs in a selection", "[cql.engine][selection][arithmetic]
 
     SECTION("operands without a common operator are rejected") {
         CHECK(failure_of(d, "SELECT x - 'y' FROM ks.t;").message == "the '-' operation is not supported between x and 'y'");
+        CHECK(failure_of(d, "SELECT x / -Infinity FROM ks.t;").message == "the '/' operation is not supported between x and -Infinity");
         CHECK(failure_of(d, "SELECT m + 1 FROM ks.t;").message == "the '+' operation is not supported between m and 1");
         CHECK(failure_of(d, "SELECT k + null FROM ks.t;").message == "Ambiguous '+' operation with args k and NULL: use type hint to disambiguate, example '(int) ?'");
         CHECK(failure_of(d, "SELECT (k) FROM ks.t;").message == "Cannot infer type for term (k) in selection clause (try using a cast to force a type)");
     }
+}
+
+TEST_CASE("a hint confirms the type of an expression", "[cql.engine][selection][hint]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, i int, x text, l frozen<list<int>>, id timeuuid);");
+    exec(d, "INSERT INTO ks.t (k, i, x, l) VALUES (1, 7, 'x', [1, 2]);");
+
+    CHECK(select_text(d, "SELECT (int)i, (int)(i + k) * 2, -(int)i, (int)-i, (int)(int)i, (text)x + x FROM ks.t;") == "7, 16, -7, -7, 7, xx");
+    CHECK(column_names(select(d, "SELECT (int)(i + k) * 2, (int)max(i), (uuid)id FROM ks.t;")) == "(int)(i + k) * 2, (int)system.max(i), (uuid)id");
+    CHECK(select_text(d, "SELECT (frozen<list<int>>)l FROM ks.t;") == "[1, 2]");
+    CHECK(select_text(d, "SELECT CAST((varint)i AS text) FROM ks.t;") == "7");
+
+    SECTION("it does not convert") {
+        CHECK(failure_of(d, "SELECT (bigint)i FROM ks.t;").message == "Cannot assign value (bigint)i to (bigint)i of type bigint");
+        CHECK(failure_of(d, "SELECT (bigint)(1 + 2) FROM ks.t;").message == "Cannot assign value (bigint)(1 + 2) to (bigint)(1 + 2) of type bigint");
+        CHECK(failure_of(d, "SELECT (ascii)x FROM ks.t;").message == "Cannot assign value (ascii)x to (ascii)x of type ascii");
+    }
+
+    SECTION("a parenthesized column before a minus is not one") {
+        CHECK(select_text(d, "SELECT (i)-1, (i) - k FROM ks.t;") == "6, 6");
+    }
+
+    SECTION("a parenthesized value before a keyword is not one") {
+        exec(d, "CREATE TABLE ks.b (k int, f boolean, PRIMARY KEY (k, f));");
+        exec(d, "INSERT INTO ks.b (k, f) VALUES (1, true);");
+        CHECK(select_text(d, "SELECT k FROM ks.b WHERE f = (true) AND k = 1;") == "1");
+        CHECK(select_text(d, "SELECT k FROM ks.b WHERE k = 1 AND f = (true) LIMIT 1;") == "1");
+        CHECK(select_text(d, "SELECT k FROM ks.b WHERE k = 1 AND f = (true) ORDER BY f;") == "1");
+    }
+}
+
+TEST_CASE("a hinted marker is an operand", "[cql.engine][selection][arithmetic]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY);");
+    exec(d, "INSERT INTO ks.t (k) VALUES (1);");
+
+    prepared::ParseResult parsed = prepared::parse(d.database, "SELECT k + (int)?, -(int)? FROM ks.t;", "");
+    REQUIRE(type_matches_tag<prepared::ParsedStatement>(parsed));
+    auto& prepared = get<prepared::ParsedStatement>(parsed);
+    REQUIRE(prepared.bind_variables.length == 2);
+    CHECK(prepared.bind_variables[0].type == type::create_basic(type::Basic::int_));
+
+    DynamicArray<Term> values;
+    push_back(values, Term{.value = Literal{S64(4)}});
+    push_back(values, Term{.value = Literal{S64(5)}});
+    REQUIRE(!prepared::bind(prepared.statement, values));
+
+    CollectedRows           rows;
+    engine::ExecutionResult result = coroutine::run(engine::execute(d.database, prepared.statement, "", collect_rows(rows)));
+    REQUIRE(succeeded(result));
+    CHECK(rows.rows[0] == "5, -5");
+    // the name does not depend on the value
+    CHECK(column_names(rows) == "k + (int)?, -(int)?");
+
+    prepared::ParseResult untyped = prepared::parse(d.database, "SELECT k + ? FROM ks.t;", "");
+    CHECK(type_matches_tag<engine::Failure>(untyped));
 }
 
 TEST_CASE("a duration moves a date or a timestamp", "[cql.engine][selection][arithmetic]") {

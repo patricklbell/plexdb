@@ -1114,21 +1114,47 @@ namespace cql::parsers {
             );
         };
 
+        // what tells `(type)operand` from a parenthesized term, which `(true)` would be but for what
+        // follows it: a hint is followed by its operand, a term by what follows a term
+        // @note productions of their own, as lexy compiles what follows a choice once for each branch
+        struct hint_ahead {
+            struct native_type {
+                static constexpr auto rule = dsl::p<basic_type>;
+            };
+            // @note lexy cannot look ahead into the recursive types, so those are told by their start
+            struct recursive_type {
+                static constexpr auto rule = [] {
+                    auto constructor = kw_frozen | kw_list | kw_set | kw_map | kw_tuple | kw_vector;
+                    return dsl::peek(constructor + dsl::p<ws> + dsl::lit_c<'<'>) >> dsl::until(dsl::lit_c<')'>);
+                }();
+            };
+            struct operand {
+                static constexpr auto rule = [] {
+                    auto word = [](auto keyword) {
+                        return keyword + dsl::peek_not(dsl::ascii::alpha_digit_underscore);
+                    };
+                    auto follows  = dsl::lit_c<'+'> / dsl::lit_c<'*'> / dsl::lit_c<'/'> / dsl::lit_c<'%'> / dsl::lit_c<','> / dsl::lit_c<')'> / dsl::lit_c<']'> / dsl::lit_c<'}'> / dsl::lit_c<':'> / dsl::lit_c<';'>;
+                    auto keywords = kw_from | kw_as | kw_and | kw_order | kw_group | kw_limit | kw_per | kw_allow | kw_if | kw_where;
+                    return dsl::peek_not(follows) + dsl::peek_not(word(keywords)) + dsl::peek_not(dsl::eof);
+                }();
+            };
+        };
+        struct type_hint {
+            static constexpr auto rule = [] {
+                auto open      = dsl::lit_c<'('> + dsl::p<ws>;
+                auto close     = dsl::p<ws> + dsl::lit_c<')'> + dsl::p<ws>;
+                auto recursive = dsl::peek(open + dsl::p<hint_ahead::recursive_type> + dsl::p<ws> + dsl::p<hint_ahead::operand>);
+                auto native    = dsl::peek(open + dsl::p<hint_ahead::native_type> + close + dsl::p<hint_ahead::operand>);
+                // `(k) - 1` subtracts from the column `k`
+                auto user = dsl::peek(open + dsl::p<udt_ref_type> + close + dsl::peek_not(dsl::lit_c<'-'>) + dsl::p<hint_ahead::operand>);
+                auto hint = open + dsl::p<data_type> + close;
+                return recursive >> hint | native >> hint | user >> hint;
+            }();
+            static constexpr auto value = lexy::forward<type::ast::Type>;
+        };
         struct hinted_term;
         struct type_hint_term {
-            static constexpr auto rule = [] {
-                // @note `(true)` would read as a cast to a user type named true: a cast is followed by
-                // its operand, a parenthesized term by what follows a term
-                // @note nor is an operator the start of an operand, except for the sign of a constant
-                auto word = [](auto keyword) {
-                    return keyword + dsl::peek_not(dsl::ascii::alpha_digit_underscore);
-                };
-                auto operator_    = dsl::lit_c<'+'> / dsl::lit_c<'*'> / dsl::lit_c<'/'> / dsl::lit_c<'%'>;
-                auto subtracts    = dsl::lit_c<'-'> + dsl::peek_not(dsl::digit<>) + dsl::peek_not(LEXY_LIT_CI("nan")) + dsl::peek_not(LEXY_LIT_CI("infinity"));
-                auto term_follows = dsl::peek_not(operator_) + dsl::peek_not(subtracts) + dsl::peek_not(word(kw_from)) + dsl::peek_not(word(kw_as)) + dsl::peek_not(dsl::lit_c<','> / dsl::lit_c<')'> / dsl::lit_c<']'> / dsl::lit_c<'}'> / dsl::lit_c<':'> / dsl::lit_c<';'>) + dsl::peek_not(dsl::eof);
-                auto cast_head    = dsl::peek(dsl::lit_c<'('> + dsl::p<ws> + dsl::p<data_type> + dsl::p<ws> + dsl::lit_c<')'> + dsl::p<ws> + term_follows);
-                return cast_head >> dsl::lit_c<'('> + dsl::p<ws> + dsl::p<data_type> + dsl::p<ws> + dsl::lit_c<')'> + dsl::p<ws> + dsl::recurse<hinted_term>;
-            }();
+            static constexpr auto rule  = dsl::p<type_hint> >> dsl::recurse<hinted_term>;
             static constexpr auto value = lexy::callback<Term>(
                 [](type::ast::Type type, Term&& operand) -> Term {
                     return Term{
@@ -2351,9 +2377,8 @@ namespace cql::parsers {
                 auto bind  = dsl::p<bind_marker>;
                 auto curly = dsl::p<curly_literal>;
                 auto list  = dsl::p<list_literal>;
-                auto hint  = dsl::p<type_hint_term>;
                 auto cnst  = dsl::p<constant_term>;
-                return bind | curly | list | hint | cnst;
+                return bind | curly | list | cnst;
             }();
             static constexpr auto value = lexy::callback<Select::Selector>(
                 [](Term&& t) -> Select::Selector { return {.value = move(t)}; }
@@ -2381,8 +2406,39 @@ namespace cql::parsers {
                 }
             );
         };
+        static Select::Selector negate_selector(Select::Selector&& operand) {
+            // @note `-1` is a constant, unlike `-(1)`
+            if (operand.parentheses == 0 && type_matches_tag<Term>(operand.value) && type_matches_tag<Literal>(get<Term>(operand.value).value)) {
+                return {.value = Term{.value = ArithmeticOperation{.value = UnaryMinusArithmeticOperation{move(get<Term>(operand.value))}}}};
+            }
+            return {.value = Select::Negation{.operand = move(operand)}};
+        }
+        struct selector_primary;
+        struct negated_selector {
+            static constexpr auto rule  = dsl::recurse<selector_primary>;
+            static constexpr auto value = lexy::callback<Select::Selector>([](Select::Selector&& s) { return negate_selector(move(s)); });
+        };
+        struct hinted_selector {
+            static constexpr auto rule  = dsl::lit_c<'-'> >> dsl::p<ws> + dsl::p<negated_selector> | dsl::else_ >> dsl::recurse<selector_primary>;
+            static constexpr auto value = lexy::forward<Select::Selector>;
+        };
+        struct type_hint_selector {
+            static constexpr auto rule  = dsl::p<type_hint> >> dsl::p<hinted_selector>;
+            static constexpr auto value = lexy::callback<Select::Selector>(
+                [](type::ast::Type type, Select::Selector&& operand) -> Select::Selector {
+                    if (!type_matches_tag<Term>(operand.value)) {
+                        return {
+                            .value = Select::Hint{.type = move(type), .operand = move(operand)}
+                        };
+                    }
+                    Term& term       = get<Term>(operand.value);
+                    term.parentheses = U8(min(U32(term.parentheses) + operand.parentheses, U32(MAX_U8)));
+                    return {.value = Term{.value = TypeHint{move(type), move(term)}}};
+                }
+            );
+        };
         struct selector_primary {
-            static constexpr auto rule  = dsl::p<count_selector> | dsl::p<cast_selector> | dsl::p<function_selector> | dsl::p<term_selector> | dsl::p<tuple_or_paren_selector> | dsl::p<column_selector>;
+            static constexpr auto rule  = dsl::p<count_selector> | dsl::p<cast_selector> | dsl::p<function_selector> | dsl::p<term_selector> | dsl::p<type_hint_selector> | dsl::p<tuple_or_paren_selector> | dsl::p<column_selector>;
             static constexpr auto value = lexy::forward<Select::Selector>;
         };
         struct SelectorPostfix {
@@ -2449,13 +2505,6 @@ namespace cql::parsers {
                 .value = Select::Arithmetic{.lhs = move(lhs), .op = op, .rhs = move(rhs)}
             };
         }
-        static Select::Selector negated_selector(Select::Selector&& operand) {
-            // @note `-1` is a constant, unlike `-(1)`
-            if (operand.parentheses == 0 && type_matches_tag<Term>(operand.value) && type_matches_tag<Literal>(get<Term>(operand.value).value)) {
-                return {.value = Term{.value = ArithmeticOperation{.value = UnaryMinusArithmeticOperation{move(get<Term>(operand.value))}}}};
-            }
-            return {.value = Select::Negation{.operand = move(operand)}};
-        }
         struct selector_expr : lexy::expression_production {
             static constexpr auto whitespace = space_or_comment;
             static constexpr auto atom       = dsl::p<selector_operand>;
@@ -2482,7 +2531,7 @@ namespace cql::parsers {
                 [](Selector&& lhs, lexy::op<op_times>, Selector&& rhs) -> Selector { return arithmetic_selector(move(lhs), ArithmeticOperator::times, move(rhs)); },
                 [](Selector&& lhs, lexy::op<op_div>, Selector&& rhs) -> Selector { return arithmetic_selector(move(lhs), ArithmeticOperator::divide, move(rhs)); },
                 [](Selector&& lhs, lexy::op<op_mod>, Selector&& rhs) -> Selector { return arithmetic_selector(move(lhs), ArithmeticOperator::mod, move(rhs)); },
-                [](lexy::op<op_neg>, Selector&& s) -> Selector { return negated_selector(move(s)); }
+                [](lexy::op<op_neg>, Selector&& s) -> Selector { return negate_selector(move(s)); }
             );
         };
         struct select_column {
@@ -3098,6 +3147,9 @@ namespace cql::parsers {
         };
 
         struct statement {
+            // @note a level takes about 8 KB of stack in a debug build
+            static constexpr auto max_recursion_depth = 256;
+
             static constexpr auto rule = [] {
                 auto stmt = dsl::p<use_stmt> | dsl::p<create_keyspace_stmt> | dsl::p<alter_keyspace_stmt> | dsl::p<drop_keyspace_stmt> | dsl::p<create_table_stmt> | dsl::p<create_index_stmt> | dsl::p<drop_index_stmt> | dsl::p<create_type_stmt> | dsl::p<alter_type_stmt> | dsl::p<drop_type_stmt> | dsl::p<alter_table_stmt> | dsl::p<drop_table_stmt> | dsl::p<truncate_stmt> | dsl::p<batch_stmt> | dsl::p<insert_stmt> | dsl::p<update_stmt> | dsl::p<delete_stmt> | dsl::p<select_stmt> | dsl::p<create_role_stmt> | dsl::p<create_user_stmt> | dsl::p<alter_role_stmt> | dsl::p<alter_user_stmt> | dsl::p<drop_role_stmt> | dsl::p<drop_user_stmt> | dsl::p<permission_grant_stmt> | dsl::p<role_grant_stmt> | dsl::p<list_roles_stmt> | dsl::p<list_permissions_stmt> | dsl::p<describe_stmt>;
                 return dsl::p<ws> + stmt + dsl::p<ws> + dsl::while_(dsl::lit_c<';'> >> dsl::p<ws>) + dsl::eof;

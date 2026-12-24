@@ -591,7 +591,12 @@ namespace cql::prepared {
             visit(sel.value, [&](auto& v) {
                 using V = RemoveCVRef<decltype(v)>;
                 if constexpr (SameAs<V, Term>) {
-                    resolving() ? reject_markers_in(v, "selection clause") : walk_term(v, unknown(), "");
+                    const bool typed = type_matches_tag<TypeHint>(v.value) && type_matches_tag<type::Basic>(get<TypeHint>(v.value).type.value);
+                    if (resolving() && !typed) {
+                        reject_markers_in(v, "selection clause");
+                    } else {
+                        walk_term(v, unknown(), "[selection]");
+                    }
                 } else if constexpr (SameAs<V, Select::Function>) {
                     for (auto& a : v.arguments) {
                         walk_selector(a);
@@ -600,7 +605,7 @@ namespace cql::prepared {
                     for (auto& element : v.elements) {
                         walk_selector(element);
                     }
-                } else if constexpr (SameAs<V, Select::Negation>) {
+                } else if constexpr (SameAs<V, Select::Negation> || SameAs<V, Select::Hint>) {
                     walk_selector(v.operand);
                 } else if constexpr (SameAs<V, Select::Arithmetic>) {
                     walk_selector(v.lhs);
@@ -764,7 +769,8 @@ namespace cql::prepared {
             }
             Term& v = bound_values[idx++];
             if (slot.term != nullptr) {
-                *slot.term = move(v);
+                *slot.term       = move(v);
+                slot.term->bound = true;
             } else if (slot.twi != nullptr) {
                 *slot.twi = TermWithIdentifiers(move(v));
             } else if (slot.param != nullptr) {

@@ -434,6 +434,32 @@ namespace cql::planner {
                          "-"_as + operand->label);
     }
 
+    // a hint only confirms the type an expression has, or names one its values can be read as
+    static LowerResult lower_hint(SelectionLowering& l, const Select::Hint& hint, bool in_aggregate) {
+        LowerResult operand = lower_selector(l, hint.operand, in_aggregate);
+        if (!operand) {
+            return operand;
+        }
+        const type::Type  type   = type_of(l, operand);
+        const AutoString8 hinted = to_str(hint.type);
+        AutoString8       label  = "("_as + hinted + ")" + operand->label;
+        if (to_str(type) == hinted) {
+            return Lowered{.node = operand->node, .label = move(label)};
+        }
+        Optional<type::Basic> from = type::as_basic(type);
+        Optional<type::Basic> to   = type_matches_tag<type::Basic>(hint.type.value) ? Optional<type::Basic>{get<type::Basic>(hint.type.value)} : Optional<type::Basic>{};
+        if (!from || !to || *to == type::Basic::blob || !functions::value_compatible(type::create_basic(*to), type)) {
+            return fail("Cannot assign value "_as + label + " to " + label + " of type " + hinted);
+        }
+        // @note only a varint is stored otherwise than the types it can be read from
+        const type::Basic stored = *from == type::Basic::timestamp ? type::Basic::bigint : *from;
+        return push_node(l, SelectNode{
+                                .value = SelectNode::Cast{.base = operand->node, .from = *to == type::Basic::varint ? stored : *to, .to = *to},
+                                  .type = type::create_basic(*to)
+        },
+                         move(label));
+    }
+
     static LowerResult lower_unparenthesized(SelectionLowering& l, const Select::Selector& selector, bool in_aggregate) {
         return visit(selector.value, [&](const auto& s) -> LowerResult {
             using T = RemoveCVRef<decltype(s)>;
@@ -455,6 +481,8 @@ namespace cql::planner {
                 return lower_negation(l, s, in_aggregate);
             } else if constexpr (SameAs<T, Select::Arithmetic>) {
                 return lower_arithmetic(l, s, in_aggregate);
+            } else if constexpr (SameAs<T, Select::Hint>) {
+                return lower_hint(l, s, in_aggregate);
             } else {
                 static_assert(SameAs<T, Select::Element>, "missing Select::Selector variant");
                 return lower_element(l, s, in_aggregate);
