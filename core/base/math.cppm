@@ -155,7 +155,7 @@ export namespace plexdb {
 #error Compiler instrinsics not implemented.
 #endif
 
-    // Rounds toward negative infinity, where `/` rounds toward zero.
+    // rounds toward negative infinity, where `/` rounds toward zero
     inline constexpr S64 floor_divide(S64 a, S64 b) {
         return a / b - S64(a % b != 0 && (a < 0) != (b < 0));
     }

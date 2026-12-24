@@ -11,7 +11,7 @@ using namespace plexdb;
 using namespace cql;
 using namespace cql::test;
 
-TEST_CASE("Indexes on whole values answer equality lookups", "[cql][engine][index]") {
+TEST_CASE("indexes on whole values answer equality lookups", "[cql.engine][index]") {
     Database d;
     create_keyspace(d);
 
@@ -60,7 +60,7 @@ TEST_CASE("Indexes on whole values answer equality lookups", "[cql][engine][inde
     }
 }
 
-TEST_CASE("CREATE INDEX follows Cassandra's target rules and names", "[cql][engine][index]") {
+TEST_CASE("CREATE INDEX follows Cassandra's target rules and names", "[cql.engine][index]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TYPE ks.p (x int);");
@@ -84,7 +84,7 @@ TEST_CASE("CREATE INDEX follows Cassandra's target rules and names", "[cql][engi
     CHECK(failure_of(d, "DROP INDEX ks.nope;").message == "Index 'nope' could not be found in any of the tables of keyspace 'ks'");
 }
 
-TEST_CASE("WHERE rejects relations Cassandra does not run", "[cql][engine][index]") {
+TEST_CASE("WHERE rejects relations Cassandra does not run", "[cql.engine][index]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, a int, m map<text, int>, fm frozen<map<text, int>>);");
@@ -98,7 +98,7 @@ TEST_CASE("WHERE rejects relations Cassandra does not run", "[cql][engine][index
     CHECK(failure_of(d, "SELECT * FROM ks.t WHERE m['a'] = 'b' ALLOW FILTERING;").message == "Invalid STRING constant (b) for \"value(m)\" of type int");
 }
 
-TEST_CASE("ALTER TYPE rejects a field that makes the type contain itself", "[cql][engine][udt]") {
+TEST_CASE("ALTER TYPE rejects a field that makes the type contain itself", "[cql.engine][udt]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TYPE ks.a (foo int);");

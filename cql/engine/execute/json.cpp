@@ -79,14 +79,11 @@ namespace cql::json {
         }
         U32 v = 0;
         for (U64 i = 0; i < 4; i++) {
-            char c = r.s.data[r.at + i];
-            U32  d = c >= '0' && c <= '9' ? U32(c - '0') : c >= 'a' && c <= 'f' ? U32(c - 'a' + 10)
-                                                     : c >= 'A' && c <= 'F'     ? U32(c - 'A' + 10)
-                                                                                : 16;
-            if (d == 16) {
+            Optional<U8> digit = hex_digit(r.s.data[r.at + i]);
+            if (!digit) {
                 return {};
             }
-            v = v << 4 | d;
+            v = v << 4 | *digit;
         }
         r.at += 4;
         return v;
@@ -312,7 +309,7 @@ namespace cql::json {
         return Term{.value = move(lit)};
     }
 
-    // A name as CQL reads an identifier: exact when double-quoted, otherwise lowercased.
+    // a name as CQL reads an identifier: exact when double-quoted, otherwise lowercased
     static AutoString8 identifier_of(String8 key) {
         if (key.length >= 2 && key.data[0] == '"' && key.data[key.length - 1] == '"') {
             return AutoString8(String8(key.data + 1, key.length - 2));
@@ -332,7 +329,7 @@ namespace cql::json {
         AutoString8 type_text = to_str(type);
         if (type::is_text(b)) {
             if (v.kind != Value::Kind::String) {
-                return Unexpected{AutoString8("Expected a UTF-8 string, but got a ") + kind_name(v.kind)};
+                return Unexpected{"Expected a UTF-8 string, but got a "_as + kind_name(v.kind)};
             }
             return literal_term(Literal{.value = AutoString8(v.text)});
         }
@@ -345,7 +342,7 @@ namespace cql::json {
             bool              ok  = lit && (type_matches_tag<S64>(lit->value) || type_matches_tag<VarInt>(lit->value) || (takes_fraction(b) && type_matches_tag<F64>(lit->value)));
             if (!ok) {
                 AutoString8 shown = v.kind == Value::Kind::Number || v.kind == Value::Kind::String ? AutoString8(v.text) : AutoString8(kind_name(v.kind));
-                return Unexpected{AutoString8("Unable to make ") + type_text + " from '" + shown + "'"};
+                return Unexpected{"Unable to make "_as + type_text + " from '" + shown + "'"};
             }
             return literal_term(move(*lit));
         }
@@ -359,13 +356,13 @@ namespace cql::json {
                 if (v.kind == Value::Kind::String && (lowered == String8("true") || lowered == String8("false"))) {
                     return literal_term(Literal{.value = lowered == String8("true")});
                 }
-                return Unexpected{AutoString8("Unable to make boolean from '") + v.text + "'"};
+                return Unexpected{"Unable to make boolean from '"_as + v.text + "'"};
             }
             case type::Basic::blob:
             case type::Basic::hex: {
                 Optional<Literal> lit = v.kind == Value::Kind::String ? parsers::parse_constant(v.text) : Optional<Literal>{};
                 if (!lit || !type_matches_tag<Blob>(lit->value)) {
-                    return Unexpected{AutoString8("Value '") + v.text + "' is not a valid blob representation"};
+                    return Unexpected{"Value '"_as + v.text + "' is not a valid blob representation"};
                 }
                 return literal_term(move(*lit));
             }
@@ -373,14 +370,14 @@ namespace cql::json {
             case type::Basic::timeuuid: {
                 Optional<Literal> lit = v.kind == Value::Kind::String ? parsers::parse_constant(v.text) : Optional<Literal>{};
                 if (!lit || !type_matches_tag<UUID>(lit->value)) {
-                    return Unexpected{AutoString8("Unable to make ") + type_text + " from '" + v.text + "'"};
+                    return Unexpected{"Unable to make "_as + type_text + " from '" + v.text + "'"};
                 }
                 return literal_term(move(*lit));
             }
             case type::Basic::duration: {
                 Optional<Literal> lit = v.kind == Value::Kind::String ? parsers::parse_constant(v.text) : Optional<Literal>{};
                 if (!lit || !type_matches_tag<Duration>(lit->value)) {
-                    return Unexpected{AutoString8("Unable to make duration from '") + v.text + "'"};
+                    return Unexpected{"Unable to make duration from '"_as + v.text + "'"};
                 }
                 return literal_term(move(*lit));
             }
@@ -388,7 +385,7 @@ namespace cql::json {
                 if (v.kind == Value::Kind::Number) {
                     Optional<Literal> lit = parsers::parse_constant(v.text);
                     if (!lit || !type_matches_tag<S64>(lit->value)) {
-                        return Unexpected{AutoString8("Unable to make timestamp from '") + v.text + "'"};
+                        return Unexpected{"Unable to make timestamp from '"_as + v.text + "'"};
                     }
                     return literal_term(move(*lit));
                 }
@@ -397,24 +394,24 @@ namespace cql::json {
             case type::Basic::time:
             case type::Basic::inet:
                 if (v.kind != Value::Kind::String && v.kind != Value::Kind::Number) {
-                    return Unexpected{AutoString8("Expected a string representation of ") + type_text + ", but got a " + kind_name(v.kind)};
+                    return Unexpected{"Expected a string representation of "_as + type_text + ", but got a " + kind_name(v.kind)};
                 }
                 return literal_term(Literal{.value = AutoString8(v.text)});
             default:
-                return Unexpected{AutoString8("Unsupported JSON type ") + type_text};
+                return Unexpected{"Unsupported JSON type "_as + type_text};
         }
     }
 
     static Converted term_from_value(const Value& v, const type::Type& type);
 
-    // A collection may also be given as a string holding its JSON.
+    // a collection may also be given as a string holding its JSON
     static Converted term_from_nested_text(const Value& v, const type::Type& type, const char* expected) {
         if (v.kind != Value::Kind::String) {
-            return Unexpected{AutoString8("Expected a ") + expected + ", but got a " + kind_name(v.kind)};
+            return Unexpected{"Expected a "_as + expected + ", but got a " + kind_name(v.kind)};
         }
         auto inner = parse(v.text);
         if (!inner || inner->kind == Value::Kind::String) {
-            return Unexpected{AutoString8("Expected a ") + expected + ", but got a string"};
+            return Unexpected{"Expected a "_as + expected + ", but got a string"};
         }
         return term_from_value(*inner, type);
     }
@@ -428,8 +425,12 @@ namespace cql::json {
             if constexpr (SameAs<T, type::Basic>) {
                 return basic_term(v, t, type);
             } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector> || SameAs<T, type::Set> || SameAs<T, type::Tuple>) {
-                const char* expected = SameAs<T, type::Tuple> ? "tuple" : SameAs<T, type::Set> ? "set"
-                                                                                               : "list";
+                const char* expected = "list";
+                if constexpr (SameAs<T, type::Tuple>) {
+                    expected = "tuple";
+                } else if constexpr (SameAs<T, type::Set>) {
+                    expected = "set";
+                }
                 if (v.kind != Value::Kind::Array) {
                     return term_from_nested_text(v, type, expected);
                 }
@@ -438,7 +439,7 @@ namespace cql::json {
                     const type::Type* element = nullptr;
                     if constexpr (SameAs<T, type::Tuple>) {
                         if (i >= t.elements.length) {
-                            return Unexpected{AutoString8("Tuple contains extra items (expected ") + to_str(S64(t.elements.length)) + ")"};
+                            return Unexpected{"Tuple contains extra items (expected "_as + to_str(S64(t.elements.length)) + ")"};
                         }
                         element = &t.elements[i];
                     } else if constexpr (SameAs<T, type::Set>) {
@@ -498,7 +499,7 @@ namespace cql::json {
                         field = t.udt->field_names[f] == String8(name) ? &t.udt->field_types[f] : field;
                     }
                     if (field == nullptr) {
-                        return Unexpected{AutoString8("Unknown field '") + name + "' in value of user defined type " + t.udt->name};
+                        return Unexpected{"Unknown field '"_as + name + "' in value of user defined type " + t.udt->name};
                     }
                     Converted value = term_from_value(v.items[i], *field);
                     if (!value) {
@@ -514,7 +515,7 @@ namespace cql::json {
     Converted term_from_json(String8 text, const type::Type& type) {
         auto parsed = parse(text);
         if (!parsed) {
-            return Unexpected{AutoString8("Could not decode JSON string '") + text + "': " + parsed.error()};
+            return Unexpected{"Could not decode JSON string '"_as + text + "': " + parsed.error()};
         }
         return term_from_value(*parsed, type);
     }
@@ -529,7 +530,7 @@ namespace cql::json {
                 i++;
             } else if (text[i] == ':') {
                 push_back(parts, move(part));
-                part = AutoString8("");
+                part = ""_as;
             } else {
                 part = part + String8(&text.c_str()[i], 1);
             }
@@ -537,8 +538,8 @@ namespace cql::json {
         push_back(parts, move(part));
         if (parts.length > t.elements.length) {
             AutoString8 printed = to_str(tuple);
-            printed             = t.frozen ? move(printed) : AutoString8("frozen<") + printed + ">";
-            return Unexpected{AutoString8("Invalid tuple literal: too many elements. Type ") + printed + " expects " + to_str(S64(t.elements.length)) + " but got " + to_str(S64(parts.length))};
+            printed             = t.frozen ? move(printed) : "frozen<"_as + printed + ">";
+            return Unexpected{"Invalid tuple literal: too many elements. Type "_as + printed + " expects " + to_str(S64(t.elements.length)) + " but got " + to_str(S64(parts.length))};
         }
         DynamicArray<Term> elements;
         for (U64 i = 0; i < parts.length; i++) {
@@ -547,9 +548,12 @@ namespace cql::json {
                 continue;
             }
             if (!type_matches_tag<type::Basic>(t.elements[i].value)) {
-                return Unexpected{AutoString8("Invalid tuple literal: component ") + to_str(S64(i)) + " of type " + to_str(t.elements[i]) + " has no string form"};
+                return Unexpected{"Invalid tuple literal: component "_as + to_str(S64(i)) + " of type " + to_str(t.elements[i]) + " has no string form"};
             }
-            Converted c = basic_term(Value{.kind = Value::Kind::String, .text = move(parts[i])}, get<type::Basic>(t.elements[i].value), t.elements[i]);
+            Converted c = basic_term(
+                Value{.kind = Value::Kind::String, .text = move(parts[i])}, get<type::Basic>(t.elements[i].value),
+                t.elements[i]
+            );
             if (!c) {
                 return c;
             }
@@ -561,14 +565,14 @@ namespace cql::json {
     Expected<Insert::NamesValues, AutoString8> parse_inserted_object(String8 text, const schema::Table& table, bool missing_as_null) {
         auto parsed = parse(text);
         if (!parsed) {
-            return Unexpected{AutoString8("Could not decode JSON string as a map: ") + parsed.error()};
+            return Unexpected{"Could not decode JSON string as a map: "_as + parsed.error()};
         }
         const Value& object = *parsed;
         if (object.kind == Value::Kind::Null) {
-            return Unexpected{AutoString8("Got null for INSERT JSON values")};
+            return Unexpected{"Got null for INSERT JSON values"_as};
         }
         if (object.kind != Value::Kind::Object) {
-            return Unexpected{AutoString8("Could not decode JSON string as a map: ") + text};
+            return Unexpected{"Could not decode JSON string as a map: "_as + text};
         }
         Insert::NamesValues out;
         DynamicArray<bool>  named;
@@ -577,11 +581,11 @@ namespace cql::json {
             AutoString8   name = identifier_of(object.keys[i]);
             Optional<U64> ci   = schema::find_column(table, name);
             if (!ci || table.cols[*ci].dropped) {
-                return Unexpected{AutoString8("JSON values map contains unrecognized column: ") + object.keys[i]};
+                return Unexpected{"JSON values map contains unrecognized column: "_as + object.keys[i]};
             }
             Converted value = term_from_value(object.items[i], table.cols[*ci].type);
             if (!value) {
-                return Unexpected{AutoString8("Error decoding JSON value for ") + table.cols[*ci].name + ": " + value.error()};
+                return Unexpected{"Error decoding JSON value for "_as + table.cols[*ci].name + ": " + value.error()};
             }
             named[*ci] = true;
             push_back(out.names, ColumnName{.identifier = AutoString8(table.cols[*ci].name)});
@@ -601,7 +605,7 @@ namespace cql::json {
     // writing
     // ========================================================================
     AutoString8 quote(String8 s) {
-        AutoString8 out = AutoString8("\"");
+        AutoString8 out = "\""_as;
         for (U64 i = 0; i < s.length; i++) {
             U8 c = U8(s.data[i]);
             if (c == '"' || c == '\\') {
@@ -628,7 +632,7 @@ namespace cql::json {
         for (U64 i = 0; i < name.length; i++) {
             lower = lower && !(name.data[i] >= 'A' && name.data[i] <= 'Z');
         }
-        return lower ? AutoString8(name) : AutoString8("\"") + name + "\"";
+        return lower ? AutoString8(name) : "\""_as + name + "\"";
     }
 
     static AutoString8 basic_json(const ColumnValue& v, type::Basic t) {
@@ -646,7 +650,7 @@ namespace cql::json {
             case type::Basic::double_: {
                 // JSON has no NaN or infinities
                 F64 f = t == type::Basic::float_ ? F64(get<F32>(v)) : get<F64>(v);
-                return isnan(f) || isinf(f) ? AutoString8("null") : value_text(v, t);
+                return isnan(f) || isinf(f) ? "null"_as : value_text(v, t);
             }
             case type::Basic::timestamp:
                 return quote(timestamp_text(get<S64>(v), " "));
@@ -657,10 +661,10 @@ namespace cql::json {
 
     AutoString8 to_json(const ColumnValue& v, const type::Type& t) {
         if (type_matches_tag<Null>(v)) {
-            return AutoString8("null");
+            return "null"_as;
         }
         if (type_matches_tag<Empty>(v)) {
-            return AutoString8("\"\"");
+            return "\"\""_as;
         }
         return visit(t.value, [&](const auto& ty) -> AutoString8 {
             using T = RemoveCVRef<decltype(ty)>;
@@ -671,13 +675,13 @@ namespace cql::json {
             if constexpr (SameAs<T, type::Basic>) {
                 return basic_json(v, ty);
             } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
-                out = AutoString8("[");
+                out = "["_as;
                 for (const auto& e : get<DynamicArray<NestedColumnValue>>(v)) {
                     join(to_json(e.value, ty.element));
                 }
                 return out + "]";
             } else if constexpr (SameAs<T, type::Set>) {
-                out = AutoString8("[");
+                out = "["_as;
                 for (const auto* e : sorted_set_elements(get<DynamicSet<NestedColumnValue>>(v), ty.key)) {
                     join(to_json(e->value, ty.key));
                 }
@@ -685,7 +689,7 @@ namespace cql::json {
             } else if constexpr (SameAs<T, type::Map>) {
                 // JSON keys are strings, so a key that is not text is its JSON text, quoted
                 bool text_key = type::is_text(ty.key);
-                out           = AutoString8("{");
+                out           = "{"_as;
                 for (const auto* e : sorted_map_entries(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(v), ty.key)) {
                     AutoString8 key = text_key ? quote(get<AutoString8>(e->first.value)) : quote(to_json(e->first.value, ty.key));
                     join(key + ": " + to_json(e->second.value, ty.value));
@@ -693,17 +697,17 @@ namespace cql::json {
                 return out + "}";
             } else if constexpr (SameAs<T, type::Tuple>) {
                 const auto& items = get<DynamicArray<NestedColumnValue>>(v);
-                out               = AutoString8("[");
+                out               = "["_as;
                 for (U64 i = 0; i < ty.elements.length; i++) {
-                    join(i < items.length ? to_json(items[i].value, ty.elements[i]) : AutoString8("null"));
+                    join(i < items.length ? to_json(items[i].value, ty.elements[i]) : "null"_as);
                 }
                 return out + "]";
             } else {
                 static_assert(SameAs<T, type::UdtRef>, "missing type case in to_json");
                 const auto& fields = get<DynamicArray<NestedColumnValue>>(v);
-                out                = AutoString8("{");
+                out                = "{"_as;
                 for (U64 i = 0; i < ty.udt->field_names.length; i++) {
-                    AutoString8 value = i < fields.length ? to_json(fields[i].value, ty.udt->field_types[i]) : AutoString8("null");
+                    AutoString8 value = i < fields.length ? to_json(fields[i].value, ty.udt->field_types[i]) : "null"_as;
                     join(quote(column_key(ty.udt->field_names[i])) + ": " + value);
                 }
                 return out + "}";

@@ -112,7 +112,7 @@ CQL_NATIVE_TEST_CASE("Dropping a keyspace drops its user types and the schema st
     });
 }
 
-CQL_NATIVE_TEST_CASE("A traced query is recorded in system_traces.sessions under the id its response carries", "[cql.native][semantics]") {
+CQL_NATIVE_TEST_CASE("a traced query is recorded in system_traces.sessions under the id its response carries", "[cql.native][semantics]") {
     run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
         CHECK(send_query(s, "CREATE KEYSPACE tr;").opcode == op::RESULT);
         CHECK(send_query(s, "CREATE TABLE tr.t (k int PRIMARY KEY, v text);").opcode == op::RESULT);
@@ -175,7 +175,7 @@ namespace {
         at += 2 + ((U64(f.body[at]) << 8) | U64(f.body[at + 1]));
     }
 
-    // The int values of a one-column ROWS result, and its paging state.
+    // the int values of a one-column ROWS result, and its paging state
     struct IntPage {
         DynamicArray<S32> values;
         DynamicArray<U8>  paging_state;
@@ -208,7 +208,7 @@ namespace {
     }
 }
 
-CQL_NATIVE_TEST_CASE("A paged query returns its paging state in the metadata and resumes from it", "[cql.native][semantics]") {
+CQL_NATIVE_TEST_CASE("a paged query returns its paging state in the metadata and resumes from it", "[cql.native][semantics]") {
     run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
         CHECK(send_query(s, "CREATE KEYSPACE pg;").opcode == op::RESULT);
         CHECK(send_query(s, "CREATE TABLE pg.t (k int, c int, PRIMARY KEY (k, c));").opcode == op::RESULT);

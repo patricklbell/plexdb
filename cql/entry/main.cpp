@@ -33,7 +33,9 @@ static void                                         assert_handler(const char* m
 static void                                         crash_handler(int signal_number);
 static void                                         signal_handler(int);
 static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override = {});
-static coroutine::Task<bool>                        open_database(engine::Database& database, aio::FileIOContext& io, pager::PagerOptions options);
+static coroutine::Task<bool>                        open_database(
+                           engine::Database& database, aio::FileIOContext& io, pager::PagerOptions options
+                       );
 
 int main(int argc, char* argv[]) {
     plexdb::threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
@@ -48,15 +50,32 @@ int main(int argc, char* argv[]) {
 
     auto arg_parser = argparse::create_parser("cql", "Object store database server");
 
-    U64 db_path_arg                 = argparse::add_positional(arg_parser, "db_path", "Path to the database file");
-    U64 port_arg                    = argparse::add_option(arg_parser, "--port", "-p", "TCP port to listen on", "9042");
-    U64 listen_address_arg          = argparse::add_option(arg_parser, "--listen-address", "-l", "IPv4 address to listen on, which system.local reports to clients", "127.0.0.1");
-    U64 checkpoint_interval_arg     = argparse::add_option(arg_parser, "--checkpoint-interval", "-c", "Maximum number of transactions held in-memory before writing to database", "1000");
-    U64 page_cache_pages_arg        = argparse::add_option(arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536");
-    U64 max_connection_requests_arg = argparse::add_option(arg_parser, "--max-connection-requests", "", "Maximum requests of one connection executing concurrently", "128");
-    U64 no_uring_arg                = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
-    U64 wal_initial_bytes_arg       = argparse::add_option(arg_parser, "--wal-initial-bytes", "", "WAL size preallocated on create; it doubles whenever a commit does not fit", "4194304");
-    U64 auth_file_arg               = argparse::add_option(arg_parser, "--auth-file", "-a", "Enable PasswordAuthenticator; each 'username:password' line of the file becomes a superuser role unless it exists", "");
+    U64 db_path_arg        = argparse::add_positional(arg_parser, "db_path", "Path to the database file");
+    U64 port_arg           = argparse::add_option(arg_parser, "--port", "-p", "TCP port to listen on", "9042");
+    U64 listen_address_arg = argparse::add_option(
+        arg_parser, "--listen-address", "-l", "IPv4 address to listen on, which system.local reports to clients",
+        "127.0.0.1"
+    );
+    U64 checkpoint_interval_arg = argparse::add_option(
+        arg_parser, "--checkpoint-interval", "-c",
+        "Maximum number of transactions held in-memory before writing to database", "1000"
+    );
+    U64 page_cache_pages_arg = argparse::add_option(
+        arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536"
+    );
+    U64 max_connection_requests_arg = argparse::add_option(
+        arg_parser, "--max-connection-requests", "", "Maximum requests of one connection executing concurrently", "128"
+    );
+    U64 no_uring_arg          = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
+    U64 wal_initial_bytes_arg = argparse::add_option(
+        arg_parser, "--wal-initial-bytes", "",
+        "WAL size preallocated on create; it doubles whenever a commit does not fit", "4194304"
+    );
+    U64 auth_file_arg = argparse::add_option(
+        arg_parser, "--auth-file", "-a",
+        "Enable PasswordAuthenticator; each 'username:password' line of the file becomes a superuser role unless it exists",
+        ""
+    );
 
     U64 net_buffer_size_arg   = argparse::add_option(arg_parser, "--net-buffer-size", "", "Override io_uring network ring buffer size in bytes");
     U64 net_buffer_count_arg  = argparse::add_option(arg_parser, "--net-buffer-count", "", "Override io_uring network ring buffer count");

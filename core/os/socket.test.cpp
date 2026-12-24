@@ -11,7 +11,7 @@ import plexdb.test.server_helpers;
 using namespace plexdb;
 using namespace plexdb::os;
 
-TEST_CASE("A socket bound to one address does not accept connections to another", "[plexdb.os.socket]") {
+TEST_CASE("a socket bound to one address does not accept connections to another", "[plexdb.os.socket]") {
     U16    port = free_port();
     Socket listen_sock{socket_open()};
     socket_set_option(listen_sock, SocketOption::Reuse, true);

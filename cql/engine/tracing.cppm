@@ -13,14 +13,14 @@ import cql.engine.database;
 using namespace plexdb;
 
 export namespace cql::engine {
-    // A step of a traced request, as recorded in system_traces.events.
+    // a step of a traced request, as recorded in system_traces.events
     struct TraceEvent {
         column_types::UUID id{}; // a timeuuid of when it happened
         AutoString8        activity;
         S32                elapsed_us = 0; // since the request began
     };
 
-    // A request a client asked to trace, as recorded in system_traces.sessions.
+    // a request a client asked to trace, as recorded in system_traces.sessions
     struct TraceSession {
         column_types::UUID                           id{};
         AutoString8                                  request; // what ran, such as "Execute CQL3 query"
@@ -30,6 +30,6 @@ export namespace cql::engine {
         DynamicArray<TraceEvent>                     events;
     };
 
-    // Writes the session and event rows of a finished trace in its own transaction.
+    // writes the session and event rows of a finished trace in its own transaction
     coroutine::Task<void> record_trace(Database& database, const TraceSession& trace);
 }

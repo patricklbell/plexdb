@@ -16,7 +16,7 @@ namespace {
 
 }
 
-TEST_CASE("Partitions named by IN are returned in the order of their key values", "[cql][engine][validation]") {
+TEST_CASE("partitions named by IN are returned in the order of their key values", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, PRIMARY KEY (k, c));");
@@ -26,7 +26,7 @@ TEST_CASE("Partitions named by IN are returned in the order of their key values"
     CHECK(select_text(d, "SELECT k FROM ks.t WHERE k IN (5, 1, 3, 0);") == "0 | 1 | 3 | 5");
 }
 
-TEST_CASE("token() must name every partition key column in order", "[cql][engine][validation]") {
+TEST_CASE("token() must name every partition key column in order", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (a int, b int, c int, PRIMARY KEY ((a, b), c));");
@@ -36,7 +36,7 @@ TEST_CASE("token() must name every partition key column in order", "[cql][engine
     CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(a) = token(0);").message == "The token() function must be applied to all partition key components or none of them");
 }
 
-TEST_CASE("PER PARTITION LIMIT is rejected where it has no meaning", "[cql][engine][validation]") {
+TEST_CASE("PER PARTITION LIMIT is rejected where it has no meaning", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, PRIMARY KEY (k, c));");
@@ -44,7 +44,7 @@ TEST_CASE("PER PARTITION LIMIT is rejected where it has no meaning", "[cql][engi
     CHECK(failure_of(d, "SELECT count(*) FROM ks.t PER PARTITION LIMIT 2;").message == "PER PARTITION LIMIT is not allowed with aggregate queries.");
 }
 
-TEST_CASE("Element updates of a frozen collection are rejected", "[cql][engine][validation]") {
+TEST_CASE("element updates of a frozen collection are rejected", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, l frozen<list<int>>, m frozen<map<int, int>>);");
@@ -52,7 +52,7 @@ TEST_CASE("Element updates of a frozen collection are rejected", "[cql][engine][
     CHECK(failure_of(d, "DELETE m[0] FROM ks.t WHERE k = 0;").message == "Invalid deletion operation for frozen collection column m");
 }
 
-TEST_CASE("A function that fails in a write fails the write", "[cql][engine][validation]") {
+TEST_CASE("a function that fails in a write fails the write", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
@@ -61,7 +61,7 @@ TEST_CASE("A function that fails in a write fails the write", "[cql][engine][val
     CHECK(select_text(d, "SELECT k FROM ks.t;") == "");
 }
 
-TEST_CASE("Aggregates over infinity stay infinite", "[cql][engine][validation]") {
+TEST_CASE("aggregates over infinity stay infinite", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v double);");
@@ -70,14 +70,14 @@ TEST_CASE("Aggregates over infinity stay infinite", "[cql][engine][validation]")
     CHECK(select_text(d, "SELECT sum(v), avg(v) FROM ks.t;") == "Inf, Inf");
 }
 
-TEST_CASE("A collection literal may not hold null", "[cql][engine][validation]") {
+TEST_CASE("a collection literal may not hold null", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, l list<int>);");
     CHECK(failure_of(d, "INSERT INTO ks.t (k, l) VALUES (0, [1, null]);").message == "null is not supported inside collections");
 }
 
-TEST_CASE("One index answers a query across partitions; other restrictions filter", "[cql][engine][validation]") {
+TEST_CASE("one index answers a query across partitions; other restrictions filter", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c1 int, c2 int, a text, b text, PRIMARY KEY (k, c1, c2));");
@@ -109,7 +109,7 @@ TEST_CASE("One index answers a query across partitions; other restrictions filte
     }
 }
 
-TEST_CASE("A partition holding only static data orders before its rows", "[cql][engine][validation]") {
+TEST_CASE("a partition holding only static data orders before its rows", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (a int, b int, s int static, PRIMARY KEY (a, b));");
@@ -119,7 +119,7 @@ TEST_CASE("A partition holding only static data orders before its rows", "[cql][
     CHECK(select_text(d, "SELECT a, b FROM ks.t WHERE a IN (1, 3) ORDER BY b DESC;") == "1, 1 | 3, null");
 }
 
-TEST_CASE("CLUSTERING ORDER names a prefix of the clustering columns in order", "[cql][engine][validation]") {
+TEST_CASE("CLUSTERING ORDER names a prefix of the clustering columns in order", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     CHECK(failure_of(d, "CREATE TABLE ks.t (pk int, ck1 int, ck2 int, v int, PRIMARY KEY (pk, ck1, ck2)) WITH CLUSTERING ORDER BY (ck1 ASC, v ASC);").message == "Only clustering key columns can be defined in CLUSTERING ORDER directive: [v] are not clustering columns");
@@ -128,7 +128,7 @@ TEST_CASE("CLUSTERING ORDER names a prefix of the clustering columns in order", 
     exec(d, "CREATE TABLE ks.t (pk int, ck1 int, ck2 int, PRIMARY KEY (pk, ck1, ck2)) WITH CLUSTERING ORDER BY (ck1 DESC);");
 }
 
-TEST_CASE("Column types that cannot be stored are rejected", "[cql][engine][validation]") {
+TEST_CASE("column types that cannot be stored are rejected", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     CHECK(failure_of(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v frozen<text>);").message == "frozen<> is only allowed on collections, tuples, and user-defined types");
@@ -138,7 +138,7 @@ TEST_CASE("Column types that cannot be stored are rejected", "[cql][engine][vali
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v set<frozen<set<int>>>);");
 }
 
-TEST_CASE("A user type in a partition key takes no new fields", "[cql][engine][validation]") {
+TEST_CASE("a user type in a partition key takes no new fields", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TYPE ks.u (a int);");
@@ -149,7 +149,7 @@ TEST_CASE("A user type in a partition key takes no new fields", "[cql][engine][v
     exec(d, "ALTER TYPE ks.u ADD b int;");
 }
 
-TEST_CASE("Table definitions are validated as Cassandra validates them", "[cql][engine][validation]") {
+TEST_CASE("table definitions are validated as Cassandra validates them", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.counts (k int PRIMARY KEY, c counter);");
@@ -164,7 +164,7 @@ TEST_CASE("Table definitions are validated as Cassandra validates them", "[cql][
     exec(d, "CREATE TABLE ks.ok (k int PRIMARY KEY) WITH compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 16};");
 }
 
-TEST_CASE("A value must have the column's type", "[cql][engine][validation]") {
+TEST_CASE("a value must have the column's type", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, i int, v vector<int, 2>);");
@@ -174,7 +174,7 @@ TEST_CASE("A value must have the column's type", "[cql][engine][validation]") {
     CHECK(failure_of(d, "INSERT INTO ks.t (k, v) VALUES (0, 0x);").message == "Invalid HEX constant (0x) for \"v\" of type vector<int, 2>");
 }
 
-TEST_CASE("A string constant for a tuple is the tuple's string form", "[cql][engine][validation]") {
+TEST_CASE("a string constant for a tuple is the tuple's string form", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, t frozen<tuple<int, text>>, PRIMARY KEY (k, c));");
@@ -186,7 +186,7 @@ TEST_CASE("A string constant for a tuple is the tuple's string form", "[cql][eng
     CHECK(failure_of(d, "INSERT INTO ks.t (k, c, t) VALUES (1, 0, '1:2:3');").message == "Invalid tuple literal: too many elements. Type frozen<tuple<int, text>> expects 2 but got 3");
 }
 
-TEST_CASE("CONTAINS on a clustering column is checked like other clustering restrictions", "[cql][engine][validation]") {
+TEST_CASE("CONTAINS on a clustering column is checked like other clustering restrictions", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (a int, b int, c frozen<list<int>>, d int, PRIMARY KEY (a, b, c));");
@@ -196,7 +196,7 @@ TEST_CASE("CONTAINS on a clustering column is checked like other clustering rest
     CHECK(failure_of(d, "DELETE FROM ks.t WHERE a = 21 AND b = 22 AND c CONTAINS 2;").message == "Cannot restrict clustering column c by a CONTAINS relation in a modification statement");
 }
 
-TEST_CASE("Durations are kept out of keys, sets and map keys", "[cql][engine][validation]") {
+TEST_CASE("durations are kept out of keys, sets and map keys", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     CHECK(failure_of(d, "CREATE TABLE ks.t (k int PRIMARY KEY, s set<duration>);").message == "Durations are not allowed inside sets: set<duration>");
@@ -208,7 +208,7 @@ TEST_CASE("Durations are kept out of keys, sets and map keys", "[cql][engine][va
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, d duration, l list<duration>);");
 }
 
-TEST_CASE("A duration literal out of range fails the write", "[cql][engine][validation]") {
+TEST_CASE("a duration literal out of range fails the write", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, d duration);");
@@ -216,7 +216,7 @@ TEST_CASE("A duration literal out of range fails the write", "[cql][engine][vali
     CHECK(select_text(d, "SELECT k FROM ks.t;") == "");
 }
 
-TEST_CASE("A batch is held to its size limit by the cells it writes", "[cql][engine][validation]") {
+TEST_CASE("a batch is held to its size limit by the cells it writes", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v text);");
@@ -236,7 +236,7 @@ TEST_CASE("A batch is held to its size limit by the cells it writes", "[cql][eng
     CHECK(failure_of(d, many_rows).message == "Batch too large");
 }
 
-TEST_CASE("A batch past the warning threshold warns the client and is applied", "[cql][engine][validation]") {
+TEST_CASE("a batch past the warning threshold warns the client and is applied", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v text);");
@@ -279,7 +279,7 @@ TEST_CASE("A batch past the warning threshold warns the client and is applied", 
     CHECK(warnings_of(AutoString8("BEGIN BATCH INSERT INTO ks.t (k, v) VALUES (0, '") + big + String8("'); APPLY BATCH;")).length == 0);
 }
 
-TEST_CASE("Parentheses around one term make a tuple where a tuple is expected and group otherwise", "[cql][engine][validation]") {
+TEST_CASE("parentheses around one term make a tuple where a tuple is expected and group otherwise", "[cql.engine][validation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, one frozen<tuple<int>>, two frozen<tuple<int, int>>, nested frozen<tuple<tuple<tuple<int>>>>, b frozen<tuple<boolean>>, l list<frozen<tuple<int>>>, v int);");

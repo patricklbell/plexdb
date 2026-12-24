@@ -22,8 +22,8 @@ export namespace cql::engine {
     // index keys
     coroutine::Task<void> update_indexes(pager::WriteHandle tx, schema::Table* tbl, TArrayView<const U8, U16> pk_view, TArrayView<const U8, U16> ck_bytes, schema::IndexEntry entry_value, const DynamicArray<ColumnValue>& old_cv, const DynamicArray<bool>& old_present, const DynamicArray<ColumnValue>& new_cv, const DynamicArray<bool>& new_present);
 
-    // Adds an entry for every stored row; fails, adding nothing it can keep, when an entry would be
-    // longer than `max_key_bytes`.
+    // adds an entry for every stored row; fails, adding nothing it can keep, when an entry would be
+    // longer than `max_key_bytes`
     coroutine::Task<Optional<AutoString8>> backfill_index(pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx, U64 max_key_bytes);
 
     struct IndexKeyLength {
@@ -31,6 +31,6 @@ export namespace cql::engine {
         const schema::Index* index  = nullptr;
     };
 
-    // The longest index key a row holding `values` (one per table slot, keys included) adds.
+    // the longest index key a row holding `values` (one per table slot, keys included) adds
     IndexKeyLength longest_index_key(const schema::Table* tbl, const DynamicArray<ColumnValue>& values, U64 pk_length, U64 ck_length);
 }

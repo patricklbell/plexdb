@@ -29,7 +29,7 @@ namespace {
     }
 }
 
-TEST_CASE("select delivers a partition's rows in clustering order", "[cql][engine][select]") {
+TEST_CASE("select delivers a partition's rows in clustering order", "[cql.engine][select]") {
     Database d;
     create_clustered(d);
 
@@ -42,7 +42,7 @@ TEST_CASE("select delivers a partition's rows in clustering order", "[cql][engin
     CHECK(join(rows.rows, " | ") == "b");
 }
 
-TEST_CASE("select with no matching rows still describes its columns", "[cql][engine][select]") {
+TEST_CASE("select with no matching rows still describes its columns", "[cql.engine][select]") {
     Database d;
     create_clustered(d);
 
@@ -51,7 +51,7 @@ TEST_CASE("select with no matching rows still describes its columns", "[cql][eng
     CHECK(rows.rows.length == 0);
 }
 
-TEST_CASE("select reads only the partitions listed by IN", "[cql][engine][select]") {
+TEST_CASE("select reads only the partitions listed by IN", "[cql.engine][select]") {
     Database d;
     create_clustered(d);
     exec(d, "INSERT INTO ks.t (k, c, v) VALUES (3, 1, 'z');");
@@ -61,7 +61,7 @@ TEST_CASE("select reads only the partitions listed by IN", "[cql][engine][select
     CHECK(select_text(d, "SELECT COUNT(*) FROM ks.t WHERE k IN (1, 2);") == "4");
 }
 
-TEST_CASE("select counts rows under the aggregate's alias", "[cql][engine][select]") {
+TEST_CASE("select counts rows under the aggregate's alias", "[cql.engine][select]") {
     Database d;
     create_clustered(d);
 
@@ -74,7 +74,7 @@ TEST_CASE("select counts rows under the aggregate's alias", "[cql][engine][selec
     CHECK(join(rows.rows, " | ") == "2");
 }
 
-TEST_CASE("select applies LIMIT and DISTINCT", "[cql][engine][select]") {
+TEST_CASE("select applies LIMIT and DISTINCT", "[cql.engine][select]") {
     Database d;
     create_clustered(d);
 
@@ -83,7 +83,7 @@ TEST_CASE("select applies LIMIT and DISTINCT", "[cql][engine][select]") {
     CHECK(sorted_text(select(d, "SELECT DISTINCT k FROM ks.t;")) == "1 | 2");
 }
 
-TEST_CASE("select finds rows through a secondary index", "[cql][engine][select]") {
+TEST_CASE("select finds rows through a secondary index", "[cql.engine][select]") {
     Database d;
     create_clustered(d);
     exec(d, "CREATE INDEX ON ks.t (v);");
@@ -92,7 +92,7 @@ TEST_CASE("select finds rows through a secondary index", "[cql][engine][select]"
     CHECK(select(d, "SELECT k FROM ks.t WHERE v = 'none';").rows.length == 0);
 }
 
-TEST_CASE("select reads cell metadata through a secondary index", "[cql][engine][select]") {
+TEST_CASE("select reads cell metadata through a secondary index", "[cql.engine][select]") {
     Database d;
     create_clustered(d);
     exec(d, "CREATE INDEX ON ks.t (v);");
@@ -106,7 +106,7 @@ TEST_CASE("select reads cell metadata through a secondary index", "[cql][engine]
     CHECK(join(rows.rows, " | ") == "null");
 }
 
-TEST_CASE("select over IN with ORDER BY keeps static-only partitions", "[cql][engine][select]") {
+TEST_CASE("select over IN with ORDER BY keeps static-only partitions", "[cql.engine][select]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.s (k int, c int, st text STATIC, v text, PRIMARY KEY (k, c));");
@@ -119,7 +119,7 @@ TEST_CASE("select over IN with ORDER BY keeps static-only partitions", "[cql][en
     CHECK(sorted_text(sorted) == sorted_text(unsorted));
 }
 
-TEST_CASE("select reads system tables", "[cql][engine][select]") {
+TEST_CASE("select reads system tables", "[cql.engine][select]") {
     Database d;
     create_keyspace(d);
 
@@ -132,7 +132,7 @@ TEST_CASE("select reads system tables", "[cql][engine][select]") {
     CHECK(found);
 }
 
-TEST_CASE("select reads values that straddle page blocks", "[cql][engine][select]") {
+TEST_CASE("select reads values that straddle page blocks", "[cql.engine][select]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.wide (k int, c int, a text, b text, n int, PRIMARY KEY (k, c));");

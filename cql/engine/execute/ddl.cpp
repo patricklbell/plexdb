@@ -164,7 +164,7 @@ namespace cql::engine {
                     is_known = is_known || cstr(k) == name;
                 }
                 if (!is_known) {
-                    return config_error(AutoString8("Unknown compression options (") + name + ")");
+                    return config_error("Unknown compression options ("_as + name + ")");
                 }
             }
         }
@@ -451,16 +451,16 @@ namespace cql::engine {
                 return invalid(AutoString8(type.message));
             }
             if (is_key && ast_is_basic(def.type, type::Basic::counter)) {
-                return invalid(AutoString8("counter type is not supported for PRIMARY KEY column '") + String8(def.name.identifier) + "'");
+                return invalid("counter type is not supported for PRIMARY KEY column '"_as + String8(def.name.identifier) + "'");
             }
             if (is_key && ast_contains_basic(def.type, type::Basic::duration)) {
-                return invalid(AutoString8("duration type is not supported for PRIMARY KEY column '") + String8(def.name.identifier) + "'");
+                return invalid("duration type is not supported for PRIMARY KEY column '"_as + String8(def.name.identifier) + "'");
             }
             if (is_key && ast_is_non_frozen_collection(def.type)) {
-                return invalid(AutoString8("Invalid non-frozen collection type for PRIMARY KEY component ") + String8(def.name.identifier));
+                return invalid("Invalid non-frozen collection type for PRIMARY KEY component "_as + String8(def.name.identifier));
             }
             if (is_key && ast_is_non_frozen_udt(def.type)) {
-                return invalid(AutoString8("Invalid non-frozen user-defined type for PRIMARY KEY component ") + String8(def.name.identifier));
+                return invalid("Invalid non-frozen user-defined type for PRIMARY KEY component "_as + String8(def.name.identifier));
             }
             if (!ast_is_basic(def.type, type::Basic::counter) && ast_contains_basic(def.type, type::Basic::counter)) {
                 return invalid("Counters are not allowed inside collections");
@@ -555,7 +555,7 @@ namespace cql::engine {
                             clustering = clustering || clustering_name(i) == String8(co.column.identifier);
                         }
                         if (!clustering) {
-                            return invalid(AutoString8("Only clustering key columns can be defined in CLUSTERING ORDER directive: [") + co.column.identifier + "] are not clustering columns");
+                            return invalid("Only clustering key columns can be defined in CLUSTERING ORDER directive: ["_as + co.column.identifier + "] are not clustering columns");
                         }
                     }
                     if (o.column_orders.length > orders.length) {
@@ -564,8 +564,12 @@ namespace cql::engine {
                     for (U64 i = 0; i < o.column_orders.length; i++) {
                         String8 expected = clustering_name(i);
                         if (expected != String8(o.column_orders[i].column.identifier)) {
-                            return is_listed(expected) ? invalid(AutoString8("The order of columns in the CLUSTERING ORDER directive must match that of the clustering columns (") + expected + " must appear before " + o.column_orders[i].column.identifier + ")")
-                                                       : invalid(AutoString8("Missing CLUSTERING ORDER for column ") + expected);
+                            if (!is_listed(expected)) {
+                                return invalid("Missing CLUSTERING ORDER for column "_as + expected);
+                            }
+                            return invalid(
+                                "The order of columns in the CLUSTERING ORDER directive must match that of the clustering columns ("_as + expected + " must appear before " + o.column_orders[i].column.identifier + ")"
+                            );
                         }
                         orders[i] = o.column_orders[i].sort;
                     }
@@ -588,10 +592,10 @@ namespace cql::engine {
                 co_return invalid(AutoString8(type.message));
             }
             if ((position_in(keys->partition, i) || position_in(keys->clustering, i)) && type::contains_duration(type.value)) {
-                co_return invalid(AutoString8("duration type is not supported for PRIMARY KEY column '") + String8(def.name.identifier) + "'");
+                co_return invalid("duration type is not supported for PRIMARY KEY column '"_as + String8(def.name.identifier) + "'");
             }
             if (non_frozen_udt_with_collection(type.value)) {
-                co_return invalid(AutoString8("Non-frozen UDTs with nested non-frozen collections are not supported for column ") + String8(def.name.identifier));
+                co_return invalid("Non-frozen UDTs with nested non-frozen collections are not supported for column "_as + String8(def.name.identifier));
             }
             push_back(types, move(type.value));
         }
@@ -631,7 +635,7 @@ namespace cql::engine {
                 co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8(type.message), .keyspace = AutoString8(ks_name)};
             }
             if (non_frozen_udt_with_collection(type.value)) {
-                co_return invalid(AutoString8("Non-frozen UDTs with nested non-frozen collections are not supported for column ") + String8(def.name.identifier));
+                co_return invalid("Non-frozen UDTs with nested non-frozen collections are not supported for column "_as + String8(def.name.identifier));
             }
             if (schema::find_column(tbl, def.name.identifier)) {
                 if (instr.if_not_exists) {
@@ -648,7 +652,9 @@ namespace cql::engine {
             }
             bool counter_column = ast_is_basic(def.type, type::Basic::counter);
             if (counter_table != counter_column) {
-                co_return config_error(AutoString8(counter_column ? "Cannot have a counter column (\"" : "Cannot have a non counter column (\"") + String8(def.name.identifier) + (counter_column ? "\") in a non counter table" : "\") in a counter table"));
+                String8 kind  = counter_column ? "counter" : "non counter";
+                String8 other = counter_column ? "non counter" : "counter";
+                co_return config_error("Cannot have a "_as + kind + " column (\"" + def.name.identifier + "\") in a " + other + " table");
             }
             // @note a re-added column takes its old slot back, so its cells written after the drop reappear
             Optional<U64> dropped;
@@ -821,43 +827,53 @@ namespace cql::engine {
         return "values";
     }
 
-    // Why a column cannot take an index of `selector` (none for a plain `CREATE INDEX ON t (c)`).
+    // why a column cannot take an index of `selector` (none for a plain `CREATE INDEX ON t (c)`)
     static Optional<AutoString8> index_target_error(const schema::Table& tbl, U64 col_idx, Optional<schema::IndexKind> selector) {
         const schema::Column& col  = tbl.cols[col_idx];
         const type::Type&     type = col.type;
         if (col.key_kind == schema::KeyKind::PartitionKey && tbl.partition_key_col_indices.length == 1) {
-            return AutoString8("Cannot create secondary index on the only partition key column ") + col.name;
+            return "Cannot create secondary index on the only partition key column "_as + col.name;
         }
         for (const auto& other : tbl.cols) {
             if (!other.dropped && type::is_counter(other.type)) {
-                return AutoString8("Secondary indexes are not supported on counter tables");
+                return "Secondary indexes are not supported on counter tables"_as;
             }
         }
         if (type == type::create_basic(type::Basic::duration)) {
-            return AutoString8("Secondary indexes are not supported on duration columns");
+            return "Secondary indexes are not supported on duration columns"_as;
         }
         bool is_collection = type::is_collection(type);
         if (type::contains_duration(type)) {
-            const char* kind_name = is_collection ? "collections" : type_matches_tag<type::Tuple>(type.value) ? "tuples"
-                                                                                                              : "UDTs";
+            const char* kind_name = "UDTs";
+            if (is_collection) {
+                kind_name = "collections";
+            } else if (type_matches_tag<type::Tuple>(type.value)) {
+                kind_name = "tuples";
+            }
             return fmt("Secondary indexes are not supported on %s containing durations", kind_name);
         }
         if (type_matches_tag<type::UdtRef>(type.value) && type::is_multi_cell(type)) {
-            return AutoString8("Cannot create index on non-frozen UDT column ") + col.name;
+            return "Cannot create index on non-frozen UDT column "_as + col.name;
         }
         if (!is_collection) {
             if (selector) {
-                return fmt("Cannot create %s() index on %s. Non-collection columns only support simple indexes", index_kind_name(*selector), col.name.c_str);
+                return fmt(
+                    "Cannot create %s() index on %s. Non-collection columns only support simple indexes",
+                    index_kind_name(*selector), col.name.c_str
+                );
             }
             return {};
         }
         bool              frozen = !type::is_multi_cell(type);
         schema::IndexKind kind   = selector ? *selector : schema::IndexKind::Values;
         if (frozen && kind != schema::IndexKind::Full) {
-            return fmt("Cannot create %s() index on frozen column %s. Frozen collections only support full() indexes", index_kind_name(kind), col.name.c_str);
+            return fmt(
+                "Cannot create %s() index on frozen column %s. Frozen collections only support full() indexes",
+                index_kind_name(kind), col.name.c_str
+            );
         }
         if (!frozen && kind == schema::IndexKind::Full) {
-            return AutoString8("full() indexes can only be created on frozen collections");
+            return "full() indexes can only be created on frozen collections"_as;
         }
         if ((kind == schema::IndexKind::Keys || kind == schema::IndexKind::Entries) && !type_matches_tag<type::Map>(type.value)) {
             return fmt("Cannot create index on %s of column %s with non-map type", index_kind_name(kind), col.name.c_str);
@@ -921,7 +937,7 @@ namespace cql::engine {
                 if (stmt.if_not_exists) {
                     co_return Done{};
                 }
-                co_return invalid(AutoString8("Index ") + index_name + " is a duplicate of existing index " + existing.name);
+                co_return invalid("Index "_as + index_name + " is a duplicate of existing index " + existing.name);
             }
         }
         // @note index names are unique within a keyspace
@@ -930,7 +946,7 @@ namespace cql::engine {
                 if (stmt.if_not_exists) {
                     co_return Done{};
                 }
-                co_return invalid(AutoString8("Index '") + index_name + "' already exists");
+                co_return invalid("Index '"_as + index_name + "' already exists");
             }
         }
 
@@ -966,7 +982,7 @@ namespace cql::engine {
             if (stmt.if_exists) {
                 co_return Done{};
             }
-            co_return invalid(AutoString8("Index '") + idx_name + "' could not be found in any of the tables of keyspace '" + ks_name + "'");
+            co_return invalid("Index '"_as + idx_name + "' could not be found in any of the tables of keyspace '" + ks_name + "'");
         }
         co_await store::drop_index(tx, schema, ks_name, found->name, idx_name);
         store::mark_table(changes, ks_name, found->name);
@@ -1057,7 +1073,10 @@ namespace cql::engine {
             for (const schema::Table& tbl : ks->tbls) {
                 for (const schema::Column& col : tbl.cols) {
                     if (!col.dropped && col.key_kind == schema::KeyKind::PartitionKey && schema::type_references_udt(col.type, udt)) {
-                        co_return type_failure(ks_name, AutoString8("Cannot add new field to type ") + ks_name + "." + String8(stmt.name.table_name) + " because it is used in the partition key column " + col.name + " of table " + ks_name + "." + tbl.name);
+                        co_return type_failure(
+                            ks_name,
+                            "Cannot add new field to type "_as + ks_name + "." + String8(stmt.name.table_name) + " because it is used in the partition key column " + col.name + " of table " + ks_name + "." + tbl.name
+                        );
                     }
                 }
             }
@@ -1075,7 +1094,10 @@ namespace cql::engine {
                     co_return type_failure(ks_name, AutoString8(type.message));
                 }
                 if (schema::type_references_udt(type.value, udt)) {
-                    co_return type_failure(ks_name, AutoString8("Cannot add new field ") + String8(fd.name.identifier) + " of type " + plexdb::to_str(type.value) + " to user type " + ks_name + "." + String8(stmt.name.table_name) + " as it would create a circular reference");
+                    co_return type_failure(
+                        ks_name,
+                        "Cannot add new field "_as + String8(fd.name.identifier) + " of type " + plexdb::to_str(type.value) + " to user type " + ks_name + "." + String8(stmt.name.table_name) + " as it would create a circular reference"
+                    );
                 }
                 push_back(field_names, AutoString8(fd.name.identifier));
                 push_back(field_types, move(type.value));

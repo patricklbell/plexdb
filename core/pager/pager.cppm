@@ -18,7 +18,7 @@ export namespace plexdb::pager {
         Config                                      config = {};
     };
 
-    // Opens the database, recovering the WAL, or formats `options.db` as a new database when it is
+    // opens the database, recovering the WAL, or formats `options.db` as a new database when it is
     // empty. Returns true when it formatted one.
     // @note `io` must outlive the pager
     coroutine::Task<bool> open(Pager& pager, aio::FileIOContext& io, PagerOptions options);

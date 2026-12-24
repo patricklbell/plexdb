@@ -54,9 +54,8 @@ export namespace plexdb {
         String8(const char* in_c_str);
         String8(const AutoString8& str);
 
-        // @note implicit so a string passes directly to C APIs. The price is that the compiler also
-        // offers the pointer's operators, which ignore the length: every one of them is defined for
-        // the text or deleted, here and below
+        // @note implicit for C APIs, the trade-off is that the pointer's operators also apply and
+        // ignore the length, so each is defined for the text or deleted
         constexpr operator const char*() const {
             return this->data;
         }
@@ -70,18 +69,18 @@ export namespace plexdb {
         }
     };
 
-    // Bytes are compared as unsigned, and a prefix orders first.
+    // bytes are compared as unsigned, and a prefix orders first
     bool                 operator==(const String8& a, const String8& b);
     bool                 operator==(const String8& a, const char* b);
     std::strong_ordering operator<=>(const String8& a, const String8& b);
     std::strong_ordering operator<=>(const String8& a, const char* b);
 
-    // The first index at or after `from` holding `c`.
+    // the first index at or after `from` holding `c`
     Optional<U64> find(const String8& str, char c, U64 from = 0);
     Optional<U64> find(String8 haystack, String8 needle);
     bool          contains(String8 haystack, String8 needle);
     bool          starts_with(String8 str, String8 prefix);
-    // The bytes [from, to) of `str`, which the result points into.
+    // the bytes [from, to) of `str`, which the result points into
     String8 slice(String8 str, U64 from, U64 to);
 
     struct AutoString8 {
@@ -154,7 +153,8 @@ export namespace plexdb {
     AutoString8 operator+(const String8& lhs, const String8& rhs);
     AutoString8 operator""_as(const char* str, size_t len);
 
-    AutoString8 bytes_to_hex(const U8* data, U64 len);
+    AutoString8  bytes_to_hex(const U8* data, U64 len);
+    Optional<U8> hex_digit(char c);
 
     AutoString8 to_str(const String8& x);
     AutoString8 to_str(const AutoString8& x);

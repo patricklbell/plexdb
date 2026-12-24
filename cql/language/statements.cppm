@@ -39,8 +39,8 @@ export namespace cql {
     using LiteralTypes = TypeList<AutoString8, S64, bool, F64, Null, UUID, Hex, Blob, Duration, VarInt, Unset>;
     struct Literal {
         ExpandTaggedUnion<LiteralTypes> value;
-        // Why a constant that parsed is out of range for its type; reported when the statement is
-        // prepared or run.
+        // why a constant that parsed is out of range for its type; reported when the statement is
+        // prepared or run
         const char* invalid = nullptr;
     };
 
@@ -58,8 +58,8 @@ export namespace cql {
                 MapLiteral, SetLiteral, ListOrVectorLiteral, UdtLiteral, TupleLiteral,
                 FunctionCall, ArithmeticOperation, TypeHint, ColumnValue>>
             value;
-        // How many pairs of parentheses enclose the term alone: `(x)` groups `x`, except where
-        // a tuple is expected, where it is the tuple of `x`.
+        // how many pairs of parentheses enclose the term alone: `(x)` groups `x`, except where
+        // a tuple is expected, where it is the tuple of `x`
         U8 parentheses = 0;
     };
 
@@ -224,7 +224,7 @@ export namespace cql {
         like
     };
 
-    // The operator as CQL spells it.
+    // the operator as CQL spells it
     String8 operator_text(Operator op);
 
     struct SimpleSelection {
@@ -501,7 +501,7 @@ export namespace cql {
         struct Field;
         struct Element;
         // Static types (ColumnName, Term, Function, Count) are stored inline.
-        // Cast, Field and Element embed Selector, so they are stored out of line.
+        // Cast, Field and Element embed Selector, so they are stored out of line
         struct Selector {
             HybridTaggedUnion<TypeList<ColumnName, Term, Function, Count>, TypeList<Cast, Field, Element>> value;
         };
@@ -576,7 +576,7 @@ export namespace cql {
         bool        flag = false;
     };
 
-    // The `USER` statements are the `ROLE` ones with fixed options.
+    // the `USER` statements are the `ROLE` ones with fixed options
     struct CreateRole {
         bool                     user_syntax;
         bool                     if_not_exists;
@@ -597,7 +597,7 @@ export namespace cql {
         AutoString8 name;
     };
 
-    // Cassandra's permissions, as bits.
+    // Cassandra's permissions, as bits
     namespace permission {
         constexpr U16 CREATE        = 1 << 0;
         constexpr U16 ALTER         = 1 << 1;
@@ -612,7 +612,7 @@ export namespace cql {
         constexpr U16 COUNT         = 10;
     }
 
-    // What a permission is held on. A table without a keyspace takes the session's.
+    // what a permission is held on. A table without a keyspace takes the session's
     struct AuthResource {
         enum class Kind : U8 {
             AllKeyspaces,
@@ -629,14 +629,14 @@ export namespace cql {
         DynamicArray<type::ast::Type> arguments;
     };
 
-    // GRANT or REVOKE of a role.
+    // GRANT or REVOKE of a role
     struct RoleGrant {
         bool        revoke;
         AutoString8 role;
         AutoString8 grantee;
     };
 
-    // GRANT or REVOKE of permissions; `ALL` is every permission the resource takes.
+    // GRANT or REVOKE of permissions; `ALL` is every permission the resource takes
     struct PermissionGrant {
         bool         revoke;
         U16          permissions;

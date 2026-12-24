@@ -16,7 +16,7 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 export namespace cql::planner {
-    // Changes to a column. Every value is of the type its column gives it.
+    // changes to a column. Every value is of the type its column gives it
     struct Assign {
         ColumnValue value; // Null clears the column
     };
@@ -32,7 +32,7 @@ export namespace cql::planner {
     struct Remove {
         ColumnValue elements; // a set of keys for a map
     };
-    // An element of a list, by index, or of a map.
+    // an element of a list, by index, or of a map
     struct SetElement {
         ColumnValue key;
         ColumnValue value; // Null removes the element
@@ -52,7 +52,7 @@ export namespace cql::planner {
 
     struct DeleteRows {};
 
-    // What an UPDATE or DELETE does to each of `rows`.
+    // what an UPDATE or DELETE does to each of `rows`
     struct MutationPlan {
         MutatedRows                                         rows;
         TaggedUnion<DynamicArray<ColumnUpdate>, DeleteRows> change;
@@ -61,7 +61,7 @@ export namespace cql::planner {
     Expected<MutationPlan, AutoString8> plan_update(const Update& stmt, const schema::Table& tbl, const EvalContext& ctx);
     Expected<MutationPlan, AutoString8> plan_delete(const Delete& stmt, const schema::Table& tbl, const EvalContext& ctx);
 
-    // `c OP x` or `x OP c`, where `c` is the assigned column and `x` names no column.
+    // `c OP x` or `x OP c`, where `c` is the assigned column and `x` names no column
     struct CompoundForm {
         ArithmeticOperator         op;
         bool                       col_on_left;

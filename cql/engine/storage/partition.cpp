@@ -650,7 +650,10 @@ namespace cql::engine {
         return fmt("Key length of %llu is longer than maximum of %llu", (unsigned long long)length, (unsigned long long)named);
     }
 
-    static Optional<AutoString8> oversized_index_key(const schema::Table* tbl, const PartitionWrite& write, const cells::Row& row, TArrayView<const U8, U16> ck, U64 limit) {
+    static Optional<AutoString8> oversized_index_key(
+        const schema::Table* tbl, const PartitionWrite& write, const cells::Row& row, TArrayView<const U8, U16> ck,
+        U64 limit
+    ) {
         DynamicArray<ColumnValue> values = row.values;
         for (U64 pk_ci : tbl->partition_key_col_indices) {
             values[pk_ci] = write.key_values[pk_ci];
@@ -664,7 +667,11 @@ namespace cql::engine {
             return {};
         }
         U64 value_length = longest.length - write.pk.length - ck.length;
-        return fmt("Cannot index value of size %llu for index %s (maximum allowed size=%llu)", (unsigned long long)value_length, longest.index->name.c_str, (unsigned long long)(max(limit, write.pk.length + ck.length) - write.pk.length - ck.length));
+        return fmt(
+            "Cannot index value of size %llu for index %s (maximum allowed size=%llu)",
+            (unsigned long long)value_length, longest.index->name.c_str,
+            (unsigned long long)(max(limit, write.pk.length + ck.length) - write.pk.length - ck.length)
+        );
     }
 
     Optional<AutoString8> oversized_key_error(pager::ReadHandle tx, const schema::Table* tbl, const PartitionWrite& write) {
@@ -710,7 +717,9 @@ namespace cql::engine {
         co_return co_await read_row_cells(tx, tbl, page ? *page : 0, entry->static_page, ck);
     }
 
-    coroutine::Task<Optional<LiveRow>> read_first_live_row(pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, S64 now_ms) {
+    coroutine::Task<Optional<LiveRow>> read_first_live_row(
+        pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, S64 now_ms
+    ) {
         auto                             partitions = schema::partition_btree(*tbl, tx);
         Optional<schema::PartitionEntry> entry      = co_await btree::tfind<schema::PartitionEntry>(partitions, pk);
         if (!entry || !schema::has_clustering_keys(*tbl)) {

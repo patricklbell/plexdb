@@ -18,7 +18,7 @@ namespace {
     }
 }
 
-TEST_CASE("Fields of a non-frozen user type are updated and deleted one at a time", "[cql][engine][udt]") {
+TEST_CASE("fields of a non-frozen user type are updated and deleted one at a time", "[cql.engine][udt]") {
     Database d;
     create(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v p, f frozen<p>, i int);");
@@ -51,7 +51,7 @@ TEST_CASE("Fields of a non-frozen user type are updated and deleted one at a tim
     }
 }
 
-TEST_CASE("A field added to a user type in a primary key keeps existing keys equal", "[cql][engine][udt]") {
+TEST_CASE("a field added to a user type in a primary key keeps existing keys equal", "[cql.engine][udt]") {
     Database d;
     create(d);
     exec(d, "CREATE TABLE ks.t (pk int, ck frozen<p>, v int, PRIMARY KEY (pk, ck));");
@@ -62,7 +62,7 @@ TEST_CASE("A field added to a user type in a primary key keeps existing keys equ
     CHECK(select_text(d, "SELECT v FROM ks.t WHERE pk = 0 AND ck = {a: 1};") == "1");
 }
 
-TEST_CASE("User type definitions Cassandra rejects", "[cql][engine][udt]") {
+TEST_CASE("user type definitions Cassandra rejects", "[cql.engine][udt]") {
     Database d;
     create(d);
     CHECK(failure_of(d, "CREATE TYPE ks.c (n counter);").message == "A user type cannot contain counters");
@@ -78,7 +78,7 @@ TEST_CASE("User type definitions Cassandra rejects", "[cql][engine][udt]") {
     CHECK(failure_of(d, "INSERT INTO ks.v (k, f) VALUES (0, {a: 0, zz: 0});").message == "Unknown field 'zz' in value of user defined type p");
 }
 
-TEST_CASE("A user type whose fields are all null is null only when it is not frozen", "[cql][engine][udt]") {
+TEST_CASE("a user type whose fields are all null is null only when it is not frozen", "[cql.engine][udt]") {
     Database d;
     create(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v p, f frozen<p>);");

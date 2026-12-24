@@ -133,9 +133,9 @@ export namespace plexdb::coroutine {
     // ========================================================================
     // when_all
     //   Runs tasks at once and waits for every one of them, then rethrows the first exception
-    //   one threw. Only for independent tasks: they interleave wherever they suspend.
+    //   one threw. Only for independent tasks: they interleave wherever they suspend
     // ========================================================================
-    // Runs fn(item) for every item.
+    // runs fn(item) for every item
     template<typename Item, typename Fn>
     Task<> when_all(TArrayView<Item> items, Fn fn) {
         JobSet set;
@@ -184,16 +184,13 @@ export namespace plexdb::coroutine::detail {
 export namespace plexdb::coroutine {
     // ========================================================================
     // run
-    //   The bridge from synchronous code into coroutines: runs `task` as the root job on a
-    //   fresh scheduler and returns its result once it finishes. Call it from plain code,
-    //   never from inside a coroutine.
+    //   runs `task` as the root job on a fresh scheduler and returns its result
+    //   @precondition not called from inside a coroutine
     //
-    //   Block: bool() — called when no coroutine is ready and the root has not finished.
-    //   Wait for something that wakes a coroutine and return true, or return false when
-    //   nothing can, which asserts. The default waits on nothing.
+    //   Block: bool(), called when no coroutine is ready, waits for something that wakes one
+    //   and returns true, or false when nothing can (asserts)
     //
-    //   Other jobs may still be running once the root finishes; their owners join or cancel
-    //   them, and wakes still queued wait for the next run() on this thread.
+    //   @note other jobs may outlive the root, their owners join or cancel them
     // ========================================================================
     template<typename T, typename Block = detail::NoBlock>
     T run(Task<T> task, Block block = {}) {

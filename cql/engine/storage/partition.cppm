@@ -36,12 +36,12 @@ export namespace cql::engine {
         DynamicArray<RowWrite>    rows;
     };
 
-    // The longest partition or clustering key the table trees hold on this database's pages,
-    // at most Cassandra's 65535 bytes.
+    // the longest partition or clustering key the table trees hold on this database's pages,
+    // at most Cassandra's 65535 bytes
     U64 max_stored_key_bytes(pager::ReadHandle tx);
 
-    // Why `write` cannot be stored: a partition, clustering or index key longer than
-    // max_stored_key_bytes.
+    // why `write` cannot be stored: a partition, clustering or index key longer than
+    // max_stored_key_bytes
     Optional<AutoString8> oversized_key_error(pager::ReadHandle tx, const schema::Table* tbl, const PartitionWrite& write);
 
     // Merges `write` into the stored partition and maintains the table's secondary indexes.
@@ -56,8 +56,10 @@ export namespace cql::engine {
         cells::Row       row;
     };
 
-    // The partition's first clustering row live at `now_ms`, read as read_live_row reads it.
-    coroutine::Task<Optional<LiveRow>> read_first_live_row(pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, S64 now_ms);
+    // the partition's first clustering row live at `now_ms`, read as read_live_row reads it
+    coroutine::Task<Optional<LiveRow>> read_first_live_row(
+        pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, S64 now_ms
+    );
 
     // Rewrites every partition of `tbl` without the cells its dropped columns shadow.
     coroutine::Task<void> purge_dropped_cells(pager::WriteHandle tx, schema::Table* tbl, S64 now_ms);

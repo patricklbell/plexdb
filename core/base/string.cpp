@@ -32,6 +32,19 @@ namespace plexdb {
         return result;
     }
 
+    Optional<U8> hex_digit(char c) {
+        if (c >= '0' && c <= '9') {
+            return U8(c - '0');
+        }
+        if (c >= 'a' && c <= 'f') {
+            return U8(c - 'a' + 10);
+        }
+        if (c >= 'A' && c <= 'F') {
+            return U8(c - 'A' + 10);
+        }
+        return {};
+    }
+
     String8::String8(const AutoString8& str)
         : data(str.c_str)
         , length(str.length) {

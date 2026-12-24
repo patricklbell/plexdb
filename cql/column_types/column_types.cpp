@@ -224,7 +224,7 @@ namespace cql::column_types {
                 if (da.days != db.days) {
                     return da.days < db.days ? -1 : 1;
                 }
-                return da.nanoseconds < db.nanoseconds ? -1 : (da.nanoseconds > db.nanoseconds ? 1 : 0);
+                return compare_scalar(da.nanoseconds, db.nanoseconds);
             }
             case Basic::COUNT:
                 break;

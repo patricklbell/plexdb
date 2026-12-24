@@ -93,8 +93,8 @@ namespace cql::prepared {
             return lowered;
         }
 
-        // Resolves a call from its arguments' types, which a bind marker then takes from its
-        // parameter; its return type is empty when the call does not resolve.
+        // resolves a call from its arguments' types, which a bind marker then takes from its
+        // parameter; its return type is empty when the call does not resolve
         Optional<type::Type> resolve_call(const FunctionCall& call, DynamicArray<type::Type>& parameters) {
             DynamicArray<functions::Argument> args;
             for (const Term& arg : call.arguments) {
@@ -135,7 +135,7 @@ namespace cql::prepared {
             bool has_marker = false;
             visit_markers_untyped(term, has_marker);
             if (has_marker) {
-                fail(AutoString8("Cannot infer type for term ? in ") + where + " (try using a cast to force a type)");
+                fail("Cannot infer type for term ? in "_as + where + " (try using a cast to force a type)");
             }
         }
 
@@ -184,17 +184,17 @@ namespace cql::prepared {
         // @note a tuple is always frozen, as Cassandra prints it
         static AutoString8 frozen_tuple_text(const type::Type& tt) {
             AutoString8 printed = plexdb::to_str(tt);
-            return get<type::Tuple>(tt.value).frozen ? move(printed) : AutoString8("frozen<") + printed + ">";
+            return get<type::Tuple>(tt.value).frozen ? move(printed) : "frozen<"_as + printed + ">";
         }
 
         static bool too_long(const Term& e, const type::Type& et) {
             return type_matches_tag<TupleLiteral>(e.value) && type_matches_tag<type::Tuple>(et.value) && get<TupleLiteral>(e.value).elements.length > get<type::Tuple>(et.value).elements.length;
         }
 
-        // A collection element that is a tuple literal longer than the element's tuple type.
+        // a collection element that is a tuple literal longer than the element's tuple type
         void check_element(const Term& e, const type::Type& et, const char* kind, const char* role, String8 name) {
             if (resolving() && too_long(e, et)) {
-                fail(AutoString8("Invalid ") + kind + " literal for " + name + ": " + role + " " + term_text(e) + " is not of type " + frozen_tuple_text(et));
+                fail("Invalid "_as + kind + " literal for " + name + ": " + role + " " + term_text(e) + " is not of type " + frozen_tuple_text(et));
             }
         }
 
@@ -239,17 +239,17 @@ namespace cql::prepared {
             } else if constexpr (SameAs<T, TupleLiteral>) {
                 const bool is_tuple = type_matches_tag<type::Tuple>(t.value);
                 if (is_tuple && v.elements.length > get<type::Tuple>(t.value).elements.length && resolving()) {
-                    fail(AutoString8("Invalid tuple literal for ") + name + ": too many elements. Type " + frozen_tuple_text(t) + " expects " + plexdb::to_str(S64(get<type::Tuple>(t.value).elements.length)) + " but got " + plexdb::to_str(S64(v.elements.length)));
+                    fail("Invalid tuple literal for "_as + name + ": too many elements. Type " + frozen_tuple_text(t) + " expects " + plexdb::to_str(S64(get<type::Tuple>(t.value).elements.length)) + " but got " + plexdb::to_str(S64(v.elements.length)));
                 }
                 for (U64 i = 0; i < v.elements.length; i++) {
                     type::Type et = unknown();
                     if (is_tuple && i < get<type::Tuple>(t.value).elements.length) {
                         et = get<type::Tuple>(t.value).elements[i];
                         if (resolving() && too_long(v.elements[i], et)) {
-                            fail(AutoString8("Invalid tuple literal for ") + name + ": component " + plexdb::to_str(S64(i)) + " is not of type " + frozen_tuple_text(et));
+                            fail("Invalid tuple literal for "_as + name + ": component " + plexdb::to_str(S64(i)) + " is not of type " + frozen_tuple_text(et));
                         }
                     } else if (resolving() && !is_tuple) {
-                        fail(AutoString8("Invalid tuple type literal for ") + name + " of type " + plexdb::to_str(t));
+                        fail("Invalid tuple type literal for "_as + name + " of type " + plexdb::to_str(t));
                     }
                     walk_term(v.elements[i], et, name);
                 }
@@ -267,7 +267,7 @@ namespace cql::prepared {
                             }
                         }
                         if (!known && resolving()) {
-                            fail(AutoString8("Unknown field '") + String8(kv.first) + "' in value of user defined type " + udt->name);
+                            fail("Unknown field '"_as + String8(kv.first) + "' in value of user defined type " + udt->name);
                         }
                     } else if (resolving()) {
                         fail(AutoString8("Invalid user type literal for ") + name);
@@ -287,7 +287,7 @@ namespace cql::prepared {
                         return;
                     }
                     if (!functions::value_compatible(t, *returned)) {
-                        fail(AutoString8("Type error: cannot assign result of function system.") + normalized_function_name(v.identifier) + " (type " + plexdb::to_str(*returned) + ") to " + name + " (type " + plexdb::to_str(t) + ")");
+                        fail("Type error: cannot assign result of function system."_as + normalized_function_name(v.identifier) + " (type " + plexdb::to_str(*returned) + ") to " + name + " (type " + plexdb::to_str(t) + ")");
                         return;
                     }
                 }
@@ -375,8 +375,8 @@ namespace cql::prepared {
             }
         }
 
-        // The type of a list index or map key, or of an element or value; `col` itself when it has
-        // none.
+        // the type of a list index or map key, or of an element or value; `col` itself when it has
+        // none
         static type::Type element_type(const type::Type& col, bool want_key) {
             if (want_key && (type_matches_tag<type::List>(col.value) || type_matches_tag<type::Vector>(col.value))) {
                 return type::create_basic(type::Basic::int_);
@@ -527,7 +527,7 @@ namespace cql::prepared {
                         walk_term(e, t, name);
                     }
                 } else {
-                    walk_term(cond.value, type::create_list(t), String8(AutoString8("in(") + name + ")"));
+                    walk_term(cond.value, type::create_list(t), String8("in("_as + name + ")"));
                 }
             }
         }
@@ -704,7 +704,7 @@ namespace cql::prepared {
         return AutoString8("");
     }
 
-    // A bound `(a, b) IN ?` holds one list of tuples; the relation lists the tuples themselves.
+    // a bound `(a, b) IN ?` holds one list of tuples; the relation lists the tuples themselves
     static void expand_bound_tuple_in_lists(WhereClause& where) {
         for (auto& rel : where.relations) {
             if (!type_matches_tag<WhereClause::TupleExpressionRelation>(rel.value)) {
@@ -861,8 +861,8 @@ namespace cql::prepared {
         return out;
     }
 
-    // Fills in what `entry` derives from the schema; `entry.query` and `entry.keyspace` are set.
-    // Fails when the statement does not prepare against `schema`.
+    // fills in what `entry` derives from the schema; `entry.query` and `entry.keyspace` are set.
+    // Fails when the statement does not prepare against `schema`
     static Optional<engine::Failure> derive(PreparedStatement& entry, schema::Schema& schema) {
         auto pr = parsers::parse(String8(entry.query));
         if (!pr.statement) {
@@ -873,8 +873,8 @@ namespace cql::prepared {
         if (binds.error.length > 0) {
             return invalid(move(binds.error));
         }
-        entry.table_keyspace       = AutoString8("");
-        entry.table                = AutoString8("");
+        entry.table_keyspace       = ""_as;
+        entry.table                = ""_as;
         bool selection_has_markers = binds.selection_has_markers;
         entry.bind_variables       = move(binds.variables);
         entry.pk_indices           = {};
@@ -968,9 +968,7 @@ namespace cql::prepared {
         if (statement->schema_version == schema.version) {
             return statement;
         }
-        // A schema change the statement does not see, such as one to another table, leaves it
-        // prepared; one that changes its bind or result metadata makes the client prepare again,
-        // which is how drivers learn of the new metadata.
+        // stale only if the bind or result metadata changed, drivers then prepare again to learn it
         PreparedStatement derived{.query = AutoString8(statement->query), .keyspace = AutoString8(statement->keyspace)};
         if (derive(derived, schema) || derived.bind_variables != statement->bind_variables || derived.result_metadata_id != statement->result_metadata_id) {
             return nullptr;

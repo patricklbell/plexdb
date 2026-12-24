@@ -93,7 +93,10 @@ namespace cql::schema {
         sort::sort<U64, U64>(tbl.regular_col_indices, by_name);
 
         for (U64 ci : tbl.clustering_key_col_indices) {
-            push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{.type = tbl.cols[ci].type, .direction = tbl.cols[ci].clustering_order});
+            push_back(
+                tbl.clustering_key_specs,
+                clustering_compare::ClusteringColumnSpec{.type = tbl.cols[ci].type, .direction = tbl.cols[ci].clustering_order}
+            );
         }
         push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{.type = {type::Basic::bigint}, .direction = Sort::ASC});
         for (U64 ci : tbl.partition_key_col_indices) {

@@ -19,8 +19,8 @@ using namespace cql::column_types;
 // and fully serial requests, so it is a data-volume threshold, not a race.
 //
 // @note each transaction syncs the WAL, and a sync can stall for most of the client's receive
-// timeout, so rows go in batches: one sync per batch. A batch stays under the batch size warning.
-// @note [.] hides this from default runs: run it with cql_tests "[cql.native][bulk]".
+// timeout, so rows go in batches: one sync per batch. A batch stays under the batch size warning
+// @note [.] hides this from default runs: run it with cql_tests "[cql.native][bulk]"
 CQL_NATIVE_TEST_CASE("bulk insert: many partition keys into a single table", "[cql.native][bulk][.]") {
     constexpr int N              = 20000;
     constexpr int ROWS_PER_BATCH = 20;

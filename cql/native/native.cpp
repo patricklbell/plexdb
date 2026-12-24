@@ -173,7 +173,10 @@ namespace cql::native {
     }
 
     // Runs a session message on the connection's own loop. Returns false when the connection must close.
-    static coroutine::Task<bool> handle_session_envelope(ConnectionState& c, engine::Database& database, const ServerConfig& config, SchemaChangeSubscribers& subscribers, TArrayView<const U8> envelope) {
+    static coroutine::Task<bool> handle_session_envelope(
+        ConnectionState& c, engine::Database& database, const ServerConfig& config,
+        SchemaChangeSubscribers& subscribers, TArrayView<const U8> envelope
+    ) {
         const S16              stream = read_be_s16(envelope.ptr + 2);
         const U8               op     = envelope.ptr[4];
         Optional<EnvelopeBody> body   = co_await open_envelope(c.transport, c.session, envelope);
@@ -203,7 +206,11 @@ namespace cql::native {
     //   that change the session wait for the others.
     // ========================================================================
     // @note owns its envelope, keyspace and user: the connection's buffers and session move on
-    static coroutine::Task<> run_request(ConnectionUse use, engine::Database& database, prepared::PreparedCache& cache, const SchemaChangeSubscribers& subscribers, RequestTasks& tasks, DynamicArray<U8> envelope, AutoString8 keyspace, Optional<AutoString8> user) {
+    static coroutine::Task<> run_request(
+        ConnectionUse use, engine::Database& database, prepared::PreparedCache& cache,
+        const SchemaChangeSubscribers& subscribers, RequestTasks& tasks, DynamicArray<U8> envelope,
+        AutoString8 keyspace, Optional<AutoString8> user
+    ) {
         ConnectionState* c      = use.c;
         const S16        stream = read_be_s16(envelope.ptr + 2);
         const U8         op     = envelope.ptr[4];
@@ -214,7 +221,11 @@ namespace cql::native {
             co_return;
         }
         const bool     traced  = (envelope.ptr[1] & envelope_flags::TRACING) != 0;
-        RequestOutcome outcome = co_await handle_request(c->transport, database, cache, RequestSession{.keyspace = keyspace, .user = user ? Optional<String8>{String8(*user)} : Optional<String8>{}}, stream, op, body->reader, traced);
+        RequestOutcome outcome = co_await handle_request(
+            c->transport, database, cache,
+            RequestSession{.keyspace = keyspace, .user = user ? Optional<String8>{String8(*user)} : Optional<String8>{}},
+            stream, op, body->reader, traced
+        );
         if (outcome.keyspace) {
             c->session.keyspace = move(*outcome.keyspace);
         }
@@ -247,7 +258,10 @@ namespace cql::native {
         DynamicArray<U8> copy{};
         resize(copy, envelope.length);
         os::memory_copy(copy.ptr, envelope.ptr, envelope.length);
-        coroutine::spawn(tasks, run_request(ConnectionUse{&c, &ConnectionState::requests}, database, cache, subscribers, tasks, move(copy), AutoString8(c.session.keyspace), c.session.user));
+        coroutine::spawn(
+            tasks,
+            run_request(ConnectionUse{&c, &ConnectionState::requests}, database, cache, subscribers, tasks, move(copy), AutoString8(c.session.keyspace), c.session.user)
+        );
         co_return true;
     }
 

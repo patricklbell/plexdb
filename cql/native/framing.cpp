@@ -43,7 +43,7 @@ namespace cql::native {
         append_raw(out, bytes, 2);
     }
 
-    // [string list]: a [short] count, then each [string] as a [short] length and its bytes.
+    // [string list]: a [short] count, then each [string] as a [short] length and its bytes
     static void append_warnings(DynamicArray<U8>& out, const DynamicArray<AutoString8>& warnings) {
         append_short(out, U16(min(warnings.length, U64(MAX_U16))));
         for (U64 i = 0; i < min(warnings.length, U64(MAX_U16)); i++) {
@@ -130,7 +130,13 @@ namespace cql::native {
         const U64 prefix = prefix_bytes.length;
         assert_true(f.body.length + prefix <= MAX_U32, "body length too large");
         U32 body_len = U32(f.body.length + prefix);
-        U8  flags    = U8((f.tracing_id != nullptr ? envelope_flags::TRACING : 0) | (warned ? envelope_flags::WARNING : 0));
+        U8  flags    = 0;
+        if (f.tracing_id != nullptr) {
+            flags |= envelope_flags::TRACING;
+        }
+        if (warned) {
+            flags |= envelope_flags::WARNING;
+        }
         // @note responses are never envelope-compressed on v3/v4 (the flag is per envelope and
         // clients honour it); v5 compresses at the outer-frame level.
         U8 header[V4_FRAME_HEADER_BYTE_COUNT] = {

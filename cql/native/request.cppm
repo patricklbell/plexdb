@@ -20,8 +20,8 @@ export namespace cql::native {
         Optional<engine::SchemaChanged> schema_change; // to send to subscribed connections
     };
 
-    // The connection's state a request runs with. `keyspace` resolves unqualified names unless the
-    // request names one; `user` is the role logged in as, absent without authentication.
+    // the connection's state a request runs with. `keyspace` resolves unqualified names unless the
+    // request names one; `user` is the role logged in as, absent without authentication
     struct RequestSession {
         String8           keyspace;
         Optional<String8> user;
@@ -29,6 +29,9 @@ export namespace cql::native {
 
     // QUERY, PREPARE, EXECUTE or BATCH, or an unknown opcode: decodes the request, runs it and
     // sends its response. A `traced` statement is recorded in system_traces and its response
-    // carries the session id.
-    coroutine::Task<RequestOutcome> handle_request(Connection& c, engine::Database& database, prepared::PreparedCache& cache, RequestSession session, S16 stream, U8 op, Reader& r, bool traced);
+    // carries the session id
+    coroutine::Task<RequestOutcome> handle_request(
+        Connection& c, engine::Database& database, prepared::PreparedCache& cache, RequestSession session, S16 stream,
+        U8 op, Reader& r, bool traced
+    );
 }

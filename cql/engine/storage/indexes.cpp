@@ -107,7 +107,10 @@ namespace cql::engine {
         return !type_matches_tag<Null>(v) && !type_matches_tag<Empty>(v);
     }
 
-    static U64 index_key_length(const schema::Table* tbl, const schema::Index& idx, const DynamicArray<ColumnValue>& values, U64 pk_length, U64 ck_length) {
+    static U64 index_key_length(
+        const schema::Table* tbl, const schema::Index& idx, const DynamicArray<ColumnValue>& values, U64 pk_length,
+        U64 ck_length
+    ) {
         if (idx.col_idx >= values.length || !indexable(values[idx.col_idx])) {
             return 0;
         }
@@ -233,15 +236,24 @@ namespace cql::engine {
         }
     }
 
-    static Optional<AutoString8> oversized_backfill_entry(const schema::Table* tbl, const schema::Index& idx, const DynamicArray<ColumnValue>& values, U64 pk_length, U64 ck_length, U64 max_key_bytes) {
+    static Optional<AutoString8> oversized_backfill_entry(
+        const schema::Table* tbl, const schema::Index& idx, const DynamicArray<ColumnValue>& values, U64 pk_length,
+        U64 ck_length, U64 max_key_bytes
+    ) {
         U64 length = index_key_length(tbl, idx, values, pk_length, ck_length);
         if (length <= max_key_bytes) {
             return {};
         }
-        return fmt("Cannot index value of size %llu for index %s (maximum allowed size=%llu)", (unsigned long long)(length - pk_length - ck_length), idx.name.c_str, (unsigned long long)(max(max_key_bytes, pk_length + ck_length) - pk_length - ck_length));
+        return fmt(
+            "Cannot index value of size %llu for index %s (maximum allowed size=%llu)",
+            (unsigned long long)(length - pk_length - ck_length), idx.name.c_str,
+            (unsigned long long)(max(max_key_bytes, pk_length + ck_length) - pk_length - ck_length)
+        );
     }
 
-    coroutine::Task<Optional<AutoString8>> backfill_index(pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx, U64 max_key_bytes) {
+    coroutine::Task<Optional<AutoString8>> backfill_index(
+        pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx, U64 max_key_bytes
+    ) {
         const type::Type& col_type    = tbl->cols[idx.col_idx].type;
         bool              whole_value = schema::indexes_whole_value(col_type, idx.kind);
         U64               ci          = idx.col_idx;

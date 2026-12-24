@@ -175,7 +175,7 @@ namespace cql::parsers {
             static constexpr auto value = lexy::noop;
         };
 
-        // An unquoted name that may be a reserved keyword, where the grammar allows one
+        // an unquoted name that may be a reserved keyword, where the grammar allows one
         struct any_unquoted_identifier {
             static constexpr auto rule  = dsl::identifier(dsl::ascii::alpha_underscore, dsl::ascii::alpha_digit_underscore);
             static constexpr auto value = lexy::callback<AutoString8>(
@@ -218,7 +218,7 @@ namespace cql::parsers {
             static constexpr auto value = lexy::forward<AutoString8>;
         };
 
-        // A function's name: an identifier, or TOKEN, which is reserved but names a function
+        // a function's name: an identifier, or TOKEN, which is reserved but names a function
         struct function_name_part {
             static constexpr auto rule = [] {
                 auto token_name = dsl::peek(LEXY_LIT_CI("token") + dsl::peek_not(dsl::ascii::alpha_digit_underscore)) >> dsl::p<any_unquoted_identifier>;
@@ -409,7 +409,7 @@ namespace cql::parsers {
         };
 
         // NaN and Infinity, optionally negated; keywords, so a following identifier character
-        // makes them an identifier instead.
+        // makes them an identifier instead
         struct special_float_literal {
             static constexpr auto rule = [] {
                 auto word = dsl::token((LEXY_LIT_CI("nan") | LEXY_LIT_CI("infinity")) + dsl::peek_not(dsl::ascii::alpha_digit_underscore));
@@ -428,7 +428,7 @@ namespace cql::parsers {
             );
         };
 
-        // A blob constant: 0x followed by an even or odd number of hex digits (odd is invalid).
+        // a blob constant: 0x followed by an even or odd number of hex digits (odd is invalid)
         struct hex_literal {
             static constexpr auto rule = [] {
                 auto head = dsl::peek(dsl::lit_c<'0'> + (dsl::lit_c<'x'> / dsl::lit_c<'X'>));
@@ -448,7 +448,7 @@ namespace cql::parsers {
                     U64 n = U64(lex.size());
                     if (n % 2 != 0) {
                         // @note an odd digit count is no blob; a string constant is never a blob either
-                        return Literal{.value = AutoString8("0x") + AutoString8(String8(lex.begin(), n))};
+                        return Literal{.value = "0x"_as + AutoString8(String8(lex.begin(), n))};
                     }
                     Blob b{};
                     resize(b.value, n / 2);
@@ -521,7 +521,7 @@ namespace cql::parsers {
             );
         };
 
-        // A duration's parts before they are checked against the ranges of its fields.
+        // a duration's parts before they are checked against the ranges of its fields
         struct DurationDelta {
             __int128 months      = 0;
             __int128 days        = 0;
@@ -588,8 +588,10 @@ namespace cql::parsers {
                     [](S64 n, int u) -> DurationDelta {
                         constexpr __int128 factors[] = {12, 1, 7, 1, 3'600'000'000'000LL, 1'000'000LL, 60'000'000'000LL, 1'000'000'000LL, 1'000LL, 1};
                         __int128           amount    = __int128(n) * factors[u];
-                        return u <= 1 ? DurationDelta{.months = amount} : u <= 3 ? DurationDelta{.days = amount}
-                                                                                 : DurationDelta{.nanoseconds = amount};
+                        if (u <= 1) {
+                            return DurationDelta{.months = amount};
+                        }
+                        return u <= 3 ? DurationDelta{.days = amount} : DurationDelta{.nanoseconds = amount};
                     }
                 );
             };
@@ -687,15 +689,18 @@ namespace cql::parsers {
                         total.days += deltas[i].days;
                         total.nanoseconds += deltas[i].nanoseconds;
                     }
-                    const char* invalid = total.months > MAX_S32      ? "Invalid duration. The total number of months must be less or equal to 2147483647"
-                                        : total.days > MAX_S32        ? "Invalid duration. The total number of days must be less or equal to 2147483647"
-                                        : total.nanoseconds > MAX_S64 ? "Invalid duration. The total number of nanoseconds must be less or equal to 9223372036854775807"
-                                                                      : nullptr;
-                    Duration    d{};
-                    if (invalid == nullptr) {
-                        d = Duration{.months = S32(total.months), .days = S32(total.days), .nanoseconds = S64(total.nanoseconds)};
+                    if (total.months > MAX_S32) {
+                        return Literal{.value = Duration{}, .invalid = "Invalid duration. The total number of months must be less or equal to 2147483647"};
                     }
-                    return Literal{.value = d, .invalid = invalid};
+                    if (total.days > MAX_S32) {
+                        return Literal{.value = Duration{}, .invalid = "Invalid duration. The total number of days must be less or equal to 2147483647"};
+                    }
+                    if (total.nanoseconds > MAX_S64) {
+                        return Literal{.value = Duration{}, .invalid = "Invalid duration. The total number of nanoseconds must be less or equal to 9223372036854775807"};
+                    }
+                    return Literal{
+                        .value = Duration{.months = S32(total.months), .days = S32(total.days), .nanoseconds = S64(total.nanoseconds)}
+                    };
                 }
             );
         };
@@ -902,7 +907,7 @@ namespace cql::parsers {
             static constexpr auto value = lexy::forward<type::ast::Type>;
         };
 
-        // A constant alone, as a JSON scalar spells one
+        // a constant alone, as a JSON scalar spells one
         struct standalone_constant {
             static constexpr auto rule  = dsl::p<ws> + dsl::p<constant_value> + dsl::p<ws> + dsl::eof;
             static constexpr auto value = lexy::forward<Literal>;
@@ -1030,7 +1035,7 @@ namespace cql::parsers {
             );
         };
 
-        // A map or set literal, told apart by whether a ':' follows its first element.
+        // a map or set literal, told apart by whether a ':' follows its first element
         struct map_or_set_literal_inner {
             static constexpr auto rule  = dsl::recurse<term_expr> + dsl::p<ws> + (dsl::p<map_literal_tail> | dsl::else_ >> dsl::p<set_literal_tail>);
             static constexpr auto value = lexy::callback<Term>(
@@ -1071,7 +1076,7 @@ namespace cql::parsers {
             );
         };
 
-        // A tuple literal has at least one element, so `()` is not a term.
+        // a tuple literal has at least one element, so `()` is not a term
         struct tuple_or_paren {
             static constexpr auto rule  = dsl::lit_c<'('> >> dsl::p<ws> + dsl::p<term_args_list> + dsl::p<ws> + dsl::lit_c<')'>;
             static constexpr auto value = lexy::callback<Term>(
@@ -2515,13 +2520,13 @@ namespace cql::parsers {
         constexpr auto w_execute       = LEXY_LIT_CI("execute") + word_end;
         constexpr auto w_unmask        = LEXY_LIT_CI("unmask") + word_end;
 
-        // A role's name: an identifier, a quoted name, or a string constant.
+        // a role's name: an identifier, a quoted name, or a string constant
         struct role_name {
             static constexpr auto rule  = dsl::p<quoted_identifier> | dsl::peek(dsl::lit_c<'\''>) >> dsl::p<string_literal> | dsl::peek(LEXY_LIT("$$")) >> dsl::p<dollar_string_literal> | dsl::p<unquoted_identifier>;
             static constexpr auto value = lexy::forward<AutoString8>;
         };
 
-        // A user's name, which may not be a quoted name.
+        // a user's name, which may not be a quoted name
         struct user_name {
             static constexpr auto rule  = dsl::peek(dsl::lit_c<'\''>) >> dsl::p<string_literal> | dsl::peek(LEXY_LIT("$$")) >> dsl::p<dollar_string_literal> | dsl::p<unquoted_identifier>;
             static constexpr auto value = lexy::forward<AutoString8>;
@@ -2729,7 +2734,7 @@ namespace cql::parsers {
             static constexpr auto value = lexy::fold_inplace<U16>(U16(0), [](U16& bits, U16 bit) { bits |= bit; });
         };
 
-        // A permission list, or ALL [PERMISSIONS]: `all` with no bits.
+        // a permission list, or ALL [PERMISSIONS]: `all` with no bits
         struct permissions_or_all {
             static constexpr auto rule = [] {
                 auto all = dsl::peek(w_all) >> w_all + dsl::p<ws> + dsl::opt(dsl::peek(w_permissions) >> w_permissions);
@@ -2952,7 +2957,7 @@ namespace cql::parsers {
             static constexpr auto value = lexy::noop;
         };
 
-        // A column of a table or field of a type declared as `name 'class'`
+        // a column of a table or field of a type declared as `name 'class'`
         struct custom_type_stmt {
             static constexpr auto rule = [] {
                 auto name_end   = dsl::ascii::alnum / dsl::lit_c<'_'> / dsl::lit_c<'"'>;

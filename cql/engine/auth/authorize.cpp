@@ -22,7 +22,10 @@ namespace cql::engine::auth {
         return {.kind = FailureKind::Unauthorized, .message = move(message)};
     }
 
-    coroutine::Task<bool> has_permission(const schema::Schema& schema, pager::ReadHandle tx, const Principal& principal, U16 permission, const Resource& resource) {
+    coroutine::Task<bool> has_permission(
+        const schema::Schema& schema, pager::ReadHandle tx, const Principal& principal, U16 permission,
+        const Resource& resource
+    ) {
         if (principal.superuser) {
             co_return true;
         }
@@ -36,11 +39,14 @@ namespace cql::engine::auth {
         co_return false;
     }
 
-    coroutine::Task<Optional<Failure>> require_permission(const schema::Schema& schema, pager::ReadHandle tx, const Principal& principal, U16 permission, const Resource& resource) {
+    coroutine::Task<Optional<Failure>> require_permission(
+        const schema::Schema& schema, pager::ReadHandle tx, const Principal& principal, U16 permission,
+        const Resource& resource
+    ) {
         if (co_await has_permission(schema, tx, principal, permission, resource)) {
             co_return Optional<Failure>{};
         }
-        co_return unauthorized(AutoString8("User ") + principal.name + " has no " + permission_name(bit_count_trailing_zeros(permission)) + " permission on " + display_name(resource) + " or any of its parents");
+        co_return unauthorized("User "_as + principal.name + " has no " + permission_name(bit_count_trailing_zeros(permission)) + " permission on " + display_name(resource) + " or any of its parents");
     }
 
     struct Requirement {
@@ -48,8 +54,8 @@ namespace cql::engine::auth {
         Resource resource;
     };
 
-    // Every role may read the built-in keyspaces other than system_auth, and name resolution decides
-    // what clients may write in them.
+    // every role may read the built-in keyspaces other than system_auth, and name resolution decides
+    // what clients may write in them
     static bool is_protected(const schema::Schema& schema, String8 keyspace) {
         schema::Keyspace* ks = schema::read_keyspace(schema, keyspace).value;
         return keyspace == String8("system_auth") || ks == nullptr || !ks->builtin;
@@ -62,7 +68,10 @@ namespace cql::engine::auth {
         }
     }
 
-    static void require_modify(DynamicArray<Requirement>& out, const schema::Schema& schema, const TableName& table, bool conditional, String8 session_keyspace) {
+    static void require_modify(
+        DynamicArray<Requirement>& out, const schema::Schema& schema, const TableName& table, bool conditional,
+        String8 session_keyspace
+    ) {
         Resource resource = table_resource(statement_keyspace(table.keyspace_name, session_keyspace), table.table_name);
         require(out, schema, permission::MODIFY, resource);
         if (conditional) {
@@ -70,9 +79,11 @@ namespace cql::engine::auth {
         }
     }
 
-    // What `stmt` needs, in the order Cassandra checks it.
-    template<typename T>
-    static void collect_requirements(DynamicArray<Requirement>& out, const schema::Schema& schema, String8 session_keyspace, const T& stmt) {
+    // what `stmt` needs, in the order Cassandra checks it
+    static void collect_requirements(
+        DynamicArray<Requirement>& out, const schema::Schema& schema, String8 session_keyspace, const auto& stmt
+    ) {
+        using T    = Decay<decltype(stmt)>;
         auto table = [&](const TableName& name) {
             return table_resource(statement_keyspace(name.keyspace_name, session_keyspace), name.table_name);
         };
@@ -125,7 +136,10 @@ namespace cql::engine::auth {
         }
     }
 
-    coroutine::Task<Optional<Failure>> authorize(const schema::Schema& schema, pager::ReadHandle tx, String8 user, String8 session_keyspace, const Statement& statement) {
+    coroutine::Task<Optional<Failure>> authorize(
+        const schema::Schema& schema, pager::ReadHandle tx, String8 user, String8 session_keyspace,
+        const Statement& statement
+    ) {
         DynamicArray<Requirement> requirements;
         visit(statement.value, [&](const auto& stmt) {
             collect_requirements(requirements, schema, session_keyspace, stmt);

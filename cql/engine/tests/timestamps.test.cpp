@@ -18,7 +18,7 @@ namespace {
     }
 }
 
-TEST_CASE("writes reconcile by timestamp, not arrival order", "[cql][engine][timestamps]") {
+TEST_CASE("writes reconcile by timestamp, not arrival order", "[cql.engine][timestamps]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v text);");
 
@@ -44,7 +44,7 @@ TEST_CASE("writes reconcile by timestamp, not arrival order", "[cql][engine][tim
     }
 }
 
-TEST_CASE("a deletion shadows older writes, including later arrivals", "[cql][engine][timestamps]") {
+TEST_CASE("a deletion shadows older writes, including later arrivals", "[cql.engine][timestamps]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int, c int, v int, s int static, PRIMARY KEY (k, c));");
 
@@ -102,7 +102,7 @@ TEST_CASE("a deletion shadows older writes, including later arrivals", "[cql][en
     }
 }
 
-TEST_CASE("a row lives through its marker or a live cell", "[cql][engine][timestamps]") {
+TEST_CASE("a row lives through its marker or a live cell", "[cql.engine][timestamps]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int, c int, v int, PRIMARY KEY (k, c));");
 
@@ -113,7 +113,7 @@ TEST_CASE("a row lives through its marker or a live cell", "[cql][engine][timest
     CHECK(select_text(d, "SELECT c, v FROM ks.t WHERE k = 1;") == "1, null");
 }
 
-TEST_CASE("a batch writes at one timestamp", "[cql][engine][timestamps]") {
+TEST_CASE("a batch writes at one timestamp", "[cql.engine][timestamps]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
 
@@ -125,7 +125,7 @@ TEST_CASE("a batch writes at one timestamp", "[cql][engine][timestamps]") {
     CHECK(contains(failure_of(d, "BEGIN BATCH USING TIMESTAMP 50 INSERT INTO ks.t (k, v) VALUES (3, 1) USING TIMESTAMP 60; APPLY BATCH;").message, "Timestamp must be set either on BATCH or individual statements"));
 }
 
-TEST_CASE("custom timestamps are validated", "[cql][engine][timestamps]") {
+TEST_CASE("custom timestamps are validated", "[cql.engine][timestamps]") {
     Database d;
     create(d, "CREATE TABLE ks.c (k int PRIMARY KEY, n counter);");
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
@@ -136,7 +136,7 @@ TEST_CASE("custom timestamps are validated", "[cql][engine][timestamps]") {
     CHECK(contains(failure_of(d, "INSERT INTO ks.t (k, v) VALUES (2, 2) USING TIMESTAMP -9223372036854775808;").message, "Out of bound timestamp"));
 }
 
-TEST_CASE("secondary indexes follow reconciled values", "[cql][engine][timestamps]") {
+TEST_CASE("secondary indexes follow reconciled values", "[cql.engine][timestamps]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
     exec(d, "CREATE INDEX ON ks.t (v);");
@@ -150,7 +150,7 @@ TEST_CASE("secondary indexes follow reconciled values", "[cql][engine][timestamp
     CHECK(select_text(d, "SELECT k FROM ks.t WHERE v = 5;") == "");
 }
 
-TEST_CASE("a dropped column hides the cells written before the drop", "[cql][engine][timestamps]") {
+TEST_CASE("a dropped column hides the cells written before the drop", "[cql.engine][timestamps]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int, c int, v int, todrop int, PRIMARY KEY (k, c));");
     for (int i = 0; i < 5; i++) {
@@ -170,7 +170,7 @@ TEST_CASE("a dropped column hides the cells written before the drop", "[cql][eng
     }
 }
 
-TEST_CASE("range deletions over a large partition keep the rows they do not cover", "[cql][engine][timestamps]") {
+TEST_CASE("range deletions over a large partition keep the rows they do not cover", "[cql.engine][timestamps]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int, t int, v1 text, v2 text, v3 text, PRIMARY KEY (k, t));");
     AutoString8 text{""};
@@ -194,7 +194,7 @@ TEST_CASE("range deletions over a large partition keep the rows they do not cove
     CHECK(select(d, AutoString8("SELECT t FROM ks.t WHERE k = 0 AND v3 = '") + text + "' ALLOW FILTERING;").rows.length == ROWS);
 }
 
-TEST_CASE("a dropped static column keeps its cells written after the drop", "[cql][engine][timestamps]") {
+TEST_CASE("a dropped static column keeps its cells written after the drop", "[cql.engine][timestamps]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int, c int, v int, todrop int static, PRIMARY KEY (k, c));");
     for (int i = 0; i < 5; i++) {
@@ -207,7 +207,7 @@ TEST_CASE("a dropped static column keeps its cells written after the drop", "[cq
     CHECK(select_text(d, "SELECT c, v, todrop FROM ks.t WHERE k = 1;") == "0, 0, 4 | 1, 1, 4 | 2, 2, 4 | 3, 3, 4 | 4, 4, 4 | 100, 100, 4");
 }
 
-TEST_CASE("an index on a static column finds every row of the partition", "[cql][engine][indexes]") {
+TEST_CASE("an index on a static column finds every row of the partition", "[cql.engine][indexes]") {
     Database d;
     create(d, "CREATE TABLE ks.t (pk int, c int, s int static, v int, PRIMARY KEY (pk, c));");
     exec(d, "CREATE INDEX ON ks.t (s);");

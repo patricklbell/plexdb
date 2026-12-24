@@ -41,7 +41,7 @@ export namespace plexdb::os {
     bool   socket_connect(Handle socket, const char* host, U16 port);
     bool   socket_bind(Handle socket, IPv4Address address, U16 port);
     bool   socket_listen(Handle socket, int backlog);
-    // The port `socket` is bound to, which the OS chose if it was bound to port 0.
+    // the port `socket` is bound to, which the OS chose if it was bound to port 0
     U16    socket_local_port(Handle socket);
     Handle socket_accept(Handle socket);
 

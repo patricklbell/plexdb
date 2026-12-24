@@ -16,7 +16,7 @@ namespace cql::engine {
     using Set  = DynamicSet<NestedColumnValue>;
     using Map  = DynamicMap<NestedColumnValue, NestedColumnValue>;
 
-    // A column that holds null reads as an empty collection.
+    // a column that holds null reads as an empty collection
     template<typename Collection>
     static Collection collection_of(const ColumnValue& value) {
         return type_matches_tag<Collection>(value) ? get<Collection>(value) : Collection{};
@@ -24,7 +24,7 @@ namespace cql::engine {
 
     // ========================================================================
     // lists and user types
-    //   A list's changes apply in the order the statement gives them.
+    //   list changes apply in statement order
     // ========================================================================
     static Expected<U64, AutoString8> list_index(const ColumnValue& key, const List& list, String8 null_list_message) {
         if (list.length == 0) {
@@ -32,7 +32,7 @@ namespace cql::engine {
         }
         S32 index = get<S32>(key);
         if (index < 0 || U64(index) >= list.length) {
-            return Unexpected<AutoString8>{AutoString8("List index ") + to_str(index) + " out of bound, list has size " + to_str(list.length)};
+            return Unexpected<AutoString8>{"List index "_as + to_str(index) + " out of bound, list has size " + to_str(list.length)};
         }
         return U64(index);
     }
@@ -72,7 +72,10 @@ namespace cql::engine {
                 return ColumnValue{move(out)};
             } else if constexpr (SameAs<C, SetElement> || SameAs<C, RemoveElement>) {
                 constexpr bool sets  = SameAs<C, SetElement>;
-                auto           index = list_index(change.key, current, sets ? "Attempted to set an element on a list which is null" : "Attempted to delete an element from a list which is null");
+                auto           index = list_index(
+                    change.key, current,
+                    sets ? "Attempted to set an element on a list which is null" : "Attempted to delete an element from a list which is null"
+                );
                 if (!index) {
                     return Unexpected<AutoString8>{move(index.error())};
                 }
@@ -102,9 +105,8 @@ namespace cql::engine {
 
     // ========================================================================
     // sets and maps
-    //   The changes one statement makes to a set or map carry one timestamp, so they reconcile
-    //   whatever their order: assigning the column replaces what it held, then a removed key wins
-    //   over a written one, and the greater of two values written to a key wins.
+    //   changes in a statement share a timestamp so order does not matter, assignment applies first,
+    //   then a removed key wins over a written one and the greater of two written values wins
     // ========================================================================
     static ColumnValue changed_set(ColumnValue current, const DynamicArray<const ColumnUpdate*>& updates) {
         Set added;
@@ -187,7 +189,9 @@ namespace cql::engine {
     // ========================================================================
     // rows
     // ========================================================================
-    static Expected<ColumnValue, AutoString8> changed_value(const type::Type& type, ColumnValue current, const DynamicArray<const ColumnUpdate*>& updates) {
+    static Expected<ColumnValue, AutoString8> changed_value(
+        const type::Type& type, ColumnValue current, const DynamicArray<const ColumnUpdate*>& updates
+    ) {
         // @note null and empty are distinct values of a frozen collection, which is only ever assigned
         if (updates.length == 1 && type_matches_tag<Assign>(updates[0]->change)) {
             return get<Assign>(updates[0]->change).value;
@@ -227,7 +231,9 @@ namespace cql::engine {
         return false;
     }
 
-    Expected<cells::Row, AutoString8> updated_cells(const schema::Table& tbl, cells::Row current, const DynamicArray<ColumnUpdate>& updates, const CellStamp& stamp) {
+    Expected<cells::Row, AutoString8> updated_cells(
+        const schema::Table& tbl, cells::Row current, const DynamicArray<ColumnUpdate>& updates, const CellStamp& stamp
+    ) {
         DynamicArray<DynamicArray<const ColumnUpdate*>> by_column;
         resize(by_column, tbl.cols.length);
         for (const ColumnUpdate& update : updates) {

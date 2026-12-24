@@ -222,7 +222,10 @@ namespace cql::token {
 
     void write_component(io::Writer w, const ColumnValue& cv, const type::Type& type, bool is_composite) {
         assert_true(!(type == type::Type{type::Basic::duration}), "duration cannot be a partition key component");
-        assert_true(!type_matches_tag<type::Basic>(type.value) || codec::holds(cv, get<type::Basic>(type.value)), "partition key component does not match column type");
+        assert_true(
+            !type_matches_tag<type::Basic>(type.value) || codec::holds(cv, get<type::Basic>(type.value)),
+            "partition key component does not match column type"
+        );
         DynamicArray<U8> body;
         codec::append_body(body, cv, type);
         if (is_composite) {

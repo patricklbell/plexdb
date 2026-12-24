@@ -17,7 +17,7 @@ using namespace cql::column_types;
 namespace plexdb {
     AutoString8 to_str(const cql::column_types::ColumnValue& value, const cql::type::Type& cdtype) {
         if (type_matches_tag<cql::type::Basic>(cdtype.value) || type_matches_tag<Null>(value)) {
-            return type_matches_tag<Null>(value) ? AutoString8("null") : to_str(value, get<cql::type::Basic>(cdtype.value));
+            return type_matches_tag<Null>(value) ? "null"_as : to_str(value, get<cql::type::Basic>(cdtype.value));
         }
         return visit(value, [&cdtype](auto& v) -> AutoString8 {
             using T = Decay<decltype(v)>;
@@ -28,32 +28,32 @@ namespace plexdb {
                     for (U64 i = 0; i < min(v.length, types.length); i++) {
                         push_back(parts, to_str(v[i].value, types[i]));
                     }
-                    return AutoString8("(") + join(parts, ", ") + ")";
+                    return "("_as + join(parts, ", ") + ")";
                 }
                 if (type_matches_tag<cql::type::UdtRef>(cdtype.value)) {
                     const cql::type::UDT& udt = *get<cql::type::UdtRef>(cdtype.value).udt;
                     for (U64 i = 0; i < min(v.length, udt.field_names.length); i++) {
                         push_back(parts, udt.field_names[i] + ": " + to_str(v[i].value, udt.field_types[i]));
                     }
-                    return AutoString8("{") + join(parts, ", ") + "}";
+                    return "{"_as + join(parts, ", ") + "}";
                 }
                 const cql::type::Type& element_type = *cql::type::contained_type(cdtype, false);
                 for (const auto& element : v) {
                     push_back(parts, to_str(element.value, element_type));
                 }
-                return AutoString8("[") + join(parts, ", ") + "]";
+                return "["_as + join(parts, ", ") + "]";
             } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
                 const cql::type::Type& element_type = *cql::type::contained_type(cdtype, false);
                 for (const auto* element : cql::sorted_set_elements(v, element_type)) {
                     push_back(parts, to_str(element->value, element_type));
                 }
-                return AutoString8("{") + join(parts, ", ") + "}";
+                return "{"_as + join(parts, ", ") + "}";
             } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
                 const auto& map = get<cql::type::Map>(cdtype.value);
                 for (const auto* entry : cql::sorted_map_entries(v, map.key)) {
                     push_back(parts, to_str(entry->first.value, map.key) + ": " + to_str(entry->second.value, map.value));
                 }
-                return AutoString8("{") + join(parts, ", ") + "}";
+                return "{"_as + join(parts, ", ") + "}";
             } else {
                 return to_str(ColumnValue{v}, get<cql::type::Basic>(cdtype.value));
             }

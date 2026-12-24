@@ -15,7 +15,7 @@ export namespace cql::prepared {
     struct BindVariable {
         AutoString8 name;
         type::Type  type;
-        // The list of an IN relation, whose elements may be null.
+        // the list of an IN relation, whose elements may be null
         bool in_list = false;
 
         bool operator==(const BindVariable&) const = default;

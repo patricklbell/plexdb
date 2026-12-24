@@ -22,11 +22,11 @@ export namespace cql::engine {
         TArrayView<const ResultColumn> columns;
     };
 
-    // Identifies the metadata of a ROWS result: equal for results with the same table and columns.
+    // identifies the metadata of a ROWS result: equal for results with the same table and columns
     U64 result_metadata_id(const ResultSpec& spec);
 
-    // What a request outputs besides its result: `begin` once, then `row` once per row with one
-    // value per column, and `warn` for each warning for the client.
+    // what a request outputs besides its result: `begin` once, then `row` once per row with one
+    // value per column, and `warn` for each warning for the client
     // @note what the sink is given is valid only until `execute` returns
     struct RowSink {
         void* context;

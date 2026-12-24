@@ -42,11 +42,14 @@ namespace cql::engine::auth {
     }
 
     // @note does not name the permission, as Cassandra does not for statements about roles
-    static coroutine::Task<Optional<Failure>> require_role_permission(const schema::Schema& schema, pager::ReadHandle tx, const Principal& actor, U16 permission, const Resource& resource) {
+    static coroutine::Task<Optional<Failure>> require_role_permission(
+        const schema::Schema& schema, pager::ReadHandle tx, const Principal& actor, U16 permission,
+        const Resource& resource
+    ) {
         if (co_await has_permission(schema, tx, actor, permission, resource)) {
             co_return Optional<Failure>{};
         }
-        co_return unauthorized(AutoString8("User ") + actor.name + " does not have sufficient privileges to perform the requested operation");
+        co_return unauthorized("User "_as + actor.name + " does not have sufficient privileges to perform the requested operation");
     }
 
     static String8 option_name(RoleOption::Kind kind) {
@@ -78,7 +81,7 @@ namespace cql::engine::auth {
         for (const RoleOption& o : options) {
             U8 bit = U8(1 << U8(o.kind));
             if (seen & bit) {
-                return Failure{.kind = FailureKind::SyntaxError, .message = AutoString8("Multiple definition for property ") + option_name(o.kind)};
+                return Failure{.kind = FailureKind::SyntaxError, .message = "Multiple definition for property "_as + option_name(o.kind)};
             }
             seen |= bit;
         }
@@ -112,7 +115,9 @@ namespace cql::engine::auth {
         return out;
     }
 
-    coroutine::Task<ExecutionResult> create_role(const schema::Schema& schema, pager::WriteHandle tx, const Principal& actor, const CreateRole& stmt) {
+    coroutine::Task<ExecutionResult> create_role(
+        const schema::Schema& schema, pager::WriteHandle tx, const Principal& actor, const CreateRole& stmt
+    ) {
         if (stmt.name.length == 0) {
             co_return invalid(String8("Role name can't be an empty string"));
         }
@@ -126,7 +131,7 @@ namespace cql::engine::auth {
             co_return move(*f);
         }
         if (superuser && !actor.superuser) {
-            co_return unauthorized(AutoString8("Only superusers can create a role with superuser status"));
+            co_return unauthorized("Only superusers can create a role with superuser status"_as);
         }
         if (co_await read_role(schema, tx, stmt.name)) {
             if (stmt.if_not_exists) {
@@ -146,13 +151,16 @@ namespace cql::engine::auth {
         co_return Done{};
     }
 
-    // The failure when `actor` may not make the changes `stmt` asks for.
-    static coroutine::Task<Optional<Failure>> check_alteration(const schema::Schema& schema, pager::ReadHandle tx, const Principal& actor, const AlterRole& stmt, bool sets_superuser) {
+    // the failure when `actor` may not make the changes `stmt` asks for
+    static coroutine::Task<Optional<Failure>> check_alteration(
+        const schema::Schema& schema, pager::ReadHandle tx, const Principal& actor, const AlterRole& stmt,
+        bool sets_superuser
+    ) {
         if (sets_superuser && contains(actor.roles, stmt.name)) {
-            co_return unauthorized(AutoString8("You aren't allowed to alter your own superuser status or that of a role granted to you"));
+            co_return unauthorized("You aren't allowed to alter your own superuser status or that of a role granted to you"_as);
         }
         if (sets_superuser && !actor.superuser) {
-            co_return unauthorized(AutoString8("Only superusers are allowed to alter superuser status"));
+            co_return unauthorized("Only superusers are allowed to alter superuser status"_as);
         }
         if (actor.superuser) {
             co_return Optional<Failure>{};
@@ -162,13 +170,15 @@ namespace cql::engine::auth {
         }
         for (const RoleOption& o : stmt.options) {
             if (o.kind != RoleOption::Kind::Password && o.kind != RoleOption::Kind::HashedPassword) {
-                co_return unauthorized(AutoString8("You aren't allowed to alter ") + option_name(o.kind));
+                co_return unauthorized("You aren't allowed to alter "_as + option_name(o.kind));
             }
         }
         co_return Optional<Failure>{};
     }
 
-    coroutine::Task<ExecutionResult> alter_role(const schema::Schema& schema, pager::WriteHandle tx, const Principal& actor, const AlterRole& stmt) {
+    coroutine::Task<ExecutionResult> alter_role(
+        const schema::Schema& schema, pager::WriteHandle tx, const Principal& actor, const AlterRole& stmt
+    ) {
         auto parsed = parse_role_options(stmt.options);
         if (type_matches_tag<Failure>(parsed)) {
             co_return move(get<Failure>(parsed));
@@ -185,7 +195,7 @@ namespace cql::engine::auth {
             co_return does_not_exist(role_noun(stmt.user_syntax, stmt.name));
         }
         if (role->superuser && !actor.superuser) {
-            co_return unauthorized(AutoString8("Only superusers are allowed to alter superuser status"));
+            co_return unauthorized("Only superusers are allowed to alter superuser status"_as);
         }
         if (settings.salted_hash) {
             role->salted_hash = move(settings.salted_hash);
@@ -196,7 +206,9 @@ namespace cql::engine::auth {
         co_return Done{};
     }
 
-    coroutine::Task<ExecutionResult> drop_role(const schema::Schema& schema, pager::WriteHandle tx, const Principal& actor, const DropRole& stmt) {
+    coroutine::Task<ExecutionResult> drop_role(
+        const schema::Schema& schema, pager::WriteHandle tx, const Principal& actor, const DropRole& stmt
+    ) {
         if (Optional<Failure> f = co_await require_role_permission(schema, tx, actor, permission::DROP, role_resource(stmt.name))) {
             co_return move(*f);
         }
@@ -211,13 +223,15 @@ namespace cql::engine::auth {
             co_return does_not_exist(role_noun(stmt.user_syntax, stmt.name));
         }
         if (role->superuser && !actor.superuser) {
-            co_return unauthorized(AutoString8("Only superusers can drop a role with superuser status"));
+            co_return unauthorized("Only superusers can drop a role with superuser status"_as);
         }
         co_await delete_role(schema, tx, stmt.name);
         co_return Done{};
     }
 
-    coroutine::Task<ExecutionResult> grant_or_revoke_role(const schema::Schema& schema, pager::WriteHandle tx, const Principal& actor, const RoleGrant& stmt) {
+    coroutine::Task<ExecutionResult> grant_or_revoke_role(
+        const schema::Schema& schema, pager::WriteHandle tx, const Principal& actor, const RoleGrant& stmt
+    ) {
         if (Optional<Failure> f = co_await require_role_permission(schema, tx, actor, permission::AUTHORIZE, role_resource(stmt.role))) {
             co_return move(*f);
         }
@@ -267,7 +281,10 @@ namespace cql::engine::auth {
         co_return false;
     }
 
-    coroutine::Task<ExecutionResult> grant_or_revoke_permissions(const schema::Schema& schema, pager::WriteHandle tx, const Principal& actor, String8 session_keyspace, const PermissionGrant& stmt) {
+    coroutine::Task<ExecutionResult> grant_or_revoke_permissions(
+        const schema::Schema& schema, pager::WriteHandle tx, const Principal& actor, String8 session_keyspace,
+        const PermissionGrant& stmt
+    ) {
         Optional<Resource> resource = resolve_resource(stmt.resource, session_keyspace);
         if (!resource) {
             co_return no_keyspace_specified();
@@ -285,31 +302,33 @@ namespace cql::engine::auth {
             }
         }
         if (changed & ~applicable) {
-            co_return invalid(AutoString8("Resource type ") + type_name(resource->kind) + " does not support any of the requested permissions");
+            co_return invalid("Resource type "_as + type_name(resource->kind) + " does not support any of the requested permissions");
         }
         if (!co_await resource_exists(schema, tx, *resource)) {
             co_return does_not_exist(display_name(*resource));
         }
         if (!co_await read_role(schema, tx, stmt.grantee)) {
-            co_return does_not_exist(AutoString8("Role ") + stmt.grantee);
+            co_return does_not_exist("Role "_as + stmt.grantee);
         }
         U16 held = co_await read_permissions(schema, tx, stmt.grantee, *resource);
         co_await write_permissions(schema, tx, stmt.grantee, *resource, stmt.revoke ? U16(held & ~changed) : U16(held | changed));
         co_return Done{};
     }
 
-    // Whether `actor` may see the roles granted to `role` and its permissions.
+    // whether `actor` may see the roles granted to `role` and its permissions
     static coroutine::Task<bool> may_describe(const schema::Schema& schema, pager::ReadHandle tx, const Principal& actor, String8 role) {
         co_return contains(actor.roles, role) || co_await has_permission(schema, tx, actor, permission::DESCRIBE, role_resource(role));
     }
 
-    coroutine::Task<ExecutionResult> list_roles(const schema::Schema& schema, pager::ReadHandle tx, const Principal& actor, RowSink sink, const ListRoles& stmt) {
+    coroutine::Task<ExecutionResult> list_roles(
+        const schema::Schema& schema, pager::ReadHandle tx, const Principal& actor, RowSink sink, const ListRoles& stmt
+    ) {
         Membership                membership = stmt.recursive ? Membership::Transitive : Membership::Direct;
         DynamicArray<AutoString8> names;
         // @note authorized before the role is looked up, so the answer does not reveal whether it exists
         if (stmt.of) {
             if (!co_await may_describe(schema, tx, actor, *stmt.of)) {
-                co_return unauthorized(AutoString8("You are not authorized to view roles granted to ") + *stmt.of);
+                co_return unauthorized("You are not authorized to view roles granted to "_as + *stmt.of);
             }
             names = (co_await load_principal(schema, tx, *stmt.of, membership)).roles;
             if (names.length == 0) {
@@ -327,16 +346,16 @@ namespace cql::engine::auth {
         type::Type         text_type = type::create_basic(type::Basic::text);
         type::Type         bool_type = type::create_basic(type::Basic::boolean);
         const ResultColumn role_columns[]{
-            {.name = AutoString8("role"), .type = text_type},
-            {.name = AutoString8("super"), .type = bool_type},
-            {.name = AutoString8("login"), .type = bool_type},
-            {.name = AutoString8("options"), .type = type::create_map(type::Basic::text, type::Basic::text)},
-            {.name = AutoString8("datacenters"), .type = text_type},
+            {.name = "role"_as, .type = text_type},
+            {.name = "super"_as, .type = bool_type},
+            {.name = "login"_as, .type = bool_type},
+            {.name = "options"_as, .type = type::create_map(type::Basic::text, type::Basic::text)},
+            {.name = "datacenters"_as, .type = text_type},
         };
         const ResultColumn user_columns[]{
-            {       .name = AutoString8("name"), .type = text_type},
-            {      .name = AutoString8("super"), .type = bool_type},
-            {.name = AutoString8("datacenters"), .type = text_type},
+            {       .name = "name"_as, .type = text_type},
+            {      .name = "super"_as, .type = bool_type},
+            {.name = "datacenters"_as, .type = text_type},
         };
         if (stmt.user_syntax) {
             sink.begin(sink.context, {
@@ -373,13 +392,16 @@ namespace cql::engine::auth {
         auto operator<=>(const ListedPermission&) const = default;
     };
 
-    coroutine::Task<ExecutionResult> list_permissions(const schema::Schema& schema, pager::ReadHandle tx, const Principal& actor, String8 session_keyspace, RowSink sink, const ListPermissions& stmt) {
+    coroutine::Task<ExecutionResult> list_permissions(
+        const schema::Schema& schema, pager::ReadHandle tx, const Principal& actor, String8 session_keyspace,
+        RowSink sink, const ListPermissions& stmt
+    ) {
         if (stmt.of) {
             if (!co_await may_describe(schema, tx, actor, *stmt.of)) {
-                co_return unauthorized(AutoString8("You are not authorized to view ") + *stmt.of + "'s permissions");
+                co_return unauthorized("You are not authorized to view "_as + *stmt.of + "'s permissions");
             }
         } else if (!co_await has_permission(schema, tx, actor, permission::DESCRIBE, all_roles())) {
-            co_return unauthorized(AutoString8("You are not authorized to view everyone's permissions"));
+            co_return unauthorized("You are not authorized to view everyone's permissions"_as);
         }
 
         DynamicArray<AutoString8> on;
@@ -422,10 +444,10 @@ namespace cql::engine::auth {
 
         type::Type         text_type = type::create_basic(type::Basic::text);
         const ResultColumn columns[]{
-            {      .name = AutoString8("role"), .type = text_type},
-            {  .name = AutoString8("username"), .type = text_type},
-            {  .name = AutoString8("resource"), .type = text_type},
-            {.name = AutoString8("permission"), .type = text_type},
+            {      .name = "role"_as, .type = text_type},
+            {  .name = "username"_as, .type = text_type},
+            {  .name = "resource"_as, .type = text_type},
+            {.name = "permission"_as, .type = text_type},
         };
         sink.begin(sink.context, {
                                      .keyspace = "system_auth", .table = "permissions", .columns = {columns, 4}

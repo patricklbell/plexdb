@@ -241,14 +241,20 @@ namespace cql::native {
         }
         for (U64 i = 0; i < 2; i++) {
             if (parts[i] < MIN_S32 || parts[i] > MAX_S32) {
-                reader_fail_invalid_owned(r, fmt("The duration %s must be a 32 bit integer, but got %lld", i == 0 ? "months" : "days", (long long)parts[i]));
+                reader_fail_invalid_owned(
+                    r,
+                    fmt("The duration %s must be a 32 bit integer, but got %lld", i == 0 ? "months" : "days", (long long)parts[i])
+                );
                 return false;
             }
         }
         bool any_neg = parts[0] < 0 || parts[1] < 0 || parts[2] < 0;
         bool any_pos = parts[0] > 0 || parts[1] > 0 || parts[2] > 0;
         if (any_neg && any_pos) {
-            reader_fail_invalid_owned(r, fmt("The duration months, days and nanoseconds must be all of the same sign (%lld, %lld, %lld)", (long long)parts[0], (long long)parts[1], (long long)parts[2]));
+            reader_fail_invalid_owned(
+                r,
+                fmt("The duration months, days and nanoseconds must be all of the same sign (%lld, %lld, %lld)", (long long)parts[0], (long long)parts[1], (long long)parts[2])
+            );
             return false;
         }
         return true;
@@ -360,8 +366,8 @@ namespace cql::native {
         });
     }
 
-    // A collection's element count, checked against the bytes its elements need at the least:
-    // each element is at least its [int] length.
+    // a collection's element count, checked against the bytes its elements need at the least:
+    // each element is at least its [int] length
     static S32 read_collection_size(Reader& cr, const char* kind, U64 min_element_bytes) {
         if (U64(cr.end - cr.p) < 4) {
             reader_fail_invalid_owned(cr, fmt("Not enough bytes to read a %s", kind));
@@ -380,7 +386,10 @@ namespace cql::native {
     }
 
     // Decodes a non-null value body.
-    static Term decode_value_body(Reader& r, const type::Type& dtype, const U8* data, S32 len, U8 version, ValueContext element_ctx = ValueContext::Element) {
+    static Term decode_value_body(
+        Reader& r, const type::Type& dtype, const U8* data, S32 len, U8 version,
+        ValueContext element_ctx = ValueContext::Element
+    ) {
         return visit(dtype.value, [&](const auto& v) -> Term {
             using T = RemoveCVRef<decltype(v)>;
             if constexpr (SameAs<T, type::Basic>) {

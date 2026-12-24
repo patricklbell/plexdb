@@ -44,7 +44,7 @@ export namespace cql::native {
 
     coroutine::Task<void> handle_connection(engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req);
 
-    // Each credential becomes a superuser role that may log in, unless a role of its name exists.
+    // each credential becomes a superuser role that may log in, unless a role of its name exists
     coroutine::Task<void> create_login_roles(engine::Database& database, const ServerConfig& config);
 }
 

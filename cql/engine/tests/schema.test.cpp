@@ -40,7 +40,7 @@ namespace {
     }
 }
 
-TEST_CASE("The schema is read back from its tables when the database is reopened", "[cql][engine][schema]") {
+TEST_CASE("The schema is read back from its tables when the database is reopened", "[cql.engine][schema]") {
     Database d;
     create_schema(d);
     check_schema(d);
@@ -50,7 +50,7 @@ TEST_CASE("The schema is read back from its tables when the database is reopened
     CHECK(select(d, "SELECT p FROM ks.t WHERE n = 30;").rows.length == 1);
 }
 
-TEST_CASE("system_schema describes user and built-in tables", "[cql][engine][schema]") {
+TEST_CASE("system_schema describes user and built-in tables", "[cql.engine][schema]") {
     Database d;
     create_schema(d);
 
@@ -87,7 +87,7 @@ TEST_CASE("system_schema describes user and built-in tables", "[cql][engine][sch
     CHECK(select(d, "SELECT table_name FROM system_schema.tables WHERE keyspace_name = 'system_views';").rows.length == 0);
 }
 
-TEST_CASE("Generated tables are computed on read and filtered by key", "[cql][engine][schema]") {
+TEST_CASE("Generated tables are computed on read and filtered by key", "[cql.engine][schema]") {
     Database d;
     auto     local = select(d, "SELECT key, release_version FROM system.local WHERE key = 'local';");
     REQUIRE(local.rows.length == 1);
@@ -121,7 +121,7 @@ TEST_CASE("Generated tables are computed on read and filtered by key", "[cql][en
     CHECK(select(d, "SELECT schema_version FROM system.local;").rows[0] != before);
 }
 
-TEST_CASE("Built-in keyspaces cannot be changed", "[cql][engine][schema]") {
+TEST_CASE("Built-in keyspaces cannot be changed", "[cql.engine][schema]") {
     Database d;
     CHECK(failure_of(d, "CREATE TABLE system_schema.mine (k int PRIMARY KEY);").message == "system keyspaces cannot be modified");
     CHECK(failure_of(d, "INSERT INTO system_schema.keyspaces (keyspace_name, durable_writes) VALUES ('x', true);").message == "system keyspaces cannot be modified");
@@ -130,7 +130,7 @@ TEST_CASE("Built-in keyspaces cannot be changed", "[cql][engine][schema]") {
     exec(d, "USE system_views;");
 }
 
-TEST_CASE("ALTER TABLE RENAME renames a primary key column", "[cql][engine][schema]") {
+TEST_CASE("ALTER TABLE RENAME renames a primary key column", "[cql.engine][schema]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (p int, c int, v text, PRIMARY KEY (p, c));");
@@ -145,7 +145,7 @@ TEST_CASE("ALTER TABLE RENAME renames a primary key column", "[cql][engine][sche
     CHECK(rows.rows[0] == "2, x");
 }
 
-TEST_CASE("A dropped column's cells are gone, static ones included", "[cql][engine][schema]") {
+TEST_CASE("A dropped column's cells are gone, static ones included", "[cql.engine][schema]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (p int, c int, s text static, v int, PRIMARY KEY (p, c));");
@@ -167,7 +167,7 @@ TEST_CASE("A dropped column's cells are gone, static ones included", "[cql][engi
     CHECK(rows.rows[0] == "1, null, null");
 }
 
-TEST_CASE("Table definitions are checked as Cassandra checks them", "[cql][engine][schema]") {
+TEST_CASE("Table definitions are checked as Cassandra checks them", "[cql.engine][schema]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE KEYSPACE other;");
@@ -190,7 +190,7 @@ TEST_CASE("Table definitions are checked as Cassandra checks them", "[cql][engin
     CHECK(compression.rows[0] == "{enabled: false}");
 }
 
-TEST_CASE("A user type is frozen where Cassandra freezes it", "[cql][engine][schema]") {
+TEST_CASE("A user type is frozen where Cassandra freezes it", "[cql.engine][schema]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TYPE ks.u (x int);");
@@ -213,7 +213,7 @@ TEST_CASE("A user type is frozen where Cassandra freezes it", "[cql][engine][sch
     CHECK(select(d, "SELECT field_types FROM system_schema.types WHERE keyspace_name = 'ks' AND type_name = 'outer';").rows[0] == "[frozen<u>]");
 }
 
-TEST_CASE("A vector literal must have the vector's dimension", "[cql][engine][schema]") {
+TEST_CASE("A vector literal must have the vector's dimension", "[cql.engine][schema]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v vector<int, 2>, w vector<text, 2>);");
@@ -225,7 +225,7 @@ TEST_CASE("A vector literal must have the vector's dimension", "[cql][engine][sc
     CHECK(rows.rows[0] == "[1, 2], [a, b]");
 }
 
-TEST_CASE("A table id given at creation is kept", "[cql][engine][schema]") {
+TEST_CASE("A table id given at creation is kept", "[cql.engine][schema]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY) WITH id = 5a1c395e-b41f-11e5-9f22-ba0be0483c18;");
@@ -234,7 +234,7 @@ TEST_CASE("A table id given at creation is kept", "[cql][engine][schema]") {
     CHECK(id.rows[0] == "5a1c395e-b41f-11e5-9f22-ba0be0483c18");
 }
 
-TEST_CASE("Tables of the same name in different keyspaces are separate", "[cql][engine][schema]") {
+TEST_CASE("Tables of the same name in different keyspaces are separate", "[cql.engine][schema]") {
     Database d;
     exec(d, "CREATE KEYSPACE a WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '3'};");
     exec(d, "CREATE KEYSPACE b WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'};");
@@ -246,7 +246,7 @@ TEST_CASE("Tables of the same name in different keyspaces are separate", "[cql][
     CHECK(select(d, "SELECT v FROM b.test;").rows.length == 1);
 }
 
-TEST_CASE("A table whose schema rows span many pages loads", "[cql][engine][schema]") {
+TEST_CASE("A table whose schema rows span many pages loads", "[cql.engine][schema]") {
     Database    d;
     AutoString8 create{"CREATE TABLE ks.wide (zz int PRIMARY KEY"};
     AutoString8 insert{"INSERT INTO ks.wide (zz"};
@@ -267,7 +267,7 @@ TEST_CASE("A table whose schema rows span many pages loads", "[cql][engine][sche
     CHECK(select(d, "SELECT a_a, d_s FROM ks.wide WHERE zz = 0;").rows[0] == "[1], [1]");
 }
 
-TEST_CASE("Changing one table leaves the rest of its keyspace intact", "[cql][engine][schema]") {
+TEST_CASE("Changing one table leaves the rest of its keyspace intact", "[cql.engine][schema]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.a (k int PRIMARY KEY, v int);");

@@ -5,7 +5,7 @@ import plexdb.tagged_union;
 namespace cql::engine {
     constexpr S64 MAX_TTL_SECONDS = 20_s64 * 365_s64 * 24_s64 * 60_s64 * 60_s64;
 
-    // The parameter's value; empty when it is absent or bound to unset.
+    // the parameter's value; empty when it is absent or bound to unset
     static Optional<S64> parameter(const UsingParameters& params, UpdateParameter::Kind kind) {
         for (const UpdateParameter& p : params) {
             if (p.kind == kind && type_matches_tag<S64>(p.value)) {
@@ -27,21 +27,21 @@ namespace cql::engine {
     Optional<AutoString8> ttl_error(const UsingParameters& params) {
         Optional<S64> seconds = parameter(params, UpdateParameter::Kind::TTL);
         if (seconds && *seconds < 0) {
-            return AutoString8("A TTL must be greater or equal to 0");
+            return "A TTL must be greater or equal to 0"_as;
         }
         if (seconds && *seconds > MAX_TTL_SECONDS) {
-            return AutoString8("ttl is too large.");
+            return "ttl is too large."_as;
         }
         return {};
     }
 
     Optional<AutoString8> timestamp_error(const schema::Table& tbl, const UsingParameters& params) {
         if (schema::has_counters(tbl) && has_timestamp(params)) {
-            return AutoString8("Cannot provide custom timestamp for counter updates");
+            return "Cannot provide custom timestamp for counter updates"_as;
         }
         Optional<S64> timestamp = parameter(params, UpdateParameter::Kind::TIMESTAMP);
         if (timestamp && *timestamp == cells::NO_TIMESTAMP) {
-            return AutoString8("Out of bound timestamp, must be greater than -9223372036854775808");
+            return "Out of bound timestamp, must be greater than -9223372036854775808"_as;
         }
         return {};
     }

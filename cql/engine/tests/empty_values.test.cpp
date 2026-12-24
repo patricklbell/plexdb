@@ -18,7 +18,7 @@ namespace {
     }
 }
 
-TEST_CASE("An empty value of a fixed-width type is a value, not null", "[cql][engine][empty_values]") {
+TEST_CASE("an empty value of a fixed-width type is a value, not null", "[cql.engine][empty_values]") {
     Database d;
     create(d);
     exec(d, "INSERT INTO ks.t (k, c, v) VALUES (1, 1, blobAsInt(0x));");

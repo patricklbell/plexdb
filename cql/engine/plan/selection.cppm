@@ -16,7 +16,7 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 export namespace cql::planner {
-    // A node of a SELECT clause's expression tree; a node's operands are nodes before it.
+    // a node of a SELECT clause's expression tree; a node's operands are nodes before it
     struct SelectNode {
         struct Column {
             U64 col_idx;
@@ -28,7 +28,7 @@ export namespace cql::planner {
             Ttl,
             Writetime,
         };
-        // @note column must be a non-key, non-static regular column.
+        // @note column must be a non-key, non-static regular column
         struct CellMeta {
             U64  col_idx;
             Meta meta;
@@ -47,7 +47,7 @@ export namespace cql::planner {
             U32 base;
             U64 field;
         };
-        // An element of a set or map, or with `slice` the elements between two bounds.
+        // an element of a set or map, or with `slice` the elements between two bounds
         struct Element {
             U32           base;
             Optional<U32> from;
@@ -71,7 +71,9 @@ export namespace cql::planner {
         bool                      is_aggregate    = false;
     };
 
-    // Types a SELECT clause and gives its nodes; an empty clause (SELECT *) selects the table's
-    // columns.
-    Expected<ProjectionPlan, AutoString8> plan_projection(const Select::SelectClause& select, const schema::Table& tbl, const EvalContext& ctx);
+    // types a SELECT clause and gives its nodes; an empty clause (SELECT *) selects the table's
+    // columns
+    Expected<ProjectionPlan, AutoString8> plan_projection(
+        const Select::SelectClause& select, const schema::Table& tbl, const EvalContext& ctx
+    );
 }

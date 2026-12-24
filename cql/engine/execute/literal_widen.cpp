@@ -264,7 +264,7 @@ namespace cql {
         return S64(U32(date)) - DATE_EPOCH_OFFSET_DAYS;
     }
 
-    // Howard Hinnant's days_from_civil, proleptic Gregorian
+    // howard Hinnant's days_from_civil, proleptic Gregorian
     S64 days_from_civil(S64 y, U32 m, U32 d) {
         y -= m <= 2 ? 1 : 0;
         S64 era = (y >= 0 ? y : y - 399) / 400;

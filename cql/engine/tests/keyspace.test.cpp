@@ -22,7 +22,7 @@ namespace {
 
 }
 
-TEST_CASE("ALTER KEYSPACE changes replication durably", "[cql][engine][keyspace]") {
+TEST_CASE("ALTER KEYSPACE changes replication durably", "[cql.engine][keyspace]") {
     Database d;
     create_keyspace(d);
     AutoString8 before = keyspace_options(d);
@@ -36,7 +36,7 @@ TEST_CASE("ALTER KEYSPACE changes replication durably", "[cql][engine][keyspace]
     CHECK(keyspace_options(d) == after);
 }
 
-TEST_CASE("ALTER KEYSPACE keeps the options it does not set", "[cql][engine][keyspace]") {
+TEST_CASE("ALTER KEYSPACE keeps the options it does not set", "[cql.engine][keyspace]") {
     Database d;
     exec(d, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2};");
 
@@ -50,7 +50,7 @@ TEST_CASE("ALTER KEYSPACE keeps the options it does not set", "[cql][engine][key
     CHECK(keyspace_options(d) == "0, {class: org.apache.cassandra.locator.SimpleStrategy, replication_factor: 3}");
 }
 
-TEST_CASE("A rejected ALTER KEYSPACE changes nothing", "[cql][engine][keyspace]") {
+TEST_CASE("A rejected ALTER KEYSPACE changes nothing", "[cql.engine][keyspace]") {
     Database d;
     exec(d, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2};");
     AutoString8 before = keyspace_options(d);

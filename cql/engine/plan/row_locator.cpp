@@ -21,7 +21,7 @@ namespace cql::planner {
     // ========================================================================
     // key restrictions
     // ========================================================================
-    // What WHERE says of one key column.
+    // what WHERE says of one key column
     struct KeyRestriction {
         Optional<Evaluated>     equal;
         DynamicArray<Evaluated> in_values;
@@ -40,13 +40,13 @@ namespace cql::planner {
         return is_fixed(r) || r.compared || r.contains;
     }
 
-    // `(a, b) IN ((1, 2), (3, 4))`: the values of consecutive columns from `first`.
+    // `(a, b) IN ((1, 2), (3, 4))`: the values of consecutive columns from `first`
     struct TupleIn {
         U64                                   first;
         DynamicArray<DynamicArray<Evaluated>> values;
     };
 
-    // `(a, b) > (1, 2)`, or one column compared with one value.
+    // `(a, b) > (1, 2)`, or one column compared with one value
     struct Slice {
         U64                     first;
         Operator                op;
@@ -190,7 +190,7 @@ namespace cql::planner {
         return true;
     }
 
-    // How many columns, from the first, are fixed.
+    // how many columns, from the first, are fixed
     static U64 fixed_prefix_length(const DynamicArray<KeyRestriction>& key) {
         U64 n = 0;
         while (n < key.length && is_fixed(key[n])) {
@@ -217,9 +217,11 @@ namespace cql::planner {
         return false;
     }
 
-    // Every combination of values the first `n` columns, all of them fixed, may take. The last
-    // column varies fastest.
-    static DynamicArray<DynamicArray<Evaluated>> value_combinations(const DynamicArray<KeyRestriction>& key, const DynamicArray<TupleIn>& tuples, U64 n) {
+    // every combination of values the first `n` columns, all of them fixed, may take. The last
+    // column varies fastest
+    static DynamicArray<DynamicArray<Evaluated>> value_combinations(
+        const DynamicArray<KeyRestriction>& key, const DynamicArray<TupleIn>& tuples, U64 n
+    ) {
         DynamicArray<DynamicArray<Evaluated>> combinations;
         push_back(combinations, DynamicArray<Evaluated>{});
         for (U64 i = 0; i < n;) {
@@ -262,8 +264,8 @@ namespace cql::planner {
         }
     }
 
-    // The partitions of a fully fixed partition key, ordered by their key values as Cassandra
-    // returns them, rather than by token or by the order of an IN list.
+    // the partitions of a fully fixed partition key, ordered by their key values as Cassandra
+    // returns them, rather than by token or by the order of an IN list
     static DynamicArray<DynamicArray<U8>> fixed_partitions(const KeyRestrictions& keys, const schema::Table& tbl) {
         DynamicArray<DynamicArray<U8>> partitions;
         for (const auto& values : value_combinations(keys.partition, {}, keys.partition.length)) {
@@ -293,7 +295,7 @@ namespace cql::planner {
         return bounds;
     }
 
-    // Whether the clustering keys that pass `slice` lie next to each other.
+    // whether the clustering keys that pass `slice` lie next to each other
     static bool is_contiguous(const Slice& slice, const schema::Table& tbl) {
         for (U64 i = 1; i < slice.values.length; i++) {
             if (tbl.cols[tbl.clustering_key_col_indices[slice.first + i]].clustering_order != tbl.cols[tbl.clustering_key_col_indices[slice.first]].clustering_order) {
@@ -303,8 +305,8 @@ namespace cql::planner {
         return true;
     }
 
-    // The clustering keys that start with `prefix` and lie within the slices of the column after
-    // it.
+    // the clustering keys that start with `prefix` and lie within the slices of the column after
+    // it
     static KeyBounds clustering_range(const DynamicArray<Evaluated>& prefix, const DynamicArray<Slice>& slices, const schema::Table& tbl) {
         const U64 columns = tbl.clustering_key_col_indices.length;
         KeyBounds bounds;
@@ -344,7 +346,7 @@ namespace cql::planner {
         return bounds;
     }
 
-    // Cassandra restricts a clustering column only when each one before it is fixed.
+    // Cassandra restricts a clustering column only when each one before it is fixed
     static Optional<AutoString8> clustering_order_error(const KeyRestrictions& keys, const schema::Table& tbl) {
         U64 fixed = fixed_prefix_length(keys.clustering);
         for (U64 i = fixed + 1; i < keys.clustering.length; i++) {
@@ -355,9 +357,9 @@ namespace cql::planner {
             const AutoString8& name      = tbl.cols[tbl.clustering_key_col_indices[i]].name;
             const AutoString8& preceding = tbl.cols[tbl.clustering_key_col_indices[fixed]].name;
             if (keys.clustering[fixed].compared) {
-                return AutoString8("Clustering column \"") + name + "\" cannot be restricted (preceding column \"" + preceding + "\" is restricted by a non-EQ relation)";
+                return "Clustering column \""_as + name + "\" cannot be restricted (preceding column \"" + preceding + "\" is restricted by a non-EQ relation)";
             }
-            return AutoString8("PRIMARY KEY column \"") + name + "\" cannot be restricted as preceding column \"" + preceding + "\" is not restricted";
+            return "PRIMARY KEY column \""_as + name + "\" cannot be restricted as preceding column \"" + preceding + "\" is not restricted";
         }
         return {};
     }
@@ -383,7 +385,7 @@ namespace cql::planner {
         return nullptr;
     }
 
-    // One index answers a query: the first that a restriction can use.
+    // one index answers a query: the first that a restriction can use
     static void use_index(RowLocator& locator, const schema::Index& index, DynamicArray<U8> prefix) {
         if (!locator.index_col_idx) {
             locator.index_col_idx    = index.col_idx;
@@ -401,8 +403,8 @@ namespace cql::planner {
         }
     }
 
-    // Uses an index for a restriction on a column outside the primary key; false when none answers
-    // it.
+    // uses an index for a restriction on a column outside the primary key; false when none answers
+    // it
     static bool use_column_index(RowLocator& locator, const ColumnRelation& r, const schema::Table& tbl, const EvalContext& ctx) {
         U64       ci    = *schema::find_column(tbl, r.column.identifier);
         Evaluated value = evaluate(r.value, ctx);
@@ -424,7 +426,9 @@ namespace cql::planner {
         return index != nullptr;
     }
 
-    static bool use_entry_index(RowLocator& locator, const WhereClause::SubscriptedRelation& r, const schema::Table& tbl, const EvalContext& ctx) {
+    static bool use_entry_index(
+        RowLocator& locator, const WhereClause::SubscriptedRelation& r, const schema::Table& tbl, const EvalContext& ctx
+    ) {
         U64                  ci    = *schema::find_column(tbl, r.column.identifier);
         const schema::Index* index = find_index(tbl, ci, schema::IndexKind::Entries);
         if (r.operator_ != Operator::eq || index == nullptr || locator.index_col_idx) {
@@ -488,7 +492,7 @@ namespace cql::planner {
         ck                             = equal == key.length ? equal_to(key::encode_clustering(tbl, prefix)) : clustering_range(prefix, keys.clustering_slices, tbl);
     }
 
-    // Whether the clustering restrictions select one slice of a partition.
+    // whether the clustering restrictions select one slice of a partition
     static bool selects_clustering_slice(const DynamicArray<KeyRestriction>& clustering) {
         U64 fixed = fixed_prefix_length(clustering);
         for (U64 i = fixed + 1; i < clustering.length; i++) {
@@ -499,8 +503,10 @@ namespace cql::planner {
         return true;
     }
 
-    // Whether clustering restrictions make a query read rows it does not return.
-    static bool filters_clustering(const SelectedRows& rows, const KeyRestrictions& keys, const schema::Table& tbl, bool by_clustering_index) {
+    // whether clustering restrictions make a query read rows it does not return
+    static bool filters_clustering(
+        const SelectedRows& rows, const KeyRestrictions& keys, const schema::Table& tbl, bool by_clustering_index
+    ) {
         const RowLocator& locator         = rows.locator;
         bool              partition_fixed = locator.pk.is_equality || locator.pk.has_in;
         U64               restricted      = count_restricted(keys.clustering);
@@ -526,8 +532,8 @@ namespace cql::planner {
         SelectedRows    rows;
         KeyRestrictions keys = key_restrictions(where, tbl, ctx);
 
-        // Restrictions on two indexed columns outside the primary key: one is answered by its index
-        // and the other filtered.
+        // restrictions on two indexed columns outside the primary key: one is answered by its index
+        // and the other filtered
         bool two_indexed_columns = false;
         for (const auto& relation : where.relations) {
             visit(relation.value, [&](const auto& r) {
@@ -598,7 +604,7 @@ namespace cql::planner {
         KeyRestrictions keys              = key_restrictions(where, tbl, ctx);
         U64             partition_columns = fixed_prefix_length(keys.partition);
         if (partition_columns < keys.partition.length) {
-            return Unexpected<AutoString8>{AutoString8("Some partition key parts are missing: ") + tbl.cols[tbl.partition_key_col_indices[partition_columns]].name};
+            return Unexpected<AutoString8>{"Some partition key parts are missing: "_as + tbl.cols[tbl.partition_key_col_indices[partition_columns]].name};
         }
         if (Optional<AutoString8> error = clustering_order_error(keys, tbl)) {
             return Unexpected<AutoString8>{move(*error)};
@@ -606,7 +612,7 @@ namespace cql::planner {
         const U64 fixed = fixed_prefix_length(keys.clustering);
         for (const Slice& slice : keys.clustering_slices) {
             if (!is_contiguous(slice, tbl)) {
-                return Unexpected<AutoString8>{AutoString8("Multi-column slices over columns with different clustering orders are not supported in modification statements")};
+                return Unexpected<AutoString8>{"Multi-column slices over columns with different clustering orders are not supported in modification statements"_as};
             }
         }
         MutatedRows                    rows{.partitions = fixed_partitions(keys, tbl), .clustering = {}, .restricts_clustering = count_restricted(keys.clustering) > 0, .lists_partitions = any_in(keys.partition), .lists_clustering = any_in(keys.clustering)};
@@ -617,7 +623,10 @@ namespace cql::planner {
             if (contains(seen, encoded)) {
                 continue;
             }
-            push_back(rows.clustering, fixed > 0 && fixed == keys.clustering.length ? equal_to(encoded) : clustering_range(prefix, keys.clustering_slices, tbl));
+            push_back(
+                rows.clustering,
+                fixed > 0 && fixed == keys.clustering.length ? equal_to(encoded) : clustering_range(prefix, keys.clustering_slices, tbl)
+            );
             push_back(seen, move(encoded));
         }
         return rows;

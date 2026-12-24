@@ -348,7 +348,10 @@ namespace cql::native {
         U64  id      = engine::result_metadata_id(spec);
         bool changed = rows.client_metadata_id && *rows.client_metadata_id != id;
         bool omitted = rows.client_metadata_id && !changed && rows.skip_metadata;
-        rows.flags   = omitted ? rows_flags::NO_METADATA : rows_flags::GLOBAL_TABLES_SPEC | (changed ? rows_flags::METADATA_CHANGED : 0);
+        rows.flags   = omitted ? rows_flags::NO_METADATA : rows_flags::GLOBAL_TABLES_SPEC;
+        if (changed) {
+            rows.flags |= rows_flags::METADATA_CHANGED;
+        }
 
         append_be_s32(f, result_codes::ROWS);
         rows.flags_pos = f.body.length;
@@ -382,7 +385,7 @@ namespace cql::native {
         return {.context = &rows, .begin = begin_rows, .row = append_row, .warn = collect_warning};
     }
 
-    // Inserts `bytes` into the body at `at`, moving what follows.
+    // inserts `bytes` into the body at `at`, moving what follows
     static void insert_body_bytes(Frame& f, U64 at, TArrayView<const U8> bytes) {
         U64 tail = f.body.length - at;
         resize(f.body, f.body.length + bytes.length);

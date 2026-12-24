@@ -278,7 +278,7 @@ export namespace plexdb {
         return false;
     }
 
-    // Removes every element equal to `value`, keeping the order of the rest.
+    // removes every element equal to `value`, keeping the order of the rest
     template<typename T, typename Size, typename V>
     void remove_value(DynamicArray<T, Size>& arr, const V& value) {
         Size kept = 0;

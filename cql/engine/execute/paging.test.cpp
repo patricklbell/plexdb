@@ -30,7 +30,7 @@ namespace {
     }
 }
 
-TEST_CASE("A paging state decodes to what was encoded", "[cql][engine][paging]") {
+TEST_CASE("a paging state decodes to what was encoded", "[cql.engine][paging]") {
     PagingState state{
         .returned          = 1234567890123,
         .partition_count   = 3,

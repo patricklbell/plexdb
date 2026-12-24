@@ -204,7 +204,7 @@ namespace cql::io {
         });
     }
 
-    // The type whose values a ColumnValue arm holds, for a value whose own type is not known.
+    // the type whose values a ColumnValue arm holds, for a value whose own type is not known
     static Optional<type::Basic> representative_type(const ColumnValue& v) {
         return visit(v, [](const auto& x) -> Optional<type::Basic> {
             using X = Decay<decltype(x)>;
@@ -238,8 +238,8 @@ namespace cql::io {
         });
     }
 
-    // A function's result in the arm of a receiver whose values share its serialization: any value
-    // as a blob's bytes, an integer as another integer type.
+    // a function's result in the arm of a receiver whose values share its serialization: any value
+    // as a blob's bytes, an integer as another integer type
     static Optional<ColumnValue> in_receiver_arm(const ColumnValue& v, type::Basic to) {
         if (to == type::Basic::blob) {
             Optional<type::Basic> from = representative_type(v);
@@ -255,16 +255,20 @@ namespace cql::io {
         }
         if (to == type::Basic::varint) {
             Optional<type::Basic> from = representative_type(v);
-            if (from && (*from == type::Basic::bigint || *from == type::Basic::int_ || *from == type::Basic::smallint)) {
-                S64 i = type_matches_tag<S64>(v) ? get<S64>(v) : type_matches_tag<S32>(v) ? S64(get<S32>(v))
-                                                                                          : S64(get<S16>(v));
-                return ColumnValue{varint_from_s64(i)};
+            if (from == type::Basic::bigint) {
+                return ColumnValue{varint_from_s64(get<S64>(v))};
+            }
+            if (from == type::Basic::int_) {
+                return ColumnValue{varint_from_s64(get<S32>(v))};
+            }
+            if (from == type::Basic::smallint) {
+                return ColumnValue{varint_from_s64(get<S16>(v))};
             }
         }
         return {};
     }
 
-    // `(x)` for a tuple receiver: the tuple whose first element is `x`, the rest null.
+    // `(x)` for a tuple receiver: the tuple whose first element is `x`, the rest null
     static Optional<ColumnValue> resolve_one_element_tuple(const Evaluated& eval, const type::Tuple& tup, const EvalContext& ctx) {
         if (tup.elements.length == 0) {
             return {};

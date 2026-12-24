@@ -454,7 +454,7 @@ CQL_NATIVE_TEST_CASE("Prepared statements are scoped to their prepare-time keysp
         CHECK(body_contains(e1, "from-ks1"));
         CHECK(!body_contains(e1, "from-ks2"));
 
-        // A schema change elsewhere leaves the statement prepared; dropping its table does not.
+        // a schema change elsewhere leaves the statement prepared; dropping its table does not
         CHECK(send_query(s, "CREATE TABLE ks1.other (k int PRIMARY KEY);").opcode == op::RESULT);
         send_frame(s, build_execute(id1));
         CHECK(body_contains(recv_frame(s), "from-ks1"));
@@ -516,7 +516,7 @@ namespace {
         return S32((U32(f.body[at]) << 24) | (U32(f.body[at + 1]) << 16) | (U32(f.body[at + 2]) << 8) | U32(f.body[at + 3]));
     }
 
-    // The [short bytes] at `at`, which then moves past it.
+    // the [short bytes] at `at`, which then moves past it
     DynamicArray<U8> short_bytes_at(const Frame& f, U64& at) {
         U16              n = U16((U16(f.body[at]) << 8) | U16(f.body[at + 1]));
         DynamicArray<U8> out;
@@ -536,7 +536,7 @@ namespace {
         return recv_frame(s);
     }
 
-    // An EXECUTE with one int value, at v5, holding `metadata_id`.
+    // an EXECUTE with one int value, at v5, holding `metadata_id`
     DynamicArray<U8> build_execute_v5(const DynamicArray<U8>& id, const DynamicArray<U8>& metadata_id, bool skip_metadata, Optional<S32> value) {
         DynamicArray<U8> b;
         append_cql_short_bytes(b, id.ptr, U16(id.length));
@@ -694,7 +694,7 @@ namespace {
     }
 }
 
-CQL_NATIVE_TEST_CASE("Warnings precede the result body under the warning flag from v4", "[cql.native][protocol]") {
+CQL_NATIVE_TEST_CASE("warnings precede the result body under the warning flag from v4", "[cql.native][protocol]") {
     U8 version = GENERATE(U8(3), U8(4), U8(5));
     INFO("protocol version=" << int(version));
     run_native_server_with_config(fixture, {}, [version](U16 port, Notifier& interrupt) {

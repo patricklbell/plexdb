@@ -18,7 +18,7 @@ namespace {
     }
 }
 
-TEST_CASE("WHERE rejects restrictions that contradict or repeat each other", "[cql][engine][restrictions]") {
+TEST_CASE("WHERE rejects restrictions that contradict or repeat each other", "[cql.engine][restrictions]") {
     Database d;
     create(d, "CREATE TABLE ks.t (a int, b int, c int, v int, primary key (a, b, c));");
 
@@ -31,7 +31,7 @@ TEST_CASE("WHERE rejects restrictions that contradict or repeat each other", "[c
     CHECK(failure_of(d, "SELECT nope FROM ks.t;").message == "Undefined column name nope");
 }
 
-TEST_CASE("A partition key range or a clustering restriction without the partition filters", "[cql][engine][restrictions]") {
+TEST_CASE("a partition key range or a clustering restriction without the partition filters", "[cql.engine][restrictions]") {
     Database d;
     create(d, "CREATE TABLE ks.t (a int, b int, v int, primary key (a, b));");
     for (S32 a = 0; a < 6; a++) {
@@ -46,7 +46,7 @@ TEST_CASE("A partition key range or a clustering restriction without the partiti
     CHECK(select_text(d, "SELECT a FROM ks.t WHERE a IN (2, 2, 2);") == "2");
 }
 
-TEST_CASE("SELECT DISTINCT selects only partition and static columns", "[cql][engine][restrictions]") {
+TEST_CASE("SELECT DISTINCT selects only partition and static columns", "[cql.engine][restrictions]") {
     Database d;
     create(d, "CREATE TABLE ks.t (a int, b int, s int static, v int, primary key (a, b));");
     exec(d, "INSERT INTO ks.t (a, b, s, v) VALUES (0, 1, 7, 1);");
@@ -57,7 +57,7 @@ TEST_CASE("SELECT DISTINCT selects only partition and static columns", "[cql][en
     CHECK(contains(failure_of(d, "SELECT * FROM ks.t ORDER BY b DESC;").message, "ORDER BY is only supported when the partition key is restricted by an EQ or an IN"));
 }
 
-TEST_CASE("Collection restrictions compare typed values", "[cql][engine][restrictions]") {
+TEST_CASE("collection restrictions compare typed values", "[cql.engine][restrictions]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int PRIMARY KEY, m map<text, bigint>, l list<duration>);");
     exec(d, "INSERT INTO ks.t (k, m, l) VALUES (0, {'a': 1}, [1h, 2d]);");
@@ -69,7 +69,7 @@ TEST_CASE("Collection restrictions compare typed values", "[cql][engine][restric
     CHECK(contains(failure_of(d, "SELECT k FROM ks.t WHERE m > {'a': 1} ALLOW FILTERING;").message, "cannot be restricted by a '>' relation"));
 }
 
-TEST_CASE("A clustering range that admits no row is empty", "[cql][engine][restrictions]") {
+TEST_CASE("a clustering range that admits no row is empty", "[cql.engine][restrictions]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, v int, PRIMARY KEY (k, c));");
@@ -82,7 +82,7 @@ TEST_CASE("A clustering range that admits no row is empty", "[cql][engine][restr
     CHECK(select_text(d, "SELECT c FROM ks.t WHERE k = 0 AND c > 7 AND c < 9;") == "8");
 }
 
-TEST_CASE("A static column added by ALTER reads as null on existing rows", "[cql][engine][restrictions]") {
+TEST_CASE("a static column added by ALTER reads as null on existing rows", "[cql.engine][restrictions]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, v int, PRIMARY KEY (k, c));");
@@ -94,7 +94,7 @@ TEST_CASE("A static column added by ALTER reads as null on existing rows", "[cql
     CHECK(select_text(d, "SELECT k, c, s, v FROM ks.t;") == "0, 0, 5, 1 | 0, 1, 5, 2");
 }
 
-TEST_CASE("Tuple relations compare by the column's type", "[cql][engine][restrictions]") {
+TEST_CASE("tuple relations compare by the column's type", "[cql.engine][restrictions]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k blob, c blob, d int, PRIMARY KEY (k, c, d));");
@@ -106,7 +106,7 @@ TEST_CASE("Tuple relations compare by the column's type", "[cql][engine][restric
     CHECK(select_text(d, "SELECT d FROM ks.t WHERE k = 0x01 AND (c, d) = (0x31, 1);") == "1");
 }
 
-TEST_CASE("A negated duration keeps its value", "[cql][engine][restrictions]") {
+TEST_CASE("a negated duration keeps its value", "[cql.engine][restrictions]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, d duration);");

@@ -18,7 +18,7 @@ namespace {
     }
 }
 
-TEST_CASE("Conditional statements write only when their condition holds", "[cql][engine][conditional]") {
+TEST_CASE("conditional statements write only when their condition holds", "[cql.engine][conditional]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v1 int, v2 text);");
 
@@ -59,7 +59,7 @@ TEST_CASE("Conditional statements write only when their condition holds", "[cql]
     }
 }
 
-TEST_CASE("Conditions read collections, elements and static columns", "[cql][engine][conditional]") {
+TEST_CASE("conditions read collections, elements and static columns", "[cql.engine][conditional]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int, c int, s int static, l list<text>, m map<text, int>, PRIMARY KEY (k, c));");
     exec(d, "INSERT INTO ks.t (k, c, s, l, m) VALUES (0, 0, 7, ['a', 'b'], {'x': 1});");
@@ -72,7 +72,7 @@ TEST_CASE("Conditions read collections, elements and static columns", "[cql][eng
     CHECK(select_text(d, "UPDATE ks.t SET m = {'z': 2} WHERE k = 1 AND c = 0 IF m = {};") == "1");
 }
 
-TEST_CASE("A conditional batch applies all of its statements or none", "[cql][engine][conditional]") {
+TEST_CASE("a conditional batch applies all of its statements or none", "[cql.engine][conditional]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int, c int, v int, PRIMARY KEY (k, c));");
     exec(d, "INSERT INTO ks.t (k, c, v) VALUES (0, 0, 1);");
@@ -100,7 +100,7 @@ TEST_CASE("A conditional batch applies all of its statements or none", "[cql][en
           == "Batch with conditions cannot span multiple partitions");
 }
 
-TEST_CASE("Batches keep counter and regular writes apart", "[cql][engine][batch]") {
+TEST_CASE("batches keep counter and regular writes apart", "[cql.engine][batch]") {
     Database d;
     create(d, "CREATE TABLE ks.counts (k int PRIMARY KEY, n counter);");
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
@@ -112,7 +112,7 @@ TEST_CASE("Batches keep counter and regular writes apart", "[cql][engine][batch]
     CHECK(select_text(d, "SELECT n FROM ks.counts WHERE k = 0;") == "1");
 }
 
-TEST_CASE("List element writes need an element at the index", "[cql][engine][collections]") {
+TEST_CASE("list element writes need an element at the index", "[cql.engine][collections]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int, c int, l list<int>, PRIMARY KEY (k, c));");
     exec(d, "INSERT INTO ks.t (k, c, l) VALUES (0, 0, [1, 2]);");
@@ -127,7 +127,7 @@ TEST_CASE("List element writes need an element at the index", "[cql][engine][col
     CHECK(select_text(d, "SELECT l FROM ks.t WHERE k = 0 AND c = 0;") == "[1, 5]");
 }
 
-TEST_CASE("Multi-column relations name clustering columns in key order", "[cql][engine]") {
+TEST_CASE("Multi-column relations name clustering columns in key order", "[cql.engine]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int, a int, b int, c int, PRIMARY KEY (k, a, b, c));");
     CHECK(failure_of(d, "SELECT * FROM ks.t WHERE k = 0 AND (a, c) > (1, 0);").message == "Clustering columns must appear in the PRIMARY KEY order in multi-column relations");

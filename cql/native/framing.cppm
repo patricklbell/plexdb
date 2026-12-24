@@ -23,11 +23,11 @@ export namespace cql::native {
         Connection*      conn;
         U8               op;
         S16              stream;
-        // Set on the response to a traced request: the envelope carries the tracing flag and the
-        // body starts with this trace session id.
+        // set on the response to a traced request: the envelope carries the tracing flag and the
+        // body starts with this trace session id
         const column_types::UUID* tracing_id = nullptr;
-        // Warnings for the client, sent from v4 on: the envelope carries the warning flag and the
-        // body starts with them, after the trace session id.
+        // warnings for the client, sent from v4 on: the envelope carries the warning flag and the
+        // body starts with them, after the trace session id
         const DynamicArray<AutoString8>* warnings = nullptr;
     };
 

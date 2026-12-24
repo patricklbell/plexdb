@@ -12,7 +12,7 @@ namespace cql {
     static AutoString8 constant_text(const Literal& constant) {
         return visit(constant.value, []<typename T>(const T& v) -> AutoString8 {
             if constexpr (SameAs<T, AutoString8>) {
-                return AutoString8("'") + v + "'";
+                return "'"_as + v + "'";
             } else if constexpr (SameAs<T, S64>) {
                 return plexdb::to_str(v);
             } else if constexpr (SameAs<T, F64>) {
@@ -22,15 +22,15 @@ namespace cql {
             } else if constexpr (SameAs<T, bool>) {
                 return AutoString8(v ? "true" : "false");
             } else if constexpr (SameAs<T, Null>) {
-                return AutoString8("null");
+                return "null"_as;
             } else if constexpr (SameAs<T, Unset>) {
-                return AutoString8("<unset>");
+                return "<unset>"_as;
             } else if constexpr (SameAs<T, UUID>) {
                 return plexdb::to_str(ColumnValue{v}, Basic::uuid);
             } else if constexpr (SameAs<T, Hex> || SameAs<T, Blob>) {
-                return AutoString8("0x") + bytes_to_hex(v.value.ptr, v.value.length);
+                return "0x"_as + bytes_to_hex(v.value.ptr, v.value.length);
             } else {
-                return AutoString8("...");
+                return "..."_as;
             }
         });
     }
@@ -48,25 +48,25 @@ namespace cql {
             if constexpr (SameAs<T, Literal>) {
                 return constant_text(v);
             } else if constexpr (SameAs<T, ListOrVectorLiteral>) {
-                return AutoString8("[") + elements_text(v.elements) + "]";
+                return "["_as + elements_text(v.elements) + "]";
             } else if constexpr (SameAs<T, SetLiteral>) {
-                return AutoString8("{") + elements_text(v.keys) + "}";
+                return "{"_as + elements_text(v.keys) + "}";
             } else if constexpr (SameAs<T, TupleLiteral>) {
-                return AutoString8("(") + elements_text(v.elements) + ")";
+                return "("_as + elements_text(v.elements) + ")";
             } else if constexpr (SameAs<T, MapLiteral>) {
                 DynamicArray<AutoString8> entries;
                 for (const auto& entry : v.key_values) {
                     push_back(entries, term_text(entry.first) + ": " + term_text(entry.second));
                 }
-                return AutoString8("{") + join(entries, ", ") + "}";
+                return "{"_as + join(entries, ", ") + "}";
             } else if constexpr (SameAs<T, UdtLiteral>) {
                 DynamicArray<AutoString8> fields;
                 for (const auto& field : v.identifier_values) {
                     push_back(fields, field.first + ": " + term_text(field.second));
                 }
-                return AutoString8("{") + join(fields, ", ") + "}";
+                return "{"_as + join(fields, ", ") + "}";
             } else {
-                return AutoString8("?");
+                return "?"_as;
             }
         });
     }

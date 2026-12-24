@@ -152,20 +152,20 @@ export namespace cql {
         bool is_text(Basic t);
         bool is_text(const Type& t);
 
-        // The type, when it is not a collection, vector, tuple or user type.
+        // the type, when it is not a collection, vector, tuple or user type
         Optional<Basic> as_basic(const Type& t);
 
-        // Whether the type is a duration or has one inside.
+        // whether the type is a duration or has one inside
         bool contains_duration(const Type& t);
 
         bool is_counter(const Type& t);
         bool is_collection(const Type& t); // a list, set or map
-        // Whether a column of the type stores one cell per element or field: a non-frozen collection
-        // or user type.
+        // whether a column of the type stores one cell per element or field: a non-frozen collection
+        // or user type
         bool is_multi_cell(const Type& t);
 
-        // What CONTAINS (or with `keys`, CONTAINS KEY) searches a value of type `t` for, or null when
-        // it does not apply to `t`.
+        // what CONTAINS (or with `keys`, CONTAINS KEY) searches a value of type `t` for, or null when
+        // it does not apply to `t`
         const Type* contained_type(const Type& t, bool keys);
 
         namespace ast {
@@ -280,7 +280,7 @@ export namespace plexdb {
     // types and every tuple as frozen<...>, user types by their unqualified name.
     AutoString8 to_str(cql::type::Type cdtype);
 
-    // The type as Cassandra spells it in a function's signature: as to_str(cql::type::Type), with
-    // user types as the statement wrote them.
+    // the type as Cassandra spells it in a function's signature: as to_str(cql::type::Type), with
+    // user types as the statement wrote them
     AutoString8 to_str(const cql::type::ast::Type& t);
 }

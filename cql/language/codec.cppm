@@ -47,9 +47,8 @@ export namespace cql::codec {
     // body width of a fixed-width type, 0 when it varies
     U64 fixed_width(type::Basic b);
     U64 fixed_width(const type::Type& t);
-    // Width of a vector element written without a length, 0 when each element is preceded by
-    // its length as an unsigned vint. Cassandra's fixed-length types only: smallint, tinyint,
-    // date and time are fixed-width here but have lengths in a vector.
+    // width of a vector element, 0 when each is preceded by its length as an unsigned vint
+    // @note smallint, tinyint, date and time are written with lengths, as in cassandra
     U64 vector_element_width(const type::Type& t);
 
     // whether `v` is in the ColumnValue arm that holds values of `b`

@@ -8,7 +8,7 @@ import plexdb.threads;
 using namespace plexdb;
 
 export {
-    // A port nothing on this machine was listening on when it was chosen.
+    // a port nothing on this machine was listening on when it was chosen
     inline U16 free_port() {
         os::Socket probe{os::socket_open()};
         bool       bound = os::socket_bind(probe, os::IPV4_LOOPBACK, 0);

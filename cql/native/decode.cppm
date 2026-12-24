@@ -47,7 +47,7 @@ export namespace cql::native {
     void skip_bytes_map(Reader& r);
 
     // [value] decoded as a bind Term of the given type. v3 has no UNSET values.
-    // `in_list`: the value is the list of an IN relation, whose elements may be null.
+    // `in_list`: the value is the list of an IN relation, whose elements may be null
     Term read_value_as_term(Reader& r, const type::Type& dtype, U8 version, bool in_list);
 
     U16 read_be_u16(const U8* p);

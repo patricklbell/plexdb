@@ -24,7 +24,7 @@ TEST_CASE("SHA-256 matches the FIPS 180-4 examples", "[cql][password]") {
     CHECK(sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == String8("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
 }
 
-TEST_CASE("A password verifies only against its own hash", "[cql][password]") {
+TEST_CASE("a password verifies only against its own hash", "[cql][password]") {
     AutoString8 stored = cql::password::hash("secret");
     CHECK(cql::password::is_hash(stored));
     CHECK(cql::password::verify("secret", stored));

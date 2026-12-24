@@ -66,8 +66,8 @@ namespace cql::engine {
         DynamicArray<ColumnValue> values;
     };
 
-    // The rows a group has read: its aggregates, and its first row, which the selection's
-    // non-aggregated columns come from.
+    // the rows a group has read: its aggregates, and its first row, which the selection's
+    // non-aggregated columns come from
     struct Group {
         bool                                    open = false;
         StoredRow                               first;
@@ -110,7 +110,7 @@ namespace cql::engine {
     }
 
     // @profile an output that is only a column moves its value out of the stored row, instead of
-    // copying it, when no other node reads that column.
+    // copying it, when no other node reads that column
     static DynamicArray<bool> movable_outputs(const planner::ProjectionPlan& projection) {
         DynamicArray<bool> moves;
         resize(moves, projection.outputs.length);
@@ -134,7 +134,10 @@ namespace cql::engine {
         return moves;
     }
 
-    static ColumnValue element_of(const ColumnValue& collection, const type::Type& collection_type, const planner::SelectNode::Element& e, const ColumnValue* from, const ColumnValue* to) {
+    static ColumnValue element_of(
+        const ColumnValue& collection, const type::Type& collection_type, const planner::SelectNode::Element& e,
+        const ColumnValue* from, const ColumnValue* to
+    ) {
         bool              is_map   = type_matches_tag<type::Map>(collection_type.value);
         const type::Type& key_type = is_map ? get<type::Map>(collection_type.value).key : get<type::Set>(collection_type.value).key;
         auto              in_range = [&](const ColumnValue& key) {
@@ -176,7 +179,7 @@ namespace cql::engine {
         return length(out) == 0 ? ColumnValue{Null{}} : ColumnValue{move(out)};
     }
 
-    // The value of node `index` for `row`; an aggregate gives the group's result.
+    // the value of node `index` for `row`; an aggregate gives the group's result
     static ColumnValue evaluate_node(SelectPipeline& p, U32 index, const StoredRow& row) {
         const planner::SelectNode& node = p.plan->projection.nodes[index];
         return visit(node.value, [&](const auto& n) -> ColumnValue {
@@ -258,7 +261,9 @@ namespace cql::engine {
         return evaluate_where(p.plan->predicates, ctx);
     }
 
-    static bool same_values(const SelectPipeline& p, const DynamicArray<ColumnValue>& a, const StoredRow& row, const DynamicArray<U64>& cols) {
+    static bool same_values(
+        const SelectPipeline& p, const DynamicArray<ColumnValue>& a, const StoredRow& row, const DynamicArray<U64>& cols
+    ) {
         if (a.length != cols.length) {
             return false;
         }
@@ -278,14 +283,14 @@ namespace cql::engine {
         }
     }
 
-    // Counts a returned row (or group); false once the pipeline wants no more.
+    // counts a returned row (or group); false once the pipeline wants no more
     static bool count_returned(SelectPipeline& p) {
         p.accepted++;
         p.page_full = p.accepted >= p.page_size && p.accepted < p.limit;
         return p.accepted < p.limit && !p.page_full;
     }
 
-    // Counts a row (or group) against PER PARTITION LIMIT; false when its partition is full.
+    // counts a row (or group) against PER PARTITION LIMIT; false when its partition is full
     static bool within_partition_limit(SelectPipeline& p, const StoredRow& row) {
         if (p.per_partition_limit == MAX_U64) {
             return true;
@@ -303,7 +308,7 @@ namespace cql::engine {
         resize(p.group.states, U64(p.plan->projection.aggregate_slots));
     }
 
-    // Sends the open group's row; false once the pipeline wants no more rows.
+    // sends the open group's row; false once the pipeline wants no more rows
     static bool emit_group(SelectPipeline& p) {
         if (!within_partition_limit(p, p.group.first)) {
             return true;
@@ -320,7 +325,10 @@ namespace cql::engine {
             }
             const auto& call = get<planner::SelectNode::AggregateCall>(node.value);
             ColumnValue arg  = call.arg ? evaluate_node(p, *call.arg, row) : ColumnValue{Null{}};
-            functions::aggregate_add(call.kind, call.arg ? p.plan->projection.nodes[*call.arg].type : node.type, p.group.states[call.slot], arg);
+            functions::aggregate_add(
+                call.kind, call.arg ? p.plan->projection.nodes[*call.arg].type : node.type, p.group.states[call.slot],
+                arg
+            );
         }
     }
 
@@ -372,19 +380,23 @@ namespace cql::engine {
         return false;
     }
 
-    // The order of sorted output: by clustering key, then by the IN-list position of the
-    // partition, so that every page sorts the rows the same way.
-    static Ordering compare_sorted(const SelectPipeline& p, const DynamicArray<U8>& x_ck, U64 x_in, const DynamicArray<U8>& y_ck, U64 y_in) {
+    // the order of sorted output: by clustering key, then by the IN-list position of the
+    // partition, so that every page sorts the rows the same way
+    static Ordering compare_sorted(
+        const SelectPipeline& p, const DynamicArray<U8>& x_ck, U64 x_in, const DynamicArray<U8>& y_ck, U64 y_in
+    ) {
         bool     reverse = p.plan->locator.reverse_clustering;
         Ordering ord     = Ordering::Equal;
         // a partition's static row alone has no clustering key, which orders first
-        if (x_ck.length == 0 || y_ck.length == 0) {
-            ord = x_ck.length == y_ck.length ? Ordering::Equal : (x_ck.length == 0 ? Ordering::Less : Ordering::Greater);
+        if (x_ck.length == 0 && y_ck.length == 0) {
+            ord = Ordering::Equal;
+        } else if (x_ck.length == 0 || y_ck.length == 0) {
+            ord = x_ck.length < y_ck.length ? Ordering::Less : Ordering::Greater;
         } else {
             ord = key::compare_clustering(*p.table, x_ck, y_ck);
         }
-        if (reverse && ord != Ordering::Equal) {
-            ord = ord == Ordering::Less ? Ordering::Greater : Ordering::Less;
+        if (reverse) {
+            ord = opposite(ord);
         }
         if (ord != Ordering::Equal || x_in == y_in) {
             return ord;
@@ -392,8 +404,8 @@ namespace cql::engine {
         return x_in < y_in ? Ordering::Less : Ordering::Greater;
     }
 
-    // Sends what the pipeline held back to the sink; returns the number of result rows on this page.
-    // `sorted_resume` is where sorted output resumes.
+    // sends what the pipeline held back to the sink; returns the number of result rows on this page.
+    // `sorted_resume` is where sorted output resumes
     static U64 finish(SelectPipeline& p, const PageCursor* sorted_resume) {
         switch (p.output) {
             case SelectOutput::Stream:
@@ -466,10 +478,11 @@ namespace cql::engine {
         return out;
     }
 
-    // Returns false once the pipeline wants no more rows; when the page is full, `p.resume` is then
-    // the row `range.start` points at. Without `static_only_rows`, a partition whose clustering
-    // range is empty yields no row.
-    static coroutine::Task<bool> scan_range(RowRange range, bool distinct, SelectPipeline& p, StoredRow& row, bool static_only_rows = true) {
+    // false once the pipeline wants no more rows, `p.resume` is then the next row if the page is full
+    // @note a partition with an empty clustering range yields a row only with `static_only_rows`
+    static coroutine::Task<bool> scan_range(
+        RowRange range, bool distinct, SelectPipeline& p, StoredRow& row, bool static_only_rows = true
+    ) {
         while (range.start != range.stop) {
             if (!static_only_rows && range.start.static_only_row) {
                 co_await range.start.advance(range.stop);
@@ -493,9 +506,8 @@ namespace cql::engine {
         co_return true;
     }
 
-    // The clustering bounds of the rows of a partition from `cursor` on, within `ck`.
-    // @note a cursor's clustering key is a full key: a page ends after a returned row or at the row
-    // that opens the next group
+    // clustering bounds from `cursor` on, within `ck`
+    // @note a cursor always holds a full clustering key
     static KeyBounds clustering_from(const KeyBounds& ck, const PageCursor& cursor, bool reverse) {
         KeyBounds out = ck;
         if (cursor.clustering.length == 0 || ck.is_equality) {
@@ -515,12 +527,12 @@ namespace cql::engine {
         return out;
     }
 
-    // Whether rows of the cursor's partition remain to be read.
+    // whether rows of the cursor's partition remain to be read
     static bool partition_continues(const KeyBounds& ck, const PageCursor& cursor, bool distinct) {
         return cursor.inclusive || (!distinct && cursor.clustering.length > 0 && !ck.is_equality);
     }
 
-    // The locator of the single partition `partition_key` within `locator`.
+    // the locator of the single partition `partition_key` within `locator`
     static RowLocator one_partition(const RowLocator& locator, const DynamicArray<U8>& partition_key) {
         RowLocator one         = locator;
         one.pk                 = {};
@@ -531,9 +543,12 @@ namespace cql::engine {
         return one;
     }
 
-    // Scans the rows `locator` selects, from `cursor` on when there is one. Returns false once the
-    // pipeline wants no more rows.
-    static coroutine::Task<bool> scan_table(pager::ReadHandle tx, schema::Table* tbl, const RowLocator& locator, bool distinct, const PageCursor* cursor, SelectPipeline& p, StoredRow& row) {
+    // scans the rows `locator` selects, from `cursor` on when there is one. Returns false once the
+    // pipeline wants no more rows
+    static coroutine::Task<bool> scan_table(
+        pager::ReadHandle tx, schema::Table* tbl, const RowLocator& locator, bool distinct, const PageCursor* cursor,
+        SelectPipeline& p, StoredRow& row
+    ) {
         if (cursor == nullptr) {
             co_return co_await scan_range(co_await create_table_range_it(tx, tbl, locator), distinct, p, row);
         }
@@ -559,8 +574,11 @@ namespace cql::engine {
 
     // @note partitions are read in IN-list order, which is the order Cassandra returns them in;
     // the partition BTree is in token order. An empty IN list reads nothing.
-    // `cursor`, when there is one, names a partition of the IN list.
-    static coroutine::Task<void> scan_partitions(pager::ReadHandle tx, schema::Table* tbl, const RowLocator& locator, bool distinct, const PageCursor* cursor, SelectPipeline& p, StoredRow& row) {
+    // `cursor`, when there is one, names a partition of the IN list
+    static coroutine::Task<void> scan_partitions(
+        pager::ReadHandle tx, schema::Table* tbl, const RowLocator& locator, bool distinct, const PageCursor* cursor,
+        SelectPipeline& p, StoredRow& row
+    ) {
         U64 first = 0;
         while (cursor != nullptr && first < locator.pk.in_values.length && locator.pk.in_values[first] != cursor->partition) {
             first++;
@@ -592,8 +610,11 @@ namespace cql::engine {
     }
 
     // `cursor`, when there is one, names an entry of the index, and for a static column's entry a
-    // row of its partition.
-    static coroutine::Task<void> scan_index(pager::ReadHandle tx, schema::Table* tbl, const schema::Index& index, const RowLocator& locator, const PageCursor* cursor, SelectPipeline& p, StoredRow& row) {
+    // row of its partition
+    static coroutine::Task<void> scan_index(
+        pager::ReadHandle tx, schema::Table* tbl, const schema::Index& index, const RowLocator& locator,
+        const PageCursor* cursor, SelectPipeline& p, StoredRow& row
+    ) {
         auto prefix = locator.index_key_prefix;
         auto from   = cursor != nullptr ? cursor->index_key : prefix;
         auto tree   = schema::index_btree(index, tx);
@@ -669,7 +690,10 @@ namespace cql::engine {
 
     // Feeds a generated table's rows to the pipeline in the order a stored table's are read:
     // partitions in token order, rows in clustering order.
-    static void scan_generated(DynamicArray<row_store::Row> rows, const RowLocator& locator, bool distinct, const PageCursor* cursor, SelectPipeline& p, StoredRow& row) {
+    static void scan_generated(
+        DynamicArray<row_store::Row> rows, const RowLocator& locator, bool distinct, const PageCursor* cursor,
+        SelectPipeline& p, StoredRow& row
+    ) {
         const schema::Table& tbl = *p.table;
         struct Keyed {
             DynamicArray<U8> partition;
@@ -715,7 +739,7 @@ namespace cql::engine {
                 return o;
             }
             o = clustering_compare(view(k.clustering), view(c.clustering));
-            return reverse && o != Ordering::Equal ? (o == Ordering::Less ? Ordering::Greater : Ordering::Less) : o;
+            return reverse ? opposite(o) : o;
         };
 
         const DynamicArray<U8>* last_partition = nullptr;
@@ -755,7 +779,7 @@ namespace cql::engine {
     // ========================================================================
     // result columns
     // ========================================================================
-    // One column per output, labelled by its clause's alias when it has one.
+    // one column per output, labelled by its clause's alias when it has one
     static DynamicArray<ResultColumn> result_columns(const Select& stmt, const planner::ProjectionPlan& projection) {
         DynamicArray<ResultColumn> columns;
         reserve(columns, projection.outputs.length);
@@ -781,11 +805,11 @@ namespace cql::engine {
         return nullptr;
     }
 
-    // SELECT JSON: each row as one text column, an object keyed by the selection's names.
+    // SELECT JSON: each row as one text column, an object keyed by the selection's names
     struct JsonRows {
         RowSink                    inner;
         DynamicArray<ResultColumn> columns{};
-        ResultColumn               json_column{.name = AutoString8("[json]"), .type = type::create_basic(type::Basic::text)};
+        ResultColumn               json_column{.name = "[json]"_as, .type = type::create_basic(type::Basic::text)};
     };
 
     static void json_warn(void* context, String8 message) {
@@ -805,7 +829,7 @@ namespace cql::engine {
 
     static void json_row(void* context, TArrayView<const ColumnValue> values) {
         JsonRows&   rows = *static_cast<JsonRows*>(context);
-        AutoString8 out  = AutoString8("{");
+        AutoString8 out  = "{"_as;
         for (U64 i = 0; i < rows.columns.length && i < values.length; i++) {
             out = out + (i > 0 ? ", " : "") + json::quote(json::column_key(rows.columns[i].name)) + ": " + json::to_json(values[i], rows.columns[i].type);
         }
@@ -814,11 +838,11 @@ namespace cql::engine {
     }
 
     static Failure invalid_paging_state() {
-        return Failure{.kind = FailureKind::Invalid, .message = AutoString8("Invalid value for the paging state")};
+        return Failure{.kind = FailureKind::Invalid, .message = "Invalid value for the paging state"_as};
     }
 
-    // Whether `cursor` can be where this SELECT resumes: it comes from the same source and lies
-    // within what the SELECT reads.
+    // whether `cursor` can be where this SELECT resumes: it comes from the same source and lies
+    // within what the SELECT reads
     static bool cursor_fits(const PageCursor& cursor, PageCursor::Source source, const schema::Table& tbl, const RowLocator& locator) {
         if (cursor.source != source) {
             return false;
@@ -864,7 +888,10 @@ namespace cql::engine {
         return metadata;
     }
 
-    coroutine::Task<ExecutionResult> execute_select(const LocalNode& node, const schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink, PageRequest page) {
+    coroutine::Task<ExecutionResult> execute_select(
+        const LocalNode& node, const schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx,
+        String8 current_keyspace, RowSink sink, PageRequest page
+    ) {
         ZoneScopedN("engine::select");
         ResolvedTable resolved = resolve_table(schema, stmt.from, current_keyspace, Access::Read);
         if (resolved.failure) {
@@ -887,7 +914,7 @@ namespace cql::engine {
         U64 per_partition_limit = MAX_U64;
         if (type_matches_tag<S64>(stmt.per_partition_limit.value)) {
             if (get<S64>(stmt.per_partition_limit.value) <= 0) {
-                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("PER PARTITION LIMIT must be strictly positive")};
+                co_return Failure{.kind = FailureKind::Invalid, .message = "PER PARTITION LIMIT must be strictly positive"_as};
             }
             per_partition_limit = U64(get<S64>(stmt.per_partition_limit.value));
         }
@@ -898,10 +925,10 @@ namespace cql::engine {
         }
         const planner::SelectPlan& plan = *planned;
         if (per_partition_limit != MAX_U64 && stmt.transform && *stmt.transform == Select::Transform::UNIQUE) {
-            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("PER PARTITION LIMIT is not allowed with SELECT DISTINCT queries")};
+            co_return Failure{.kind = FailureKind::Invalid, .message = "PER PARTITION LIMIT is not allowed with SELECT DISTINCT queries"_as};
         }
         if (per_partition_limit != MAX_U64 && plan.projection.is_aggregate && plan.group_by.length == 0) {
-            co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("PER PARTITION LIMIT is not allowed with aggregate queries.")};
+            co_return Failure{.kind = FailureKind::Invalid, .message = "PER PARTITION LIMIT is not allowed with aggregate queries."_as};
         }
         const schema::Index* index = nullptr;
         if (plan.locator.index_col_idx) {

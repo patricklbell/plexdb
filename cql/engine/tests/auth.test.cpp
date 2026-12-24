@@ -19,8 +19,8 @@ namespace {
         return run_test_task(engine::authenticate(d.database, role, password));
     }
 
-    // A superuser `admin`, a keyspace `ks` with table `t`, and a login role `alice` with no
-    // permissions.
+    // a superuser `admin`, a keyspace `ks` with table `t`, and a login role `alice` with no
+    // permissions
     void setup(Database& d) {
         run_test_task(engine::create_superuser_if_missing(d.database, "admin", "secret"));
         create_keyspace(d);
@@ -29,7 +29,7 @@ namespace {
     }
 }
 
-TEST_CASE("A role logs in only with its password and LOGIN", "[cql][engine][auth]") {
+TEST_CASE("a role logs in only with its password and LOGIN", "[cql.engine][auth]") {
     Database d;
     setup(d);
     CHECK(authenticate(d, "admin", "secret"));
@@ -52,7 +52,7 @@ TEST_CASE("A role logs in only with its password and LOGIN", "[cql][engine][auth
     CHECK(failure_of(d, "CREATE USER carol WITH HASHED PASSWORD 'not a hash';", "admin").message == "Invalid hashed password value");
 }
 
-TEST_CASE("Statements need permission on their table or one of its parents", "[cql][engine][auth]") {
+TEST_CASE("statements need permission on their table or one of its parents", "[cql.engine][auth]") {
     Database d;
     setup(d);
     CHECK(failure_of(d, "SELECT * FROM ks.t;", "alice").message == "User alice has no SELECT permission on <table ks.t> or any of its parents");
@@ -73,7 +73,7 @@ TEST_CASE("Statements need permission on their table or one of its parents", "[c
     exec(d, "SELECT * FROM system_auth.roles;", "admin");
 }
 
-TEST_CASE("A role holds the permissions of the roles granted to it", "[cql][engine][auth]") {
+TEST_CASE("a role holds the permissions of the roles granted to it", "[cql.engine][auth]") {
     Database d;
     setup(d);
     exec(d, "CREATE ROLE readers;", "admin");
@@ -98,7 +98,7 @@ TEST_CASE("A role holds the permissions of the roles granted to it", "[cql][engi
     exec(d, "DROP TABLE ks.t;", "alice");
 }
 
-TEST_CASE("The creator of a resource holds its permissions until it is dropped", "[cql][engine][auth]") {
+TEST_CASE("the creator of a resource holds its permissions until it is dropped", "[cql.engine][auth]") {
     Database d;
     setup(d);
     exec(d, "GRANT CREATE ON KEYSPACE ks TO alice;", "admin");
@@ -115,7 +115,7 @@ TEST_CASE("The creator of a resource holds its permissions until it is dropped",
     CHECK(failure_of(d, "INSERT INTO ks.mine (k) VALUES (1);", "alice").kind == engine::FailureKind::Unauthorized);
 }
 
-TEST_CASE("Granting needs AUTHORIZE and the permission granted", "[cql][engine][auth]") {
+TEST_CASE("granting needs AUTHORIZE and the permission granted", "[cql.engine][auth]") {
     Database d;
     setup(d);
     exec(d, "CREATE ROLE bob WITH LOGIN = true AND PASSWORD = 'b';", "admin");
@@ -132,7 +132,7 @@ TEST_CASE("Granting needs AUTHORIZE and the permission granted", "[cql][engine][
     CHECK(select_text(d, "LIST ALL PERMISSIONS OF bob;", "admin") == "");
 }
 
-TEST_CASE("Role statements and listings check the caller's roles", "[cql][engine][auth]") {
+TEST_CASE("role statements and listings check the caller's roles", "[cql.engine][auth]") {
     Database d;
     setup(d);
     exec(d, "CREATE ROLE other;", "admin");
@@ -155,7 +155,7 @@ TEST_CASE("Role statements and listings check the caller's roles", "[cql][engine
     CHECK(failure_of(d, "CREATE ROLE r WITH OPTIONS = {'a': 'b'};", "admin").message == "Custom options are not supported by CassandraRoleManager");
 }
 
-TEST_CASE("Statements about roles need a login", "[cql][engine][auth]") {
+TEST_CASE("statements about roles need a login", "[cql.engine][auth]") {
     Database d;
     for (String8 cql : {String8("CREATE ROLE r;"), String8("LIST ROLES;"), String8("GRANT SELECT ON ALL KEYSPACES TO r;")}) {
         INFO(cql);

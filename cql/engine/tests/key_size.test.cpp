@@ -17,7 +17,7 @@ namespace {
     }
 }
 
-TEST_CASE("A key longer than the storage holds is rejected instead of stored", "[cql][engine][key_size]") {
+TEST_CASE("a key longer than the storage holds is rejected instead of stored", "[cql.engine][key_size]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (a text, b text, v text, PRIMARY KEY (a, b));");

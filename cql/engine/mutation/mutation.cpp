@@ -17,8 +17,10 @@ namespace cql::engine {
     // ========================================================================
     // single statements
     // ========================================================================
-    template<typename Statement>
-    static coroutine::Task<ExecutionResult> execute_statement(const schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, RowSink sink, const Statement& stmt) {
+    static coroutine::Task<ExecutionResult> execute_statement(
+        const schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, RowSink sink, const auto& stmt
+    ) {
         if (is_conditional(stmt)) {
             auto planned = plan_conditional(schema, tx, ctx, time, session_keyspace, stmt.using_parameters, stmt);
             if (!planned) {
@@ -38,24 +40,32 @@ namespace cql::engine {
         co_return Done{};
     }
 
-    coroutine::Task<ExecutionResult> execute_mutation(const schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, RowSink sink, const Insert& stmt) {
+    coroutine::Task<ExecutionResult> execute_mutation(
+        const schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, RowSink sink, const Insert& stmt
+    ) {
         return execute_statement(schema, tx, ctx, time, session_keyspace, sink, stmt);
     }
 
-    coroutine::Task<ExecutionResult> execute_mutation(const schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, RowSink sink, const Update& stmt) {
+    coroutine::Task<ExecutionResult> execute_mutation(
+        const schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, RowSink sink, const Update& stmt
+    ) {
         return execute_statement(schema, tx, ctx, time, session_keyspace, sink, stmt);
     }
 
-    coroutine::Task<ExecutionResult> execute_mutation(const schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, RowSink sink, const Delete& stmt) {
+    coroutine::Task<ExecutionResult> execute_mutation(
+        const schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, RowSink sink, const Delete& stmt
+    ) {
         return execute_statement(schema, tx, ctx, time, session_keyspace, sink, stmt);
     }
 
     // ========================================================================
     // batches
     // ========================================================================
-    // The batch's own USING clause applies to a statement without one.
-    template<typename Statement>
-    static const UsingParameters& effective_parameters(const Batch& batch, const Statement& stmt) {
+    // the batch's own USING clause applies to a statement without one
+    static const UsingParameters& effective_parameters(const Batch& batch, const auto& stmt) {
         return stmt.using_parameters.length > 0 ? stmt.using_parameters : batch.using_parameters;
     }
 
@@ -68,16 +78,16 @@ namespace cql::engine {
                 return has_timestamp(stmt.using_parameters);
             });
             if (own_timestamp) {
-                return invalid(AutoString8("Timestamp must be set either on BATCH or individual statements"));
+                return invalid("Timestamp must be set either on BATCH or individual statements"_as);
             }
         }
         if (batch.kind == Batch::Kind::COUNTER) {
-            return invalid(AutoString8("Cannot provide custom timestamp for counter BATCH"));
+            return invalid("Cannot provide custom timestamp for counter BATCH"_as);
         }
-        return conditional ? Optional<Failure>{invalid(AutoString8("Cannot provide custom timestamp for conditional BATCH"))} : Optional<Failure>{};
+        return conditional ? Optional<Failure>{invalid("Cannot provide custom timestamp for conditional BATCH"_as)} : Optional<Failure>{};
     }
 
-    // A COUNTER batch holds only counter updates; a LOGGED batch none; no batch both kinds.
+    // a COUNTER batch holds only counter updates; a LOGGED batch none; no batch both kinds
     static Optional<Failure> batch_kind_failure(const DynamicArray<PlannedWrite>& writes, Batch::Kind kind) {
         bool any_counter = false;
         bool any_regular = false;
@@ -87,23 +97,23 @@ namespace cql::engine {
             any_regular  = any_regular || !counter;
         }
         if (kind == Batch::Kind::COUNTER && any_regular) {
-            return invalid(AutoString8("Only counter mutations are allowed in COUNTER batches"));
+            return invalid("Only counter mutations are allowed in COUNTER batches"_as);
         }
         if (any_counter && any_regular) {
-            return invalid(AutoString8("Counter and non-counter mutations cannot exist in the same batch"));
+            return invalid("Counter and non-counter mutations cannot exist in the same batch"_as);
         }
         if (kind == Batch::Kind::LOGGED && any_counter) {
-            return invalid(AutoString8("Cannot include a counter statement in a logged batch"));
+            return invalid("Cannot include a counter statement in a logged batch"_as);
         }
         return {};
     }
 
-    // Warns through `sink`, or fails, when the batch passes Cassandra's size limits.
+    // warns through `sink`, or fails, when the batch passes Cassandra's size limits
     static Optional<Failure> batch_size_failure(const DynamicArray<PlannedWrite>& writes, RowSink sink) {
         // @note as in Cassandra, a batch of one statement has no limit
         U64 bytes = writes.length > 1 ? batch_bytes(writes) : 0;
         if (bytes > MAX_BATCH_BYTES) {
-            return invalid(AutoString8("Batch too large"));
+            return invalid("Batch too large"_as);
         }
         if (bytes > WARN_BATCH_BYTES) {
             sink.warn(sink.context, batch_size_warning(writes, bytes));
@@ -111,7 +121,10 @@ namespace cql::engine {
         return {};
     }
 
-    coroutine::Task<ExecutionResult> execute_mutation(const schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, RowSink sink, const Batch& stmt) {
+    coroutine::Task<ExecutionResult> execute_mutation(
+        const schema::Schema& schema, pager::WriteHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, RowSink sink, const Batch& stmt
+    ) {
         ZoneScopedN("engine::batch");
         bool conditional = false;
         for (const auto& statement : stmt.statements) {
@@ -123,7 +136,7 @@ namespace cql::engine {
             co_return move(*failure);
         }
         if (conditional && stmt.kind == Batch::Kind::COUNTER) {
-            co_return invalid(AutoString8("Cannot provide conditions on counter BATCH"));
+            co_return invalid("Cannot provide conditions on counter BATCH"_as);
         }
 
         DynamicArray<PlannedWrite>     writes;

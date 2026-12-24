@@ -21,11 +21,14 @@ namespace cql::native {
     }
 
     void trace_event(Tracing& trace, String8 activity) {
-        push_back(trace.session.events, engine::TraceEvent{.id = column_types::now_timeuuid(), .activity = AutoString8(activity), .elapsed_us = elapsed_us(trace)});
+        push_back(
+            trace.session.events,
+            engine::TraceEvent{.id = column_types::now_timeuuid(), .activity = AutoString8(activity), .elapsed_us = elapsed_us(trace)}
+        );
     }
 
     void trace_query(Tracing& trace, String8 query) {
-        push_back(trace.session.parameters, Pair<AutoString8, AutoString8>{AutoString8("query"), AutoString8(query)});
+        push_back(trace.session.parameters, Pair<AutoString8, AutoString8>{"query"_as, AutoString8(query)});
     }
 
     void trace_bound_values(Tracing& trace, const DynamicArray<Term>& values) {
@@ -34,7 +37,7 @@ namespace cql::native {
             if (text.length > TRACED_VALUE_MAX_LENGTH) {
                 text = AutoString8(String8(text.c_str, TRACED_VALUE_MAX_LENGTH)) + "...";
             }
-            push_back(trace.session.parameters, Pair<AutoString8, AutoString8>{AutoString8("param[") + plexdb::to_str(i) + "]", move(text)});
+            push_back(trace.session.parameters, Pair<AutoString8, AutoString8>{"param["_as + plexdb::to_str(i) + "]", move(text)});
         }
     }
 

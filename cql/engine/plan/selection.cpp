@@ -12,7 +12,7 @@ namespace cql::planner {
         ProjectionPlan&      projection;
     };
 
-    // A selector's root node, and its name as Cassandra labels a result column.
+    // a selector's root node, and its name as Cassandra labels a result column
     struct Lowered {
         U32         node;
         AutoString8 label;
@@ -38,13 +38,13 @@ namespace cql::planner {
     static LowerResult lower_typed_term(SelectionLowering& l, const Term& term, const type::Type& type) {
         Optional<ColumnValue> value = io::resolve_evaluated(evaluate(term, l.ctx), type, l.ctx);
         if (!value) {
-            return fail(AutoString8("Invalid term in selection clause for type ") + to_str(type));
+            return fail("Invalid term in selection clause for type "_as + to_str(type));
         }
         AutoString8 label = to_str(*value, type);
         return push_node(l, SelectNode{.value = SelectNode::Constant{move(*value)}, .type = type}, move(label));
     }
 
-    // A term's type is its type hint's or its constant's.
+    // a term's type is its type hint's or its constant's
     static LowerResult lower_term(SelectionLowering& l, const Term& term) {
         Optional<type::Basic> type  = outer_type_hint_basic(term);
         Evaluated             value = evaluate(term, l.ctx);
@@ -52,7 +52,7 @@ namespace cql::planner {
             type = functions::preferred_type(get<Literal>(value.value));
         }
         if (!type) {
-            return fail(AutoString8("Cannot infer type for term in selection clause (try using a cast to force a type)"));
+            return fail("Cannot infer type for term in selection clause (try using a cast to force a type)"_as);
         }
         return lower_typed_term(l, term, type::create_basic(*type));
     }
@@ -60,7 +60,7 @@ namespace cql::planner {
     static LowerResult lower_column(SelectionLowering& l, const ColumnName& name) {
         Optional<U64> ci = schema::find_column(l.tbl, name.identifier);
         if (!ci) {
-            return fail(AutoString8("Undefined column name ") + name.identifier);
+            return fail("Undefined column name "_as + name.identifier);
         }
         const schema::Column& col = l.tbl.cols[*ci];
         return push_node(l, SelectNode{.value = SelectNode::Column{*ci}, .type = col.type}, col.name);
@@ -68,14 +68,14 @@ namespace cql::planner {
 
     static LowerResult lower_count(SelectionLowering& l, bool in_aggregate) {
         if (in_aggregate) {
-            return fail(AutoString8("aggregate functions cannot be used as arguments of aggregate functions"));
+            return fail("aggregate functions cannot be used as arguments of aggregate functions"_as);
         }
         l.projection.is_aggregate = true;
         SelectNode::AggregateCall count{.kind = functions::Aggregate::CountRows, .slot = l.projection.aggregate_slots++, .arg = {}};
-        return push_node(l, SelectNode{.value = move(count), .type = type::create_basic(type::Basic::bigint)}, AutoString8("count"));
+        return push_node(l, SelectNode{.value = move(count), .type = type::create_basic(type::Basic::bigint)}, "count"_as);
     }
 
-    // ttl(...) and writetime(...) take a column outside the primary key.
+    // ttl(...) and writetime(...) take a column outside the primary key
     static LowerResult lower_cell_meta(SelectionLowering& l, const Select::Function& fn, SelectNode::Meta meta) {
         bool    is_ttl = meta == SelectNode::Meta::Ttl;
         String8 name   = is_ttl ? "ttl" : "writetime";
@@ -85,14 +85,14 @@ namespace cql::planner {
         const AutoString8& argument = get<ColumnName>(fn.arguments[0].value).identifier;
         Optional<U64>      ci       = schema::find_column(l.tbl, argument);
         if (!ci) {
-            return fail(AutoString8("Undefined column name ") + argument);
+            return fail("Undefined column name "_as + argument);
         }
         const schema::Column& col = l.tbl.cols[*ci];
         if (col.key_kind != schema::KeyKind::None) {
-            return fail(AutoString8("Cannot use selection function ") + name + " on PRIMARY KEY part " + argument);
+            return fail("Cannot use selection function "_as + name + " on PRIMARY KEY part " + argument);
         }
         if (type::is_collection(col.type)) {
-            return fail(AutoString8("Cannot use selection function ") + name + " on collection column " + argument);
+            return fail("Cannot use selection function "_as + name + " on collection column " + argument);
         }
         type::Type type = type::create_basic(is_ttl ? type::Basic::int_ : type::Basic::bigint);
         return push_node(l, SelectNode{
@@ -102,7 +102,7 @@ namespace cql::planner {
                          AutoString8(name) + "(" + col.name + ")");
     }
 
-    // token(...) takes the partition key columns, in order.
+    // token(...) takes the partition key columns, in order
     static LowerResult lower_token(SelectionLowering& l, const Select::Function& fn) {
         const DynamicArray<U64>& key = l.tbl.partition_key_col_indices;
         if (fn.arguments.length != key.length) {
@@ -114,15 +114,15 @@ namespace cql::planner {
         for (U64 i = 0; i < key.length; i++) {
             const type::Type& type = l.tbl.cols[key[i]].type;
             if (!type_matches_tag<ColumnName>(fn.arguments[i].value)) {
-                return fail(AutoString8("Invalid arguments to function 'token': arguments must be partition key column references"));
+                return fail("Invalid arguments to function 'token': arguments must be partition key column references"_as);
             }
             const ColumnName& name = get<ColumnName>(fn.arguments[i].value);
             Optional<U64>     ci   = schema::find_column(l.tbl, name.identifier);
             if (!ci) {
-                return fail(AutoString8("Invalid arguments to function 'token': name ") + name.identifier + " doesn't exist");
+                return fail("Invalid arguments to function 'token': name "_as + name.identifier + " doesn't exist");
             }
             if (*ci != key[i]) {
-                return fail(AutoString8("Type error: ") + name.identifier + " cannot be passed as argument " + to_str(i) + " of function system.token of type " + to_str(type));
+                return fail("Type error: "_as + name.identifier + " cannot be passed as argument " + to_str(i) + " of function system.token of type " + to_str(type));
             }
             LowerResult arg = lower_column(l, name);
             push_back(args, arg->node);
@@ -172,13 +172,16 @@ namespace cql::planner {
                 return result;
             }
             lowered[i] = move(*result);
-            push_back(args, functions::Argument{.type = l.projection.nodes[lowered[i]->node].type, .literal = nullptr, .text = lowered[i]->label});
+            push_back(
+                args,
+                functions::Argument{.type = l.projection.nodes[lowered[i]->node].type, .literal = nullptr, .text = lowered[i]->label}
+            );
         }
         auto resolved = functions::resolve(name, args, &l.tbl);
         if (!resolved) {
             return fail(move(resolved.error()));
         }
-        AutoString8       label = AutoString8("system.") + resolved->name + "(";
+        AutoString8       label = "system."_as + resolved->name + "(";
         DynamicArray<U32> nodes;
         for (U64 i = 0; i < n; i++) {
             if (!lowered[i]) {
@@ -212,16 +215,16 @@ namespace cql::planner {
         }
         bool aggregate = functions::is_aggregate(name);
         if (aggregate && in_aggregate) {
-            return fail(AutoString8("aggregate functions cannot be used as arguments of aggregate functions"));
+            return fail("aggregate functions cannot be used as arguments of aggregate functions"_as);
         }
         if (is_count_of_constant(fn, name, l.ctx)) {
             return lower_count(l, in_aggregate);
         }
         if (!functions::is_known(name)) {
-            return fail(starts_with(name, "similarity_") ? AutoString8(UNSUPPORTED_VECTOR_SEARCH) : AutoString8("Unknown function ") + fn.function_name);
+            return fail(starts_with(name, "similarity_") ? AutoString8(UNSUPPORTED_VECTOR_SEARCH) : "Unknown function "_as + fn.function_name);
         }
         if (name == "fromjson" || name == "system.fromjson") {
-            return fail(AutoString8("fromJson() cannot be used in the selection clause of a SELECT statement"));
+            return fail("fromJson() cannot be used in the selection clause of a SELECT statement"_as);
         }
         return lower_call(l, fn, name, in_aggregate || aggregate);
     }
@@ -242,7 +245,7 @@ namespace cql::planner {
         if (!functions::can_cast(*from, to)) {
             return fail(base->label + " of type " + to_str(*from) + " cannot be cast to " + to_str(to));
         }
-        AutoString8 label = AutoString8("cast(") + base->label + " as " + to_str(to) + ")";
+        AutoString8 label = "cast("_as + base->label + " as " + to_str(to) + ")";
         return push_node(l, SelectNode{
                                 .value = SelectNode::Cast{.base = base->node, .from = *from, .to = to},
                                   .type = type::create_basic(to)
@@ -257,7 +260,7 @@ namespace cql::planner {
         }
         const type::Type& type = type_of(l, base);
         if (!type_matches_tag<type::UdtRef>(type.value)) {
-            return fail(AutoString8("Invalid field selection: ") + base->label + " of type " + to_str(type) + " is not a user type");
+            return fail("Invalid field selection: "_as + base->label + " of type " + to_str(type) + " is not a user type");
         }
         const type::UDT& udt = *get<type::UdtRef>(type.value).udt;
         for (U64 i = 0; i < udt.field_names.length; i++) {
@@ -279,10 +282,10 @@ namespace cql::planner {
         }
         type::Type collection = type_of(l, base);
         if (type_matches_tag<type::List>(collection.value)) {
-            return fail(AutoString8("Element selection is only allowed on sets and maps, but ") + base->label + " is a list");
+            return fail("Element selection is only allowed on sets and maps, but "_as + base->label + " is a list");
         }
         if (!type::is_collection(collection)) {
-            return fail(AutoString8("Invalid element selection: ") + base->label + " is of type " + to_str(collection) + " is not a collection");
+            return fail("Invalid element selection: "_as + base->label + " is of type " + to_str(collection) + " is not a collection");
         }
         const type::Type& key   = *type::contained_type(collection, type_matches_tag<type::Map>(collection.value));
         const type::Type& value = *type::contained_type(collection, false);
@@ -333,7 +336,9 @@ namespace cql::planner {
         });
     }
 
-    Expected<ProjectionPlan, AutoString8> plan_projection(const Select::SelectClause& select, const schema::Table& tbl, const EvalContext& ctx) {
+    Expected<ProjectionPlan, AutoString8> plan_projection(
+        const Select::SelectClause& select, const schema::Table& tbl, const EvalContext& ctx
+    ) {
         ProjectionPlan    projection;
         SelectionLowering lowering{.tbl = tbl, .ctx = ctx, .projection = projection};
         auto              push_output = [&](Lowered output) {

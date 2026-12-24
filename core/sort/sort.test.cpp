@@ -7,7 +7,7 @@ import plexdb.sort;
 using namespace plexdb;
 
 namespace {
-    // `length` distinct numbers in a scrambled order.
+    // `length` distinct numbers in a scrambled order
     DynamicArray<U64> scrambled(U64 length) {
         DynamicArray<U64> out;
         for (U64 i = 0; i < length; i++) {
@@ -16,7 +16,7 @@ namespace {
         return out;
     }
 
-    // Long enough to need a heap allocation, so a moved-from element shows.
+    // long enough to need a heap allocation, so a moved-from element shows
     AutoString8 name_of(U64 i) {
         AutoString8 digits = to_str(i + 1000000);
         return AutoString8("a name of more than a few characters ") + digits;

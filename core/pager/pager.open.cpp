@@ -67,8 +67,14 @@ namespace plexdb::pager {
     static coroutine::Task<> load_wal(Storage& storage, WalKey& key) {
         Wal&            wal = storage.wals[key.wal_idx];
         wal::LoadResult res = co_await wal::load(wal, *storage.io, storage.page_size);
-        assert_true_always(res != wal::LoadResult::Unsupported, "WAL was written by another format version: checkpoint it with the build that wrote it, or delete it if the database was shut down cleanly");
-        assert_true_always(res != wal::LoadResult::Corrupt, "WAL is corrupt: committed records or its current header were damaged after they were written");
+        assert_true_always(
+            res != wal::LoadResult::Unsupported,
+            "WAL was written by another format version: checkpoint it with the build that wrote it, or delete it if the database was shut down cleanly"
+        );
+        assert_true_always(
+            res != wal::LoadResult::Corrupt,
+            "WAL is corrupt: committed records or its current header were damaged after they were written"
+        );
         if (res == wal::LoadResult::Loaded) {
             key.generation = wal.header.generation;
         }
@@ -96,7 +102,10 @@ namespace plexdb::pager {
                 continue;
             }
             // @note each reset moves a file past every file's generation, so two never share one
-            assert_true_always(key_idx == 0 || keys[key_idx - 1].generation != key.generation, "WAL is corrupt: two WAL files have the same generation");
+            assert_true_always(
+                key_idx == 0 || keys[key_idx - 1].generation != key.generation,
+                "WAL is corrupt: two WAL files have the same generation"
+            );
             generation = max(generation, *key.generation);
 
             Wal& wal = storage.wals[key.wal_idx];

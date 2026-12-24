@@ -303,8 +303,8 @@ namespace cql {
         return out;
     }
 
-    // A call's value and its type; empty when the call does not resolve or an argument does not
-    // convert to its parameter's type.
+    // a call's value and its type; empty when the call does not resolve or an argument does not
+    // convert to its parameter's type
     struct TypedValue {
         ColumnValue value;
         type::Type  type;
@@ -368,7 +368,9 @@ namespace cql {
         AutoString8 name = AutoString8(call.identifier);
         to_lowercase_inplace(name);
         if ((name == String8("fromjson") || name == String8("system.fromjson")) && call.arguments.length == 1) {
-            Optional<ColumnValue> text = io::resolve_evaluated(evaluate_term(call.arguments[0], ctx), type::create_basic(type::Basic::text), ctx);
+            Optional<ColumnValue> text = io::resolve_evaluated(
+                evaluate_term(call.arguments[0], ctx), type::create_basic(type::Basic::text), ctx
+            );
             return text && type_matches_tag<AutoString8>(*text) ? Evaluated{JsonText{.text = get<AutoString8>(*text)}} : Evaluated{Literal{Null{}}};
         }
         Optional<TypedValue> v = evaluate_typed_call(call, ctx);
@@ -557,8 +559,11 @@ namespace cql {
         return false;
     }
 
-    // CONTAINS with the searched value resolved to the collection's element (or key) type.
-    static bool evaluate_contains(const ColumnValue& collection, const Evaluated& rhs, const type::Type& searched, bool match_keys, const EvalContext& ctx) {
+    // CONTAINS with the searched value resolved to the collection's element (or key) type
+    static bool evaluate_contains(
+        const ColumnValue& collection, const Evaluated& rhs, const type::Type& searched, bool match_keys,
+        const EvalContext& ctx
+    ) {
         Optional<ColumnValue> wanted = io::resolve_evaluated(rhs, searched, ctx);
         if (!wanted || type_matches_tag<Null>(*wanted)) {
             return false;
@@ -598,10 +603,9 @@ namespace cql {
         return compare_typed_values(lhs, *rhs_cv, col_type);
     }
 
-    // Compares a non-null row value with the right-hand side by the column's type, when the
-    // right-hand side resolves to it; otherwise callers fall back to the untyped comparison, which
-    // misorders uuid, timeuuid, varint and decimal and cannot compare blobs.
-    // @note duration is unordered, so its result is only equal or not
+    // compares by the column's type, empty when the right-hand side does not resolve to it
+    // @note the untyped fallback misorders uuid, timeuuid, varint and decimal and cannot compare blobs
+    // @note duration is unordered, the result is only equal or not
     static Optional<S32> compare_basic_relation(const ColumnValue& lhs, const Evaluated& rhs, type::Basic dtype) {
         if (type_matches_tag<Null>(lhs)) {
             return {};
@@ -699,8 +703,8 @@ namespace cql {
         return apply_operator(cmp, cer.operator_);
     }
 
-    // Compares the named column of the current row with `rhs`, resolving `rhs` to the column's type
-    // when that type is a collection, tuple or UDT.
+    // compares the named column of the current row with `rhs`, resolving `rhs` to the column's type
+    // when that type is a collection, tuple or UDT
     static S64 compare_row_column(const AutoString8& col_name, const Evaluated& rhs, const EvalContext& ctx, bool& comparable) {
         Optional<U64> ci = ctx.table ? schema::find_column(*ctx.table, col_name) : Optional<U64>{};
         if (ci && ctx.row_values && !type_matches_tag<type::Basic>(ctx.table->cols[*ci].type.value)) {
@@ -723,20 +727,25 @@ namespace cql {
     }
 
     Optional<AutoString8> nested_literal_error(const Evaluated& value, const type::Type& type, const EvalContext& ctx) {
-        const char* kind   = type_matches_tag<type::Vector>(type.value) ? "vector" : type_matches_tag<type::Set>(type.value) ? "set"
-                                                                               : type_matches_tag<type::Map>(type.value)     ? "map"
-                                                                                                                             : "list";
-        auto        nested = [&](const Term& t, const type::Type* sub) -> Optional<AutoString8> {
+        const char* kind = "list";
+        if (type_matches_tag<type::Vector>(type.value)) {
+            kind = "vector";
+        } else if (type_matches_tag<type::Set>(type.value)) {
+            kind = "set";
+        } else if (type_matches_tag<type::Map>(type.value)) {
+            kind = "map";
+        }
+        auto nested = [&](const Term& t, const type::Type* sub) -> Optional<AutoString8> {
             Optional<type::Basic> hint = outer_type_hint_basic(t);
             if (hint && sub && type_matches_tag<type::Basic>(sub->value) && !type_compatible_for_assignment(*hint, get<type::Basic>(sub->value))) {
-                return AutoString8("Invalid ") + kind + " literal: value of type " + to_str(*hint) + " is not of type " + to_str(get<type::Basic>(sub->value));
+                return "Invalid "_as + kind + " literal: value of type " + to_str(*hint) + " is not of type " + to_str(get<type::Basic>(sub->value));
             }
             Evaluated e = evaluate_term(t, ctx);
             if (is_unset(e)) {
-                return AutoString8("Unset values are not allowed inside collections, tuples or user types");
+                return "Unset values are not allowed inside collections, tuples or user types"_as;
             }
             if (is_null(e)) {
-                return AutoString8("null is not supported inside collections");
+                return "null is not supported inside collections"_as;
             }
             return sub ? nested_literal_error(e, *sub, ctx) : Optional<AutoString8>{};
         };
@@ -760,7 +769,7 @@ namespace cql {
             for (const auto& field : ul->identifier_values) {
                 Evaluated e = evaluate_term(field.second, ctx);
                 if (is_unset(e)) {
-                    return AutoString8("Invalid unset value for field '") + field.first + "' of user defined type " + (udt ? String8(udt->name) : String8(""));
+                    return "Invalid unset value for field '"_as + field.first + "' of user defined type " + (udt ? String8(udt->name) : String8(""));
                 }
                 bool known = udt == nullptr;
                 for (U64 i = 0; udt && i < udt->field_names.length; i++) {
@@ -772,15 +781,12 @@ namespace cql {
                     }
                 }
                 if (!known) {
-                    return AutoString8("Unknown field '") + field.first + "' in value of user defined type " + udt->name;
+                    return "Unknown field '"_as + field.first + "' in value of user defined type " + udt->name;
                 }
             }
             return {};
         }
-        const type::Type* element = type_matches_tag<type::List>(type.value)   ? &get<type::List>(type.value).element
-                                  : type_matches_tag<type::Vector>(type.value) ? &get<type::Vector>(type.value).element
-                                  : type_matches_tag<type::Set>(type.value)    ? &get<type::Set>(type.value).key
-                                                                               : nullptr;
+        const type::Type* element = type_matches_tag<type::Map>(type.value) ? nullptr : type::contained_type(type, false);
         if (type_matches_tag<ListOrVectorLiteral>(value.value)) {
             for (const Term& t : get<ListOrVectorLiteral>(value.value).elements) {
                 if (Optional<AutoString8> err = nested(t, element)) {
@@ -833,7 +839,10 @@ namespace cql {
                                         return false;
                                     }
                                     bool comp = false;
-                                    return compare_row_column(value.columns[0].identifier, evaluate_term(val_term, ctx), ctx, comp) == 0 && comp;
+                                    return compare_row_column(
+                                               value.columns[0].identifier, evaluate_term(val_term, ctx), ctx, comp
+                                           ) == 0
+                                        && comp;
                                 }
                             });
                             if (tuple_matches) {
@@ -857,7 +866,10 @@ namespace cql {
                     if (is_inequality(value.operator_)) {
                         for (U64 ci = 0; ci < value.columns.length; ci++) {
                             bool comparable = false;
-                            S64  cmp        = compare_row_column(value.columns[ci].identifier, evaluate_term(tuple_value_at(value, ci), ctx), ctx, comparable);
+                            S64  cmp        = compare_row_column(
+                                value.columns[ci].identifier, evaluate_term(tuple_value_at(value, ci), ctx), ctx,
+                                comparable
+                            );
                             if (!comparable) {
                                 return false;
                             }

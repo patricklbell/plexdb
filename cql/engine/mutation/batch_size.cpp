@@ -32,7 +32,7 @@ namespace cql::engine {
         out += String8(reinterpret_cast<const char*>(ptr), length);
     }
 
-    // Identifies a row; `ck` is a prefix for a range of rows.
+    // identifies a row; `ck` is a prefix for a range of rows
     static AutoString8 row_id(const schema::Table* table, const DynamicArray<U8>& pk, const DynamicArray<U8>& ck) {
         AutoString8 id;
         append_bytes(id, reinterpret_cast<const U8*>(&table), sizeof(table));
@@ -136,6 +136,6 @@ namespace cql::engine {
                 push_back(tables, move(name));
             }
         }
-        return AutoString8("Batch for [") + join(tables, ", ") + "] is of size " + to_str(bytes) + " bytes, exceeding specified threshold of " + to_str(WARN_BATCH_BYTES) + " bytes by " + to_str(bytes - WARN_BATCH_BYTES) + " bytes.";
+        return "Batch for ["_as + join(tables, ", ") + "] is of size " + to_str(bytes) + " bytes, exceeding specified threshold of " + to_str(WARN_BATCH_BYTES) + " bytes by " + to_str(bytes - WARN_BATCH_BYTES) + " bytes.";
     }
 }

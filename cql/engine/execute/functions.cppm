@@ -13,7 +13,7 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 // Cassandra's native functions, typed: a call resolves to one signature from its arguments' types,
-// then runs on values of those types.
+// then runs on values of those types
 export namespace cql::functions {
     using FunctionId = U32;
 
@@ -27,8 +27,8 @@ export namespace cql::functions {
         Avg,
     };
 
-    // What resolution knows of an argument: its type when it is a column, a call or a type-hinted
-    // term; otherwise the literal it is, whose type comes from the parameter it is passed to.
+    // what resolution knows of an argument: its type when it is a column, a call or a type-hinted
+    // term; otherwise the literal it is, whose type comes from the parameter it is passed to
     struct Argument {
         Optional<type::Type> type;
         const Literal*       literal = nullptr; // null for a bind marker or a collection literal
@@ -43,17 +43,15 @@ export namespace cql::functions {
         AutoString8              name; // as Cassandra labels a result column: `system.<name>`
     };
 
-    // The type Cassandra gives a constant where nothing else types it; empty for null.
+    // the type Cassandra gives a constant where nothing else types it; empty for null
     Optional<type::Basic> preferred_type(const Literal& lit);
 
     bool is_known(String8 name);
     bool is_aggregate(String8 name);
-    // `name` is matched case-insensitively and may carry a `system.` keyspace.
+    // `name` is matched case-insensitively and may carry a `system.` keyspace
     Expected<Resolution, AutoString8> resolve(String8 name, TArrayView<const Argument> args, const schema::Table* table);
 
-    // Whether a receiver of type `receiver` takes a value of type `value` unchanged: the same
-    // type, or one with the same serialization (any type into a blob, ascii into text, a timestamp
-    // into a bigint, an integer or timestamp into a varint, a timeuuid into a uuid).
+    // same type or same serialization, e.g. ascii into text, timestamp into bigint, anything into blob
     bool value_compatible(const type::Type& receiver, const type::Type& value);
 
     struct CallContext {
@@ -69,13 +67,13 @@ export namespace cql::functions {
     struct AggregateState {
         ColumnValue value        = Null{};
         U64         count        = 0;
-        F64         compensation = 0; // Kahan summation of float and double
+        F64         compensation = 0; // kahan summation of float and double
     };
 
     void        aggregate_add(Aggregate kind, const type::Type& arg_type, AggregateState& state, const ColumnValue& arg);
     ColumnValue aggregate_result(Aggregate kind, const type::Type& return_type, const AggregateState& state);
 
-    // `CAST(v AS to)`, which Cassandra allows only between some types.
+    // `CAST(v AS to)`, which Cassandra allows only between some types
     bool        can_cast(type::Basic from, type::Basic to);
     ColumnValue cast_value(const ColumnValue& v, type::Basic from, type::Basic to);
 }

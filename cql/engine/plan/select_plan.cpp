@@ -12,7 +12,7 @@ using namespace cql::column_types;
 
 namespace cql::planner {
     // SELECT DISTINCT returns one row per partition, so it selects only partition key and static
-    // columns, and every partition key column when it reads a range of partitions.
+    // columns, and every partition key column when it reads a range of partitions
     static Optional<AutoString8> distinct_selection_error(const Select::SelectClause& select, const schema::Table& tbl, bool key_range) {
         if (select.clauses.length == 0) {
             return {};
@@ -29,20 +29,20 @@ namespace cql::planner {
                 continue;
             }
             if (tbl.cols[*ci].key_kind != schema::KeyKind::PartitionKey && !tbl.cols[*ci].is_static) {
-                return AutoString8("SELECT DISTINCT queries must only request partition key columns and/or static columns (not ") + AutoString8(tbl.cols[*ci].name) + AutoString8(")");
+                return "SELECT DISTINCT queries must only request partition key columns and/or static columns (not "_as + AutoString8(tbl.cols[*ci].name) + ")"_as;
             }
             selected[*ci] = true;
         }
         for (U64 ci : tbl.partition_key_col_indices) {
             if (key_range && !selected[ci]) {
-                return AutoString8("SELECT DISTINCT queries must request all the partition key columns (missing ") + AutoString8(tbl.cols[ci].name) + AutoString8(")");
+                return "SELECT DISTINCT queries must request all the partition key columns (missing "_as + AutoString8(tbl.cols[ci].name) + ")"_as;
             }
         }
         return {};
     }
 
     // GROUP BY names primary key columns in their declared order, from the first, skipping only
-    // columns WHERE fixes to one value, and covers the whole partition key.
+    // columns WHERE fixes to one value, and covers the whole partition key
     static Expected<DynamicArray<U64>, AutoString8> plan_group_by(const Select& stmt, const schema::Table& tbl) {
         DynamicArray<U64> key;
         for (U64 ci : tbl.partition_key_col_indices) {
@@ -80,24 +80,24 @@ namespace cql::planner {
         for (const auto& column : stmt.group_by->columns) {
             Optional<U64> ci = schema::find_column(tbl, column.identifier);
             if (!ci) {
-                return Unexpected<AutoString8>{AutoString8("Undefined column name ") + column.identifier};
+                return Unexpected<AutoString8>{"Undefined column name "_as + column.identifier};
             }
             if (tbl.cols[*ci].key_kind == schema::KeyKind::None) {
-                return Unexpected<AutoString8>{AutoString8("Group by is currently only supported on the columns of the PRIMARY KEY, got ") + column.identifier};
+                return Unexpected<AutoString8>{"Group by is currently only supported on the columns of the PRIMARY KEY, got "_as + column.identifier};
             }
             while (next < key.length && key[next] != *ci && fixed(key[next])) {
                 next++;
             }
             if (next == key.length || key[next] != *ci) {
-                return Unexpected<AutoString8>{AutoString8("Group by currently only support groups of columns following their declared order in the PRIMARY KEY")};
+                return Unexpected<AutoString8>{"Group by currently only support groups of columns following their declared order in the PRIMARY KEY"_as};
             }
             next++;
         }
         if (next < tbl.partition_key_col_indices.length) {
-            return Unexpected<AutoString8>{AutoString8("Group by is not supported on only a part of the partition key")};
+            return Unexpected<AutoString8>{"Group by is not supported on only a part of the partition key"_as};
         }
         if (stmt.transform && *stmt.transform == Select::Transform::UNIQUE && next > tbl.partition_key_col_indices.length) {
-            return Unexpected<AutoString8>{AutoString8("Grouping on clustering columns is not allowed for SELECT DISTINCT queries")};
+            return Unexpected<AutoString8>{"Grouping on clustering columns is not allowed for SELECT DISTINCT queries"_as};
         }
         resize(key, next);
         return key;
@@ -121,24 +121,25 @@ namespace cql::planner {
         U64 pk_length = longest_bound(locator.pk);
         U64 ck_length = longest_bound(locator.ck);
         if (locator.index_key_prefix.length > limit || (ck_length > limit && ck_indexed)) {
-            return AutoString8("Index expression values may not be larger than 64K");
+            return "Index expression values may not be larger than 64K"_as;
         }
         if (max(pk_length, ck_length) > limit) {
-            return AutoString8("Key length of ") + plexdb::to_str(S64(max(pk_length, ck_length))) + " is longer than maximum of " + plexdb::to_str(S64(limit));
+            return "Key length of "_as + plexdb::to_str(S64(max(pk_length, ck_length))) + " is longer than maximum of " + plexdb::to_str(S64(limit));
         }
         return {};
     }
 
-    // Whether ORDER BY reverses the table's clustering order, or why neither order is what it asks
-    // for. It names consecutive clustering columns, the first of them with only columns fixed to one
-    // value before it.
-    static Expected<bool, AutoString8> reverses_clustering(const Select::OrderByClause& order_by, const SelectedRows& rows, const schema::Table& tbl) {
+    // whether ORDER BY reverses the table's clustering order
+    // @note must name consecutive clustering columns, those before the first fixed to one value
+    static Expected<bool, AutoString8> reverses_clustering(
+        const Select::OrderByClause& order_by, const SelectedRows& rows, const schema::Table& tbl
+    ) {
         const engine::KeyBounds& pk = rows.locator.pk;
         if (!pk.is_equality && !pk.has_in) {
-            return Unexpected<AutoString8>{AutoString8("ORDER BY is only supported when the partition key is restricted by an EQ or an IN.")};
+            return Unexpected<AutoString8>{"ORDER BY is only supported when the partition key is restricted by an EQ or an IN."_as};
         }
         auto unsupported = [](const AutoString8& name) {
-            return Unexpected<AutoString8>{AutoString8("Order by is currently only supported on the clustered columns of the PRIMARY KEY, got ") + name};
+            return Unexpected<AutoString8>{"Order by is currently only supported on the clustered columns of the PRIMARY KEY, got "_as + name};
         };
         const DynamicArray<U64>& key   = tbl.clustering_key_col_indices;
         const AutoString8&       name  = order_by.columns[0].column.identifier;
@@ -154,7 +155,7 @@ namespace cql::planner {
             }
             bool opposite = column.sort != tbl.cols[key[*first + i]].clustering_order;
             if (i > 0 && opposite != reversed) {
-                return Unexpected<AutoString8>{AutoString8("Unsupported order by relation")};
+                return Unexpected<AutoString8>{"Unsupported order by relation"_as};
             }
             reversed = opposite;
         }
@@ -176,9 +177,9 @@ namespace cql::planner {
 
     static AutoString8 filtering_error(const WhereClause& where, const schema::Table& tbl) {
         if (restricts_clustering_elements(where, tbl)) {
-            return AutoString8("Clustering column restrictions require the use of secondary indices or filtering for map-element restrictions and for the following operators: CONTAINS, CONTAINS KEY, LIKE, ANN");
+            return "Clustering column restrictions require the use of secondary indices or filtering for map-element restrictions and for the following operators: CONTAINS, CONTAINS KEY, LIKE, ANN"_as;
         }
-        return AutoString8("Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to execute this query despite the performance unpredictability, use ALLOW FILTERING");
+        return "Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to execute this query despite the performance unpredictability, use ALLOW FILTERING"_as;
     }
 
     Expected<SelectPlan, AutoString8> plan_select(const Select& stmt, const schema::Table& tbl, const EvalContext& ctx) {

@@ -148,12 +148,10 @@ namespace plexdb::pager {
     // ========================================================================
     // files
     // ========================================================================
-    // Commits append to the active WAL. With more than one, a checkpoint seals the active WAL and
-    // copies it into the db file in the background while commits continue in the next; with one,
-    // commits wait for the checkpoint.
-    // @note WALs are used in generation order: a WAL reset by its checkpoint takes a generation
-    // past every other, so only the active WAL and one being checkpointed ever hold frames, and
-    // the active one's are newer
+    // commits append to the active WAL, a checkpoint seals it and copies it into the db file while
+    // commits continue in the next WAL, or wait if there is only one
+    // @invariant only the active WAL and one being checkpointed hold frames, the active one has the
+    // greater generation
     export constexpr U32 MAX_WAL_FILE_COUNT = 2;
 
     struct Storage {
@@ -167,7 +165,7 @@ namespace plexdb::pager {
         Array<U64, MAX_WAL_FILE_COUNT>       reads_in_flight; // @note by WAL
     };
 
-    // One past the newest generation of any WAL.
+    // one past the newest generation of any WAL
     U64 next_generation(const Storage& storage);
 
     // The composition root, one per shard thread.

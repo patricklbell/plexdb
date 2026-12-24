@@ -25,12 +25,12 @@ export namespace cql::engine {
     bool is_conditional(const Update& stmt);
     bool is_conditional(const Delete& stmt);
 
-    // The CQL row a conditional write checks.
+    // the CQL row a conditional write checks
     struct CheckedRow {
         DynamicArray<U8> pk;
-        // Empty for a static row and for a table without clustering keys.
+        // Empty for a static row and for a table without clustering keys
         DynamicArray<U8> ck;
-        // The partition's static row, for a write to static columns only.
+        // the partition's static row, for a write to static columns only
         bool is_static;
     };
 
@@ -42,17 +42,28 @@ export namespace cql::engine {
 
     using ConditionalResult = Expected<ConditionalWrite, Failure>;
 
-    ConditionalResult plan_conditional(const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, const UsingParameters& params, const Insert& stmt);
-    ConditionalResult plan_conditional(const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, const UsingParameters& params, const Update& stmt);
-    ConditionalResult plan_conditional(const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, const UsingParameters& params, const Delete& stmt);
+    ConditionalResult plan_conditional(
+        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, const UsingParameters& params, const Insert& stmt
+    );
+    ConditionalResult plan_conditional(
+        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, const UsingParameters& params, const Update& stmt
+    );
+    ConditionalResult plan_conditional(
+        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, const UsingParameters& params, const Delete& stmt
+    );
 
     enum class ConditionalForm : U8 {
         Statement,
         Batch, // also reports the primary key of each row that failed its check
     };
 
-    // Applies every write when every check holds, and none otherwise. Reports the outcome as rows:
-    // `[applied]`, and when it is false the values checked.
+    // applies all writes if every check holds, otherwise none, and reports `[applied]` as rows
     // @note no other write may run between the checks and the writes
-    coroutine::Task<ExecutionResult> execute_conditional(pager::WriteHandle tx, RowSink sink, S64 now_ms, ConditionalForm form, const DynamicArray<ConditionalWrite>& writes);
+    coroutine::Task<ExecutionResult> execute_conditional(
+        pager::WriteHandle tx, RowSink sink, S64 now_ms, ConditionalForm form,
+        const DynamicArray<ConditionalWrite>& writes
+    );
 }

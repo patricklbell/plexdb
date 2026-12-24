@@ -42,16 +42,18 @@ namespace cql::engine {
         return false;
     }
 
-    static Expected<ColumnValue, Failure> resolve_compared_value(const Evaluated& value, const ResolvedCondition& condition, const schema::Column& col, const EvalContext& ctx) {
+    static Expected<ColumnValue, Failure> resolve_compared_value(
+        const Evaluated& value, const ResolvedCondition& condition, const schema::Column& col, const EvalContext& ctx
+    ) {
         if (is_unset(value)) {
-            return fail(AutoString8("Invalid 'unset' value in condition"));
+            return fail("Invalid 'unset' value in condition"_as);
         }
         Optional<ColumnValue> resolved = io::resolve_evaluated(value, condition.type, ctx);
         if (!resolved) {
-            return fail(AutoString8("Invalid value for column ") + col.name + " in condition");
+            return fail("Invalid value for column "_as + col.name + " in condition");
         }
         if (has_null_element(*resolved, condition.type)) {
-            return fail(AutoString8("null is not supported inside collections"));
+            return fail("null is not supported inside collections"_as);
         }
         bool whole   = type_matches_tag<ResolvedCondition::WholeColumn>(condition.part);
         bool is_null = type_matches_tag<Null>(*resolved) || (whole && is_stored_as_null(*resolved, condition.type));
@@ -59,18 +61,20 @@ namespace cql::engine {
             return move(*resolved);
         }
         if (condition.op != Operator::eq && condition.op != Operator::ne && condition.op != Operator::in) {
-            return fail(AutoString8("Invalid comparison with null for operator \"") + operator_text(condition.op) + "\"");
+            return fail("Invalid comparison with null for operator \""_as + operator_text(condition.op) + "\"");
         }
         return ColumnValue{Null{}};
     }
 
-    static Expected<DynamicArray<Evaluated>, Failure> in_condition_values(const Term& list, const schema::Column& col, const EvalContext& ctx) {
+    static Expected<DynamicArray<Evaluated>, Failure> in_condition_values(
+        const Term& list, const schema::Column& col, const EvalContext& ctx
+    ) {
         Evaluated evaluated = evaluate(list, ctx);
         if (is_unset(evaluated)) {
-            return fail(AutoString8("Invalid 'unset' value in condition"));
+            return fail("Invalid 'unset' value in condition"_as);
         }
         if (is_null(evaluated)) {
-            return fail(AutoString8("Invalid null list in IN condition"));
+            return fail("Invalid null list in IN condition"_as);
         }
         DynamicArray<Evaluated> values;
         if (type_matches_tag<TupleLiteral>(evaluated.value) || type_matches_tag<ListOrVectorLiteral>(evaluated.value)) {
@@ -86,12 +90,12 @@ namespace cql::engine {
             }
             return values;
         }
-        return fail(AutoString8("Invalid IN condition on column ") + col.name);
+        return fail("Invalid IN condition on column "_as + col.name);
     }
 
     static Optional<Failure> resolve_field(ResolvedCondition& condition, String8 field, const schema::Column& col) {
         if (!type_matches_tag<type::UdtRef>(col.type.value)) {
-            return invalid(AutoString8("Invalid field selection: ") + col.name + " is not a user type");
+            return invalid("Invalid field selection: "_as + col.name + " is not a user type");
         }
         const type::UDT& udt = *get<type::UdtRef>(col.type.value).udt;
         for (U64 i = 0; i < udt.field_names.length; i++) {
@@ -101,24 +105,28 @@ namespace cql::engine {
                 return {};
             }
         }
-        return invalid(AutoString8("Unknown field ") + field + " in user type " + udt.name);
+        return invalid("Unknown field "_as + field + " in user type " + udt.name);
     }
 
-    static Optional<Failure> resolve_element(ResolvedCondition& condition, const Term& index, const schema::Column& col, const EvalContext& ctx) {
+    static Optional<Failure> resolve_element(
+        ResolvedCondition& condition, const Term& index, const schema::Column& col, const EvalContext& ctx
+    ) {
         bool is_list = type_matches_tag<type::List>(col.type.value);
         if (!is_list && !type_matches_tag<type::Map>(col.type.value)) {
-            return invalid(AutoString8("Invalid element access syntax for non-collection column ") + col.name);
+            return invalid("Invalid element access syntax for non-collection column "_as + col.name);
         }
         Evaluated key = evaluate(index, ctx);
         if (is_unset(key)) {
-            return invalid(AutoString8("Invalid 'unset' value in condition"));
+            return invalid("Invalid 'unset' value in condition"_as);
         }
         if (is_null(key)) {
-            return invalid(AutoString8("Invalid null value for ") + (is_list ? "list index" : "map key"));
+            return invalid("Invalid null value for "_as + (is_list ? "list index" : "map key"));
         }
-        Optional<ColumnValue> resolved = io::resolve_evaluated(key, is_list ? type::create_basic(type::Basic::int_) : *type::contained_type(col.type, true), ctx);
+        Optional<ColumnValue> resolved = io::resolve_evaluated(
+            key, is_list ? type::create_basic(type::Basic::int_) : *type::contained_type(col.type, true), ctx
+        );
         if (!resolved) {
-            return invalid(AutoString8("Invalid element key for column ") + col.name);
+            return invalid("Invalid element key for column "_as + col.name);
         }
         condition.part = ResolvedCondition::Element{move(*resolved)};
         condition.type = *type::contained_type(col.type, false);
@@ -128,13 +136,13 @@ namespace cql::engine {
     static Optional<Failure> resolve_contains(ResolvedCondition& condition, const schema::Column& col) {
         bool keys = condition.op == Operator::contains_key;
         if (!type_matches_tag<ResolvedCondition::WholeColumn>(condition.part)) {
-            return Failure{.kind = FailureKind::SyntaxError, .message = AutoString8("CONTAINS cannot apply to an element of ") + col.name};
+            return Failure{.kind = FailureKind::SyntaxError, .message = "CONTAINS cannot apply to an element of "_as + col.name};
         }
         if (keys && !type_matches_tag<type::Map>(col.type.value)) {
-            return invalid(AutoString8("Cannot use CONTAINS KEY on non-map column ") + col.name);
+            return invalid("Cannot use CONTAINS KEY on non-map column "_as + col.name);
         }
         if (!type::is_collection(col.type)) {
-            return invalid(AutoString8("Cannot use CONTAINS on non-collection column ") + col.name);
+            return invalid("Cannot use CONTAINS on non-collection column "_as + col.name);
         }
         condition.type = *type::contained_type(col.type, keys);
         return {};
@@ -143,11 +151,11 @@ namespace cql::engine {
     static Expected<ResolvedCondition, Failure> resolve_condition(const schema::Table& tbl, const Condition& cond, const EvalContext& ctx) {
         Optional<U64> ci = schema::find_column(tbl, cond.selection.column.identifier);
         if (!ci) {
-            return fail(AutoString8("Undefined column name ") + cond.selection.column.identifier);
+            return fail("Undefined column name "_as + cond.selection.column.identifier);
         }
         const schema::Column& col = tbl.cols[*ci];
         if (col.key_kind != schema::KeyKind::None) {
-            return fail(AutoString8("PRIMARY KEY column '") + col.name + "' cannot have IF conditions");
+            return fail("PRIMARY KEY column '"_as + col.name + "' cannot have IF conditions");
         }
         if (cond.op == Operator::is_not || cond.op == Operator::like) {
             return fail_syntax(AutoString8(operator_text(cond.op)) + " is not supported in conditions");
@@ -167,7 +175,7 @@ namespace cql::engine {
             return Unexpected<Failure>{move(*failure)};
         }
         if (is_inequality(cond.op) && type::contains_duration(condition.type)) {
-            return fail(AutoString8("Slice conditions ( ") + operator_text(cond.op) + " ) are not supported on durations");
+            return fail("Slice conditions ( "_as + operator_text(cond.op) + " ) are not supported on durations");
         }
 
         DynamicArray<Evaluated> values;
@@ -208,7 +216,7 @@ namespace cql::engine {
     // ========================================================================
     // checking
     // ========================================================================
-    // Null when the column holds no such part.
+    // Null when the column holds no such part
     static ColumnValue compared_part(const ResolvedCondition& condition, const ColumnValue& column_value) {
         return visit(condition.part, [&](const auto& part) -> ColumnValue {
             using P = RemoveCVRef<decltype(part)>;

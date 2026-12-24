@@ -59,8 +59,8 @@ export namespace cql::engine {
     // database
     //   @todo guard publishing once requests run on more than one thread
     // ========================================================================
-    // The node serving the database: the address and port it listens on, which system.local
-    // reports.
+    // the node serving the database: the address and port it listens on, which system.local
+    // reports
     struct LocalNode {
         os::IPv4Address address     = os::IPV4_LOOPBACK;
         U16             native_port = 9042;

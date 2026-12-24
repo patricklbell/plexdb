@@ -15,7 +15,7 @@ using namespace cql;
 using namespace cql::test;
 
 namespace {
-    // Reading `cql` a page at a time returns the rows of one unpaged read, in the same order.
+    // reading `cql` a page at a time returns the rows of one unpaged read, in the same order
     void check_pages_match(Database& d, String8 cql) {
         INFO(cql);
         AutoString8 whole = select_text(d, cql);
@@ -26,7 +26,7 @@ namespace {
         }
     }
 
-    // One page; returns its paging state, empty after the last page.
+    // one page; returns its paging state, empty after the last page
     DynamicArray<U8> one_page(Database& d, String8 cql, U64 page_size, const DynamicArray<U8>& state, CollectedRows& rows) {
         INFO(cql);
         auto result = run_page(d, cql, {
@@ -49,7 +49,7 @@ namespace {
     }
 }
 
-TEST_CASE("Paging a table without clustering keys returns every row once", "[cql][engine][paging]") {
+TEST_CASE("paging a table without clustering keys returns every row once", "[cql.engine][paging]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v text);");
@@ -69,7 +69,7 @@ TEST_CASE("Paging a table without clustering keys returns every row once", "[cql
     CHECK(paged.page_lengths[2] == 10);
 }
 
-TEST_CASE("Paging rows of clustered partitions", "[cql][engine][paging]") {
+TEST_CASE("paging rows of clustered partitions", "[cql.engine][paging]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c1 int, c2 text, v int, s int static, PRIMARY KEY (k, c1, c2));");
@@ -103,7 +103,7 @@ TEST_CASE("Paging rows of clustered partitions", "[cql][engine][paging]") {
     check_pages_match(d, "SELECT * FROM ks.t WHERE c1 = 2 ALLOW FILTERING;");
 }
 
-TEST_CASE("LIMIT and PER PARTITION LIMIT hold across pages", "[cql][engine][paging]") {
+TEST_CASE("LIMIT and PER PARTITION LIMIT hold across pages", "[cql.engine][paging]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, v int, PRIMARY KEY (k, c));");
@@ -124,7 +124,7 @@ TEST_CASE("LIMIT and PER PARTITION LIMIT hold across pages", "[cql][engine][pagi
     CHECK(limited.page_lengths.length == 2);
 }
 
-TEST_CASE("Paging grouped results counts groups", "[cql][engine][paging]") {
+TEST_CASE("paging grouped results counts groups", "[cql.engine][paging]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c1 int, c2 int, v int, PRIMARY KEY (k, c1, c2));");
@@ -152,7 +152,7 @@ TEST_CASE("Paging grouped results counts groups", "[cql][engine][paging]") {
     CHECK(count.page_lengths.length == 1);
 }
 
-TEST_CASE("Paging secondary index queries", "[cql][engine][paging]") {
+TEST_CASE("paging secondary index queries", "[cql.engine][paging]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, v int, s int static, tags set<int>, PRIMARY KEY (k, c));");
@@ -172,7 +172,7 @@ TEST_CASE("Paging secondary index queries", "[cql][engine][paging]") {
     check_pages_match(d, "SELECT * FROM ks.t WHERE v = 1 LIMIT 5;");
 }
 
-TEST_CASE("Paging generated tables", "[cql][engine][paging]") {
+TEST_CASE("paging generated tables", "[cql.engine][paging]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, d int, PRIMARY KEY (k, c));");
@@ -180,7 +180,7 @@ TEST_CASE("Paging generated tables", "[cql][engine][paging]") {
     check_pages_match(d, "SELECT column_name FROM system_schema.columns WHERE keyspace_name = 'ks' AND table_name = 't';");
 }
 
-TEST_CASE("Writes between pages are seen after the cursor and never repeat a row", "[cql][engine][paging]") {
+TEST_CASE("writes between pages are seen after the cursor and never repeat a row", "[cql.engine][paging]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, v int, PRIMARY KEY (k, c));");
@@ -231,7 +231,7 @@ TEST_CASE("Writes between pages are seen after the cursor and never repeat a row
     CHECK(total == 6);
 }
 
-TEST_CASE("A paging state that does not fit the query is rejected", "[cql][engine][paging]") {
+TEST_CASE("a paging state that does not fit the query is rejected", "[cql.engine][paging]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, v int, PRIMARY KEY (k, c));");

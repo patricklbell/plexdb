@@ -11,7 +11,7 @@ using namespace plexdb;
 using namespace cql;
 using namespace cql::test;
 
-TEST_CASE("JSON values round-trip through INSERT JSON and SELECT JSON", "[cql][engine][json]") {
+TEST_CASE("JSON values round-trip through INSERT JSON and SELECT JSON", "[cql.engine][json]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TYPE ks.p (a int, \"Foo\" text);");
@@ -49,7 +49,7 @@ TEST_CASE("JSON values round-trip through INSERT JSON and SELECT JSON", "[cql][e
     }
 }
 
-TEST_CASE("An empty non-frozen collection is stored as null", "[cql][engine][json]") {
+TEST_CASE("an empty non-frozen collection is stored as null", "[cql.engine][json]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, l list<int>, fl frozen<list<int>>);");

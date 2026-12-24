@@ -9,7 +9,7 @@ import cql.language.statements;
 import cql.language.term_text;
 
 namespace cql::planner {
-    // Cassandra's name for the kind of a constant.
+    // Cassandra's name for the kind of a constant
     static String8 constant_kind(const Literal& lit) {
         return visit(lit.value, [](const auto& v) -> String8 {
             using T = RemoveCVRef<decltype(v)>;
@@ -38,16 +38,16 @@ namespace cql::planner {
         if (Optional<ColumnValue> resolved = io::resolve_evaluated(value, type, ctx)) {
             return move(*resolved);
         }
-        AutoString8 receiver = AutoString8(" for \"") + name + "\" of type " + to_str(type);
+        AutoString8 receiver = " for \""_as + name + "\" of type " + to_str(type);
         if (type_matches_tag<Literal>(value.value)) {
             const Literal& lit  = get<Literal>(value.value);
             AutoString8    text = type_matches_tag<AutoString8>(lit.value) ? get<AutoString8>(lit.value) : term_text(Term{.value = lit});
-            return Unexpected<AutoString8>{AutoString8("Invalid ") + constant_kind(lit) + " constant (" + text + ")" + receiver};
+            return Unexpected<AutoString8>{"Invalid "_as + constant_kind(lit) + " constant (" + text + ")" + receiver};
         }
         if (type_matches_tag<type::Vector>(type.value)) {
-            return Unexpected<AutoString8>{AutoString8("Invalid vector literal for ") + name + " of type " + to_str(type)};
+            return Unexpected<AutoString8>{"Invalid vector literal for "_as + name + " of type " + to_str(type)};
         }
-        return Unexpected<AutoString8>{AutoString8("Invalid value") + receiver};
+        return Unexpected<AutoString8>{"Invalid value"_as + receiver};
     }
 
     Optional<AutoString8> type_hint_error(Optional<type::Basic> hint, const schema::Column& col) {
@@ -55,15 +55,15 @@ namespace cql::planner {
         if (!hint || !receiver || type_compatible_for_assignment(*hint, *receiver)) {
             return {};
         }
-        return AutoString8("Cannot assign value of type ") + to_str(*hint) + " to column " + col.name + " of type " + to_str(*receiver);
+        return "Cannot assign value of type "_as + to_str(*hint) + " to column " + col.name + " of type " + to_str(*receiver);
     }
 
     Optional<AutoString8> key_value_error(const schema::Column& col, const ColumnValue& value) {
         if (type_matches_tag<Null>(value)) {
-            return AutoString8("Invalid null value in condition for column ") + col.name;
+            return "Invalid null value in condition for column "_as + col.name;
         }
         if (type_matches_tag<Empty>(value)) {
-            return col.key_kind == schema::KeyKind::PartitionKey ? AutoString8("Key may not be empty") : AutoString8("Invalid empty value for clustering column ") + col.name;
+            return col.key_kind == schema::KeyKind::PartitionKey ? "Key may not be empty"_as : "Invalid empty value for clustering column "_as + col.name;
         }
         return {};
     }

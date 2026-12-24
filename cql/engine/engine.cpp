@@ -70,7 +70,7 @@ namespace cql::engine {
         return KeyspaceSet{.keyspace = AutoString8(stmt.keyspace)};
     }
 
-    // A read transaction and the schema its snapshot sees.
+    // a read transaction and the schema its snapshot sees
     struct ReadSnapshot {
         pager::ReadTx tx;
         SchemaPin     schema;
@@ -83,20 +83,29 @@ namespace cql::engine {
         co_return ReadSnapshot{.tx = move(tx), .schema = move(schema)};
     }
 
-    static coroutine::Task<ExecutionResult> execute_read(Database& database, const Select& stmt, String8 keyspace, RowSink sink, PageRequest page) {
+    static coroutine::Task<ExecutionResult> execute_read(
+        Database& database, const Select& stmt, String8 keyspace, RowSink sink, PageRequest page
+    ) {
         ReadSnapshot snapshot = co_await begin_read(database);
-        co_return co_await execute_select(database.node, snapshot.schema.version->schema, snapshot.tx.handle, stmt, EvalContext{}, keyspace, sink, page);
+        co_return co_await execute_select(
+            database.node, snapshot.schema.version->schema, snapshot.tx.handle, stmt, EvalContext{}, keyspace, sink,
+            page
+        );
     }
 
     template<typename T>
-    static coroutine::Task<ExecutionResult> execute_write(Database& database, const T& stmt, String8 keyspace, RowSink sink, RequestOptions options) {
+    static coroutine::Task<ExecutionResult> execute_write(
+        Database& database, const T& stmt, String8 keyspace, RowSink sink, RequestOptions options
+    ) {
         // @note writers run one at a time and see every earlier commit, so they use the newest version
         pager::WriteTx tx     = co_await pager::begin_write(*database.pager);
         SchemaPin      schema = pin(database.schemas);
         // @note taken once the transaction begins, so server timestamps follow commit order
         WriteTime             time{.timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.timestamp_clock), .now_ms = S64(os::unix_ms_now())};
         Optional<AutoString8> call_error;
-        ExecutionResult       result = co_await execute_mutation(schema.version->schema, tx.handle, EvalContext{.call_error = &call_error}, time, keyspace, sink, stmt);
+        ExecutionResult       result = co_await execute_mutation(
+            schema.version->schema, tx.handle, EvalContext{.call_error = &call_error}, time, keyspace, sink, stmt
+        );
         if (call_error && !type_matches_tag<Failure>(result)) {
             result = Failure{.kind = FailureKind::Invalid, .message = move(*call_error)};
         }
@@ -108,10 +117,13 @@ namespace cql::engine {
         co_return result;
     }
 
-    // Gives the role that created a keyspace or table every permission on it, and removes every
-    // role's permissions on what was dropped.
-    template<typename T>
-    static coroutine::Task<void> update_permissions(const schema::Schema& schema, pager::WriteHandle tx, Optional<String8> user, String8 session_keyspace, const T& stmt) {
+    // gives the role that created a keyspace or table every permission on it, and removes every
+    // role's permissions on what was dropped
+    static coroutine::Task<void> update_permissions(
+        const schema::Schema& schema, pager::WriteHandle tx, Optional<String8> user, String8 session_keyspace,
+        const auto& stmt
+    ) {
+        using T = Decay<decltype(stmt)>;
         if constexpr (SameAs<T, CreateKeyspace> || SameAs<T, CreateTable>) {
             if (user) {
                 auth::Resource created;
@@ -126,13 +138,18 @@ namespace cql::engine {
             co_await auth::remove_permissions_within(schema, tx, auth::keyspace_resource(stmt.keyspace));
             co_await auth::remove_permissions_within(schema, tx, auth::keyspace_functions(stmt.keyspace));
         } else if constexpr (SameAs<T, DropTable>) {
-            co_await auth::remove_permissions_within(schema, tx, auth::table_resource(statement_keyspace(stmt.table.keyspace_name, session_keyspace), stmt.table.table_name));
+            co_await auth::remove_permissions_within(
+                schema, tx,
+                auth::table_resource(statement_keyspace(stmt.table.keyspace_name, session_keyspace), stmt.table.table_name)
+            );
         }
         co_return;
     }
 
     template<typename T>
-    static coroutine::Task<ExecutionResult> execute_schema_change(Database& database, const T& stmt, String8 keyspace, RequestOptions options) {
+    static coroutine::Task<ExecutionResult> execute_schema_change(
+        Database& database, const T& stmt, String8 keyspace, RequestOptions options
+    ) {
         pager::WriteTx         tx      = co_await pager::begin_write(*database.pager);
         SchemaPin              current = pin(database.schemas);
         schema::store::Changes changes;
@@ -182,7 +199,9 @@ namespace cql::engine {
         co_return result;
     }
 
-    static coroutine::Task<ExecutionResult> execute_role_read(Database& database, const auto& stmt, String8 keyspace, RowSink sink, String8 user) {
+    static coroutine::Task<ExecutionResult> execute_role_read(
+        Database& database, const auto& stmt, String8 keyspace, RowSink sink, String8 user
+    ) {
         ReadSnapshot    snapshot = co_await begin_read(database);
         const auto&     schema   = snapshot.schema.version->schema;
         auth::Principal actor    = co_await auth::load_principal(schema, snapshot.tx.handle, user);
@@ -222,7 +241,7 @@ namespace cql::engine {
                 co_return co_await execute_schema_change(database, stmt, keyspace, options);
             } else {
                 if (!options.user) {
-                    co_return auth::unauthorized(AutoString8("You have to be logged in and not anonymous to perform this request"));
+                    co_return auth::unauthorized("You have to be logged in and not anonymous to perform this request"_as);
                 }
                 if constexpr (access == StatementAccess::RoleRead) {
                     co_return co_await execute_role_read(database, stmt, keyspace, sink, *options.user);

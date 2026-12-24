@@ -18,7 +18,7 @@ namespace {
     }
 }
 
-TEST_CASE("Aggregates fold the selected rows into one", "[cql][engine][selection]") {
+TEST_CASE("aggregates fold the selected rows into one", "[cql.engine][selection]") {
     Database d;
     create(d, "CREATE TABLE ks.t (a int, b int, c double, d decimal, primary key (a, b));");
 
@@ -42,7 +42,7 @@ TEST_CASE("Aggregates fold the selected rows into one", "[cql][engine][selection
     }
 }
 
-TEST_CASE("GROUP BY aggregates each group of a primary key prefix", "[cql][engine][selection]") {
+TEST_CASE("GROUP BY aggregates each group of a primary key prefix", "[cql.engine][selection]") {
     Database d;
     create(d, "CREATE TABLE ks.t (a int, b int, c int, v int, primary key (a, b, c));");
     exec(d, "INSERT INTO ks.t (a, b, c, v) VALUES (1, 1, 1, 10);");
@@ -60,7 +60,7 @@ TEST_CASE("GROUP BY aggregates each group of a primary key prefix", "[cql][engin
     CHECK(contains(failure_of(d, "SELECT count(*) FROM ks.t GROUP BY b;").message, "following their declared order"));
 }
 
-TEST_CASE("Selectors reach into casts, fields, elements and nested calls", "[cql][engine][selection]") {
+TEST_CASE("selectors reach into casts, fields, elements and nested calls", "[cql.engine][selection]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TYPE ks.point (x int, y int);");
@@ -81,7 +81,7 @@ TEST_CASE("Selectors reach into casts, fields, elements and nested calls", "[cql
     CHECK(contains(failure_of(d, "SELECT blobAsInt(0x0001) FROM ks.t;").message, "is not a valid binary representation for type int"));
 }
 
-TEST_CASE("A function in a value takes and gives typed values", "[cql][engine][selection]") {
+TEST_CASE("a function in a value takes and gives typed values", "[cql.engine][selection]") {
     Database d;
     create(d, "CREATE TABLE ks.t (k int PRIMARY KEY, d date, n bigint, u uuid, v varint);");
 

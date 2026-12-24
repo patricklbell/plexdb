@@ -20,7 +20,7 @@ export namespace cql::parsers {
 
     ParseResult parse(String8 bytes);
 
-    // A CQL constant such as `-12`, `0x0f` or `6h40m`; empty when `text` is not one.
+    // a CQL constant such as `-12`, `0x0f` or `6h40m`; empty when `text` is not one
     Optional<Literal> parse_constant(String8 text);
 
     // A CQL type such as `frozen<map<text, int>>`; empty when `text` is not one.

@@ -159,8 +159,8 @@ namespace cql::password {
         finish(h, out);
     }
 
-    // The inner and outer states of HMAC-SHA256 (RFC 2104) under `key`, each having absorbed its
-    // padded key.
+    // the inner and outer states of HMAC-SHA256 (RFC 2104) under `key`, each having absorbed its
+    // padded key
     struct Hmac {
         Sha256 inner;
         Sha256 outer;
@@ -197,7 +197,7 @@ namespace cql::password {
         finish(outer, out);
     }
 
-    // One block of PBKDF2 output, which is the whole of a key as long as the digest.
+    // one block of PBKDF2 output, which is the whole of a key as long as the digest
     static void pbkdf2(String8 password, const U8* salt, U64 salt_length, U32 iterations, U8 (&out)[SHA256_BYTE_COUNT]) {
         Hmac keyed = hmac_keyed(password);
         U8   first[SALT_BYTE_COUNT + 4];
@@ -226,17 +226,13 @@ namespace cql::password {
         if (text.length != length * 2) {
             return false;
         }
-        auto nibble = [](char c) -> S32 {
-            return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
-                                                                         : -1;
-        };
         for (U64 i = 0; i < length; i++) {
-            S32 hi = nibble(text.data[2 * i]);
-            S32 lo = nibble(text.data[2 * i + 1]);
-            if (hi < 0 || lo < 0) {
+            Optional<U8> hi = hex_digit(text.data[2 * i]);
+            Optional<U8> lo = hex_digit(text.data[2 * i + 1]);
+            if (!hi || !lo) {
                 return false;
             }
-            out[i] = U8(hi << 4 | lo);
+            out[i] = U8(*hi << 4 | *lo);
         }
         return true;
     }

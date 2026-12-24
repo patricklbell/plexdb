@@ -9,7 +9,7 @@ import plexdb.os;
 import cql.column_types;
 
 namespace cql::column_types {
-    // A version-1 UUID counts 100ns ticks from 1582-10-15.
+    // a version-1 UUID counts 100ns ticks from 1582-10-15
     constexpr S64 UUID_EPOCH_OFFSET_TICKS = 122192928000000000LL;
     constexpr S64 TICKS_PER_MS            = 10000;
 

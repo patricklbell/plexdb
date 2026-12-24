@@ -27,7 +27,10 @@ namespace cql::clustering_compare {
             // @profile a frozen collection, tuple or UDT component is decoded to compare it
             S32 cmp = type_matches_tag<type::Basic>(type.value)
                         ? codec::compare_stored(a.ptr + pos_a, size_a, b.ptr + pos_b, size_b, get<type::Basic>(type.value))
-                        : compare_typed_values(codec::decode_stored(a.ptr + pos_a, size_a, type), codec::decode_stored(b.ptr + pos_b, size_b, type), type);
+                        : compare_typed_values(
+                              codec::decode_stored(a.ptr + pos_a, size_a, type),
+                              codec::decode_stored(b.ptr + pos_b, size_b, type), type
+                          );
             pos_a   = U16(pos_a + size_a);
             pos_b   = U16(pos_b + size_b);
             if (this->columns[i].direction == Sort::DESC) {

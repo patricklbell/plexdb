@@ -116,21 +116,21 @@ namespace cql::engine::auth {
     AutoString8 to_key(const Resource& r) {
         switch (r.kind) {
             case ResourceKind::AllKeyspaces:
-                return AutoString8("data");
+                return "data"_as;
             case ResourceKind::Keyspace:
-                return AutoString8("data/") + r.keyspace;
+                return "data/"_as + r.keyspace;
             case ResourceKind::Table:
-                return AutoString8("data/") + r.keyspace + "/" + r.name;
+                return "data/"_as + r.keyspace + "/" + r.name;
             case ResourceKind::AllRoles:
-                return AutoString8("roles");
+                return "roles"_as;
             case ResourceKind::Role:
-                return AutoString8("roles/") + r.name;
+                return "roles/"_as + r.name;
             case ResourceKind::AllFunctions:
-                return AutoString8("functions");
+                return "functions"_as;
             case ResourceKind::KeyspaceFunctions:
-                return AutoString8("functions/") + r.keyspace;
+                return "functions/"_as + r.keyspace;
             case ResourceKind::Function:
-                return AutoString8("functions/") + r.keyspace + "/" + r.name + "(" + r.arguments + ")";
+                return "functions/"_as + r.keyspace + "/" + r.name + "(" + r.arguments + ")";
         }
         return {};
     }
@@ -171,21 +171,21 @@ namespace cql::engine::auth {
     AutoString8 display_name(const Resource& r) {
         switch (r.kind) {
             case ResourceKind::AllKeyspaces:
-                return AutoString8("<all keyspaces>");
+                return "<all keyspaces>"_as;
             case ResourceKind::Keyspace:
-                return AutoString8("<keyspace ") + r.keyspace + ">";
+                return "<keyspace "_as + r.keyspace + ">";
             case ResourceKind::Table:
-                return AutoString8("<table ") + r.keyspace + "." + r.name + ">";
+                return "<table "_as + r.keyspace + "." + r.name + ">";
             case ResourceKind::AllRoles:
-                return AutoString8("<all roles>");
+                return "<all roles>"_as;
             case ResourceKind::Role:
-                return AutoString8("<role ") + r.name + ">";
+                return "<role "_as + r.name + ">";
             case ResourceKind::AllFunctions:
-                return AutoString8("<all functions>");
+                return "<all functions>"_as;
             case ResourceKind::KeyspaceFunctions:
-                return AutoString8("<all functions in ") + r.keyspace + ">";
+                return "<all functions in "_as + r.keyspace + ">";
             case ResourceKind::Function:
-                return AutoString8("<function ") + r.keyspace + "." + r.name + "(" + r.arguments + ")>";
+                return "<function "_as + r.keyspace + "." + r.name + "(" + r.arguments + ")>";
         }
         return {};
     }

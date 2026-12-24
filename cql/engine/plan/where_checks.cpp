@@ -27,12 +27,12 @@ namespace cql::planner {
     }
 
     static AutoString8 undefined_column(const ColumnName& name) {
-        return AutoString8("Undefined column name ") + name.identifier;
+        return "Undefined column name "_as + name.identifier;
     }
 
     // ========================================================================
     // unset values
-    //   Unset leaves a column unchanged where one is assigned, so it means nothing in a condition.
+    //   Unset leaves a column unchanged where one is assigned, so it means nothing in a condition
     // ========================================================================
     static bool contains_unset(const Term& term, const EvalContext& ctx);
 
@@ -92,7 +92,7 @@ namespace cql::planner {
                 }
             }
         }
-        return AutoString8("Invalid unset value in where clause");
+        return "Invalid unset value in where clause"_as;
     }
 
     // ========================================================================
@@ -109,13 +109,13 @@ namespace cql::planner {
         bool is_start    = op == Operator::gt || op == Operator::ge;
         bool is_end      = op == Operator::lt || op == Operator::le;
         if ((is_equality && (seen.start || seen.end)) || ((is_start || is_end) && seen.equality)) {
-            return AutoString8("Column \"") + name + "\" cannot be restricted by both an equality and an inequality relation";
+            return "Column \""_as + name + "\" cannot be restricted by both an equality and an inequality relation";
         }
         if (is_equality && seen.equality) {
             return AutoString8(name) + " cannot be restricted by more than one relation if it includes an Equal";
         }
         if ((is_start && seen.start) || (is_end && seen.end)) {
-            return AutoString8("More than one restriction was found for the ") + (is_start ? "start" : "end") + " bound on " + name;
+            return "More than one restriction was found for the "_as + (is_start ? "start" : "end") + " bound on " + name;
         }
         seen.equality |= is_equality;
         seen.start |= is_start;
@@ -153,7 +153,7 @@ namespace cql::planner {
             U64 first = *key_position(tbl, tbl.clustering_key_col_indices, get<TupleRelation>(relation.value).columns[0].identifier);
             for (U64 i = 0; i < first; i++) {
                 if (!seen[tbl.clustering_key_col_indices[i]].equality) {
-                    return AutoString8("Multi-column slice restrictions cannot be used for filtering.");
+                    return "Multi-column slice restrictions cannot be used for filtering."_as;
                 }
             }
         }
@@ -176,16 +176,16 @@ namespace cql::planner {
             case Operator::is_not:
                 return AutoString8(col.name) + " IS NOT NULL is only supported in materialized view creation";
             case Operator::like:
-                return AutoString8("LIKE restriction is only supported on properly indexed columns. ") + col.name + " LIKE ? is not valid.";
+                return "LIKE restriction is only supported on properly indexed columns. "_as + col.name + " LIKE ? is not valid.";
             case Operator::contains_key:
-                return type::contained_type(col.type, true) ? Optional<AutoString8>{} : AutoString8("Cannot use CONTAINS KEY on non-map column ") + col.name;
+                return type::contained_type(col.type, true) ? Optional<AutoString8>{} : "Cannot use CONTAINS KEY on non-map column "_as + col.name;
             case Operator::contains:
-                return type::contained_type(col.type, false) ? Optional<AutoString8>{} : AutoString8("Cannot use CONTAINS on non-collection column ") + col.name;
+                return type::contained_type(col.type, false) ? Optional<AutoString8>{} : "Cannot use CONTAINS on non-collection column "_as + col.name;
             default:
                 break;
         }
         if (type::is_collection(col.type) && type::is_multi_cell(col.type)) {
-            return AutoString8("Collection column '") + col.name + "' (" + to_str(col.type) + ") cannot be restricted by a '" + operator_text(op) + "' relation";
+            return "Collection column '"_as + col.name + "' (" + to_str(col.type) + ") cannot be restricted by a '" + operator_text(op) + "' relation";
         }
         return {};
     }
@@ -203,9 +203,12 @@ namespace cql::planner {
         if (r.operator_ != Operator::in) {
             return compared_value_error(value, col, ctx);
         }
-        const DynamicArray<Term>* elements = type_matches_tag<TupleLiteral>(value.value)        ? &get<TupleLiteral>(value.value).elements
-                                           : type_matches_tag<ListOrVectorLiteral>(value.value) ? &get<ListOrVectorLiteral>(value.value).elements
-                                                                                                : nullptr;
+        const DynamicArray<Term>* elements = nullptr;
+        if (type_matches_tag<TupleLiteral>(value.value)) {
+            elements = &get<TupleLiteral>(value.value).elements;
+        } else if (type_matches_tag<ListOrVectorLiteral>(value.value)) {
+            elements = &get<ListOrVectorLiteral>(value.value).elements;
+        }
         for (U64 i = 0; elements != nullptr && i < elements->length; i++) {
             Evaluated element = evaluate((*elements)[i], ctx);
             // @note a null in an IN list matches nothing
@@ -224,7 +227,7 @@ namespace cql::planner {
         for (const ColumnName& column : r.columns) {
             U64 position = *key_position(tbl, tbl.clustering_key_col_indices, column.identifier);
             if (previous && position != *previous + 1) {
-                return AutoString8("Clustering columns must appear in the PRIMARY KEY order in multi-column relations");
+                return "Clustering columns must appear in the PRIMARY KEY order in multi-column relations"_as;
             }
             previous = position;
         }
@@ -232,7 +235,7 @@ namespace cql::planner {
             return compared_value_error(evaluate(term, ctx), tbl.cols[*schema::find_column(tbl, r.columns[i].identifier)], ctx);
         };
         auto length_error = [&](U64 length) {
-            return AutoString8("Expected ") + to_str(r.columns.length) + " elements in value tuple, but got " + to_str(length);
+            return "Expected "_as + to_str(r.columns.length) + " elements in value tuple, but got " + to_str(length);
         };
         if (r.operator_ != Operator::in) {
             if (!tuple_rhs_is_compatible(r)) {
@@ -266,14 +269,14 @@ namespace cql::planner {
         return {};
     }
 
-    // token(...) names every partition key column, in order.
+    // token(...) names every partition key column, in order
     static Optional<AutoString8> relation_error(const TokenRelation& r, const schema::Table& tbl, const EvalContext&) {
         const DynamicArray<U64>& key      = tbl.partition_key_col_indices;
         bool                     in_order = r.columns.length == key.length;
         for (U64 i = 0; i < r.columns.length; i++) {
             Optional<U64> position = key_position(tbl, key, r.columns[i].identifier);
             if (!position) {
-                return AutoString8("The token() function is only supported on the partition key, found on ") + r.columns[i].identifier;
+                return "The token() function is only supported on the partition key, found on "_as + r.columns[i].identifier;
             }
             in_order = in_order && *position == i;
         }
@@ -281,13 +284,13 @@ namespace cql::planner {
             return {};
         }
         if (r.columns.length != key.length) {
-            return AutoString8("The token() function must be applied to all partition key components or none of them");
+            return "The token() function must be applied to all partition key components or none of them"_as;
         }
         AutoString8 names{""};
         for (U64 i = 0; i < key.length; i++) {
             names = names + (i > 0 ? ", " : "") + tbl.cols[key[i]].name;
         }
-        return AutoString8("The token function arguments must be in the partition key order: ") + names;
+        return "The token function arguments must be in the partition key order: "_as + names;
     }
 
     static Optional<AutoString8> relation_error(const SubscriptRelation& r, const schema::Table& tbl, const EvalContext& ctx) {
@@ -297,12 +300,12 @@ namespace cql::planner {
         }
         const auto& map = get<type::Map>(col.type.value);
         if (map.frozen) {
-            return AutoString8("Map-entry equality predicates on frozen map column ") + col.name + " are not supported";
+            return "Map-entry equality predicates on frozen map column "_as + col.name + " are not supported";
         }
-        if (auto key = resolve_value(evaluate(r.subscript, ctx), AutoString8("key(") + col.name + ")", map.key, ctx); !key) {
+        if (auto key = resolve_value(evaluate(r.subscript, ctx), "key("_as + col.name + ")", map.key, ctx); !key) {
             return move(key.error());
         }
-        if (auto value = resolve_value(evaluate(r.value, ctx), AutoString8("value(") + col.name + ")", map.value, ctx); !value) {
+        if (auto value = resolve_value(evaluate(r.value, ctx), "value("_as + col.name + ")", map.value, ctx); !value) {
             return move(value.error());
         }
         return {};
@@ -318,7 +321,7 @@ namespace cql::planner {
                         return undefined_column(column);
                     }
                     if (SameAs<T, TupleRelation> && tbl.cols[*ci].key_kind != schema::KeyKind::ClusteringKey) {
-                        return AutoString8("Multi-column relations can only be applied to clustering columns but was applied to: ") + tbl.cols[*ci].name;
+                        return "Multi-column relations can only be applied to clustering columns but was applied to: "_as + tbl.cols[*ci].name;
                     }
                 }
                 return {};
@@ -357,7 +360,7 @@ namespace cql::planner {
     // statements
     // ========================================================================
     // SELECT DISTINCT reads whole partitions, so WHERE restricts only the partition key and static
-    // columns.
+    // columns
     static bool restricts_whole_partitions(const WhereClause& where, const schema::Table& tbl) {
         for (const auto& relation : where.relations) {
             if (type_matches_tag<TupleRelation>(relation.value)) {
@@ -387,15 +390,15 @@ namespace cql::planner {
             const auto&           r   = get<ColumnRelation>(relation.value);
             const schema::Column& col = tbl.cols[*schema::find_column(tbl, r.column.identifier)];
             if (type::is_counter(col.type) && is_null(evaluate(r.value, ctx))) {
-                return AutoString8("Invalid null value for counter increment/decrement");
+                return "Invalid null value for counter increment/decrement"_as;
             }
             // @note durations have no order, inside a collection, tuple or user type as well
             if (is_inequality(r.operator_) && type::contains_duration(col.type)) {
-                return AutoString8("Slice restrictions are not supported on duration columns");
+                return "Slice restrictions are not supported on duration columns"_as;
             }
         }
         if (stmt.transform && *stmt.transform == Select::Transform::UNIQUE && !restricts_whole_partitions(*stmt.where, tbl)) {
-            return AutoString8("SELECT DISTINCT with WHERE clause only supports restriction by partition key and/or static columns.");
+            return "SELECT DISTINCT with WHERE clause only supports restriction by partition key and/or static columns."_as;
         }
         return {};
     }
@@ -406,10 +409,10 @@ namespace cql::planner {
         }
         for (const auto& relation : where.relations) {
             if (type_matches_tag<TokenRelation>(relation.value)) {
-                return AutoString8("The token function cannot be used in WHERE clauses for UPDATE");
+                return "The token function cannot be used in WHERE clauses for UPDATE"_as;
             }
             if (type_matches_tag<SubscriptRelation>(relation.value)) {
-                return AutoString8("Non PRIMARY KEY columns found in where clause: ") + get<SubscriptRelation>(relation.value).column.identifier;
+                return "Non PRIMARY KEY columns found in where clause: "_as + get<SubscriptRelation>(relation.value).column.identifier;
             }
             if (!type_matches_tag<ColumnRelation>(relation.value)) {
                 continue;
@@ -418,18 +421,18 @@ namespace cql::planner {
             const schema::Column& col = tbl.cols[*schema::find_column(tbl, r.column.identifier)];
             switch (col.key_kind) {
                 case schema::KeyKind::None:
-                    return AutoString8("Non PRIMARY KEY columns found in where clause: ") + r.column.identifier;
+                    return "Non PRIMARY KEY columns found in where clause: "_as + r.column.identifier;
                 case schema::KeyKind::ClusteringKey:
                     if (r.operator_ == Operator::contains || r.operator_ == Operator::contains_key) {
-                        return AutoString8("Cannot restrict clustering column ") + r.column.identifier + " by a " + operator_text(r.operator_) + " relation in a modification statement";
+                        return "Cannot restrict clustering column "_as + r.column.identifier + " by a " + operator_text(r.operator_) + " relation in a modification statement";
                     }
                     if (r.operator_ == Operator::ne) {
-                        return AutoString8("Unsupported \"!=\" relation: ") + r.column.identifier + " != " + term_text(r.value);
+                        return "Unsupported \"!=\" relation: "_as + r.column.identifier + " != " + term_text(r.value);
                     }
                     break;
                 case schema::KeyKind::PartitionKey:
                     if (r.operator_ != Operator::eq && r.operator_ != Operator::in) {
-                        return AutoString8("Only EQ and IN relation are supported on the partition key (unless you use the token() function)");
+                        return "Only EQ and IN relation are supported on the partition key (unless you use the token() function)"_as;
                     }
                     break;
             }

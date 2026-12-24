@@ -12,7 +12,7 @@ using namespace cql;
 using namespace cql::test;
 
 namespace {
-    // One partition with a row for each (a, b, c) of 0..1.
+    // one partition with a row for each (a, b, c) of 0..1
     void create_rows(Database& d, String8 clustering_order) {
         create_keyspace(d);
         exec(d, AutoString8("CREATE TABLE ks.t (k int, a int, b int, c int, v int, m map<int, int>, l list<int>, PRIMARY KEY (k, a, b, c))") + clustering_order + ";");
@@ -21,7 +21,7 @@ namespace {
         }
     }
 
-    // The digits of each row's clustering key, in ascending order.
+    // the digits of each row's clustering key, in ascending order
     AutoString8 rows_left(Database& d) {
         DynamicArray<AutoString8> rows = select(d, "SELECT a, b, c FROM ks.t WHERE k = 0;").rows;
         for (AutoString8& row : rows) {
@@ -34,7 +34,7 @@ namespace {
     const String8 EVERY_ROW = "000 001 010 011 100 101 110 111";
 }
 
-TEST_CASE("DELETE removes exactly the rows its WHERE clause selects", "[cql][engine][mutations]") {
+TEST_CASE("DELETE removes exactly the rows its WHERE clause selects", "[cql.engine][mutations]") {
     struct Case {
         String8 where;
         String8 left;
@@ -67,7 +67,7 @@ TEST_CASE("DELETE removes exactly the rows its WHERE clause selects", "[cql][eng
     }
 }
 
-TEST_CASE("DELETE rejects a WHERE clause that selects no range of rows", "[cql][engine][mutations]") {
+TEST_CASE("DELETE rejects a WHERE clause that selects no range of rows", "[cql.engine][mutations]") {
     Database d;
     create_rows(d, " WITH CLUSTERING ORDER BY (a ASC, b DESC, c ASC)");
     CHECK(failure_of(d, "DELETE FROM ks.t WHERE a = 0;").message == "Some partition key parts are missing: k");
@@ -78,7 +78,7 @@ TEST_CASE("DELETE rejects a WHERE clause that selects no range of rows", "[cql][
     CHECK(rows_left(d) == EVERY_ROW);
 }
 
-TEST_CASE("UPDATE rejects values and keys that do not fit their column", "[cql][engine][mutations]") {
+TEST_CASE("UPDATE rejects values and keys that do not fit their column", "[cql.engine][mutations]") {
     Database d;
     create_rows(d, "");
     auto update = [](String8 assignment) {
@@ -93,7 +93,7 @@ TEST_CASE("UPDATE rejects values and keys that do not fit their column", "[cql][
     CHECK(select_text(d, "SELECT v, m, l FROM ks.t WHERE k = 0 AND a = 0 AND b = 0 AND c = 0;") == "1, null, null");
 }
 
-TEST_CASE("The changes an UPDATE makes to one map reconcile whatever their order", "[cql][engine][mutations]") {
+TEST_CASE("the changes an UPDATE makes to one map reconcile whatever their order", "[cql.engine][mutations]") {
     Database d;
     create_rows(d, "");
     auto map_after = [&](String8 assignments) {
@@ -107,7 +107,7 @@ TEST_CASE("The changes an UPDATE makes to one map reconcile whatever their order
     CHECK(map_after("m[1] = 5, m[1] = 4") == "{1: 5, 2: 2}");
 }
 
-TEST_CASE("A frozen collection set to null is null and set to empty is empty", "[cql][engine][mutation]") {
+TEST_CASE("a frozen collection set to null is null and set to empty is empty", "[cql.engine][mutation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, m frozen<map<int, int>>, s frozen<set<int>>);");
@@ -121,7 +121,7 @@ TEST_CASE("A frozen collection set to null is null and set to empty is empty", "
     CHECK(select_text(d, "SELECT m, s FROM ks.t;") == "null, null");
 }
 
-TEST_CASE("An invalid value or condition is reported before a missing key column", "[cql][engine][mutation]") {
+TEST_CASE("an invalid value or condition is reported before a missing key column", "[cql.engine][mutation]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, v text, t frozen<tuple<int, text>>, PRIMARY KEY (k, c));");

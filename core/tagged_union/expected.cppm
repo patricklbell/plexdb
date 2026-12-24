@@ -9,7 +9,7 @@ export namespace plexdb {
         E error;
     };
 
-    // A value, or why there is none.
+    // a value, or why there is none
     template<typename T, typename E>
     struct Expected {
         TaggedUnion<T, Unexpected<E>> value_or_error;

@@ -186,9 +186,8 @@ namespace cql::codec {
                 append_vector_element(out, e.value, vec.element);
             }
         } else {
-            // @note one [bytes] per field and no count. A UDT value omits its trailing null fields,
-            // which the native protocol allows, so a value is encoded the same before and after
-            // ALTER TYPE ADD and keys holding it stay equal.
+            // one [bytes] per field and no count
+            // @note trailing null UDT fields are omitted so keys stay equal after ALTER TYPE ADD
             const bool        is_tuple    = type_matches_tag<type::Tuple>(t.value);
             const type::Type* field_types = is_tuple ? get<type::Tuple>(t.value).elements.ptr : get<type::UdtRef>(t.value).udt->field_types.ptr;
             U64               field_count = is_tuple ? get<type::Tuple>(t.value).elements.length : get<type::UdtRef>(t.value).udt->field_types.length;

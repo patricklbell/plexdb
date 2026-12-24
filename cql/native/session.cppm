@@ -35,6 +35,8 @@ export namespace cql::native {
     coroutine::Task<bool> admit(Connection& c, const Session& session, S16 stream, U8 op);
 
     // OPTIONS, STARTUP, AUTH_RESPONSE or REGISTER. With `authentication`, a client logs in as a
-    // role of `database`.
-    coroutine::Task<> handle_session_message(Connection& c, Session& session, engine::Database& database, bool authentication, S16 stream, U8 op, Reader& r);
+    // role of `database`
+    coroutine::Task<> handle_session_message(
+        Connection& c, Session& session, engine::Database& database, bool authentication, S16 stream, U8 op, Reader& r
+    );
 }

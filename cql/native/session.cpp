@@ -161,7 +161,9 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    coroutine::Task<> handle_session_message(Connection& c, Session& session, engine::Database& database, bool authentication, S16 stream, U8 op, Reader& r) {
+    coroutine::Task<> handle_session_message(
+        Connection& c, Session& session, engine::Database& database, bool authentication, S16 stream, U8 op, Reader& r
+    ) {
         switch (op) {
             case op_codes::OPTIONS:
                 co_await handle_options(c, stream);

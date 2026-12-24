@@ -18,7 +18,7 @@ import cql.language.column_value;
 import cql.language.types;
 
 namespace cql {
-    // The fewest significant digits that read back as `v`, and the decimal exponent of the first.
+    // the fewest significant digits that read back as `v`, and the decimal exponent of the first
     static void shortest_digits(F64 v, bool single, char (&digits)[32], S32& exponent) {
         char buf[64];
         for (S32 precision = 1; precision <= 17; precision++) {
@@ -44,7 +44,7 @@ namespace cql {
 
     AutoString8 java_float_text(F64 v, bool single) {
         if (isnan(v)) {
-            return AutoString8("NaN");
+            return "NaN"_as;
         }
         if (isinf(v)) {
             return AutoString8(v < 0 ? "-Infinity" : "Infinity");
@@ -78,11 +78,11 @@ namespace cql {
         }
         char first[2] = {digits[0], 0};
         out           = out + first + ".";
-        out           = out + (n > 1 ? AutoString8(String8(digits + 1, n - 1)) : AutoString8("0"));
+        out           = out + (n > 1 ? AutoString8(String8(digits + 1, n - 1)) : "0"_as);
         return out + "E" + to_str(S64(exponent));
     }
 
-    // Java's BigDecimal.toString.
+    // Java's BigDecimal.toString
     static AutoString8 decimal_text(const Decimal& d) {
         BigInt      unscaled = big_from_varint(d.unscaled);
         AutoString8 digits   = big_digits(unscaled);

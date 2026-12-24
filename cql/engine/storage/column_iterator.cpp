@@ -385,7 +385,7 @@ namespace cql {
             it.clustering_end_it = btree::end<U64>(it.clustering_btree);
         }
 
-        // A start already past a full upper bound is an empty range: the end iterator lies before it.
+        // a start already past a full upper bound is an empty range: the end iterator lies before it
         if (it.ck.has_end && !it.ck.end_is_partial && it.clustering_it != it.clustering_end_it) {
             bool past_end = it.clustering_it == btree::end<U64>(it.clustering_btree);
             if (!past_end) {

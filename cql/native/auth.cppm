@@ -12,8 +12,8 @@ export namespace cql::native {
         AutoString8 password;
     };
 
-    // The `username:password` lines of the file at `path`, at least one; blank lines and lines
-    // starting with '#' are skipped.
+    // the `username:password` lines of the file at `path`, at least one; blank lines and lines
+    // starting with '#' are skipped
     Expected<DynamicArray<AuthCredential>, String8> load_credentials(String8 path);
 
     struct SaslPlain {

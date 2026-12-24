@@ -147,7 +147,7 @@ CQL_NATIVE_TEST_CASE("Bind markers are numbered in query-text order with schema 
         Frame unknown_col = send_prepare(s, "SELECT val FROM b.t WHERE nope = ?;");
         CHECK(result_kind(unknown_col) == ERR_INVALID);
         CHECK(body_contains(unknown_col, "nope"));
-        // A function argument takes its parameter's type.
+        // a function argument takes its parameter's type
         Frame fn_arg = send_prepare(s, "INSERT INTO b.t (pkey, val) VALUES (?, blobAsText(?));");
         CHECK(result_kind(fn_arg) == result::PREPARED);
         Frame unknown_fn = send_prepare(s, "INSERT INTO b.t (pkey, val) VALUES (?, nofunction(?));");
@@ -156,7 +156,7 @@ CQL_NATIVE_TEST_CASE("Bind markers are numbered in query-text order with schema 
     });
 }
 
-CQL_NATIVE_TEST_CASE("A malformed bound collection is rejected with the reason", "[cql.native][bind]") {
+CQL_NATIVE_TEST_CASE("a malformed bound collection is rejected with the reason", "[cql.native][bind]") {
     run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
         CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
         CHECK(send_query(s, "CREATE TABLE b.t (pkey int PRIMARY KEY, l list<text>, m map<text, text>);").opcode == op::RESULT);
@@ -190,7 +190,7 @@ CQL_NATIVE_TEST_CASE("A malformed bound collection is rejected with the reason",
     });
 }
 
-CQL_NATIVE_TEST_CASE("A tuple literal of the wrong shape names what is wrong", "[cql.native][bind]") {
+CQL_NATIVE_TEST_CASE("a tuple literal of the wrong shape names what is wrong", "[cql.native][bind]") {
     run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
         CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
         CHECK(send_query(s, "CREATE TABLE b.t (k int PRIMARY KEY, t frozen<tuple<int, text>>, n frozen<tuple<int, tuple<int, text>>>);").opcode == op::RESULT);
@@ -210,7 +210,7 @@ CQL_NATIVE_TEST_CASE("A tuple literal of the wrong shape names what is wrong", "
     });
 }
 
-CQL_NATIVE_TEST_CASE("A marker inside a function call is named for its argument", "[cql.native][bind]") {
+CQL_NATIVE_TEST_CASE("a marker inside a function call is named for its argument", "[cql.native][bind]") {
     run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
         CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
         CHECK(send_query(s, "CREATE TABLE b.t (k int PRIMARY KEY, v int);").opcode == op::RESULT);
@@ -221,7 +221,7 @@ CQL_NATIVE_TEST_CASE("A marker inside a function call is named for its argument"
     });
 }
 
-CQL_NATIVE_TEST_CASE("A vector of user type values binds", "[cql.native][bind]") {
+CQL_NATIVE_TEST_CASE("a vector of user type values binds", "[cql.native][bind]") {
     run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
         CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
         CHECK(send_query(s, "CREATE TYPE b.u (y int);").opcode == op::RESULT);
@@ -246,7 +246,7 @@ CQL_NATIVE_TEST_CASE("A vector of user type values binds", "[cql.native][bind]")
     });
 }
 
-CQL_NATIVE_TEST_CASE("A marker in a parenthesized multi-column IN binds one tuple", "[cql.native][bind]") {
+CQL_NATIVE_TEST_CASE("a marker in a parenthesized multi-column IN binds one tuple", "[cql.native][bind]") {
     run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
         CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
         CHECK(send_query(s, "CREATE TABLE b.t (a int, b int, c int, PRIMARY KEY (a, b, c));").opcode == op::RESULT);
@@ -269,7 +269,7 @@ CQL_NATIVE_TEST_CASE("A marker in a parenthesized multi-column IN binds one tupl
     });
 }
 
-CQL_NATIVE_TEST_CASE("Statements Cassandra rejects at prepare time are rejected there", "[cql.native][bind]") {
+CQL_NATIVE_TEST_CASE("statements Cassandra rejects at prepare time are rejected there", "[cql.native][bind]") {
     run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
         CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
         CHECK(send_query(s, "CREATE TABLE b.t (k int PRIMARY KEY, v int, s frozen<set<tuple<int, text>>>);").opcode == op::RESULT);

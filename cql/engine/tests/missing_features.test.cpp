@@ -9,10 +9,10 @@ using namespace plexdb;
 using namespace cql;
 using namespace cql::test;
 
-// How Cassandra features that are not implemented should behave. Each case is expected to fail;
-// Catch2 reports one that starts to pass, which is when to drop its [!shouldfail] tag.
+// how Cassandra features that are not implemented should behave. Each case is expected to fail;
+// Catch2 reports one that starts to pass, which is when to drop its [!shouldfail] tag
 
-TEST_CASE("User-defined functions run in a selection", "[cql][engine][missing][!shouldfail]") {
+TEST_CASE("User-defined functions run in a selection", "[cql.engine][missing][!shouldfail]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
@@ -21,7 +21,7 @@ TEST_CASE("User-defined functions run in a selection", "[cql][engine][missing][!
     CHECK(select_text(d, "SELECT ks.twice(v) FROM ks.t;") == "42");
 }
 
-TEST_CASE("User-defined aggregates fold the rows of a selection", "[cql][engine][missing][!shouldfail]") {
+TEST_CASE("User-defined aggregates fold the rows of a selection", "[cql.engine][missing][!shouldfail]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
@@ -32,7 +32,7 @@ TEST_CASE("User-defined aggregates fold the rows of a selection", "[cql][engine]
     CHECK(select_text(d, "SELECT ks.total(v) FROM ks.t;") == "3");
 }
 
-TEST_CASE("A materialized view holds its base table's rows under another key", "[cql][engine][missing][!shouldfail]") {
+TEST_CASE("a materialized view holds its base table's rows under another key", "[cql.engine][missing][!shouldfail]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
@@ -41,7 +41,7 @@ TEST_CASE("A materialized view holds its base table's rows under another key", "
     CHECK(select_text(d, "SELECT k FROM ks.by_v WHERE v = 7;") == "0");
 }
 
-TEST_CASE("A storage-attached index answers a range of values", "[cql][engine][missing][!shouldfail]") {
+TEST_CASE("a storage-attached index answers a range of values", "[cql.engine][missing][!shouldfail]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
@@ -51,7 +51,7 @@ TEST_CASE("A storage-attached index answers a range of values", "[cql][engine][m
     CHECK(select_text(d, "SELECT k FROM ks.t WHERE v > 2;") == "1");
 }
 
-TEST_CASE("ANN OF returns the rows with the nearest vectors", "[cql][engine][missing][!shouldfail]") {
+TEST_CASE("ANN OF returns the rows with the nearest vectors", "[cql.engine][missing][!shouldfail]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v vector<float, 2>);");
@@ -61,7 +61,7 @@ TEST_CASE("ANN OF returns the rows with the nearest vectors", "[cql][engine][mis
     CHECK(select_text(d, "SELECT k FROM ks.t ORDER BY v ANN OF [0.1, 0.9] LIMIT 1;") == "1");
 }
 
-TEST_CASE("Similarity functions compare vectors", "[cql][engine][missing][!shouldfail]") {
+TEST_CASE("similarity functions compare vectors", "[cql.engine][missing][!shouldfail]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v vector<float, 2>);");
@@ -69,7 +69,7 @@ TEST_CASE("Similarity functions compare vectors", "[cql][engine][missing][!shoul
     CHECK(select_text(d, "SELECT similarity_cosine(v, v) FROM ks.t;") == "1");
 }
 
-TEST_CASE("A column can have a type named by its Cassandra class", "[cql][engine][missing][!shouldfail]") {
+TEST_CASE("a column can have a type named by its Cassandra class", "[cql.engine][missing][!shouldfail]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v 'BytesType');");
@@ -77,7 +77,7 @@ TEST_CASE("A column can have a type named by its Cassandra class", "[cql][engine
     CHECK(select_text(d, "SELECT v FROM ks.t;") == "0x01");
 }
 
-TEST_CASE("A composite type orders its values by component", "[cql][engine][missing][!shouldfail]") {
+TEST_CASE("a composite type orders its values by component", "[cql.engine][missing][!shouldfail]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c 'CompositeType(AsciiType, Int32Type)', PRIMARY KEY (k, c));");
@@ -86,7 +86,7 @@ TEST_CASE("A composite type orders its values by component", "[cql][engine][miss
     CHECK(select(d, "SELECT c FROM ks.t WHERE k = 0;").rows.length == 2);
 }
 
-TEST_CASE("A dynamic composite type names the type of each component", "[cql][engine][missing][!shouldfail]") {
+TEST_CASE("a dynamic composite type names the type of each component", "[cql.engine][missing][!shouldfail]") {
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c 'DynamicCompositeType(s => UTF8Type, i => Int32Type)', PRIMARY KEY (k, c));");

@@ -210,10 +210,13 @@ namespace cql::type {
         if (keys) {
             return nullptr;
         }
-        return type_matches_tag<List>(t.value)   ? &get<List>(t.value).element
-             : type_matches_tag<Vector>(t.value) ? &get<Vector>(t.value).element
-             : type_matches_tag<Set>(t.value)    ? &get<Set>(t.value).key
-                                                 : nullptr;
+        if (type_matches_tag<List>(t.value)) {
+            return &get<List>(t.value).element;
+        }
+        if (type_matches_tag<Vector>(t.value)) {
+            return &get<Vector>(t.value).element;
+        }
+        return type_matches_tag<Set>(t.value) ? &get<Set>(t.value).key : nullptr;
     }
 }
 

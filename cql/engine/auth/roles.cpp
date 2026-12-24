@@ -157,7 +157,9 @@ namespace cql::engine::auth {
         co_return rows.length == 0 ? U16(0) : read_permission_set(rows[0][P::permissions]);
     }
 
-    coroutine::Task<void> write_permissions(const schema::Schema& schema, pager::WriteHandle tx, String8 role, const Resource& resource, U16 permissions) {
+    coroutine::Task<void> write_permissions(
+        const schema::Schema& schema, pager::WriteHandle tx, String8 role, const Resource& resource, U16 permissions
+    ) {
         const schema::Table& tbl = schema::store::builtin_table(schema, P::TABLE);
         row_store::Row       row = row_store::empty_row(tbl);
         row[P::role]             = text(role);

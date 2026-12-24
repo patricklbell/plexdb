@@ -150,7 +150,7 @@ namespace cql::column_types {
 
     AutoString8 big_digits(const BigInt& v) {
         if (v.limbs.length == 0) {
-            return AutoString8("0");
+            return "0"_as;
         }
         DynamicArray<char> reversed;
         BigInt             cur = v;

@@ -39,7 +39,7 @@ namespace cql::engine {
     // ========================================================================
     // planning
     // ========================================================================
-    // `kind` names the statement in messages: "updates" or "deletions".
+    // `kind` names the statement in messages: "updates" or "deletions"
     static Expected<CheckedRow, Failure> checked_row(const PlannedWrite& write, bool conditional, String8 kind) {
         bool has_clustering = schema::has_clustering_keys(*write.table);
         if (type_matches_tag<PartitionWrite>(write.change)) {
@@ -49,10 +49,10 @@ namespace cql::engine {
         }
         const planner::MutatedRows& rows = get<planner::MutationPlan>(write.change).rows;
         if (rows.lists_partitions) {
-            return fail(AutoString8("IN on the partition key is not supported with conditional ") + kind);
+            return fail("IN on the partition key is not supported with conditional "_as + kind);
         }
         if (conditional && rows.lists_clustering) {
-            return fail(AutoString8("IN on the clustering key columns is not supported with conditional ") + kind);
+            return fail("IN on the clustering key columns is not supported with conditional "_as + kind);
         }
         bool names_row = rows.clustering.length == 1 && rows.clustering[0].is_equality;
         return CheckedRow{.pk = rows.partitions[0], .ck = names_row ? rows.clustering[0].begin : DynamicArray<U8>{}, .is_static = has_clustering && !names_row};
@@ -69,12 +69,15 @@ namespace cql::engine {
         return false;
     }
 
-    template<typename Statement>
-    static ConditionalResult plan_conditional_statement(const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, const UsingParameters& params, const Statement& stmt) {
+    static ConditionalResult plan_conditional_statement(
+        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, const UsingParameters& params, const auto& stmt
+    ) {
+        using Statement            = Decay<decltype(stmt)>;
         constexpr bool deletes     = SameAs<Statement, Delete>;
         const bool     conditional = is_conditional(stmt);
         if (conditional && has_timestamp(params)) {
-            return fail(AutoString8("Cannot provide custom timestamp for conditional updates"));
+            return fail("Cannot provide custom timestamp for conditional updates"_as);
         }
         Optional<RowCheck> check;
         if constexpr (SameAs<Statement, Insert>) {
@@ -100,28 +103,37 @@ namespace cql::engine {
             return Unexpected<Failure>{move(row.error())};
         }
         if (check && schema::has_counters(tbl)) {
-            return fail(AutoString8("Conditional updates are not supported on counter tables"));
+            return fail("Conditional updates are not supported on counter tables"_as);
         }
         if (check && !SameAs<Statement, Insert> && row->is_static) {
             if (type_matches_tag<planner::DeleteRows>(get<planner::MutationPlan>(write->change).change)) {
-                return fail(AutoString8("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to delete non static columns"));
+                return fail("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to delete non static columns"_as);
             }
             if (checks_regular_column(*check, tbl)) {
-                return fail(deletes ? AutoString8("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to use IF conditions on non static columns") : AutoString8("Some clustering keys are missing: ") + tbl.cols[tbl.clustering_key_col_indices[0]].name);
+                return fail(deletes ? "DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to use IF conditions on non static columns"_as : "Some clustering keys are missing: "_as + tbl.cols[tbl.clustering_key_col_indices[0]].name);
             }
         }
         return ConditionalWrite{.write = move(*write), .row = move(*row), .check = move(check)};
     }
 
-    ConditionalResult plan_conditional(const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, const UsingParameters& params, const Insert& stmt) {
+    ConditionalResult plan_conditional(
+        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, const UsingParameters& params, const Insert& stmt
+    ) {
         return plan_conditional_statement(schema, tx, ctx, time, session_keyspace, params, stmt);
     }
 
-    ConditionalResult plan_conditional(const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, const UsingParameters& params, const Update& stmt) {
+    ConditionalResult plan_conditional(
+        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, const UsingParameters& params, const Update& stmt
+    ) {
         return plan_conditional_statement(schema, tx, ctx, time, session_keyspace, params, stmt);
     }
 
-    ConditionalResult plan_conditional(const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time, String8 session_keyspace, const UsingParameters& params, const Delete& stmt) {
+    ConditionalResult plan_conditional(
+        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        String8 session_keyspace, const UsingParameters& params, const Delete& stmt
+    ) {
         return plan_conditional_statement(schema, tx, ctx, time, session_keyspace, params, stmt);
     }
 
@@ -129,14 +141,16 @@ namespace cql::engine {
     // checking
     // ========================================================================
     struct ReadRow {
-        // One value per table column, key columns included; Null where absent.
+        // one value per table column, key columns included; Null where absent
         DynamicArray<ColumnValue> values;
         DynamicArray<U8>          ck; // empty for a static row
         bool                      exists;
         bool                      has_static_values;
     };
 
-    static DynamicArray<ColumnValue> values_with_keys(const schema::Table& tbl, cells::Row row, const DynamicArray<U8>& pk, const DynamicArray<U8>& ck) {
+    static DynamicArray<ColumnValue> values_with_keys(
+        const schema::Table& tbl, cells::Row row, const DynamicArray<U8>& pk, const DynamicArray<U8>& ck
+    ) {
         DynamicArray<ColumnValue> values    = move(row.values);
         DynamicArray<ColumnValue> pk_values = key::decode_partition_key(tbl, pk);
         DynamicArray<ColumnValue> ck_values = ck.length > 0 ? key::decode_clustering(tbl, ck) : DynamicArray<ColumnValue>{};
@@ -151,7 +165,9 @@ namespace cql::engine {
 
     // @note a static row is reported with the partition's first live row: always for a batch, and
     // for a statement when no static column has a value
-    static coroutine::Task<ReadRow> read_row(pager::ReadHandle tx, const schema::Table& tbl, const CheckedRow& checked, S64 now_ms, ConditionalForm form) {
+    static coroutine::Task<ReadRow> read_row(
+        pager::ReadHandle tx, const schema::Table& tbl, const CheckedRow& checked, S64 now_ms, ConditionalForm form
+    ) {
         cells::Row       row               = co_await read_live_row(tx, &tbl, checked.pk, checked.ck);
         DynamicArray<U8> ck                = checked.ck;
         bool             has_static_values = false;
@@ -189,7 +205,7 @@ namespace cql::engine {
     // ========================================================================
     // reporting
     // ========================================================================
-    // Whether there is a row to report for a check.
+    // whether there is a row to report for a check
     static bool reports_row(const ConditionalWrite& write, const ReadRow& row) {
         if (row.exists || !type_matches_tag<IfAllHold>(*write.check)) {
             return row.exists;
@@ -208,9 +224,11 @@ namespace cql::engine {
         }
     }
 
-    // The columns the conditions name, regular before static, or every column for IF EXISTS and IF
-    // NOT EXISTS; a batch's start with the primary key.
-    static DynamicArray<U64> reported_columns(const schema::Table& tbl, ConditionalForm form, const DynamicArray<ConditionalWrite>& writes) {
+    // the columns the conditions name, regular before static, or every column for IF EXISTS and IF
+    // NOT EXISTS; a batch's start with the primary key
+    static DynamicArray<U64> reported_columns(
+        const schema::Table& tbl, ConditionalForm form, const DynamicArray<ConditionalWrite>& writes
+    ) {
         DynamicArray<U64> cols;
         if (form == ConditionalForm::Batch) {
             cols = tbl.partition_key_col_indices;
@@ -238,8 +256,10 @@ namespace cql::engine {
         return cols;
     }
 
-    // The distinct rows checked, in clustering order. An empty key, a static row's, sorts first.
-    static DynamicArray<ReadRow> reported_rows(const schema::Table& tbl, const DynamicArray<ConditionalWrite>& writes, const DynamicArray<ReadRow>& reads) {
+    // the distinct rows checked, in clustering order. An empty key, a static row's, sorts first
+    static DynamicArray<ReadRow> reported_rows(
+        const schema::Table& tbl, const DynamicArray<ConditionalWrite>& writes, const DynamicArray<ReadRow>& reads
+    ) {
         DynamicArray<ReadRow> rows;
         for (U64 i = 0, read = 0; i < writes.length; i++) {
             if (!writes[i].check) {
@@ -260,10 +280,13 @@ namespace cql::engine {
         return rows;
     }
 
-    static U64 send_outcome(RowSink sink, const PlannedWrite& target, bool applied, const DynamicArray<U64>& cols, const DynamicArray<ReadRow>& rows) {
+    static U64 send_outcome(
+        RowSink sink, const PlannedWrite& target, bool applied, const DynamicArray<U64>& cols,
+        const DynamicArray<ReadRow>& rows
+    ) {
         const schema::Table&       tbl = *target.table;
         DynamicArray<ResultColumn> columns;
-        push_back(columns, ResultColumn{.name = AutoString8("[applied]"), .type = type::create_basic(type::Basic::boolean)});
+        push_back(columns, ResultColumn{.name = "[applied]"_as, .type = type::create_basic(type::Basic::boolean)});
         for (U64 ci : cols) {
             push_back(columns, ResultColumn{.name = tbl.cols[ci].name, .type = tbl.cols[ci].type});
         }
@@ -284,15 +307,18 @@ namespace cql::engine {
         return rows.length;
     }
 
-    coroutine::Task<ExecutionResult> execute_conditional(pager::WriteHandle tx, RowSink sink, S64 now_ms, ConditionalForm form, const DynamicArray<ConditionalWrite>& writes) {
+    coroutine::Task<ExecutionResult> execute_conditional(
+        pager::WriteHandle tx, RowSink sink, S64 now_ms, ConditionalForm form,
+        const DynamicArray<ConditionalWrite>& writes
+    ) {
         ZoneScopedN("engine::conditional");
         const PlannedWrite& target = writes[0].write;
         for (const ConditionalWrite& write : writes) {
             if (write.write.table != target.table) {
-                co_return invalid(AutoString8("Batch with conditions cannot span multiple tables"));
+                co_return invalid("Batch with conditions cannot span multiple tables"_as);
             }
             if (write.row.pk != writes[0].row.pk) {
-                co_return invalid(AutoString8("Batch with conditions cannot span multiple partitions"));
+                co_return invalid("Batch with conditions cannot span multiple partitions"_as);
             }
         }
 

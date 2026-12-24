@@ -284,6 +284,10 @@ export namespace plexdb {
         Greater = 1
     };
 
+    constexpr Ordering opposite(Ordering ord) {
+        return static_cast<Ordering>(-static_cast<S8>(ord));
+    }
+
     // ========================================================================
     // branch prediction
     // ========================================================================

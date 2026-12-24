@@ -55,7 +55,7 @@ export namespace plexdb::coroutine::detail {
     //   and a woken coroutine may free whatever woke it.
     //
     //   One per thread. run() drives it; a wake while no run() is active stays queued for the
-    //   next one, and a frame destroyed meanwhile leaves the queue.
+    //   next one, and a frame destroyed meanwhile leaves the queue
     // ========================================================================
     struct Scheduler {
         WaiterList ready;
@@ -119,8 +119,7 @@ export namespace plexdb::coroutine::detail {
 export namespace plexdb::coroutine {
     // ========================================================================
     // Waker
-    //   What an event source keeps for one suspended coroutine. wake() queues the coroutine and
-    //   empties the waker; waking an empty one does nothing.
+    //   held by an event source for one suspended coroutine, wake() queues it and empties the waker
     // ========================================================================
     struct Waker {
         detail::Waiter* waiter = nullptr;
@@ -132,10 +131,10 @@ export namespace plexdb::coroutine {
 
     void wake(Waker& w);
 
-    // co_await yield(): lets every other queued coroutine run first.
+    // co_await yield(): lets every other queued coroutine run first
     detail::YieldAwaiter yield();
 
-    // Whether a woken coroutine is still waiting to run on this thread.
+    // whether a woken coroutine is still waiting to run on this thread
     bool has_ready();
 
     template<typename T = void>
@@ -235,12 +234,8 @@ export namespace plexdb::coroutine::detail {
 export namespace plexdb::coroutine {
     // ========================================================================
     // Task<T>
-    //   Return type of a coroutine producing T. Calling the coroutine creates its frame and
-    //   returns a Task owning it; destroying the Task destroys the frame, even mid-body.
-    //
-    //   Lazy: the body runs only once the Task is co_awaited, as part of the caller, which
-    //   continues with its result when the body finishes. To run one on its own, hand it to a
-    //   Job, JobSet or when_all(), or to run() at the top of the program.
+    //   return type of a coroutine producing T, owns the frame
+    //   @note lazy, the body runs once co_awaited or handed to a Job, JobSet, when_all() or run()
     // ========================================================================
     template<typename T>
     struct [[nodiscard]] Task {

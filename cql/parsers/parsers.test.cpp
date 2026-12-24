@@ -2295,7 +2295,7 @@ TEST_CASE("Conformance: INSERT tuple literal", "[cql.conformance.parser]") {
     }
 }
 
-TEST_CASE("Parentheses around one term are counted on the term, and a cast needs its operand", "[cql.conformance.parser]") {
+TEST_CASE("parentheses around one term are counted on the term, and a cast needs its operand", "[cql.conformance.parser]") {
     auto r = parse("INSERT INTO ks.t (k, a, b, c, d, e) VALUES (1, (2), ((3)), (true), (text) 'x', (int)(4));").statement;
     REQUIRE(r.has_value());
     auto& nv = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
@@ -2317,7 +2317,7 @@ TEST_CASE("Parentheses around one term are counted on the term, and a cast needs
     CHECK(tuple.elements[1].parentheses == 1);
 }
 
-TEST_CASE("A brace literal keyed by a boolean is a map, keyed by a name a user type", "[cql.conformance.parser]") {
+TEST_CASE("a brace literal keyed by a boolean is a map, keyed by a name a user type", "[cql.conformance.parser]") {
     auto r = parse("INSERT INTO ks.t (k, a, b, c, d) VALUES (1, {True: False}, {false : true}, {trueish: 1}, {\"true\": 1});").statement;
     REQUIRE(r.has_value());
     auto& nv = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
@@ -2589,7 +2589,7 @@ TEST_CASE("CQL nested collection literals", "[cql.cql]") {
     }
 }
 
-TEST_CASE("A misspelt keyword is a syntax error, not an unsupported feature", "[cql.cql]") {
+TEST_CASE("a misspelt keyword is a syntax error, not an unsupported feature", "[cql.cql]") {
     const char* syntax_errors[] = {
         "CREATE FUNCTIONAL ks.f;",
         "CREATE TABLEX ks.t;",

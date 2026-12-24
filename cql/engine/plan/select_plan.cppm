@@ -14,12 +14,12 @@ import cql.language.statements;
 using namespace plexdb;
 
 export namespace cql::planner {
-    // Reads the rows `locator` finds that pass every one of `predicates`.
+    // reads the rows `locator` finds that pass every one of `predicates`
     struct SelectPlan {
         engine::RowLocator                  locator;
         DynamicArray<WhereClause::Relation> predicates;
         ProjectionPlan                      projection;
-        // GROUP BY's primary key prefix: rows with equal values in these columns form one group.
+        // GROUP BY's primary key prefix: rows with equal values in these columns form one group
         DynamicArray<U64> group_by;
     };
 

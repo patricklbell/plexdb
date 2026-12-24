@@ -233,11 +233,17 @@ namespace cql::functions {
     static bool valid_utf8(const U8* s, U64 n) {
         for (U64 i = 0; i < n;) {
             U8  c     = s[i];
-            U64 extra = c < 0x80 ? 0 : (c & 0xe0) == 0xc0 ? 1
-                                 : (c & 0xf0) == 0xe0     ? 2
-                                 : (c & 0xf8) == 0xf0     ? 3
-                                                          : 4;
-            if (extra == 4 || i + extra >= n + U64(extra == 0)) {
+            U64 extra = 0; // continuation bytes after the first
+            if ((c & 0xe0) == 0xc0) {
+                extra = 1;
+            } else if ((c & 0xf0) == 0xe0) {
+                extra = 2;
+            } else if ((c & 0xf8) == 0xf0) {
+                extra = 3;
+            } else if (c >= 0x80) {
+                return false;
+            }
+            if (i + extra >= n) {
                 return false;
             }
             for (U64 k = 1; k <= extra; k++) {
@@ -294,7 +300,7 @@ namespace cql::functions {
             return ColumnValue{Empty{}};
         }
         if (!valid_body(blob.value.ptr, blob.value.length, fn.subject)) {
-            return Unexpected{AutoString8("In call to function system.") + fn.name + ", value " + to_str(args[0], type::Basic::blob) + " is not a valid binary representation for type " + to_str(fn.subject)};
+            return Unexpected{"In call to function system."_as + fn.name + ", value " + to_str(args[0], type::Basic::blob) + " is not a valid binary representation for type " + to_str(fn.subject)};
         }
         return codec::decode_body(blob.value.ptr, blob.value.length, fn.subject);
     }
@@ -400,27 +406,36 @@ namespace cql::functions {
         }
 
         // @note its parameters are the table's partition key types
-        push_back(natives, Native{.name = AutoString8("token"), .params = {}, .return_type = type::Basic::bigint, .impl = token_of});
+        push_back(natives, Native{.name = "token"_as, .params = {}, .return_type = type::Basic::bigint, .impl = token_of});
 
-        push_back(natives, Native{.name = AutoString8("count"), .aggregate = Aggregate::Count, .arity = 1, .params = {}, .return_type = type::Basic::bigint});
-        push_back(natives, Native{.name = AutoString8("tojson"), .arity = 1, .params = {}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue> args, const CallContext& ctx) -> CallResult {
+        push_back(
+            natives,
+            Native{.name = "count"_as, .aggregate = Aggregate::Count, .arity = 1, .params = {}, .return_type = type::Basic::bigint}
+        );
+        push_back(natives, Native{.name = "tojson"_as, .arity = 1, .params = {}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue> args, const CallContext& ctx) -> CallResult {
                                       return ColumnValue{json::to_json(args[0], ctx.parameters[0])};
                                   },
                                   .called_on_null = true});
         // @note fromJson() takes its receiver's type, so the evaluator converts it where that is known
-        push_back(natives, Native{.name = AutoString8("fromjson"), .arity = 1, .params = {type::Basic::text}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue>, const CallContext&) -> CallResult {
-                                      return Unexpected{AutoString8("fromJson() cannot be used in the selection clause of a SELECT statement")};
+        push_back(natives, Native{.name = "fromjson"_as, .arity = 1, .params = {type::Basic::text}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue>, const CallContext&) -> CallResult {
+                                      return Unexpected{"fromJson() cannot be used in the selection clause of a SELECT statement"_as};
                                   }});
-        push_back(natives, Native{.name = AutoString8("max"), .aggregate = Aggregate::Max, .arity = 1, .params = {}, .returns = Returns::FirstArgument});
-        push_back(natives, Native{.name = AutoString8("min"), .aggregate = Aggregate::Min, .arity = 1, .params = {}, .returns = Returns::FirstArgument});
+        push_back(
+            natives,
+            Native{.name = "max"_as, .aggregate = Aggregate::Max, .arity = 1, .params = {}, .returns = Returns::FirstArgument}
+        );
+        push_back(
+            natives,
+            Native{.name = "min"_as, .aggregate = Aggregate::Min, .arity = 1, .params = {}, .returns = Returns::FirstArgument}
+        );
         for (type::Basic t : {type::Basic::tinyint, type::Basic::smallint, type::Basic::int_, type::Basic::bigint, type::Basic::float_, type::Basic::double_, type::Basic::decimal, type::Basic::varint, type::Basic::counter}) {
             type::Basic ret = t == type::Basic::counter ? type::Basic::bigint : t;
             push_back(natives, Native{
-                                   .name = AutoString8("sum"), .aggregate = Aggregate::Sum, .arity = 1, .params = {t, {}},
+                                   .name = "sum"_as, .aggregate = Aggregate::Sum, .arity = 1, .params = {t, {}},
                                               .return_type = ret
             });
             push_back(natives, Native{
-                                   .name = AutoString8("avg"), .aggregate = Aggregate::Avg, .arity = 1, .params = {t, {}},
+                                   .name = "avg"_as, .aggregate = Aggregate::Avg, .arity = 1, .params = {t, {}},
                                               .return_type = ret
             });
         }
@@ -469,7 +484,7 @@ namespace cql::functions {
         Exact,
     };
 
-    // Cassandra's preferred type for a constant, which matches a parameter of that type exactly.
+    // Cassandra's preferred type for a constant, which matches a parameter of that type exactly
     Optional<type::Basic> preferred_type(const Literal& lit) {
         return visit(lit.value, [](const auto& v) -> Optional<type::Basic> {
             using T = Decay<decltype(v)>;
@@ -551,11 +566,11 @@ namespace cql::functions {
     }
 
     static AutoString8 signature_text(const Native& fn) {
-        AutoString8 out = AutoString8("system.") + fn.name + "(";
+        DynamicArray<AutoString8> params;
         for (U8 i = 0; i < fn.arity; i++) {
-            out = out + (i > 0 ? ", " : "") + (fn.params[i] ? to_str(*fn.params[i]) : AutoString8("any"));
+            push_back(params, AutoString8(fn.params[i] ? to_str(*fn.params[i]) : String8("any")));
         }
-        return out + ")";
+        return "system."_as + fn.name + "(" + join(params, ", ") + ")";
     }
 
     Expected<Resolution, AutoString8> resolve(String8 name, TArrayView<const Argument> args, const schema::Table* table) {
@@ -568,15 +583,18 @@ namespace cql::functions {
             }
         }
         if (candidates.length == 0) {
-            return Unexpected{AutoString8("Unknown function ") + AutoString8(name)};
+            return Unexpected{"Unknown function "_as + AutoString8(name)};
         }
         const Native& first = all[candidates[0]];
         if (first.name == String8("token")) {
             U64 n_pk = table != nullptr ? table->partition_key_col_indices.length : 0;
             if (args.length != n_pk) {
-                return Unexpected{fmt("Invalid number of arguments in call to function system.token: %llu required but %llu provided", (unsigned long long)n_pk, (unsigned long long)args.length)};
+                return Unexpected{fmt(
+                    "Invalid number of arguments in call to function system.token: %llu required but %llu provided",
+                    (unsigned long long)n_pk, (unsigned long long)args.length
+                )};
             }
-            Resolution r{.id = candidates[0], .aggregate = Aggregate::None, .parameters = {}, .return_type = type::create_basic(type::Basic::bigint), .name = AutoString8("token")};
+            Resolution r{.id = candidates[0], .aggregate = Aggregate::None, .parameters = {}, .return_type = type::create_basic(type::Basic::bigint), .name = "token"_as};
             for (U64 i = 0; i < n_pk; i++) {
                 push_back(r.parameters, table->cols[table->partition_key_col_indices[i]].type);
             }
@@ -604,9 +622,12 @@ namespace cql::functions {
         }
         if (!arity_matched) {
             if (candidates.length == 1) {
-                return Unexpected{fmt("Invalid number of arguments in call to function system.%s: %llu required but %llu provided", first.name.c_str, (unsigned long long)first.arity, (unsigned long long)args.length)};
+                return Unexpected{fmt(
+                    "Invalid number of arguments in call to function system.%s: %llu required but %llu provided",
+                    first.name.c_str, (unsigned long long)first.arity, (unsigned long long)args.length
+                )};
             }
-            return Unexpected{AutoString8("Invalid number of arguments for function system.") + first.name};
+            return Unexpected{"Invalid number of arguments for function system."_as + first.name};
         }
         if (!exact && weak.length != 1) {
             AutoString8 signatures{};
@@ -614,18 +635,22 @@ namespace cql::functions {
                 signatures = signatures + (signatures.length > 0 ? ", " : "") + signature_text(all[id]);
             }
             if (weak.length > 1) {
-                return Unexpected{AutoString8("Ambiguous call to function system.") + first.name + " (can be matched by following signatures: " + signatures + "): use type casts to disambiguate"};
+                return Unexpected{"Ambiguous call to function system."_as + first.name + " (can be matched by following signatures: " + signatures + "): use type casts to disambiguate"};
             }
             if (candidates.length == 1) {
                 for (U64 i = 0; i < args.length; i++) {
                     if (match_argument(args[i], first.params[i]) == Match::None) {
-                        AutoString8 given = args[i].text.length > 0 ? AutoString8(args[i].text) : args[i].type ? to_str(*args[i].type)
-                                                                                                               : AutoString8("a constant");
-                        return Unexpected{AutoString8("Type error: ") + given + " cannot be passed as argument " + to_str(S64(i)) + " of function system." + first.name + " of type " + to_str(*first.params[i])};
+                        AutoString8 given = "a constant"_as;
+                        if (args[i].text.length > 0) {
+                            given = args[i].text;
+                        } else if (args[i].type) {
+                            given = to_str(*args[i].type);
+                        }
+                        return Unexpected{"Type error: "_as + given + " cannot be passed as argument " + to_str(S64(i)) + " of function system." + first.name + " of type " + to_str(*first.params[i])};
                     }
                 }
             }
-            return Unexpected{AutoString8("Invalid call to function system.") + first.name + ", none of its type signatures match (known type signatures: " + signatures + ")"};
+            return Unexpected{"Invalid call to function system."_as + first.name + ", none of its type signatures match (known type signatures: " + signatures + ")"};
         }
         const Native& fn = all[exact ? *exact : weak[0]];
         Resolution    r{.id = exact ? *exact : weak[0], .aggregate = fn.aggregate, .parameters = {}, .return_type = {}, .name = fn.name};
@@ -637,7 +662,7 @@ namespace cql::functions {
             } else {
                 Optional<type::Basic> preferred = args[i].literal ? preferred_type(*args[i].literal) : Optional<type::Basic>{};
                 if (!preferred) {
-                    return Unexpected{AutoString8("Cannot infer type of argument ") + to_str(S64(i)) + " in call to function system." + fn.name};
+                    return Unexpected{"Cannot infer type of argument "_as + to_str(S64(i)) + " in call to function system." + fn.name};
                 }
                 push_back(r.parameters, type::create_basic(*preferred));
             }

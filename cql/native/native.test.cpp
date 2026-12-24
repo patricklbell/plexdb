@@ -426,7 +426,7 @@ CQL_NATIVE_TEST_CASE("Native protocol PREPARE and EXECUTE", "[cql.native]") {
         CHECK(body_contains(now_sel, "toTimestampNow"));
         CHECK(body_contains(now_sel, "toDate"));
 
-        // A call's result must suit its receiver.
+        // a call's result must suit its receiver
         Frame date_into_bigint = send_query(client, "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('x', currentDate());");
         CHECK(date_into_bigint.opcode == op::ERROR);
         CHECK(body_contains(date_into_bigint, "cannot assign result of function system.currentdate"));
@@ -1115,7 +1115,7 @@ CQL_NATIVE_TEST_CASE("CREATE INDEX: collection columns accept values/keys/entrie
         // Map: plain identifier defaults to values(), matching Cassandra/Scylla behavior.
         CHECK(send_query(client, "CREATE INDEX m_default ON ks.t (m);").opcode == op::RESULT);
         CHECK(send_query(client, "CREATE INDEX m_keys ON ks.t (keys(m));").opcode == op::RESULT);
-        // values(m) is the default's target, so it duplicates m_default.
+        // values(m) is the default's target, so it duplicates m_default
         CHECK(send_query(client, "CREATE INDEX m_values ON ks.t (values(m));").opcode == op::ERROR);
         CHECK(send_query(client, "CREATE INDEX m_entries ON ks.t (entries(m));").opcode == op::RESULT);
 
