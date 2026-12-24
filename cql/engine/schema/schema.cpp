@@ -5,6 +5,7 @@ module cql.engine.schema;
 
 import plexdb.os;
 import plexdb.sort;
+import plexdb.dynamic.tagged_union;
 
 import cql.engine.schema.builtin;
 import cql.log;

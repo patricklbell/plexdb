@@ -5,6 +5,7 @@ module cql.engine.storage.token;
 
 import plexdb.base;
 import plexdb.dynamic.containers;
+import plexdb.dynamic.tagged_union;
 
 import cql.column_types.io;
 import cql.language.codec;

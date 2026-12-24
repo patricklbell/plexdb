@@ -3,6 +3,7 @@ module cql.engine.storage.clustering_compare;
 import plexdb.base;
 import plexdb.os;
 import plexdb.dynamic.containers;
+import plexdb.dynamic.tagged_union;
 
 import cql.language.types;
 import cql.language.column_value;
