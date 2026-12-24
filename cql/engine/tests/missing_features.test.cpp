@@ -93,11 +93,3 @@ TEST_CASE("a dynamic composite type names the type of each component", "[cql.eng
     exec(d, "INSERT INTO ks.t (k, c) VALUES (0, 's@a:i@1');");
     CHECK(select(d, "SELECT c FROM ks.t WHERE k = 0;").rows.length == 1);
 }
-
-TEST_CASE("arithmetic runs in a selection", "[cql.engine][missing][!shouldfail]") {
-    Database d;
-    create_keyspace(d);
-    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
-    exec(d, "INSERT INTO ks.t (k, v) VALUES (0, 2);");
-    CHECK(select_text(d, "SELECT v * 2 + 1 FROM ks.t;") == "5");
-}

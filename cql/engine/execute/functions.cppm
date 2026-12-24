@@ -50,6 +50,9 @@ export namespace cql::functions {
     // `name` is matched case-insensitively and may carry a `system.` keyspace
     Expected<Resolution, AutoString8> resolve(String8 name, TArrayView<const Argument> args, const schema::Table* table);
 
+    // the type Cassandra gives a constant where nothing else types it; empty for null
+    Optional<type::Basic> constant_type(const Literal& lit);
+
     // same type or same serialization, e.g. ascii into text, timestamp into bigint, anything into blob
     bool value_compatible(const type::Type& receiver, const type::Type& value);
 

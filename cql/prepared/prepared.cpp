@@ -596,6 +596,15 @@ namespace cql::prepared {
                     for (auto& a : v.arguments) {
                         walk_selector(a);
                     }
+                } else if constexpr (SameAs<V, Select::Tuple>) {
+                    for (auto& element : v.elements) {
+                        walk_selector(element);
+                    }
+                } else if constexpr (SameAs<V, Select::Negation>) {
+                    walk_selector(v.operand);
+                } else if constexpr (SameAs<V, Select::Arithmetic>) {
+                    walk_selector(v.lhs);
+                    walk_selector(v.rhs);
                 } else if constexpr (SameAs<V, Select::Cast>) {
                     walk_selector(v.column);
                 } else if constexpr (SameAs<V, Select::Field>) {

@@ -5,6 +5,7 @@ import plexdb.dynamic.tagged_union;
 import plexdb.tagged_union;
 
 import cql.column_types;
+import cql.column_types.big_int;
 import cql.language.types;
 
 using namespace cql::column_types;
@@ -26,7 +27,11 @@ namespace cql {
             } else if constexpr (SameAs<T, bool>) {
                 return AutoString8(v ? "true" : "false");
             } else if constexpr (SameAs<T, Null>) {
-                return "null"_as;
+                return "NULL"_as;
+            } else if constexpr (SameAs<T, VarInt>) {
+                return AutoString8(v.negative ? "-" : "") + big_digits(big_from_varint(v));
+            } else if constexpr (SameAs<T, Duration>) {
+                return plexdb::to_str(v);
             } else if constexpr (SameAs<T, Unset>) {
                 return "<unset>"_as;
             } else if constexpr (SameAs<T, UUID>) {
@@ -47,7 +52,7 @@ namespace cql {
         return join(texts, ", ");
     }
 
-    AutoString8 term_text(const Term& term) {
+    static AutoString8 unparenthesized_text(const Term& term) {
         return visit(term.value, []<typename T>(const T& v) -> AutoString8 {
             if constexpr (SameAs<T, Literal>) {
                 return constant_text(v);
@@ -69,11 +74,25 @@ namespace cql {
                     push_back(fields, field.first + ": " + term_text(field.second));
                 }
                 return "{"_as + join(fields, ", ") + "}";
+            } else if constexpr (SameAs<T, ArithmeticOperation>) {
+                if (type_matches_tag<UnaryMinusArithmeticOperation>(v.value)) {
+                    return "-"_as + term_text(get<UnaryMinusArithmeticOperation>(v.value).operand);
+                }
+                const auto& operation = get<BinaryArithmeticOperation>(v.value);
+                return term_text(operation.lhs) + " " + operator_text(operation.op) + " " + term_text(operation.rhs);
             } else if constexpr (SameAs<T, TypeHint>) {
                 return "("_as + to_str(v.type) + ")" + term_text(v.operand);
             } else {
                 return "?"_as;
             }
         });
+    }
+
+    AutoString8 term_text(const Term& term) {
+        AutoString8 text = unparenthesized_text(term);
+        for (U8 i = 0; i < term.parentheses; i++) {
+            text = "("_as + text + ")";
+        }
+        return text;
     }
 }

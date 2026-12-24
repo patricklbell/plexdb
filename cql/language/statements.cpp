@@ -13,6 +13,22 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 namespace cql {
+    String8 operator_text(ArithmeticOperator op) {
+        switch (op) {
+            case ArithmeticOperator::plus:
+                return "+";
+            case ArithmeticOperator::minus:
+                return "-";
+            case ArithmeticOperator::times:
+                return "*";
+            case ArithmeticOperator::divide:
+                return "/";
+            case ArithmeticOperator::mod:
+                return "%";
+        }
+        return "?";
+    }
+
     String8 operator_text(Operator op) {
         switch (op) {
             case Operator::eq:

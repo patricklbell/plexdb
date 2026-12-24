@@ -496,9 +496,8 @@ namespace cql::functions {
         Exact,
     };
 
-    // Cassandra's preferred type for a constant, which matches a parameter of that type exactly
-    // the type Cassandra gives a constant where nothing else types it; empty for null
-    static Optional<type::Basic> preferred_type(const Literal& lit) {
+    // @note matches a parameter of that type exactly
+    Optional<type::Basic> constant_type(const Literal& lit) {
         return visit(lit.value, [](const auto& v) -> Optional<type::Basic> {
             using T = Decay<decltype(v)>;
             if constexpr (SameAs<T, S64>) {
@@ -568,7 +567,7 @@ namespace cql::functions {
         if (arg.literal == nullptr) {
             return Match::Weak;
         }
-        Optional<type::Basic> preferred = preferred_type(*arg.literal);
+        Optional<type::Basic> preferred = constant_type(*arg.literal);
         if (!param) {
             return preferred ? Match::Exact : Match::Weak;
         }
@@ -673,7 +672,7 @@ namespace cql::functions {
             } else if (args[i].type) {
                 push_back(r.parameters, *args[i].type);
             } else {
-                Optional<type::Basic> preferred = args[i].literal ? preferred_type(*args[i].literal) : Optional<type::Basic>{};
+                Optional<type::Basic> preferred = args[i].literal ? constant_type(*args[i].literal) : Optional<type::Basic>{};
                 if (!preferred) {
                     return Unexpected{"Cannot infer type of argument "_as + to_str(S64(i)) + " in call to function system." + fn.name};
                 }

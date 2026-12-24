@@ -59,8 +59,22 @@ export namespace cql::planner {
             type::Basic from;
             type::Basic to;
         };
-        TaggedUnion<Column, Constant, CellMeta, Call, AggregateCall, Field, Element, Cast> value;
-        type::Type                                                                         type;
+        struct Tuple {
+            DynamicArray<U32> elements;
+        };
+        struct Negation {
+            U32         operand;
+            type::Basic operand_type;
+        };
+        struct Arithmetic {
+            ArithmeticOperator op;
+            U32                lhs;
+            U32                rhs;
+            type::Basic        lhs_type;
+            type::Basic        rhs_type;
+        };
+        TaggedUnion<Column, Constant, CellMeta, Call, AggregateCall, Field, Element, Cast, Tuple, Negation, Arithmetic> value;
+        type::Type                                                                                                      type;
     };
 
     struct ProjectionPlan {

@@ -433,6 +433,29 @@ namespace plexdb {
         return "unknown";
     }
 
+    AutoString8 to_str(const cql::column_types::Duration& d) {
+        bool        negative = d.months < 0 || d.days < 0 || d.nanoseconds < 0;
+        AutoString8 out      = AutoString8(negative ? "-" : "");
+        S64         months   = d.months < 0 ? -S64(d.months) : d.months;
+        S64         days     = d.days < 0 ? -S64(d.days) : d.days;
+        S64         ns       = d.nanoseconds < 0 ? -d.nanoseconds : d.nanoseconds;
+        auto        part     = [&](S64 value, const char* unit) {
+            if (value != 0) {
+                out = out + to_str(value) + unit;
+            }
+        };
+        part(months / 12, "y");
+        part(months % 12, "mo");
+        part(days, "d");
+        part(ns / 3600000000000LL, "h");
+        part(ns / 60000000000LL % 60, "m");
+        part(ns / 1000000000LL % 60, "s");
+        part(ns / 1000000LL % 1000, "ms");
+        part(ns / 1000LL % 1000, "us");
+        part(ns % 1000, "ns");
+        return out.length == U64(negative) ? out + "0s" : out;
+    }
+
     AutoString8 to_str(const cql::column_types::ColumnValue& value, [[maybe_unused]] cql::column_types::Basic dtype) {
         return visit(value, [](auto& v) -> AutoString8 {
             using T = Decay<decltype(v)>;
@@ -489,7 +512,7 @@ namespace plexdb {
                 AutoString8 prefix = v.unscaled.negative ? "-0x"_as : "0x"_as;
                 return prefix + bytes_to_hex(v.unscaled.magnitude.ptr, v.unscaled.magnitude.length) + "e-" + to_str(static_cast<S64>(v.scale));
             } else if constexpr (SameAs<T, cql::column_types::Duration>) {
-                return to_str(static_cast<S64>(v.months)) + "mo" + to_str(static_cast<S64>(v.days)) + "d" + to_str(v.nanoseconds) + "ns";
+                return to_str(v);
             }
             assert_not_implemented("to_str for collection ColumnValue types is not implemented");
             return ""_as;

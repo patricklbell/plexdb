@@ -1114,13 +1114,20 @@ namespace cql::parsers {
             );
         };
 
+        struct hinted_term;
         struct type_hint_term {
             static constexpr auto rule = [] {
                 // @note `(true)` would read as a cast to a user type named true: a cast is followed by
                 // its operand, a parenthesized term by what follows a term
-                auto term_follows = dsl::peek_not(dsl::lit_c<','> / dsl::lit_c<')'> / dsl::lit_c<']'> / dsl::lit_c<'}'> / dsl::lit_c<':'> / dsl::lit_c<';'>) + dsl::peek_not(dsl::eof);
+                // @note nor is an operator the start of an operand, except for the sign of a constant
+                auto word = [](auto keyword) {
+                    return keyword + dsl::peek_not(dsl::ascii::alpha_digit_underscore);
+                };
+                auto operator_    = dsl::lit_c<'+'> / dsl::lit_c<'*'> / dsl::lit_c<'/'> / dsl::lit_c<'%'>;
+                auto subtracts    = dsl::lit_c<'-'> + dsl::peek_not(dsl::digit<>) + dsl::peek_not(LEXY_LIT_CI("nan")) + dsl::peek_not(LEXY_LIT_CI("infinity"));
+                auto term_follows = dsl::peek_not(operator_) + dsl::peek_not(subtracts) + dsl::peek_not(word(kw_from)) + dsl::peek_not(word(kw_as)) + dsl::peek_not(dsl::lit_c<','> / dsl::lit_c<')'> / dsl::lit_c<']'> / dsl::lit_c<'}'> / dsl::lit_c<':'> / dsl::lit_c<';'>) + dsl::peek_not(dsl::eof);
                 auto cast_head    = dsl::peek(dsl::lit_c<'('> + dsl::p<ws> + dsl::p<data_type> + dsl::p<ws> + dsl::lit_c<')'> + dsl::p<ws> + term_follows);
-                return cast_head >> dsl::lit_c<'('> + dsl::p<ws> + dsl::p<data_type> + dsl::p<ws> + dsl::lit_c<')'> + dsl::p<ws> + dsl::recurse<term_expr>;
+                return cast_head >> dsl::lit_c<'('> + dsl::p<ws> + dsl::p<data_type> + dsl::p<ws> + dsl::lit_c<')'> + dsl::p<ws> + dsl::recurse<hinted_term>;
             }();
             static constexpr auto value = lexy::callback<Term>(
                 [](type::ast::Type type, Term&& operand) -> Term {
@@ -1150,6 +1157,18 @@ namespace cql::parsers {
                 auto cnst  = dsl::p<constant_term>;
                 return bind | curly | list | func | hint | paren | cnst;
             }();
+            static constexpr auto value = lexy::forward<Term>;
+        };
+
+        // a hint types the one term after it: `(int)1 + 2` is the sum of `(int)1` and `2`
+        struct negated_term {
+            static constexpr auto rule  = dsl::recurse<primary_term>;
+            static constexpr auto value = lexy::callback<Term>(
+                [](Term&& t) -> Term { return Term{.value = ArithmeticOperation{.value = UnaryMinusArithmeticOperation{move(t)}}}; }
+            );
+        };
+        struct hinted_term {
+            static constexpr auto rule  = dsl::lit_c<'-'> >> dsl::p<ws> + dsl::p<negated_term> | dsl::else_ >> dsl::recurse<primary_term>;
             static constexpr auto value = lexy::forward<Term>;
         };
 
@@ -2280,7 +2299,7 @@ namespace cql::parsers {
         // ====================================================================
         // Queries
         // ====================================================================
-        struct selector_rule;
+        struct selector_expr;
         struct count_selector {
             static constexpr auto rule = [] {
                 auto star = kw_count + dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + dsl::lit_c<'*'>;
@@ -2291,7 +2310,7 @@ namespace cql::parsers {
             );
         };
         struct cast_selector {
-            static constexpr auto rule  = kw_cast >> dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + dsl::recurse<selector_rule> + dsl::p<ws> + kw_as + dsl::p<ws> + dsl::p<data_type> + dsl::p<ws> + dsl::lit_c<')'>;
+            static constexpr auto rule  = kw_cast >> dsl::p<ws> + dsl::lit_c<'('> + dsl::p<ws> + dsl::recurse<selector_expr> + dsl::p<ws> + kw_as + dsl::p<ws> + dsl::p<data_type> + dsl::p<ws> + dsl::lit_c<')'>;
             static constexpr auto value = lexy::callback<Select::Selector>(
                 [](Select::Selector&& sel, type::ast::Type type) -> Select::Selector {
                     return {
@@ -2301,7 +2320,7 @@ namespace cql::parsers {
             );
         };
         struct selector_args_list {
-            static constexpr auto rule  = dsl::list(dsl::recurse<selector_rule> + dsl::p<ws>, dsl::sep(dsl::lit_c<','> >> dsl::p<ws>));
+            static constexpr auto rule  = dsl::list(dsl::recurse<selector_expr> + dsl::p<ws>, dsl::sep(dsl::lit_c<','> >> dsl::p<ws>));
             static constexpr auto value = as_dyn_arr<Select::Selector>;
         };
         struct function_selector {
@@ -2333,16 +2352,37 @@ namespace cql::parsers {
                 auto curly = dsl::p<curly_literal>;
                 auto list  = dsl::p<list_literal>;
                 auto hint  = dsl::p<type_hint_term>;
-                auto paren = dsl::p<tuple_or_paren>;
                 auto cnst  = dsl::p<constant_term>;
-                return bind | curly | list | hint | paren | cnst;
+                return bind | curly | list | hint | cnst;
             }();
             static constexpr auto value = lexy::callback<Select::Selector>(
                 [](Term&& t) -> Select::Selector { return {.value = move(t)}; }
             );
         };
+        // `(selector)`, or a tuple of several; a tuple of terms is a term
+        struct tuple_or_paren_selector {
+            static constexpr auto rule  = dsl::lit_c<'('> >> dsl::p<ws> + dsl::p<selector_args_list> + dsl::p<ws> + dsl::lit_c<')'>;
+            static constexpr auto value = lexy::callback<Select::Selector>(
+                [](DynamicArray<Select::Selector>&& elements) -> Select::Selector {
+                    if (elements.length == 1) {
+                        elements[0].parentheses = U8(min(U32(elements[0].parentheses) + 1, U32(MAX_U8)));
+                        return move(elements[0]);
+                    }
+                    TupleLiteral terms;
+                    for (Select::Selector& element : elements) {
+                        if (!type_matches_tag<Term>(element.value)) {
+                            return {.value = Select::Tuple{.elements = move(elements)}};
+                        }
+                    }
+                    for (Select::Selector& element : elements) {
+                        push_back(terms.elements, move(get<Term>(element.value)));
+                    }
+                    return {.value = Term{.value = move(terms)}};
+                }
+            );
+        };
         struct selector_primary {
-            static constexpr auto rule  = dsl::p<count_selector> | dsl::p<cast_selector> | dsl::p<function_selector> | dsl::p<term_selector> | dsl::p<column_selector>;
+            static constexpr auto rule  = dsl::p<count_selector> | dsl::p<cast_selector> | dsl::p<function_selector> | dsl::p<term_selector> | dsl::p<tuple_or_paren_selector> | dsl::p<column_selector>;
             static constexpr auto value = lexy::forward<Select::Selector>;
         };
         struct SelectorPostfix {
@@ -2384,7 +2424,7 @@ namespace cql::parsers {
             static constexpr auto rule  = dsl::list(dsl::p<selector_postfix> >> dsl::p<ws>);
             static constexpr auto value = as_dyn_arr<SelectorPostfix>;
         };
-        struct selector_rule {
+        struct selector_operand {
             static constexpr auto rule  = dsl::p<selector_primary> + dsl::p<ws> + dsl::opt(dsl::peek(dsl::lit_c<'.'> / dsl::lit_c<'['>) >> dsl::p<selector_postfix_list>);
             static constexpr auto value = lexy::callback<Select::Selector>(
                 [](Select::Selector&& sel, lexy::nullopt) -> Select::Selector { return move(sel); },
@@ -2404,9 +2444,50 @@ namespace cql::parsers {
                 }
             );
         };
+        static Select::Selector arithmetic_selector(Select::Selector&& lhs, ArithmeticOperator op, Select::Selector&& rhs) {
+            return {
+                .value = Select::Arithmetic{.lhs = move(lhs), .op = op, .rhs = move(rhs)}
+            };
+        }
+        static Select::Selector negated_selector(Select::Selector&& operand) {
+            // @note `-1` is a constant, unlike `-(1)`
+            if (operand.parentheses == 0 && type_matches_tag<Term>(operand.value) && type_matches_tag<Literal>(get<Term>(operand.value).value)) {
+                return {.value = Term{.value = ArithmeticOperation{.value = UnaryMinusArithmeticOperation{move(get<Term>(operand.value))}}}};
+            }
+            return {.value = Select::Negation{.operand = move(operand)}};
+        }
+        struct selector_expr : lexy::expression_production {
+            static constexpr auto whitespace = space_or_comment;
+            static constexpr auto atom       = dsl::p<selector_operand>;
+
+            struct negate : dsl::prefix_op {
+                static constexpr auto op = op_neg;
+                using operand            = dsl::atom;
+            };
+            struct mul_div : dsl::infix_op_left {
+                static constexpr auto op = op_times / op_div / op_mod;
+                using operand            = negate;
+            };
+            struct add_sub : dsl::infix_op_left {
+                static constexpr auto op = op_plus / op_minus;
+                using operand            = mul_div;
+            };
+            using operation = add_sub;
+
+            using Selector              = Select::Selector;
+            static constexpr auto value = lexy::callback<Selector>(
+                [](Selector&& s) -> Selector { return move(s); },
+                [](Selector&& lhs, lexy::op<op_plus>, Selector&& rhs) -> Selector { return arithmetic_selector(move(lhs), ArithmeticOperator::plus, move(rhs)); },
+                [](Selector&& lhs, lexy::op<op_minus>, Selector&& rhs) -> Selector { return arithmetic_selector(move(lhs), ArithmeticOperator::minus, move(rhs)); },
+                [](Selector&& lhs, lexy::op<op_times>, Selector&& rhs) -> Selector { return arithmetic_selector(move(lhs), ArithmeticOperator::times, move(rhs)); },
+                [](Selector&& lhs, lexy::op<op_div>, Selector&& rhs) -> Selector { return arithmetic_selector(move(lhs), ArithmeticOperator::divide, move(rhs)); },
+                [](Selector&& lhs, lexy::op<op_mod>, Selector&& rhs) -> Selector { return arithmetic_selector(move(lhs), ArithmeticOperator::mod, move(rhs)); },
+                [](lexy::op<op_neg>, Selector&& s) -> Selector { return negated_selector(move(s)); }
+            );
+        };
         struct select_column {
             static constexpr auto rule = [] {
-                return dsl::p<selector_rule> + dsl::p<ws> + dsl::opt(kw_as >> dsl::p<ws> + dsl::p<identifier>);
+                return dsl::p<selector_expr> + dsl::p<ws> + dsl::opt(kw_as >> dsl::p<ws> + dsl::p<identifier>);
             }();
             static constexpr auto value = lexy::callback<Select::SelectColumn>(
                 [](Select::Selector&& sel, lexy::nullopt) -> Select::SelectColumn { return {.column = move(sel), .as = {}}; },

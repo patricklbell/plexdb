@@ -273,6 +273,8 @@ namespace cql::native {
                 return error_codes::ALREADY_EXISTS;
             case engine::FailureKind::Unauthorized:
                 return error_codes::UNAUTHORIZED;
+            case engine::FailureKind::FunctionFailure:
+                return error_codes::FUNCTION_FAILURE;
         }
         return error_codes::SERVER_ERROR;
     }
@@ -284,6 +286,14 @@ namespace cql::native {
         if (failure.kind == engine::FailureKind::AlreadyExists) {
             append_cql_string(f, String8(failure.keyspace));
             append_cql_string(f, String8(failure.table));
+        }
+        if (failure.kind == engine::FailureKind::FunctionFailure) {
+            append_cql_string(f, String8(failure.keyspace));
+            append_cql_string(f, String8(failure.function));
+            append_be_u16(f, U16(failure.argument_types.length));
+            for (const AutoString8& type : failure.argument_types) {
+                append_cql_string(f, String8(type));
+            }
         }
     }
 

@@ -27,6 +27,7 @@ export namespace cql::engine {
         ConfigError,
         AlreadyExists,
         Unauthorized,
+        FunctionFailure,
     };
 
     String8 to_str(FailureKind kind);
@@ -50,12 +51,16 @@ export namespace cql::engine {
     // ========================================================================
     // execution result
     // ========================================================================
-    // `keyspace` and `table` name the subject of an ALREADY_EXISTS error.
+    // `keyspace` and `table` name the subject of an ALREADY_EXISTS error; `keyspace`, `function` and
+    // `argument_types` the call that a FUNCTION_FAILURE is about
     struct Failure {
         FailureKind kind     = FailureKind::ServerError;
         AutoString8 message  = {};
         AutoString8 keyspace = {};
         AutoString8 table    = {};
+        AutoString8 function = {};
+
+        DynamicArray<AutoString8> argument_types = {};
     };
 
     struct Done {};

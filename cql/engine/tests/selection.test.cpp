@@ -112,3 +112,57 @@ TEST_CASE("a constant is selected only with a type", "[cql.engine][selection]") 
     CHECK(column_names(select(d, "SELECT (int)5 FROM ks.t;")) == "(int)5");
     CHECK(select_text(d, "SELECT count(5) FROM ks.t;") == "1");
 }
+
+TEST_CASE("arithmetic runs in a selection", "[cql.engine][selection][arithmetic]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, a tinyint, i int, l bigint, v varint, f float, d double, e decimal, m map<text, int>, x text, n int);");
+    exec(d, "INSERT INTO ks.t (k, a, i, l, v, f, d, e, m, x) VALUES (1, 100, 2147483647, 5, 12345678901234567890, 1.5, 2.25, 10.50, {'a': 4}, 'x');");
+
+    SECTION("operators have the usual precedence") {
+        CHECK(select_text(d, "SELECT k + 2 * 3, (k + 2) * 3, 7 - 2 - 1, 7 / 2, 7 % 4, -k, -(k + 1) FROM ks.t;") == "7, 9, 4, 3, 3, -1, -2");
+    }
+
+    SECTION("numbers widen to the larger operand and integers wrap") {
+        CHECK(select_text(d, "SELECT CAST(a + a AS text), a + 1, i + 1, i + l, CAST(v * v AS text) FROM ks.t;") == "-56, 101, -2147483648, 2147483652, 152415787532388367501905199875019052100");
+        CHECK(select_text(d, "SELECT CAST(f + 1 AS text), CAST(d / 2 AS text), CAST(e / 7 AS text), CAST(e % 3 AS text), CAST(v + f AS text) FROM ks.t;") == "2.5, 1.125, 1.5, 1.50, 12345678901234567891.5");
+        CHECK(select_text(d, "SELECT i + (bigint)1, CAST(i AS bigint) + 1 FROM ks.t;") == "2147483648, 2147483648");
+    }
+
+    SECTION("operands are any selector") {
+        CHECK(select_text(d, "SELECT m['a'] * 2, sum(k) + count(*), sum(k + 1), blobAsInt(intAsBlob(k)) + 1, (k, k + 1) FROM ks.t;") == "8, 2, 2, 2, (1, 2)");
+        CHECK(select_text(d, "SELECT x + 'y', n + 1, k / n FROM ks.t;") == "xy, null, null");
+    }
+
+    SECTION("columns are named by their expression") {
+        CHECK(column_names(select(d, "SELECT k+1, (k+1)*2, -(k), sum(k)-1, k + -1, (int)1+k, k+1 AS next FROM ks.t;")) == "k + 1, (k + 1) * 2, -(k), system.sum(k) - 1, k + -1, (int)1 + k, next");
+        CHECK(select_text(d, "SELECT JSON k + 1 FROM ks.t;") == "{\"k + 1\": 2}");
+    }
+
+    SECTION("a division of integers by zero fails the request") {
+        engine::Failure failure = failure_of(d, "SELECT i / 0 FROM ks.t;");
+        CHECK(failure.kind == engine::FailureKind::FunctionFailure);
+        CHECK(failure.message == "the operation 'int / int' failed: / by zero");
+        CHECK(failure_of(d, "SELECT e % 0 FROM ks.t;").message == "the operation 'decimal % int' failed: BigInteger divide by zero");
+        CHECK(select_text(d, "SELECT CAST(d / 0 AS text) FROM ks.t;") == "Infinity");
+    }
+
+    SECTION("operands without a common operator are rejected") {
+        CHECK(failure_of(d, "SELECT x - 'y' FROM ks.t;").message == "the '-' operation is not supported between x and 'y'");
+        CHECK(failure_of(d, "SELECT m + 1 FROM ks.t;").message == "the '+' operation is not supported between m and 1");
+        CHECK(failure_of(d, "SELECT k + null FROM ks.t;").message == "Ambiguous '+' operation with args k and NULL: use type hint to disambiguate, example '(int) ?'");
+        CHECK(failure_of(d, "SELECT (k) FROM ks.t;").message == "Cannot infer type for term (k) in selection clause (try using a cast to force a type)");
+    }
+}
+
+TEST_CASE("a duration moves a date or a timestamp", "[cql.engine][selection][arithmetic]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, d date, ts timestamp);");
+    exec(d, "INSERT INTO ks.t (k, d, ts) VALUES (1, '2024-01-31', '2024-01-31 12:00:00+00');");
+    CHECK(select_text(d, "SELECT CAST(d + 1d AS text), CAST(d + 1mo AS text), CAST(d - 1mo1d AS text) FROM ks.t;") == "2024-02-01, 2024-02-29, 2023-12-30");
+    CHECK(select_text(d, "SELECT CAST(ts + 1mo2d3h AS text), CAST(ts - 1h AS text) FROM ks.t;") == "2024-03-02T15:00:00.000Z, 2024-01-31T11:00:00.000Z");
+    CHECK(failure_of(d, "SELECT d + 1h FROM ks.t;").message == "the operation 'date + duration' failed: The duration must have a day precision. Was: 1h");
+    CHECK(failure_of(d, "SELECT 1d + d FROM ks.t;").message == "the '+' operation is not supported between 1d and d");
+    CHECK(contains(failure_of(d, "SELECT ts - ts FROM ks.t;").message, "Ambiguous '-' operation with args ts and ts"));
+}

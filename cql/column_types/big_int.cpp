@@ -132,6 +132,93 @@ namespace cql::column_types {
         return out;
     }
 
+    BigInt big_multiply(const BigInt& a, const BigInt& b) {
+        BigInt out{.negative = a.negative != b.negative, .limbs = {}};
+        resize(out.limbs, a.limbs.length + b.limbs.length);
+        for (U64 i = 0; i < a.limbs.length; i++) {
+            U64 carry = 0;
+            for (U64 j = 0; j < b.limbs.length; j++) {
+                U64 sum          = U64(a.limbs[i]) * b.limbs[j] + out.limbs[i + j] + carry;
+                out.limbs[i + j] = U32(sum);
+                carry            = sum >> 32;
+            }
+            out.limbs[i + b.limbs.length] = U32(carry);
+        }
+        trim(out);
+        return out;
+    }
+
+    // `v` times 2 to the power `bits`, below 32, with one more limb
+    static DynamicArray<U32> shifted_up(const DynamicArray<U32>& v, U32 bits) {
+        DynamicArray<U32> out;
+        U64               carry = 0;
+        for (U32 limb : v) {
+            carry |= U64(limb) << bits;
+            push_back(out, U32(carry));
+            carry >>= 32;
+        }
+        push_back(out, U32(carry));
+        return out;
+    }
+
+    BigQuotient big_divide(const BigInt& a, const BigInt& b) {
+        assert_true(b.limbs.length > 0, "division by zero");
+        if (compare_magnitude(a, b) < 0) {
+            return {.quotient = {}, .remainder = a};
+        }
+        const bool negative = a.negative != b.negative;
+        const U64  n        = b.limbs.length;
+        if (n == 1) {
+            U64    remainder  = 0;
+            BigInt quotient   = big_divide(a, U64(b.limbs[0]), remainder);
+            BigInt rest       = big_from_s128(a.negative ? -__int128(remainder) : __int128(remainder));
+            quotient.negative = negative && quotient.limbs.length > 0;
+            return {.quotient = move(quotient), .remainder = move(rest)};
+        }
+        // @note Knuth's algorithm D: with the divisor's top bit set, the quotient limb estimated
+        // from the top limbs is at most two too large
+        const U32         shift   = U32(__builtin_clz(b.limbs[n - 1]));
+        DynamicArray<U32> rest    = shifted_up(a.limbs, shift);
+        DynamicArray<U32> divisor = shifted_up(b.limbs, shift);
+        BigInt            quotient{.negative = negative, .limbs = {}};
+        resize(quotient.limbs, a.limbs.length - n + 1);
+        for (U64 j = quotient.limbs.length; j-- > 0;) {
+            U64 top       = U64(rest[j + n]) << 32 | rest[j + n - 1];
+            U64 estimate  = top / divisor[n - 1];
+            U64 remainder = top % divisor[n - 1];
+            while (estimate > MAX_U32 || (remainder <= MAX_U32 && estimate * divisor[n - 2] > (remainder << 32 | rest[j + n - 2]))) {
+                estimate--;
+                remainder += divisor[n - 1];
+            }
+            U64 carry  = 0;
+            S64 borrow = 0;
+            for (U64 i = 0; i <= n; i++) {
+                U64 product = carry + (i < n ? estimate * divisor[i] : 0);
+                S64 diff    = S64(rest[i + j]) - S64(U32(product)) - borrow;
+                rest[i + j] = U32(diff);
+                carry       = product >> 32;
+                borrow      = diff < 0;
+            }
+            if (borrow != 0) {
+                estimate--;
+                U64 sum = 0;
+                for (U64 i = 0; i <= n; i++) {
+                    sum += U64(rest[i + j]) + (i < n ? divisor[i] : 0);
+                    rest[i + j] = U32(sum);
+                    sum >>= 32;
+                }
+            }
+            quotient.limbs[j] = U32(estimate);
+        }
+        BigInt remainder{.negative = a.negative, .limbs = {}};
+        for (U64 i = 0; i < n; i++) {
+            push_back(remainder.limbs, U32((U64(rest[i + 1]) << 32 | rest[i]) >> shift));
+        }
+        trim(quotient);
+        trim(remainder);
+        return {.quotient = move(quotient), .remainder = move(remainder)};
+    }
+
     BigInt big_divide_half_even(const BigInt& a, U64 d) {
         U64    remainder = 0;
         BigInt quotient  = big_divide(a, d, remainder);
@@ -177,5 +264,91 @@ namespace cql::column_types {
     Decimal decimal_add(const Decimal& a, const Decimal& b) {
         S32 scale = max(a.scale, b.scale);
         return Decimal{.scale = scale, .unscaled = varint_from_big(big_add(unscaled_at(a, scale), unscaled_at(b, scale)))};
+    }
+
+    Decimal decimal_negate(const Decimal& v) {
+        Decimal out = v;
+        if (out.unscaled.magnitude.length > 0) {
+            out.unscaled.negative = !out.unscaled.negative;
+        }
+        return out;
+    }
+
+    static S64 digit_count(const Decimal& d) {
+        return S64(big_digits(big_from_varint(d.unscaled)).length);
+    }
+
+    static Optional<Decimal> decimal_of(const BigInt& unscaled, S64 scale) {
+        if (scale < MIN_S32 || scale > MAX_S32) {
+            return {};
+        }
+        return Decimal{.scale = S32(scale), .unscaled = varint_from_big(unscaled)};
+    }
+
+    static bool fits_at(const Decimal& d, S64 scale) {
+        return digit_count(d) + scale - d.scale <= DECIMAL_MAX_DIGITS;
+    }
+
+    // drops trailing zeros while the scale is above `least`
+    static Optional<Decimal> strip_zeros(BigInt unscaled, S64 scale, S64 least) {
+        U64 digit = 0;
+        while (scale > least && unscaled.limbs.length > 0) {
+            BigInt shorter = big_divide(unscaled, 10, digit);
+            if (digit != 0) {
+                break;
+            }
+            unscaled = move(shorter);
+            scale--;
+        }
+        return decimal_of(unscaled, unscaled.limbs.length > 0 ? scale : max(least, S64(0)));
+    }
+
+    Optional<Decimal> decimal_sum(const Decimal& a, const Decimal& b) {
+        S64 scale = max(a.scale, b.scale);
+        return fits_at(a, scale) && fits_at(b, scale) ? Optional<Decimal>{decimal_add(a, b)} : Optional<Decimal>{};
+    }
+
+    Optional<Decimal> decimal_multiply(const Decimal& a, const Decimal& b) {
+        return decimal_of(big_multiply(big_from_varint(a.unscaled), big_from_varint(b.unscaled)), S64(a.scale) + b.scale);
+    }
+
+    Optional<Decimal> decimal_divide(const Decimal& a, const Decimal& b) {
+        constexpr S64 MIN_DIGITS = 32;
+        constexpr S64 MAX_SCALE  = 1000;
+        const S64     a_digits   = digit_count(a);
+        const S64     b_digits   = digit_count(b);
+        const S64     first      = (a_digits - a.scale) - (b_digits - b.scale);
+        const S64     scale      = min(max(max(MIN_DIGITS - first, MIN_DIGITS), S64(max(a.scale, b.scale))), MAX_SCALE);
+        const S64     shift      = scale + b.scale - a.scale;
+        if (a_digits + shift > DECIMAL_MAX_DIGITS || b_digits - shift > DECIMAL_MAX_DIGITS) {
+            return {};
+        }
+        BigInt      dividend = big_scale_up(big_from_varint(a.unscaled), S32(shift));
+        BigInt      divisor  = big_scale_up(big_from_varint(b.unscaled), S32(-shift));
+        BigQuotient result   = big_divide(dividend, divisor);
+        BigInt      rest     = result.remainder;
+        if (compare_magnitude(add_magnitude(rest, rest), divisor) >= 0) {
+            bool negative   = dividend.negative != divisor.negative;
+            result.quotient = big_add(result.quotient, big_from_s128(negative ? -1 : 1));
+        }
+        return strip_zeros(move(result.quotient), scale, MIN_S32);
+    }
+
+    Optional<Decimal> decimal_remainder(const Decimal& a, const Decimal& b) {
+        S64 scale = max(a.scale, b.scale);
+        if (!fits_at(a, scale) || !fits_at(b, scale)) {
+            return {};
+        }
+        // @note the scale is that of `a - b * q`, where `q` is the whole quotient at a scale of
+        // `a.scale - b.scale`, or the nearest that holds it
+        BigQuotient       result   = big_divide(unscaled_at(a, S32(scale)), unscaled_at(b, S32(scale)));
+        S64               wanted   = S64(a.scale) - b.scale;
+        Optional<Decimal> quotient = wanted < 0 && result.quotient.limbs.length > 0 ? strip_zeros(move(result.quotient), 0, wanted) : Optional<Decimal>{};
+        S64               shown    = max(S64(a.scale), b.scale + (quotient ? S64(quotient->scale) : wanted));
+        BigInt            rest     = move(result.remainder);
+        if (rest.limbs.length == 0) {
+            return decimal_of(rest, shown);
+        }
+        return strip_zeros(move(rest), scale, shown);
     }
 }

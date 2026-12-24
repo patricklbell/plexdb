@@ -89,6 +89,7 @@ target_sources(plexdb_cql
             language/column_value.cppm
             engine/execute/evaluator.cppm
             engine/execute/functions.cppm
+            engine/execute/arithmetic.cppm
             engine/execute/json.cppm
             engine/execute/value_text.cppm
             engine/execute/literal_widen.cppm
@@ -167,6 +168,7 @@ target_sources(plexdb_cql
         language/column_value.cpp
         engine/execute/evaluator.cpp
         engine/execute/functions.cpp
+        engine/execute/arithmetic.cpp
         engine/execute/json.cpp
         engine/execute/value_text.cpp
         engine/execute/literal_widen.cpp

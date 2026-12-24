@@ -210,4 +210,6 @@ export namespace plexdb {
 
     String8     to_str(cql::column_types::Basic dtype);
     AutoString8 to_str(const cql::column_types::ColumnValue& value, cql::column_types::Basic dtype);
+    // as CQL writes it, e.g. `1mo2d3h`
+    AutoString8 to_str(const cql::column_types::Duration& d);
 }

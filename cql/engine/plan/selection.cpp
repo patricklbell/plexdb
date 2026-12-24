@@ -2,6 +2,7 @@ module cql.engine.plan.selection;
 
 import plexdb.dynamic.tagged_union;
 
+import cql.engine.execute.arithmetic;
 import cql.engine.storage.io;
 import cql.language.column_value;
 import cql.language.term_text;
@@ -310,7 +311,130 @@ namespace cql::planner {
         return push_node(l, SelectNode{.value = move(node), .type = element.slice ? collection : value}, label + "]");
     }
 
-    static LowerResult lower_selector(SelectionLowering& l, const Select::Selector& selector, bool in_aggregate) {
+    static LowerResult lower_tuple(SelectionLowering& l, const Select::Tuple& tuple, bool in_aggregate) {
+        type::Tuple       type;
+        DynamicArray<U32> elements;
+        AutoString8       label("(");
+        for (const Select::Selector& selector : tuple.elements) {
+            LowerResult element = lower_selector(l, selector, in_aggregate);
+            if (!element) {
+                return element;
+            }
+            label = label + (elements.length > 0 ? ", " : "") + element->label;
+            push_back(type.elements, type_of(l, element));
+            push_back(elements, element->node);
+        }
+        return push_node(l, SelectNode{.value = SelectNode::Tuple{move(elements)}, .type = type::Type{.value = move(type)}}, label + ")");
+    }
+
+    // ========================================================================
+    // arithmetic
+    // ========================================================================
+    // the type of a term that only its own form gives: its hint, or that of a constant
+    static Optional<type::Basic> operand_type(const Term& term, const EvalContext& ctx) {
+        if (Optional<type::Basic> hint = outer_type_hint_basic(term)) {
+            return hint;
+        }
+        Evaluated value = evaluate(term, ctx);
+        return type_matches_tag<Literal>(value.value) ? functions::constant_type(get<Literal>(value.value)) : Optional<type::Basic>{};
+    }
+
+    static AutoString8 parenthesized(AutoString8 label, U8 pairs) {
+        for (U8 i = 0; i < pairs; i++) {
+            label = "("_as + label + ")";
+        }
+        return label;
+    }
+
+    // @note the node of a term whose type is unknown is not set
+    struct ArithmeticOperand {
+        AutoString8           label;
+        Optional<U32>         node     = {};
+        Optional<type::Basic> type     = {};
+        bool                  constant = false;
+    };
+
+    static Expected<ArithmeticOperand, AutoString8> lower_operand(SelectionLowering& l, const Select::Selector& selector, bool in_aggregate) {
+        ArithmeticOperand out;
+        LowerResult       lowered = Lowered{};
+        if (type_matches_tag<Term>(selector.value)) {
+            const Term& term = get<Term>(selector.value);
+            out.type         = operand_type(term, l.ctx);
+            out.constant     = !outer_type_hint_basic(term);
+            out.label        = parenthesized(term_text(term), selector.parentheses);
+            if (!out.type) {
+                return out;
+            }
+            lowered = lower_typed_term(l, term, type::create_basic(*out.type));
+        } else {
+            lowered = lower_selector(l, selector, in_aggregate);
+        }
+        if (!lowered) {
+            return Unexpected<AutoString8>{move(lowered.error())};
+        }
+        if (!type_matches_tag<Term>(selector.value)) {
+            out.label = move(lowered->label);
+            out.type  = type::as_basic(type_of(l, lowered));
+        }
+        out.node = lowered->node;
+        return out;
+    }
+
+    // whether Cassandra finds more than one operator that the operands might be meant for
+    static bool is_ambiguous(const ArithmeticOperand& a, const ArithmeticOperand& b) {
+        if (!a.node || !b.node) {
+            return true;
+        }
+        if (!a.type || !b.type) {
+            return false;
+        }
+        auto is_time_like = [](type::Basic t) {
+            return t == type::Basic::timestamp || type::is_numeric(t);
+        };
+        bool on_timestamp = (*a.type == type::Basic::timestamp || *b.type == type::Basic::timestamp) && is_time_like(*a.type) && is_time_like(*b.type);
+        // @note a string constant might be a date or a timestamp
+        bool moves_string = a.constant && type::is_text(*a.type) && *b.type == type::Basic::duration;
+        return on_timestamp || moves_string;
+    }
+
+    static LowerResult lower_arithmetic(SelectionLowering& l, const Select::Arithmetic& arithmetic, bool in_aggregate) {
+        auto a = lower_operand(l, arithmetic.lhs, in_aggregate);
+        if (!a) {
+            return fail(move(a.error()));
+        }
+        auto b = lower_operand(l, arithmetic.rhs, in_aggregate);
+        if (!b) {
+            return fail(move(b.error()));
+        }
+        const String8 op = operator_text(arithmetic.op);
+        if (is_ambiguous(*a, *b)) {
+            return fail("Ambiguous '"_as + op + "' operation with args " + a->label + " and " + b->label + ": use type hint to disambiguate, example '(int) ?'");
+        }
+        Optional<type::Basic> type = a->type && b->type ? arithmetic::result_type(arithmetic.op, *a->type, *b->type) : Optional<type::Basic>{};
+        if (!type) {
+            return fail("the '"_as + op + "' operation is not supported between " + a->label + " and " + b->label);
+        }
+        SelectNode::Arithmetic node{.op = arithmetic.op, .lhs = *a->node, .rhs = *b->node, .lhs_type = *a->type, .rhs_type = *b->type};
+        return push_node(l, SelectNode{.value = move(node), .type = type::create_basic(*type)}, a->label + " " + op + " " + b->label);
+    }
+
+    static LowerResult lower_negation(SelectionLowering& l, const Select::Negation& negation, bool in_aggregate) {
+        auto operand = lower_operand(l, negation.operand, in_aggregate);
+        if (!operand) {
+            return fail(move(operand.error()));
+        }
+        if (!operand->node || !operand->type || !type::is_numeric(*operand->type)) {
+            return fail("the '-' operation is not supported on "_as + operand->label);
+        }
+        type::Basic type = *operand->type == type::Basic::counter ? type::Basic::bigint : *operand->type;
+        return push_node(l, SelectNode{
+                                .value = SelectNode::Negation{.operand = *operand->node, .operand_type = *operand->type},
+                                  .type = type::create_basic(type)
+        },
+                         "-"_as + operand->label);
+    }
+
+    static LowerResult lower_unparenthesized(SelectionLowering& l, const Select::Selector& selector, bool in_aggregate) {
         return visit(selector.value, [&](const auto& s) -> LowerResult {
             using T = RemoveCVRef<decltype(s)>;
             if constexpr (SameAs<T, ColumnName>) {
@@ -325,11 +449,25 @@ namespace cql::planner {
                 return lower_cast(l, s, in_aggregate);
             } else if constexpr (SameAs<T, Select::Field>) {
                 return lower_field(l, s, in_aggregate);
+            } else if constexpr (SameAs<T, Select::Tuple>) {
+                return lower_tuple(l, s, in_aggregate);
+            } else if constexpr (SameAs<T, Select::Negation>) {
+                return lower_negation(l, s, in_aggregate);
+            } else if constexpr (SameAs<T, Select::Arithmetic>) {
+                return lower_arithmetic(l, s, in_aggregate);
             } else {
                 static_assert(SameAs<T, Select::Element>, "missing Select::Selector variant");
                 return lower_element(l, s, in_aggregate);
             }
         });
+    }
+
+    static LowerResult lower_selector(SelectionLowering& l, const Select::Selector& selector, bool in_aggregate) {
+        LowerResult lowered = lower_unparenthesized(l, selector, in_aggregate);
+        if (lowered) {
+            lowered->label = parenthesized(move(lowered->label), selector.parentheses);
+        }
+        return lowered;
     }
 
     Expected<ProjectionPlan, AutoString8> plan_projection(
@@ -345,6 +483,10 @@ namespace cql::planner {
             LowerResult output = lower_selector(lowering, clause.column, false);
             if (!output) {
                 return Unexpected<AutoString8>{move(output.error())};
+            }
+            // @note alone, `(x)` could be the tuple of `x`
+            if (clause.column.parentheses > 0) {
+                return Unexpected<AutoString8>{"Cannot infer type for term "_as + output->label + " in selection clause (try using a cast to force a type)"};
             }
             push_output(move(*output));
         }

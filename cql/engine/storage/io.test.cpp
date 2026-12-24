@@ -349,7 +349,7 @@ TEST_CASE("io to_str - inet ipv4", "[cql.engine.storage.io]") {
 
 TEST_CASE("io to_str - duration", "[cql.engine.storage.io]") {
     Duration d{.months = 2, .days = 3, .nanoseconds = 1000000LL};
-    REQUIRE(to_str(ColumnValue{d}, type::Basic::duration) == "2mo3d1000000ns");
+    REQUIRE(to_str(ColumnValue{d}, type::Basic::duration) == "2mo3d1ms");
 }
 
 TEST_CASE("Type equality", "[cql.types]") {

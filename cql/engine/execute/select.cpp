@@ -20,6 +20,7 @@ import cql.engine.storage.key;
 import cql.engine.storage.locator;
 import cql.engine.execute.name_resolution;
 import cql.engine.plan.select_plan;
+import cql.engine.execute.arithmetic;
 import cql.engine.execute.functions;
 import cql.engine.execute.json;
 import cql.engine.execute.paging;
@@ -88,7 +89,7 @@ namespace cql::engine {
         RowSink                    sink;
         DynamicArray<bool>         moves_value; // per output; see `movable_outputs`
         U64                        accepted        = 0;
-        Optional<AutoString8>      error           = {};
+        Optional<Failure>          error           = {};
         DynamicArray<ColumnValue>  projected       = {};
         DynamicArray<SortedRow>    sorted          = {};
         Group                      group           = {};
@@ -180,6 +181,21 @@ namespace cql::engine {
     }
 
     // the value of node `index` for `row`; an aggregate gives the group's result
+    static Failure arithmetic_failure(const planner::SelectNode::Arithmetic& n, const AutoString8& reason) {
+        AutoString8 lhs(plexdb::to_str(n.lhs_type));
+        AutoString8 rhs(plexdb::to_str(n.rhs_type));
+        Failure     failure{
+                .kind     = FailureKind::FunctionFailure,
+                .message  = "the operation '"_as + lhs + " " + operator_text(n.op) + " " + rhs + "' failed: " + reason,
+                .keyspace = "system"_as,
+                .table    = {},
+                .function = AutoString8(arithmetic::function_name(n.op)),
+        };
+        push_back(failure.argument_types, move(lhs));
+        push_back(failure.argument_types, move(rhs));
+        return failure;
+    }
+
     static ColumnValue evaluate_node(SelectPipeline& p, U32 index, const StoredRow& row) {
         const planner::SelectNode& node = p.plan->projection.nodes[index];
         return visit(node.value, [&](const auto& n) -> ColumnValue {
@@ -207,7 +223,7 @@ namespace cql::engine {
                 },
                                                                functions::CallContext{.parameters = {n.parameters.ptr, n.parameters.length}, .table = p.table});
                 if (!result && !p.error) {
-                    p.error = move(result.error());
+                    p.error = invalid(move(result.error()));
                 }
                 return result ? move(*result) : ColumnValue{Null{}};
             } else if constexpr (SameAs<NT, planner::SelectNode::AggregateCall>) {
@@ -230,6 +246,22 @@ namespace cql::engine {
                     return Null{};
                 }
                 return element_of(base, p.plan->projection.nodes[n.base].type, n, n.from ? &from : nullptr, n.to ? &to : nullptr);
+            } else if constexpr (SameAs<NT, planner::SelectNode::Tuple>) {
+                DynamicArray<NestedColumnValue> elements;
+                for (U32 element : n.elements) {
+                    push_back(elements, NestedColumnValue{evaluate_node(p, element, row)});
+                }
+                return ColumnValue{move(elements)};
+            } else if constexpr (SameAs<NT, planner::SelectNode::Negation>) {
+                return arithmetic::negate({.value = evaluate_node(p, n.operand, row), .type = n.operand_type});
+            } else if constexpr (SameAs<NT, planner::SelectNode::Arithmetic>) {
+                auto result = arithmetic::calculate(
+                    n.op, {.value = evaluate_node(p, n.lhs, row), .type = n.lhs_type}, {.value = evaluate_node(p, n.rhs, row), .type = n.rhs_type}
+                );
+                if (!result && !p.error) {
+                    p.error = arithmetic_failure(n, result.error());
+                }
+                return result ? move(*result) : ColumnValue{Null{}};
             } else {
                 static_assert(SameAs<NT, planner::SelectNode::Cast>, "unhandled selection node");
                 return functions::cast_value(evaluate_node(p, n.base, row), n.from, n.to);
@@ -1013,7 +1045,7 @@ namespace cql::engine {
         }
         U64 count = finish(p, state && source == PageCursor::Source::Sorted ? &state->cursor : nullptr);
         if (p.error) {
-            co_return Failure{.kind = FailureKind::Invalid, .message = move(*p.error)};
+            co_return move(*p.error);
         }
         Rows rows{.count = count};
         if (p.page_full) {

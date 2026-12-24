@@ -22,6 +22,8 @@ namespace cql::engine {
                 return "ALREADY_EXISTS";
             case FailureKind::Unauthorized:
                 return "UNAUTHORIZED";
+            case FailureKind::FunctionFailure:
+                return "FUNCTION_FAILURE";
         }
         return "UNKNOWN";
     }

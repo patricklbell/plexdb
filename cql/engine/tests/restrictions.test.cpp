@@ -111,7 +111,7 @@ TEST_CASE("a negated duration keeps its value", "[cql.engine][restrictions]") {
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, d duration);");
     exec(d, "INSERT INTO ks.t (k, d) VALUES (0, -P1DT1H);");
-    CHECK(select_text(d, "SELECT d FROM ks.t;") == "0mo-1d-3600000000000ns");
+    CHECK(select_text(d, "SELECT d FROM ks.t;") == "-1d1h");
 }
 
 TEST_CASE("relations no clause supports are rejected", "[cql.engine][restrictions]") {

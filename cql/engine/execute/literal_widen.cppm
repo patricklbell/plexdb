@@ -30,6 +30,8 @@ export namespace cql {
     S32           date_from_days(S64 days_since_epoch);
     S64           days_from_date(S32 date);
     void          civil_from_days(S64 days, S64& year, U32& month, U32& day);
+    // a day so many months later, or the last of that month if it is shorter
+    S64 add_months(S64 days, S64 months);
 
     // `yyyy-mm-dd`, or the stored value as an unsigned integer
     Optional<S32> date_from_string(String8 s);

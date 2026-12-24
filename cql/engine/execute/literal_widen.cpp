@@ -348,10 +348,21 @@ namespace cql {
         return neg ? -S64(*v) : S64(*v);
     }
 
-    static U32 days_in_month(U64 year, U64 month) {
+    static U32 days_in_month(S64 year, U64 month) {
         constexpr U8 DAYS[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
         bool         leap   = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
         return DAYS[month - 1] + (month == 2 && leap ? 1 : 0);
+    }
+
+    S64 add_months(S64 days, S64 months) {
+        S64 year  = 0;
+        U32 month = 0;
+        U32 day   = 0;
+        civil_from_days(days, year, month, day);
+        S64 total = year * 12 + month - 1 + months;
+        year      = floor_divide(total, 12);
+        month     = U32(total - year * 12) + 1;
+        return days_from_civil(year, month, min(day, days_in_month(year, month)));
     }
 
     static Optional<S64> parse_civil_date(Cursor& c, U64 max_year_digits) {
@@ -365,7 +376,7 @@ namespace cql {
             return {};
         }
         Optional<U64> day = take_digits(c, 1, 2);
-        if (!day || *day < 1 || *day > days_in_month(*year, *month)) {
+        if (!day || *day < 1 || *day > days_in_month(S64(*year), *month)) {
             return {};
         }
         return days_from_civil(neg ? -S64(*year) : S64(*year), U32(*month), U32(*day));

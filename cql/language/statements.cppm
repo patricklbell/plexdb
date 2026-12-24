@@ -229,6 +229,7 @@ export namespace cql {
 
     // the operator as CQL spells it
     String8 operator_text(Operator op);
+    String8 operator_text(ArithmeticOperator op);
 
     struct SimpleSelection {
         struct Subscript {
@@ -498,10 +499,25 @@ export namespace cql {
         struct Count {};
         struct Field;
         struct Element;
-        // Static types (ColumnName, Term, Function, Count) are stored inline.
-        // Cast, Field and Element embed Selector, so they are stored out of line
+        struct Negation;
+        struct Arithmetic;
+        // Static types (ColumnName, Term, Function, Count, Tuple) are stored inline.
+        // The others embed Selector, so they are stored out of line
+        struct Tuple {
+            DynamicArray<Selector> elements;
+        };
         struct Selector {
-            HybridTaggedUnion<TypeList<ColumnName, Term, Function, Count>, TypeList<Cast, Field, Element>> value;
+            HybridTaggedUnion<TypeList<ColumnName, Term, Function, Count, Tuple>, TypeList<Cast, Field, Element, Negation, Arithmetic>> value;
+            // how many pairs of parentheses enclose the selector alone
+            U8 parentheses = 0;
+        };
+        struct Negation {
+            Selector operand;
+        };
+        struct Arithmetic {
+            Selector           lhs;
+            ArithmeticOperator op;
+            Selector           rhs;
         };
         struct Cast {
             Selector        column;

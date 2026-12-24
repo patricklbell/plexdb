@@ -149,29 +149,6 @@ namespace cql {
         return out;
     }
 
-    static AutoString8 duration_text(const Duration& d) {
-        bool        negative = d.months < 0 || d.days < 0 || d.nanoseconds < 0;
-        AutoString8 out      = AutoString8(negative ? "-" : "");
-        S64         months   = d.months < 0 ? -S64(d.months) : d.months;
-        S64         days     = d.days < 0 ? -S64(d.days) : d.days;
-        S64         ns       = d.nanoseconds < 0 ? -d.nanoseconds : d.nanoseconds;
-        auto        part     = [&](S64 value, const char* unit) {
-            if (value != 0) {
-                out = out + to_str(value) + unit;
-            }
-        };
-        part(months / 12, "y");
-        part(months % 12, "mo");
-        part(days, "d");
-        part(ns / 3600000000000LL, "h");
-        part(ns / 60000000000LL % 60, "m");
-        part(ns / 1000000000LL % 60, "s");
-        part(ns / 1000000LL % 1000, "ms");
-        part(ns / 1000LL % 1000, "us");
-        part(ns % 1000, "ns");
-        return out.length == U64(negative) ? out + "0s" : out;
-    }
-
     AutoString8 value_text(const ColumnValue& v, type::Basic t) {
         switch (t) {
             case type::Basic::tinyint:
@@ -211,7 +188,7 @@ namespace cql {
             case type::Basic::inet:
                 return inet_text(get<Inet>(v));
             case type::Basic::duration:
-                return duration_text(get<Duration>(v));
+                return to_str(get<Duration>(v));
             case type::Basic::blob:
             case type::Basic::hex:
                 return to_str(v, t);
