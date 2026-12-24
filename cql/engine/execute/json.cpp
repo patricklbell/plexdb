@@ -3,6 +3,7 @@ module cql.engine.execute.json;
 import plexdb.base;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
+import plexdb.dynamic.tagged_union;
 
 import cql.language.statements;
 import cql.language.types;
