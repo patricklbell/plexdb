@@ -76,13 +76,22 @@ namespace plexdb {
         return i == a.length && b[i] == '\0';
     }
 
-    Optional<U64> find(const String8& str, char c) {
-        for (U64 i = 0; i < str.length; i++) {
+    Optional<U64> find(const String8& str, char c, U64 from) {
+        for (U64 i = from; i < str.length; i++) {
             if (str.data[i] == c) {
                 return {i};
             }
         }
         return {};
+    }
+
+    bool starts_with(String8 str, String8 prefix) {
+        return str.length >= prefix.length && slice(str, 0, prefix.length) == prefix;
+    }
+
+    String8 slice(String8 str, U64 from, U64 to) {
+        assert_true(from <= to && to <= str.length, "slice is within the string");
+        return String8{str.data + from, to - from};
     }
 
     bool contains(String8 haystack, String8 needle) {

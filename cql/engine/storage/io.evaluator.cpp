@@ -37,7 +37,7 @@ namespace cql::io {
         });
     }
 
-    static bool is_integer(type::Basic b) {
+    static bool is_stored_as_integer(type::Basic b) {
         return b == type::Basic::tinyint || b == type::Basic::smallint || b == type::Basic::int_ || b == type::Basic::date || b == type::Basic::bigint || b == type::Basic::timestamp || b == type::Basic::counter || b == type::Basic::time;
     }
 
@@ -70,7 +70,7 @@ namespace cql::io {
     template<typename T>
     static bool literal_fits(type::Basic b) {
         if constexpr (SameAs<T, S64>) {
-            return is_integer(b);
+            return is_stored_as_integer(b);
         } else if constexpr (SameAs<T, F64>) {
             return is_floating(b);
         } else if constexpr (SameAs<T, bool>) {
@@ -307,8 +307,8 @@ namespace cql::io {
         return visit(eval.value, [&](const auto& cv) -> Optional<ColumnValue> {
             using T = Decay<decltype(cv)>;
             if constexpr (SameAs<T, JsonText>) {
-                json::Converted term = json::term_from_json(cv.text, cdtype);
-                return term.term ? resolve_evaluated(evaluate(*term.term, ctx), cdtype, ctx) : Optional<ColumnValue>{};
+                auto term = json::term_from_json(cv.text, cdtype);
+                return term ? resolve_evaluated(evaluate(*term, ctx), cdtype, ctx) : Optional<ColumnValue>{};
             } else if constexpr (SameAs<T, ColumnValue>) {
                 if (type_matches_tag<Empty>(cv)) {
                     return type_matches_tag<type::Basic>(cdtype.value) ? Optional<ColumnValue>{cv} : Optional<ColumnValue>{};

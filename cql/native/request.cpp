@@ -12,6 +12,7 @@ import plexdb.coroutine;
 import plexdb.dynamic.tagged_union;
 
 import cql.column_types;
+import cql.column_types.uuid;
 import cql.engine;
 import cql.language;
 import cql.log;
@@ -114,7 +115,7 @@ namespace cql::native {
 
     static Tracing begin_tracing(String8 request) {
         return Tracing{
-            .session    = {.id = engine::new_timeuuid(), .request = AutoString8(request), .started_at_ms = S64(os::unix_ms_now()), .duration_us = 0, .parameters = {}, .events = {}},
+            .session    = {.id = column_types::now_timeuuid(), .request = AutoString8(request), .started_at_ms = S64(os::unix_ms_now()), .duration_us = 0, .parameters = {}, .events = {}},
             .started_us = os::monotonic_us()
         };
     }
@@ -124,7 +125,7 @@ namespace cql::native {
     }
 
     static void trace_event(Tracing& trace, String8 activity) {
-        push_back(trace.session.events, engine::TraceEvent{.id = engine::new_timeuuid(), .activity = AutoString8(activity), .elapsed_us = trace_elapsed_us(trace)});
+        push_back(trace.session.events, engine::TraceEvent{.id = column_types::now_timeuuid(), .activity = AutoString8(activity), .elapsed_us = trace_elapsed_us(trace)});
     }
 
     // A SELECT has already written its rows into `rows` while it executed.

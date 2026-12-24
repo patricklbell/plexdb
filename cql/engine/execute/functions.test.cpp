@@ -9,6 +9,8 @@ import cql.language.statements;
 import cql.language.types;
 import cql.engine.execute.functions;
 import cql.engine.execute.literal_widen;
+import cql.engine.execute.value_text;
+import plexdb.expected;
 
 using namespace plexdb;
 using namespace cql;
@@ -23,7 +25,7 @@ namespace {
         return functions::Argument{.type = {}, .literal = &lit, .text = {}};
     }
 
-    functions::Resolved resolve(String8 name, DynamicArray<functions::Argument> args) {
+    auto resolve(String8 name, DynamicArray<functions::Argument> args) {
         return functions::resolve(name, {args.ptr, args.length}, nullptr);
     }
 
@@ -36,52 +38,52 @@ TEST_CASE("functions: a call resolves to the signature its arguments match", "[c
     SECTION("legacy, snake_case and system-qualified names name one function") {
         const String8 names[] = {"tounixtimestamp", "to_unix_timestamp", "system.toUnixTimestamp"};
         for (String8 name : names) {
-            functions::Resolved r = resolve(name, {typed(type::Basic::timeuuid)});
-            REQUIRE(r.resolution.has_value());
-            CHECK(r.resolution->return_type == type::create_basic(type::Basic::bigint));
+            auto r = resolve(name, {typed(type::Basic::timeuuid)});
+            REQUIRE(r);
+            CHECK(r->return_type == type::create_basic(type::Basic::bigint));
         }
     }
 
     SECTION("an argument's type picks the overload") {
-        functions::Resolved from_date = resolve("totimestamp", {typed(type::Basic::date)});
-        REQUIRE(from_date.resolution.has_value());
-        CHECK(from_date.resolution->parameters[0] == type::create_basic(type::Basic::date));
-        functions::Resolved sum = resolve("sum", {typed(type::Basic::smallint)});
-        REQUIRE(sum.resolution.has_value());
-        CHECK(sum.resolution->aggregate == functions::Aggregate::Sum);
-        CHECK(sum.resolution->return_type == type::create_basic(type::Basic::smallint));
+        auto from_date = resolve("totimestamp", {typed(type::Basic::date)});
+        REQUIRE(from_date);
+        CHECK(from_date->parameters[0] == type::create_basic(type::Basic::date));
+        auto sum = resolve("sum", {typed(type::Basic::smallint)});
+        REQUIRE(sum);
+        CHECK(sum->aggregate == functions::Aggregate::Sum);
+        CHECK(sum->return_type == type::create_basic(type::Basic::smallint));
     }
 
     SECTION("a constant takes the parameter it can be assigned to") {
-        Literal             text{.value = AutoString8("2011-02-03 04:05:00+0000")};
-        functions::Resolved r = resolve("max_timeuuid", {constant(text)});
-        REQUIRE(r.resolution.has_value());
-        CHECK(r.resolution->parameters[0] == type::create_basic(type::Basic::timestamp));
-        Literal             integer{.value = S64(3)};
-        functions::Resolved max = resolve("max", {constant(integer)});
-        REQUIRE(max.resolution.has_value());
-        CHECK(max.resolution->return_type == type::create_basic(type::Basic::int_));
+        Literal text{.value = AutoString8("2011-02-03 04:05:00+0000")};
+        auto    r = resolve("max_timeuuid", {constant(text)});
+        REQUIRE(r);
+        CHECK(r->parameters[0] == type::create_basic(type::Basic::timestamp));
+        Literal integer{.value = S64(3)};
+        auto    max = resolve("max", {constant(integer)});
+        REQUIRE(max);
+        CHECK(max->return_type == type::create_basic(type::Basic::int_));
     }
 
     SECTION("a mismatch, an unknown name and a wrong arity are errors") {
-        CHECK(resolve("blobasint", {typed(type::Basic::int_)}).error == String8("Type error: int cannot be passed as argument 0 of function system.blobasint of type blob"));
-        CHECK(resolve("nosuchfunction", {}).error == String8("Unknown function nosuchfunction"));
-        CHECK(resolve("now", {typed(type::Basic::int_)}).error == String8("Invalid number of arguments in call to function system.now: 0 required but 1 provided"));
-        CHECK(!resolve("sum", {typed(type::Basic::text)}).resolution.has_value());
+        CHECK(resolve("blobasint", {typed(type::Basic::int_)}).error() == String8("Type error: int cannot be passed as argument 0 of function system.blobasint of type blob"));
+        CHECK(resolve("nosuchfunction", {}).error() == String8("Unknown function nosuchfunction"));
+        CHECK(resolve("now", {typed(type::Basic::int_)}).error() == String8("Invalid number of arguments in call to function system.now: 0 required but 1 provided"));
+        CHECK(!resolve("sum", {typed(type::Basic::text)}));
     }
 }
 
 TEST_CASE("functions: casts and text forms follow Cassandra's", "[cql.engine.execute.functions]") {
-    CHECK(functions::value_text(ColumnValue{F32(5.2f)}, type::Basic::float_) == String8("5.2"));
-    CHECK(functions::value_text(ColumnValue{F64(6.0)}, type::Basic::double_) == String8("6.0"));
-    CHECK(functions::value_text(ColumnValue{F64(1e7)}, type::Basic::double_) == String8("1.0E7"));
-    CHECK(functions::value_text(ColumnValue{F64(0.001)}, type::Basic::double_) == String8("0.001"));
-    CHECK(functions::value_text(ColumnValue{decimal(63, 1)}, type::Basic::decimal) == String8("6.3"));
-    CHECK(functions::value_text(ColumnValue{decimal(-5, 3)}, type::Basic::decimal) == String8("-0.005"));
-    CHECK(functions::value_text(ColumnValue{decimal(1, 9)}, type::Basic::decimal) == String8("1E-9"));
-    CHECK(functions::value_text(ColumnValue{S64(1432206182000)}, type::Basic::timestamp) == String8("2015-05-21T11:03:02.000Z"));
-    CHECK(functions::value_text(ColumnValue{S64(39782000000000)}, type::Basic::time) == String8("11:03:02.000000000"));
-    CHECK(functions::value_text(ColumnValue{S64(-7)}, type::Basic::bigint) == String8("-7"));
+    CHECK(value_text(ColumnValue{F32(5.2f)}, type::Basic::float_) == String8("5.2"));
+    CHECK(value_text(ColumnValue{F64(6.0)}, type::Basic::double_) == String8("6.0"));
+    CHECK(value_text(ColumnValue{F64(1e7)}, type::Basic::double_) == String8("1.0E7"));
+    CHECK(value_text(ColumnValue{F64(0.001)}, type::Basic::double_) == String8("0.001"));
+    CHECK(value_text(ColumnValue{decimal(63, 1)}, type::Basic::decimal) == String8("6.3"));
+    CHECK(value_text(ColumnValue{decimal(-5, 3)}, type::Basic::decimal) == String8("-0.005"));
+    CHECK(value_text(ColumnValue{decimal(1, 9)}, type::Basic::decimal) == String8("1E-9"));
+    CHECK(value_text(ColumnValue{S64(1432206182000)}, type::Basic::timestamp) == String8("2015-05-21T11:03:02.000Z"));
+    CHECK(value_text(ColumnValue{S64(39782000000000)}, type::Basic::time) == String8("11:03:02.000000000"));
+    CHECK(value_text(ColumnValue{S64(-7)}, type::Basic::bigint) == String8("-7"));
 
     CHECK(functions::can_cast(type::Basic::double_, type::Basic::tinyint));
     CHECK(functions::can_cast(type::Basic::timeuuid, type::Basic::date));

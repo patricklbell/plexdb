@@ -20,6 +20,7 @@ import cql.engine.storage.key;
 import cql.engine.execute.name_resolution;
 import cql.engine.execute.planner;
 import cql.engine.execute.functions;
+import cql.engine.execute.json;
 import cql.engine.execute.paging;
 import cql.language.column_value;
 import cql.engine.storage.rows;
@@ -201,10 +202,10 @@ namespace cql::engine {
                                                                                args.ptr, args.length
                 },
                                                                functions::CallContext{.parameters = {n.parameters.ptr, n.parameters.length}, .table = p.table});
-                if (result.error && !p.error) {
-                    p.error = move(result.error);
+                if (!result && !p.error) {
+                    p.error = move(result.error());
                 }
-                return move(result.value);
+                return result ? move(*result) : ColumnValue{Null{}};
             } else if constexpr (SameAs<NT, planner::SelectNode::AggregateCall>) {
                 return functions::aggregate_result(n.kind, node.type, p.group.states[n.slot]);
             } else if constexpr (SameAs<NT, planner::SelectNode::Field>) {
@@ -802,7 +803,7 @@ namespace cql::engine {
         JsonRows&   rows = *static_cast<JsonRows*>(context);
         AutoString8 out  = AutoString8("{");
         for (U64 i = 0; i < rows.columns.length && i < values.length; i++) {
-            out = out + (i > 0 ? ", " : "") + functions::json_quote(functions::json_name(rows.columns[i].name)) + ": " + functions::to_json(values[i], rows.columns[i].type);
+            out = out + (i > 0 ? ", " : "") + json::quote(json::column_key(rows.columns[i].name)) + ": " + json::to_json(values[i], rows.columns[i].type);
         }
         ColumnValue row = ColumnValue{out + "}"};
         rows.inner.row(rows.inner.context, {&row, 1});

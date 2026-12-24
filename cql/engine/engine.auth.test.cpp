@@ -51,7 +51,7 @@ namespace {
         run_test_task(engine::create_superuser_if_missing(d.database, "admin", "secret"));
         exec(d, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};");
         exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
-        exec(d, "CREATE ROLE alice WITH LOGIN = true AND PASSWORD = 'pw';");
+        CHECK(outcome_as(d, "admin", "CREATE ROLE alice WITH LOGIN = true AND PASSWORD = 'pw';") == String8(""));
     }
 }
 
@@ -66,13 +66,13 @@ TEST_CASE("A role logs in only with its password and LOGIN", "[cql][engine][auth
     run_test_task(engine::create_superuser_if_missing(d.database, "admin", "other"));
     CHECK(authenticate(d, "admin", "secret"));
 
-    exec(d, "ALTER ROLE alice WITH PASSWORD = 'new';");
+    CHECK(outcome_as(d, "admin", "ALTER ROLE alice WITH PASSWORD = 'new';") == String8(""));
     CHECK_FALSE(authenticate(d, "alice", "pw"));
     CHECK(authenticate(d, "alice", "new"));
-    exec(d, "ALTER ROLE alice WITH LOGIN = false;");
+    CHECK(outcome_as(d, "admin", "ALTER ROLE alice WITH LOGIN = false;") == String8(""));
     CHECK_FALSE(authenticate(d, "alice", "new"));
 
-    exec(d, "CREATE USER bob WITH PASSWORD 'b';");
+    CHECK(outcome_as(d, "admin", "CREATE USER bob WITH PASSWORD 'b';") == String8(""));
     CHECK(authenticate(d, "bob", "b"));
     CHECK(rows_as(d, "admin", "LIST USERS;") == String8("admin, 1, ALL | bob, 0, ALL"));
     CHECK(outcome_as(d, "admin", "CREATE USER carol WITH HASHED PASSWORD 'not a hash';") == String8("Invalid hashed password value"));
@@ -84,13 +84,13 @@ TEST_CASE("Statements need permission on their table or one of its parents", "[c
     CHECK(outcome_as(d, "alice", "SELECT * FROM ks.t;") == String8("User alice has no SELECT permission on <table ks.t> or any of its parents"));
     CHECK(rows_as(d, "alice", "SELECT key FROM system.local;").length > 0);
 
-    exec(d, "GRANT SELECT ON KEYSPACE ks TO alice;");
+    CHECK(outcome_as(d, "admin", "GRANT SELECT ON KEYSPACE ks TO alice;") == String8(""));
     CHECK(outcome_as(d, "alice", "SELECT * FROM ks.t;") == String8(""));
     CHECK(outcome_as(d, "alice", "INSERT INTO ks.t (k, v) VALUES (1, 1);") == String8("User alice has no MODIFY permission on <table ks.t> or any of its parents"));
 
-    exec(d, "GRANT MODIFY ON ks.t TO alice;");
+    CHECK(outcome_as(d, "admin", "GRANT MODIFY ON ks.t TO alice;") == String8(""));
     CHECK(outcome_as(d, "alice", "BEGIN BATCH INSERT INTO ks.t (k, v) VALUES (1, 1); UPDATE ks.t SET v = 2 WHERE k = 1 IF v = 1; APPLY BATCH;") == String8(""));
-    exec(d, "REVOKE SELECT ON KEYSPACE ks FROM alice;");
+    CHECK(outcome_as(d, "admin", "REVOKE SELECT ON KEYSPACE ks FROM alice;") == String8(""));
     CHECK(outcome_as(d, "alice", "UPDATE ks.t SET v = 3 WHERE k = 1 IF v = 2;") == String8("User alice has no SELECT permission on <table ks.t> or any of its parents"));
     CHECK(outcome_as(d, "alice", "UPDATE ks.t SET v = 3 WHERE k = 1;") == String8(""));
     CHECK(unauthorized_as(d, "alice", "DROP TABLE ks.t;"));
@@ -102,11 +102,11 @@ TEST_CASE("Statements need permission on their table or one of its parents", "[c
 TEST_CASE("A role holds the permissions of the roles granted to it", "[cql][engine][auth]") {
     Database d;
     setup(d);
-    exec(d, "CREATE ROLE readers;");
-    exec(d, "CREATE ROLE staff;");
-    exec(d, "GRANT SELECT ON ks.t TO readers;");
-    exec(d, "GRANT readers TO staff;");
-    exec(d, "GRANT staff TO alice;");
+    CHECK(outcome_as(d, "admin", "CREATE ROLE readers;") == String8(""));
+    CHECK(outcome_as(d, "admin", "CREATE ROLE staff;") == String8(""));
+    CHECK(outcome_as(d, "admin", "GRANT SELECT ON ks.t TO readers;") == String8(""));
+    CHECK(outcome_as(d, "admin", "GRANT readers TO staff;") == String8(""));
+    CHECK(outcome_as(d, "admin", "GRANT staff TO alice;") == String8(""));
     CHECK(outcome_as(d, "alice", "SELECT * FROM ks.t;") == String8(""));
     CHECK(rows_as(d, "admin", "LIST ROLES OF alice;") == String8("alice, 0, 1, {}, ALL | readers, 0, 0, {}, ALL | staff, 0, 0, {}, ALL"));
     CHECK(rows_as(d, "admin", "LIST ROLES OF alice NORECURSIVE;") == String8("alice, 0, 1, {}, ALL | staff, 0, 0, {}, ALL"));
@@ -116,19 +116,19 @@ TEST_CASE("A role holds the permissions of the roles granted to it", "[cql][engi
     CHECK(outcome_as(d, "admin", "GRANT staff TO alice;") == String8("alice is a member of staff"));
     CHECK(outcome_as(d, "admin", "REVOKE readers FROM alice;") == String8("alice is not a member of readers"));
 
-    exec(d, "REVOKE staff FROM alice;");
+    CHECK(outcome_as(d, "admin", "REVOKE staff FROM alice;") == String8(""));
     CHECK(unauthorized_as(d, "alice", "SELECT * FROM ks.t;"));
 
-    exec(d, "CREATE ROLE admins WITH SUPERUSER = true;");
-    exec(d, "GRANT admins TO alice;");
+    CHECK(outcome_as(d, "admin", "CREATE ROLE admins WITH SUPERUSER = true;") == String8(""));
+    CHECK(outcome_as(d, "admin", "GRANT admins TO alice;") == String8(""));
     CHECK(outcome_as(d, "alice", "DROP TABLE ks.t;") == String8(""));
 }
 
 TEST_CASE("The creator of a resource holds its permissions until it is dropped", "[cql][engine][auth]") {
     Database d;
     setup(d);
-    exec(d, "GRANT CREATE ON KEYSPACE ks TO alice;");
-    exec(d, "GRANT CREATE ON ALL ROLES TO alice;");
+    CHECK(outcome_as(d, "admin", "GRANT CREATE ON KEYSPACE ks TO alice;") == String8(""));
+    CHECK(outcome_as(d, "admin", "GRANT CREATE ON ALL ROLES TO alice;") == String8(""));
     CHECK(outcome_as(d, "alice", "CREATE TABLE ks.mine (k int PRIMARY KEY);") == String8(""));
     CHECK(outcome_as(d, "alice", "INSERT INTO ks.mine (k) VALUES (1);") == String8(""));
     CHECK(outcome_as(d, "alice", "CREATE ROLE helper;") == String8(""));
@@ -144,10 +144,10 @@ TEST_CASE("The creator of a resource holds its permissions until it is dropped",
 TEST_CASE("Granting needs AUTHORIZE and the permission granted", "[cql][engine][auth]") {
     Database d;
     setup(d);
-    exec(d, "CREATE ROLE bob WITH LOGIN = true AND PASSWORD = 'b';");
-    exec(d, "GRANT AUTHORIZE ON ks.t TO alice;");
+    CHECK(outcome_as(d, "admin", "CREATE ROLE bob WITH LOGIN = true AND PASSWORD = 'b';") == String8(""));
+    CHECK(outcome_as(d, "admin", "GRANT AUTHORIZE ON ks.t TO alice;") == String8(""));
     CHECK(outcome_as(d, "alice", "GRANT SELECT ON ks.t TO bob;") == String8("User alice has no SELECT permission on <table ks.t> or any of its parents"));
-    exec(d, "GRANT SELECT ON ks.t TO alice;");
+    CHECK(outcome_as(d, "admin", "GRANT SELECT ON ks.t TO alice;") == String8(""));
     CHECK(outcome_as(d, "alice", "GRANT SELECT ON ks.t TO bob;") == String8(""));
     CHECK(outcome_as(d, "bob", "SELECT * FROM ks.t;") == String8(""));
 
@@ -161,7 +161,7 @@ TEST_CASE("Granting needs AUTHORIZE and the permission granted", "[cql][engine][
 TEST_CASE("Role statements and listings check the caller's roles", "[cql][engine][auth]") {
     Database d;
     setup(d);
-    exec(d, "CREATE ROLE other;");
+    CHECK(outcome_as(d, "admin", "CREATE ROLE other;") == String8(""));
     CHECK(outcome_as(d, "alice", "CREATE ROLE nope;") == String8("User alice does not have sufficient privileges to perform the requested operation"));
     CHECK(outcome_as(d, "alice", "DROP ROLE other;") == String8("User alice does not have sufficient privileges to perform the requested operation"));
     CHECK(outcome_as(d, "alice", "ALTER ROLE alice WITH PASSWORD = 'mine';") == String8(""));
@@ -179,4 +179,14 @@ TEST_CASE("Role statements and listings check the caller's roles", "[cql][engine
     CHECK(outcome_as(d, "admin", "CREATE ROLE IF NOT EXISTS other;") == String8(""));
     CHECK(outcome_as(d, "admin", "CREATE ROLE r WITH PASSWORD = 'a' AND PASSWORD = 'b';") == String8("Multiple definition for property password"));
     CHECK(outcome_as(d, "admin", "CREATE ROLE r WITH OPTIONS = {'a': 'b'};") == String8("Custom options are not supported by CassandraRoleManager"));
+}
+
+TEST_CASE("Statements about roles need a login", "[cql][engine][auth]") {
+    Database d;
+    for (String8 cql : {String8("CREATE ROLE r;"), String8("LIST ROLES;"), String8("GRANT SELECT ON ALL KEYSPACES TO r;")}) {
+        INFO(cql);
+        engine::ExecutionResult result = run(d, cql, discard_rows());
+        REQUIRE(type_matches_tag<engine::Failure>(result));
+        CHECK(get<engine::Failure>(result).kind == engine::FailureKind::Unauthorized);
+    }
 }

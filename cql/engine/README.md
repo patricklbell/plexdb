@@ -9,6 +9,7 @@ needs:
 | SELECT                      | read, at the durable snapshot; rows go to the sink   |
 | INSERT, UPDATE, DELETE      | write                                                |
 | DDL                         | write; publishes the next schema version             |
+| roles and permissions       | write; LIST reads                                    |
 
 Statements and value types come from `cql.language`, shared with the parser and the protocol.
 A request reaches the engine through `cql.prepared` (parse, type and bind the values) and is answered by
@@ -16,7 +17,8 @@ A request reaches the engine through `cql.prepared` (parse, type and bind the va
 
 | Folder      | Contents                                                                   |
 |-------------|----------------------------------------------------------------------------|
-| `.`         | `execute`, `Database`, results, the row sink                               |
+| `.`         | `execute`, `Database`, results, the row sink, tracing                            |
+| `auth/`     | roles, permissions on resources, authorization, the statements that manage them |
 | `execute/`  | one executor per statement kind, name resolution, the planner, expression evaluation and generated tables |
 | `schema/`   | the in-memory schema, its store in the system_schema tables, the built-in tables |
 | `storage/`  | key encoding, row records, B-tree iteration, indexes, whole-row access       |

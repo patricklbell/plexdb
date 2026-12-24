@@ -334,11 +334,11 @@ namespace cql {
                                 .text    = {},
                             });
         }
-        functions::Resolved resolved = functions::resolve(call.identifier, {args.ptr, args.length}, ctx.table);
-        if (!resolved.resolution) {
+        auto resolved = functions::resolve(call.identifier, {args.ptr, args.length}, ctx.table);
+        if (!resolved) {
             return {};
         }
-        const functions::Resolution& r = *resolved.resolution;
+        const functions::Resolution& r = *resolved;
         DynamicArray<ColumnValue>    values;
         for (U64 i = 0; i < n; i++) {
             if (nested[i]) {
@@ -355,10 +355,10 @@ namespace cql {
                                                                  values.ptr, values.length
         },
                                                        functions::CallContext{.parameters = {r.parameters.ptr, r.parameters.length}, .table = ctx.table});
-        if (result.error && ctx.call_error != nullptr && !*ctx.call_error) {
-            *ctx.call_error = move(*result.error);
+        if (!result && ctx.call_error != nullptr && !*ctx.call_error) {
+            *ctx.call_error = move(result.error());
         }
-        return TypedValue{.value = move(result.value), .type = r.return_type};
+        return TypedValue{.value = result ? move(*result) : ColumnValue{Null{}}, .type = r.return_type};
     }
 
     static Evaluated evaluate_function_call(const FunctionCall& call, const EvalContext& ctx) {

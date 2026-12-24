@@ -9,18 +9,19 @@ import plexdb.pager.types;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
-import cql.engine.execute.auth;
+import cql.engine.auth.authorize;
+import cql.engine.auth.resource;
+import cql.engine.auth.role_statements;
+import cql.engine.auth.roles;
 import cql.engine.execute.ddl;
 import cql.engine.schema;
 import cql.language;
 import cql.engine.execute.evaluator;
-import cql.engine.execute.functions;
+import cql.engine.execute.name_resolution;
 import cql.engine.execute.mutation;
 import cql.engine.execute.select;
 import cql.engine.schema.store;
-import cql.engine.schema.builtin;
-import cql.engine.storage.row_store;
-import cql.column_types;
+import cql.password;
 
 namespace cql::engine {
     // @note every statement type is in exactly one list; an unlisted type does not compile
@@ -29,7 +30,8 @@ namespace cql::engine {
         Read,
         Write,
         SchemaChange,
-        Roles,
+        RoleRead,
+        RoleWrite,
     };
 
     using SessionStatements      = TypeList<UseKeyspace>;
@@ -40,7 +42,8 @@ namespace cql::engine {
         CreateTable, AlterTable, DropTable, TruncateTable,
         CreateIndex, DropIndex,
         CreateType, AlterType, DropType>;
-    using RoleStatements = TypeList<CreateRole, AlterRole, DropRole, RoleGrant, PermissionGrant, ListRoles, ListPermissions>;
+    using RoleReadStatements  = TypeList<ListRoles, ListPermissions>;
+    using RoleWriteStatements = TypeList<CreateRole, AlterRole, DropRole, RoleGrant, PermissionGrant>;
 
     template<typename T>
     static constexpr StatementAccess access_of() {
@@ -50,8 +53,10 @@ namespace cql::engine {
             return StatementAccess::Read;
         } else if constexpr (IsInTypeList<T, WriteStatements>) {
             return StatementAccess::Write;
-        } else if constexpr (IsInTypeList<T, RoleStatements>) {
-            return StatementAccess::Roles;
+        } else if constexpr (IsInTypeList<T, RoleReadStatements>) {
+            return StatementAccess::RoleRead;
+        } else if constexpr (IsInTypeList<T, RoleWriteStatements>) {
+            return StatementAccess::RoleWrite;
         } else {
             static_assert(IsInTypeList<T, SchemaChangeStatements>, "statement type has no access class");
             return StatementAccess::SchemaChange;
@@ -92,8 +97,31 @@ namespace cql::engine {
         co_return result;
     }
 
+    // Gives the role that created a keyspace or table every permission on it, and removes every
+    // role's permissions on what was dropped.
     template<typename T>
-    static coroutine::Task<ExecutionResult> execute_schema_change(Database& database, const Statement& statement, const T& stmt, String8 keyspace, RequestOptions options) {
+    static coroutine::Task<void> update_permissions(const schema::Schema& schema, pager::WriteHandle tx, Optional<String8> user, String8 session_keyspace, const T& stmt) {
+        if constexpr (SameAs<T, CreateKeyspace> || SameAs<T, CreateTable>) {
+            if (user) {
+                auth::Resource created;
+                if constexpr (SameAs<T, CreateKeyspace>) {
+                    created = auth::keyspace_resource(stmt.name);
+                } else {
+                    created = auth::table_resource(statement_keyspace(stmt.name.keyspace_name, session_keyspace), stmt.name.table_name);
+                }
+                co_await auth::write_permissions(schema, tx, *user, created, auth::applicable_permissions(created.kind));
+            }
+        } else if constexpr (SameAs<T, DropKeyspace>) {
+            co_await auth::remove_permissions_within(schema, tx, auth::keyspace_resource(stmt.keyspace));
+            co_await auth::remove_permissions_within(schema, tx, auth::keyspace_functions(stmt.keyspace));
+        } else if constexpr (SameAs<T, DropTable>) {
+            co_await auth::remove_permissions_within(schema, tx, auth::table_resource(statement_keyspace(stmt.table.keyspace_name, session_keyspace), stmt.table.table_name));
+        }
+        co_return;
+    }
+
+    template<typename T>
+    static coroutine::Task<ExecutionResult> execute_schema_change(Database& database, const T& stmt, String8 keyspace, RequestOptions options) {
         pager::WriteTx         tx      = co_await pager::begin_write(*database.pager);
         SchemaPin              current = pin(database.schemas);
         schema::store::Changes changes;
@@ -107,7 +135,7 @@ namespace cql::engine {
         // next writer begins after this commit. A changed schema always writes pages, so the commit
         // takes next_commit_seq.
         if (schema::store::any(changes)) {
-            co_await auth::update_permissions(current.version->schema, tx.handle, options.user, keyspace, statement);
+            co_await update_permissions(current.version->schema, tx.handle, options.user, keyspace, stmt);
             SchemaPin next = make_version(co_await schema::store::refresh(tx.handle, current.version->schema, changes));
             publish(database.schemas, move(next), pager::next_commit_seq(tx));
         }
@@ -115,16 +143,48 @@ namespace cql::engine {
         co_return result;
     }
 
-    static coroutine::Task<ExecutionResult> execute_role_statement(Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options) {
+    static coroutine::Task<ExecutionResult> execute_role_write(Database& database, const auto& stmt, String8 keyspace, String8 user) {
         pager::WriteTx  tx     = co_await pager::begin_write(*database.pager);
-        SchemaPin       schema = pin(database.schemas);
-        ExecutionResult result = co_await auth::execute_role_statement(schema.version->schema, tx.handle, options.user, keyspace, sink, statement);
+        SchemaPin       pinned = pin(database.schemas);
+        const auto&     schema = pinned.version->schema;
+        auth::Principal actor  = co_await auth::load_principal(schema, tx.handle, user);
+
+        using T = RemoveCVRef<decltype(stmt)>;
+        ExecutionResult result;
+        if constexpr (SameAs<T, CreateRole>) {
+            result = co_await auth::create_role(schema, tx.handle, actor, stmt);
+        } else if constexpr (SameAs<T, AlterRole>) {
+            result = co_await auth::alter_role(schema, tx.handle, actor, stmt);
+        } else if constexpr (SameAs<T, DropRole>) {
+            result = co_await auth::drop_role(schema, tx.handle, actor, stmt);
+        } else if constexpr (SameAs<T, RoleGrant>) {
+            result = co_await auth::grant_or_revoke_role(schema, tx.handle, actor, stmt);
+        } else {
+            static_assert(SameAs<T, PermissionGrant>, "unhandled role statement");
+            result = co_await auth::grant_or_revoke_permissions(schema, tx.handle, actor, keyspace, stmt);
+        }
         if (type_matches_tag<Failure>(result)) {
             co_await pager::abort(move(tx));
         } else {
             co_await pager::commit(move(tx));
         }
         co_return result;
+    }
+
+    static coroutine::Task<ExecutionResult> execute_role_read(Database& database, const auto& stmt, String8 keyspace, RowSink sink, String8 user) {
+        pager::ReadTx tx = co_await pager::begin_read(*database.pager);
+        prune(database.schemas, pager::oldest_snapshot(*database.pager));
+        SchemaPin       pinned = pin_at(database.schemas, pager::read_snapshot(tx));
+        const auto&     schema = pinned.version->schema;
+        auth::Principal actor  = co_await auth::load_principal(schema, tx.handle, user);
+
+        using T = RemoveCVRef<decltype(stmt)>;
+        if constexpr (SameAs<T, ListRoles>) {
+            co_return co_await auth::list_roles(schema, tx.handle, actor, sink, stmt);
+        } else {
+            static_assert(SameAs<T, ListPermissions>, "unhandled role statement");
+            co_return co_await auth::list_permissions(schema, tx.handle, actor, keyspace, sink, stmt);
+        }
     }
 
     // @note checked in a transaction of its own: a permission revoked while the statement runs may
@@ -142,7 +202,7 @@ namespace cql::engine {
                 co_return move(*failure);
             }
         }
-        co_return co_await visit(statement.value, [&database, &statement, keyspace, sink, options]<typename T>(const T& stmt) -> coroutine::Task<ExecutionResult> {
+        co_return co_await visit(statement.value, [&database, keyspace, sink, options]<typename T>(const T& stmt) -> coroutine::Task<ExecutionResult> {
             constexpr StatementAccess access = access_of<T>();
             if constexpr (access == StatementAccess::Session) {
                 SchemaPin schema = pin_durable(database);
@@ -151,56 +211,19 @@ namespace cql::engine {
                 co_return co_await execute_read(database, stmt, keyspace, sink, options.page);
             } else if constexpr (access == StatementAccess::Write) {
                 co_return co_await execute_write(database, stmt, keyspace, sink, options);
-            } else if constexpr (access == StatementAccess::Roles) {
-                co_return co_await execute_role_statement(database, statement, keyspace, sink, options);
+            } else if constexpr (access == StatementAccess::SchemaChange) {
+                co_return co_await execute_schema_change(database, stmt, keyspace, options);
             } else {
-                co_return co_await execute_schema_change(database, statement, stmt, keyspace, options);
+                if (!options.user) {
+                    co_return auth::unauthorized(AutoString8("You have to be logged in and not anonymous to perform this request"));
+                }
+                if constexpr (access == StatementAccess::RoleRead) {
+                    co_return co_await execute_role_read(database, stmt, keyspace, sink, *options.user);
+                } else {
+                    co_return co_await execute_role_write(database, stmt, keyspace, *options.user);
+                }
             }
         });
-    }
-
-    coroutine::Task<void> record_trace(Database& database, const TraceSession& trace) {
-        using S = schema::builtin::system_traces::sessions;
-        using column_types::ColumnValue;
-        using column_types::NestedColumnValue;
-
-        pager::WriteTx       tx     = co_await pager::begin_write(*database.pager);
-        SchemaPin            schema = pin(database.schemas);
-        const schema::Table& tbl    = schema::store::builtin_table(schema.version->schema, S::TABLE);
-        row_store::Row       row    = row_store::empty_row(tbl);
-        column_types::Inet   coordinator;
-        coordinator.v4 = database.node.address.octets;
-        DynamicMap<NestedColumnValue, NestedColumnValue> parameters;
-        for (const auto& p : trace.parameters) {
-            insert(parameters, NestedColumnValue{ColumnValue{AutoString8(p.first)}}, NestedColumnValue{ColumnValue{AutoString8(p.second)}});
-        }
-        row[S::session_id]       = ColumnValue{trace.id};
-        row[S::client]           = ColumnValue{coordinator};
-        row[S::command]          = ColumnValue{AutoString8("QUERY")};
-        row[S::coordinator]      = ColumnValue{move(coordinator)};
-        row[S::coordinator_port] = ColumnValue{S32(database.node.native_port)};
-        row[S::duration]         = ColumnValue{trace.duration_us};
-        row[S::parameters]       = ColumnValue{move(parameters)};
-        row[S::request]          = ColumnValue{AutoString8(trace.request)};
-        row[S::started_at]       = ColumnValue{trace.started_at_ms};
-        co_await row_store::put_row(tx.handle, tbl, row);
-
-        using E                    = schema::builtin::system_traces::events;
-        const schema::Table& table = schema::store::builtin_table(schema.version->schema, E::TABLE);
-        for (const TraceEvent& event : trace.events) {
-            row_store::Row     e = row_store::empty_row(table);
-            column_types::Inet source;
-            source.v4            = database.node.address.octets;
-            e[E::session_id]     = ColumnValue{trace.id};
-            e[E::event_id]       = ColumnValue{event.id};
-            e[E::activity]       = ColumnValue{AutoString8(event.activity)};
-            e[E::source]         = ColumnValue{move(source)};
-            e[E::source_elapsed] = ColumnValue{event.elapsed_us};
-            e[E::source_port]    = ColumnValue{S32(database.node.native_port)};
-            e[E::thread]         = ColumnValue{AutoString8("native")};
-            co_await row_store::put_row(tx.handle, table, e);
-        }
-        co_await pager::commit(move(tx));
     }
 
     coroutine::Task<bool> authenticate(Database& database, String8 role, String8 password) {
@@ -213,14 +236,12 @@ namespace cql::engine {
     coroutine::Task<void> create_superuser_if_missing(Database& database, String8 role, String8 password) {
         pager::WriteTx tx     = co_await pager::begin_write(*database.pager);
         SchemaPin      schema = pin(database.schemas);
-        if (co_await auth::create_superuser_if_missing(schema.version->schema, tx.handle, role, password)) {
-            co_await pager::commit(move(tx));
-        } else {
+        if (co_await auth::read_role(schema.version->schema, tx.handle, role)) {
             co_await pager::abort(move(tx));
+            co_return;
         }
-    }
-
-    column_types::UUID new_timeuuid() {
-        return functions::now_timeuuid();
+        auth::Role superuser{.name = AutoString8(role), .can_login = true, .superuser = true, .member_of = {}, .salted_hash = password::hash(password)};
+        co_await auth::write_role(schema.version->schema, tx.handle, superuser);
+        co_await pager::commit(move(tx));
     }
 }

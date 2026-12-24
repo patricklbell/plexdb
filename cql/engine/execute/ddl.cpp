@@ -356,36 +356,6 @@ namespace cql::engine {
         });
     }
 
-    static bool contains_duration(const type::Type& t) {
-        return visit(t.value, [](const auto& v) -> bool {
-            using T = RemoveCVRef<decltype(v)>;
-            if constexpr (SameAs<T, type::Basic>) {
-                return v == type::Basic::duration;
-            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
-                return contains_duration(v.element);
-            } else if constexpr (SameAs<T, type::Set>) {
-                return contains_duration(v.key);
-            } else if constexpr (SameAs<T, type::Map>) {
-                return contains_duration(v.key) || contains_duration(v.value);
-            } else if constexpr (SameAs<T, type::Tuple>) {
-                for (const auto& e : v.elements) {
-                    if (contains_duration(e)) {
-                        return true;
-                    }
-                }
-                return false;
-            } else {
-                static_assert(SameAs<T, type::UdtRef>, "unhandled type variant");
-                for (const auto& f : v.udt->field_types) {
-                    if (contains_duration(f)) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        });
-    }
-
     struct PrimaryKeyDefs {
         DynamicArray<U64> partition; // indices into column_definitions, in key order
         DynamicArray<U64> clustering;
@@ -618,7 +588,7 @@ namespace cql::engine {
             if (type.error != schema::Error::None) {
                 co_return invalid(AutoString8(type.message));
             }
-            if ((position_in(keys->partition, i) || position_in(keys->clustering, i)) && contains_duration(type.value)) {
+            if ((position_in(keys->partition, i) || position_in(keys->clustering, i)) && type::contains_duration(type.value)) {
                 co_return invalid(AutoString8("duration type is not supported for PRIMARY KEY column '") + String8(def.name.identifier) + "'");
             }
             if (non_frozen_udt_with_collection(type.value)) {
@@ -868,7 +838,7 @@ namespace cql::engine {
             return AutoString8("Secondary indexes are not supported on duration columns");
         }
         bool is_collection = type_matches_tag<type::List>(type.value) || type_matches_tag<type::Set>(type.value) || type_matches_tag<type::Map>(type.value);
-        if (contains_duration(type)) {
+        if (type::contains_duration(type)) {
             const char* kind_name = is_collection ? "collections" : type_matches_tag<type::Tuple>(type.value) ? "tuples"
                                                                                                               : "UDTs";
             return fmt("Secondary indexes are not supported on %s containing durations", kind_name);

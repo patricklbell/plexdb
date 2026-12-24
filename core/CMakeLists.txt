@@ -109,6 +109,7 @@ target_sources(plexdb_core
             shard/token.cppm
             sort/sort.cppm
             tagged_union/tagged_union.cppm
+            tagged_union/expected.cppm
             tcp/tcp.types.cppm
             tcp/tcp.detail.cppm
             tcp/tcp.cppm

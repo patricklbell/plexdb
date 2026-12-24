@@ -2,6 +2,7 @@ export module cql.engine.execute.functions;
 
 import plexdb.base;
 import plexdb.dynamic.containers;
+import plexdb.expected;
 
 import cql.language.column_value;
 import cql.language.statements;
@@ -42,20 +43,13 @@ export namespace cql::functions {
         AutoString8              name; // as Cassandra labels a result column: `system.<name>`
     };
 
-    struct Resolved {
-        Optional<Resolution> resolution;
-        AutoString8          error;
-    };
-
     // The type Cassandra gives a constant where nothing else types it; empty for null.
     Optional<type::Basic> preferred_type(const Literal& lit);
 
     bool is_known(String8 name);
-    // A version-1 UUID of the current time, greater than every one this process made before.
-    column_types::UUID now_timeuuid();
-    bool               is_aggregate(String8 name);
+    bool is_aggregate(String8 name);
     // `name` is matched case-insensitively and may carry a `system.` keyspace.
-    Resolved resolve(String8 name, TArrayView<const Argument> args, const schema::Table* table);
+    Expected<Resolution, AutoString8> resolve(String8 name, TArrayView<const Argument> args, const schema::Table* table);
 
     // Whether a receiver of type `receiver` takes a value of type `value` unchanged: the same
     // type, or one with the same serialization (any type into a blob, ascii into text, a timestamp
@@ -67,10 +61,7 @@ export namespace cql::functions {
         const schema::Table*         table = nullptr;
     };
 
-    struct CallResult {
-        ColumnValue           value;
-        Optional<AutoString8> error;
-    };
+    using CallResult = Expected<ColumnValue, AutoString8>;
 
     // @note `args` are of the resolution's parameter types, or null
     CallResult call(FunctionId id, TArrayView<const ColumnValue> args, const CallContext& ctx);
@@ -87,14 +78,4 @@ export namespace cql::functions {
     // `CAST(v AS to)`, which Cassandra allows only between some types.
     bool        can_cast(type::Basic from, type::Basic to);
     ColumnValue cast_value(const ColumnValue& v, type::Basic from, type::Basic to);
-
-    // Cassandra's text form of a value, as CAST(v AS text) gives it.
-    AutoString8 value_text(const ColumnValue& v, type::Basic t);
-
-    // A value as JSON, as toJson() and SELECT JSON give it.
-    AutoString8 to_json(const ColumnValue& v, const type::Type& t);
-    // `s` as a JSON string.
-    AutoString8 json_quote(String8 s);
-    // A column or field name as SELECT JSON keys it: quoted when it is case-sensitive.
-    AutoString8 json_name(String8 name);
 }

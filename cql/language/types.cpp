@@ -104,6 +104,85 @@ namespace plexdb {
             }
         });
     }
+
+    AutoString8 to_str(const cql::type::ast::Type& t) {
+        namespace ast = cql::type::ast;
+        return visit(t.value, []<typename T>(const T& v) -> AutoString8 {
+            if constexpr (SameAs<T, cql::type::Basic>) {
+                return AutoString8(to_str(v));
+            } else if constexpr (SameAs<T, ast::ListAst>) {
+                return frozen_if(v.frozen, "list<"_as + to_str(v.element) + ">");
+            } else if constexpr (SameAs<T, ast::SetAst>) {
+                return frozen_if(v.frozen, "set<"_as + to_str(v.key) + ">");
+            } else if constexpr (SameAs<T, ast::MapAst>) {
+                return frozen_if(v.frozen, "map<"_as + to_str(v.key) + ", " + to_str(v.value) + ">");
+            } else if constexpr (SameAs<T, ast::VectorAst>) {
+                return "vector<"_as + to_str(v.element) + ", " + to_str(v.count) + ">";
+            } else if constexpr (SameAs<T, ast::TupleAst>) {
+                AutoString8 result = "tuple<"_as;
+                for (U64 i = 0; i < v.elements.length; i++) {
+                    result += i > 0 ? String8(", ") : String8("");
+                    result += to_str(v.elements[i]);
+                }
+                return frozen_if(true, result + ">");
+            } else {
+                static_assert(SameAs<T, ast::UdtRef>, "unhandled ast::Type variant in to_str");
+                return frozen_if(v.frozen, AutoString8(v.name));
+            }
+        });
+    }
+}
+
+namespace cql::type {
+    bool is_integer(Basic t) {
+        return t == Basic::tinyint || t == Basic::smallint || t == Basic::int_ || t == Basic::bigint || t == Basic::counter;
+    }
+
+    bool is_numeric(Basic t) {
+        return is_integer(t) || t == Basic::varint || t == Basic::float_ || t == Basic::double_ || t == Basic::decimal;
+    }
+
+    bool is_text(Basic t) {
+        return t == Basic::text || t == Basic::varchar || t == Basic::ascii;
+    }
+
+    bool is_text(const Type& t) {
+        return type_matches_tag<Basic>(t.value) && is_text(get<Basic>(t.value));
+    }
+
+    Optional<Basic> as_basic(const Type& t) {
+        return type_matches_tag<Basic>(t.value) ? Optional<Basic>{get<Basic>(t.value)} : Optional<Basic>{};
+    }
+
+    bool contains_duration(const Type& t) {
+        return visit(t.value, [](const auto& v) -> bool {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, Basic>) {
+                return v == Basic::duration;
+            } else if constexpr (SameAs<T, List> || SameAs<T, Vector>) {
+                return contains_duration(v.element);
+            } else if constexpr (SameAs<T, Set>) {
+                return contains_duration(v.key);
+            } else if constexpr (SameAs<T, Map>) {
+                return contains_duration(v.key) || contains_duration(v.value);
+            } else if constexpr (SameAs<T, Tuple>) {
+                for (const auto& e : v.elements) {
+                    if (contains_duration(e)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else {
+                static_assert(SameAs<T, UdtRef>, "unhandled type variant");
+                for (const auto& f : v.udt->field_types) {
+                    if (contains_duration(f)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        });
+    }
 }
 
 namespace cql {

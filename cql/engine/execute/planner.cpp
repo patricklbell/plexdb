@@ -603,35 +603,6 @@ namespace cql::planner {
         return op == Operator::lt || op == Operator::le || op == Operator::gt || op == Operator::ge;
     }
 
-    static bool type_contains_duration(const type::Type& t) {
-        return visit(t.value, [](const auto& v) -> bool {
-            using T = RemoveCVRef<decltype(v)>;
-            if constexpr (SameAs<T, type::Basic>) {
-                return v == type::Basic::duration;
-            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
-                return type_contains_duration(v.element);
-            } else if constexpr (SameAs<T, type::Set>) {
-                return type_contains_duration(v.key);
-            } else if constexpr (SameAs<T, type::Map>) {
-                return type_contains_duration(v.key) || type_contains_duration(v.value);
-            } else if constexpr (SameAs<T, type::Tuple>) {
-                for (const auto& e : v.elements) {
-                    if (type_contains_duration(e)) {
-                        return true;
-                    }
-                }
-                return false;
-            } else {
-                for (const auto& f : v.udt->field_types) {
-                    if (type_contains_duration(f)) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        });
-    }
-
     static bool where_has_slice_on_duration(const WhereClause& where, const schema::Table& tbl) {
         for (const auto& rel : where.relations) {
             if (!type_matches_tag<WhereClause::ColumnExpressionRelation>(rel.value)) {
@@ -644,7 +615,7 @@ namespace cql::planner {
             String8 cname(r.column.identifier.c_str, r.column.identifier.length);
             for (const auto& col : tbl.cols) {
                 // @note durations are unordered, including inside collections, tuples and UDTs
-                if (!col.dropped && col.name == cname && type_contains_duration(col.type)) {
+                if (!col.dropped && col.name == cname && type::contains_duration(col.type)) {
                     return true;
                 }
             }
@@ -1635,13 +1606,13 @@ namespace cql::planner {
             push_back(resolution_args, functions::Argument{.type = l.tbl.cols[pk].type, .literal = nullptr, .text = {}});
             label = label + (ai > 0 ? ", " : "") + arg_label;
         }
-        label                        = label + ")";
-        functions::Resolved resolved = functions::resolve("token", {resolution_args.ptr, resolution_args.length}, &l.tbl);
-        if (!resolved.resolution) {
-            return fail_selection(l, PlanError::Invalid, move(resolved.error));
+        label         = label + ")";
+        auto resolved = functions::resolve("token", {resolution_args.ptr, resolution_args.length}, &l.tbl);
+        if (!resolved) {
+            return fail_selection(l, PlanError::Invalid, move(resolved.error()));
         }
         return push_node(l, SelectNode{
-                                .value = SelectNode::Call{.function = resolved.resolution->id, .parameters = move(resolved.resolution->parameters), .args = move(args)},
+                                .value = SelectNode::Call{.function = resolved->id, .parameters = move(resolved->parameters), .args = move(args)},
                                 .type  = type::create_basic(type::Basic::bigint),
         });
     }
@@ -1676,13 +1647,9 @@ namespace cql::planner {
             });
         }
         if (!functions::is_known(name)) {
-            const String8 similarity = "similarity_";
-            bool          is_vector  = name.length >= similarity.length && String8(name.c_str, similarity.length) == similarity;
-            return fail_selection(l, PlanError::Invalid, is_vector ? AutoString8(UNSUPPORTED_VECTOR_SEARCH) : AutoString8("Unknown function ") + AutoString8(fn.function_name));
+            return fail_selection(l, PlanError::Invalid, starts_with(name, "similarity_") ? AutoString8(UNSUPPORTED_VECTOR_SEARCH) : AutoString8("Unknown function ") + AutoString8(fn.function_name));
         }
-        AutoString8 lowered = AutoString8(name);
-        to_lowercase_inplace(lowered);
-        if (lowered == String8("fromjson") || lowered == String8("system.fromjson")) {
+        if (name == String8("fromjson") || name == String8("system.fromjson")) {
             return fail_selection(l, PlanError::Invalid, AutoString8("fromJson() cannot be used in the selection clause of a SELECT statement"));
         }
 
@@ -1714,11 +1681,11 @@ namespace cql::planner {
             }
             push_back(args, functions::Argument{.type = l.projection.nodes[*nodes[i]].type, .literal = nullptr, .text = labels[i]});
         }
-        functions::Resolved resolved = functions::resolve(name, {args.ptr, args.length}, &l.tbl);
-        if (!resolved.resolution) {
-            return fail_selection(l, PlanError::Invalid, move(resolved.error));
+        auto resolved = functions::resolve(name, {args.ptr, args.length}, &l.tbl);
+        if (!resolved) {
+            return fail_selection(l, PlanError::Invalid, move(resolved.error()));
         }
-        functions::Resolution& r = *resolved.resolution;
+        functions::Resolution& r = *resolved;
         for (U64 i = 0; i < n; i++) {
             if (!nodes[i]) {
                 nodes[i] = lower_term(l, get<Term>(fn.arguments[i].value), r.parameters[i], labels[i]);

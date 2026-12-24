@@ -1,13 +1,20 @@
+module;
+#include <math.h>
+#include <stdio.h>
+
 module cql.engine.execute.json;
 
 import plexdb.base;
 import plexdb.dynamic.containers;
+import plexdb.expected;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
 import cql.language.statements;
 import cql.language.types;
+import cql.engine.execute.value_text;
 import cql.engine.schema;
+import cql.language.column_value;
 import cql.parsers;
 
 using namespace plexdb;
@@ -266,23 +273,18 @@ namespace cql::json {
         return fail(r, "Unexpected character");
     }
 
-    struct Parsed {
-        Optional<Value> value;
-        AutoString8     error;
-    };
-
-    static Parsed parse(String8 text) {
+    static Expected<Value, AutoString8> parse(String8 text) {
         Reader r{.s = text};
         Value  v{};
         if (!parse_value(r, v, 0)) {
-            return Parsed{.value = {}, .error = move(r.error)};
+            return Unexpected{move(r.error)};
         }
         skip_space(r);
         if (r.at != r.s.length) {
             fail(r, "Unexpected trailing characters");
-            return Parsed{.value = {}, .error = move(r.error)};
+            return Unexpected{move(r.error)};
         }
-        return Parsed{.value = move(v), .error = {}};
+        return v;
     }
 
     // ========================================================================
@@ -320,113 +322,86 @@ namespace cql::json {
         return lowered;
     }
 
-    static bool is_text(type::Basic b) {
-        return b == type::Basic::text || b == type::Basic::varchar || b == type::Basic::ascii;
-    }
-
-    static bool is_number_type(type::Basic b) {
-        switch (b) {
-            case type::Basic::tinyint:
-            case type::Basic::smallint:
-            case type::Basic::int_:
-            case type::Basic::bigint:
-            case type::Basic::counter:
-            case type::Basic::varint:
-            case type::Basic::float_:
-            case type::Basic::double_:
-            case type::Basic::decimal:
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    static bool is_floating(type::Basic b) {
+    static bool takes_fraction(type::Basic b) {
         return b == type::Basic::float_ || b == type::Basic::double_ || b == type::Basic::decimal;
     }
 
-    static Converted converted(Term t) {
-        return Converted{.term = move(t), .error = {}};
-    }
-
-    static Converted conversion_error(AutoString8 message) {
-        return Converted{.term = {}, .error = move(message)};
-    }
+    using Converted = Expected<Term, AutoString8>;
 
     static Converted basic_term(const Value& v, type::Basic b, const type::Type& type) {
         AutoString8 type_text = to_str(type);
-        if (is_text(b)) {
+        if (type::is_text(b)) {
             if (v.kind != Value::Kind::String) {
-                return conversion_error(AutoString8("Expected a UTF-8 string, but got a ") + kind_name(v.kind));
+                return Unexpected{AutoString8("Expected a UTF-8 string, but got a ") + kind_name(v.kind)};
             }
-            return converted(literal_term(Literal{.value = AutoString8(v.text)}));
+            return literal_term(Literal{.value = AutoString8(v.text)});
         }
         // an empty string is the type's empty value
         if (v.kind == Value::Kind::String && v.text.length == 0 && b != type::Basic::blob) {
-            return converted(Term{.value = ColumnValue{Empty{}}});
+            return Term{.value = ColumnValue{Empty{}}};
         }
-        if (is_number_type(b)) {
+        if (type::is_numeric(b)) {
             Optional<Literal> lit = v.kind == Value::Kind::Number || v.kind == Value::Kind::String ? parsers::parse_constant(v.text) : Optional<Literal>{};
-            bool              ok  = lit && (type_matches_tag<S64>(lit->value) || type_matches_tag<VarInt>(lit->value) || (is_floating(b) && type_matches_tag<F64>(lit->value)));
+            bool              ok  = lit && (type_matches_tag<S64>(lit->value) || type_matches_tag<VarInt>(lit->value) || (takes_fraction(b) && type_matches_tag<F64>(lit->value)));
             if (!ok) {
                 AutoString8 shown = v.kind == Value::Kind::Number || v.kind == Value::Kind::String ? AutoString8(v.text) : AutoString8(kind_name(v.kind));
-                return conversion_error(AutoString8("Unable to make ") + type_text + " from '" + shown + "'");
+                return Unexpected{AutoString8("Unable to make ") + type_text + " from '" + shown + "'"};
             }
-            return converted(literal_term(move(*lit)));
+            return literal_term(move(*lit));
         }
         switch (b) {
             case type::Basic::boolean: {
                 if (v.kind == Value::Kind::Boolean) {
-                    return converted(literal_term(Literal{.value = v.boolean}));
+                    return literal_term(Literal{.value = v.boolean});
                 }
                 AutoString8 lowered = AutoString8(v.text);
                 to_lowercase_inplace(lowered);
                 if (v.kind == Value::Kind::String && (lowered == String8("true") || lowered == String8("false"))) {
-                    return converted(literal_term(Literal{.value = lowered == String8("true")}));
+                    return literal_term(Literal{.value = lowered == String8("true")});
                 }
-                return conversion_error(AutoString8("Unable to make boolean from '") + v.text + "'");
+                return Unexpected{AutoString8("Unable to make boolean from '") + v.text + "'"};
             }
             case type::Basic::blob:
             case type::Basic::hex: {
                 Optional<Literal> lit = v.kind == Value::Kind::String ? parsers::parse_constant(v.text) : Optional<Literal>{};
                 if (!lit || !type_matches_tag<Blob>(lit->value)) {
-                    return conversion_error(AutoString8("Value '") + v.text + "' is not a valid blob representation");
+                    return Unexpected{AutoString8("Value '") + v.text + "' is not a valid blob representation"};
                 }
-                return converted(literal_term(move(*lit)));
+                return literal_term(move(*lit));
             }
             case type::Basic::uuid:
             case type::Basic::timeuuid: {
                 Optional<Literal> lit = v.kind == Value::Kind::String ? parsers::parse_constant(v.text) : Optional<Literal>{};
                 if (!lit || !type_matches_tag<UUID>(lit->value)) {
-                    return conversion_error(AutoString8("Unable to make ") + type_text + " from '" + v.text + "'");
+                    return Unexpected{AutoString8("Unable to make ") + type_text + " from '" + v.text + "'"};
                 }
-                return converted(literal_term(move(*lit)));
+                return literal_term(move(*lit));
             }
             case type::Basic::duration: {
                 Optional<Literal> lit = v.kind == Value::Kind::String ? parsers::parse_constant(v.text) : Optional<Literal>{};
                 if (!lit || !type_matches_tag<Duration>(lit->value)) {
-                    return conversion_error(AutoString8("Unable to make duration from '") + v.text + "'");
+                    return Unexpected{AutoString8("Unable to make duration from '") + v.text + "'"};
                 }
-                return converted(literal_term(move(*lit)));
+                return literal_term(move(*lit));
             }
             case type::Basic::timestamp:
                 if (v.kind == Value::Kind::Number) {
                     Optional<Literal> lit = parsers::parse_constant(v.text);
                     if (!lit || !type_matches_tag<S64>(lit->value)) {
-                        return conversion_error(AutoString8("Unable to make timestamp from '") + v.text + "'");
+                        return Unexpected{AutoString8("Unable to make timestamp from '") + v.text + "'"};
                     }
-                    return converted(literal_term(move(*lit)));
+                    return literal_term(move(*lit));
                 }
                 [[fallthrough]];
             case type::Basic::date:
             case type::Basic::time:
             case type::Basic::inet:
                 if (v.kind != Value::Kind::String && v.kind != Value::Kind::Number) {
-                    return conversion_error(AutoString8("Expected a string representation of ") + type_text + ", but got a " + kind_name(v.kind));
+                    return Unexpected{AutoString8("Expected a string representation of ") + type_text + ", but got a " + kind_name(v.kind)};
                 }
-                return converted(literal_term(Literal{.value = AutoString8(v.text)}));
+                return literal_term(Literal{.value = AutoString8(v.text)});
             default:
-                return conversion_error(AutoString8("Unsupported JSON type ") + type_text);
+                return Unexpected{AutoString8("Unsupported JSON type ") + type_text};
         }
     }
 
@@ -435,18 +410,18 @@ namespace cql::json {
     // A collection may also be given as a string holding its JSON.
     static Converted term_from_nested_text(const Value& v, const type::Type& type, const char* expected) {
         if (v.kind != Value::Kind::String) {
-            return conversion_error(AutoString8("Expected a ") + expected + ", but got a " + kind_name(v.kind));
+            return Unexpected{AutoString8("Expected a ") + expected + ", but got a " + kind_name(v.kind)};
         }
-        Parsed inner = parse(v.text);
-        if (!inner.value || inner.value->kind == Value::Kind::String) {
-            return conversion_error(AutoString8("Expected a ") + expected + ", but got a string");
+        auto inner = parse(v.text);
+        if (!inner || inner->kind == Value::Kind::String) {
+            return Unexpected{AutoString8("Expected a ") + expected + ", but got a string"};
         }
-        return term_from_value(*inner.value, type);
+        return term_from_value(*inner, type);
     }
 
     static Converted term_from_value(const Value& v, const type::Type& type) {
         if (v.kind == Value::Kind::Null) {
-            return converted(literal_term(Literal{.value = Null{}}));
+            return literal_term(Literal{.value = Null{}});
         }
         return visit(type.value, [&](const auto& t) -> Converted {
             using T = RemoveCVRef<decltype(t)>;
@@ -463,7 +438,7 @@ namespace cql::json {
                     const type::Type* element = nullptr;
                     if constexpr (SameAs<T, type::Tuple>) {
                         if (i >= t.elements.length) {
-                            return conversion_error(AutoString8("Tuple contains extra items (expected ") + to_str(S64(t.elements.length)) + ")");
+                            return Unexpected{AutoString8("Tuple contains extra items (expected ") + to_str(S64(t.elements.length)) + ")"};
                         }
                         element = &t.elements[i];
                     } else if constexpr (SameAs<T, type::Set>) {
@@ -472,44 +447,44 @@ namespace cql::json {
                         element = &t.element;
                     }
                     Converted c = term_from_value(v.items[i], *element);
-                    if (!c.term) {
+                    if (!c) {
                         return c;
                     }
-                    push_back(elements, move(*c.term));
+                    push_back(elements, move(*c));
                 }
                 if constexpr (SameAs<T, type::Tuple>) {
-                    return converted(Term{.value = TupleLiteral{.elements = move(elements)}});
+                    return Term{.value = TupleLiteral{.elements = move(elements)}};
                 } else if constexpr (SameAs<T, type::Set>) {
-                    return converted(Term{.value = SetLiteral{.keys = move(elements)}});
+                    return Term{.value = SetLiteral{.keys = move(elements)}};
                 } else {
-                    return converted(Term{.value = ListOrVectorLiteral{.elements = move(elements)}});
+                    return Term{.value = ListOrVectorLiteral{.elements = move(elements)}};
                 }
             } else if constexpr (SameAs<T, type::Map>) {
                 if (v.kind != Value::Kind::Object) {
                     return term_from_nested_text(v, type, "map");
                 }
-                bool                           text_key = type_matches_tag<type::Basic>(t.key.value) && is_text(get<type::Basic>(t.key.value));
+                bool                           text_key = type::is_text(t.key);
                 DynamicArray<Pair<Term, Term>> pairs;
                 for (U64 i = 0; i < v.items.length; i++) {
                     // JSON keys are strings: a key of another type is its JSON text
                     Value key{.kind = Value::Kind::String, .text = AutoString8(v.keys[i])};
                     if (!text_key) {
-                        Parsed parsed = parse(v.keys[i]);
-                        if (parsed.value) {
-                            key = move(*parsed.value);
+                        auto parsed = parse(v.keys[i]);
+                        if (parsed) {
+                            key = move(*parsed);
                         }
                     }
                     Converted k = term_from_value(key, t.key);
-                    if (!k.term) {
+                    if (!k) {
                         return k;
                     }
                     Converted value = term_from_value(v.items[i], t.value);
-                    if (!value.term) {
+                    if (!value) {
                         return value;
                     }
-                    push_back(pairs, Pair<Term, Term>{move(*k.term), move(*value.term)});
+                    push_back(pairs, Pair<Term, Term>{move(*k), move(*value)});
                 }
-                return converted(Term{.value = MapLiteral{.key_values = move(pairs)}});
+                return Term{.value = MapLiteral{.key_values = move(pairs)}};
             } else {
                 static_assert(SameAs<T, type::UdtRef>, "missing type case in term_from_value");
                 if (v.kind != Value::Kind::Object) {
@@ -523,25 +498,25 @@ namespace cql::json {
                         field = t.udt->field_names[f] == String8(name) ? &t.udt->field_types[f] : field;
                     }
                     if (field == nullptr) {
-                        return conversion_error(AutoString8("Unknown field '") + name + "' in value of user defined type " + t.udt->name);
+                        return Unexpected{AutoString8("Unknown field '") + name + "' in value of user defined type " + t.udt->name};
                     }
                     Converted value = term_from_value(v.items[i], *field);
-                    if (!value.term) {
+                    if (!value) {
                         return value;
                     }
-                    push_back(fields, Pair<AutoString8, Term>{move(name), move(*value.term)});
+                    push_back(fields, Pair<AutoString8, Term>{move(name), move(*value)});
                 }
-                return converted(Term{.value = UdtLiteral{.identifier_values = move(fields)}});
+                return Term{.value = UdtLiteral{.identifier_values = move(fields)}};
             }
         });
     }
 
     Converted term_from_json(String8 text, const type::Type& type) {
-        Parsed parsed = parse(text);
-        if (!parsed.value) {
-            return conversion_error(AutoString8("Could not decode JSON string '") + text + "': " + parsed.error);
+        auto parsed = parse(text);
+        if (!parsed) {
+            return Unexpected{AutoString8("Could not decode JSON string '") + text + "': " + parsed.error()};
         }
-        return term_from_value(*parsed.value, type);
+        return term_from_value(*parsed, type);
     }
 
     Converted term_from_tuple_string(String8 text, const type::Type& tuple) {
@@ -563,7 +538,7 @@ namespace cql::json {
         if (parts.length > t.elements.length) {
             AutoString8 printed = to_str(tuple);
             printed             = t.frozen ? move(printed) : AutoString8("frozen<") + printed + ">";
-            return conversion_error(AutoString8("Invalid tuple literal: too many elements. Type ") + printed + " expects " + to_str(S64(t.elements.length)) + " but got " + to_str(S64(parts.length)));
+            return Unexpected{AutoString8("Invalid tuple literal: too many elements. Type ") + printed + " expects " + to_str(S64(t.elements.length)) + " but got " + to_str(S64(parts.length))};
         }
         DynamicArray<Term> elements;
         for (U64 i = 0; i < parts.length; i++) {
@@ -572,50 +547,45 @@ namespace cql::json {
                 continue;
             }
             if (!type_matches_tag<type::Basic>(t.elements[i].value)) {
-                return conversion_error(AutoString8("Invalid tuple literal: component ") + to_str(S64(i)) + " of type " + to_str(t.elements[i]) + " has no string form");
+                return Unexpected{AutoString8("Invalid tuple literal: component ") + to_str(S64(i)) + " of type " + to_str(t.elements[i]) + " has no string form"};
             }
             Converted c = basic_term(Value{.kind = Value::Kind::String, .text = move(parts[i])}, get<type::Basic>(t.elements[i].value), t.elements[i]);
-            if (!c.term) {
+            if (!c) {
                 return c;
             }
-            push_back(elements, move(*c.term));
+            push_back(elements, move(*c));
         }
-        return converted(Term{.value = TupleLiteral{.elements = move(elements)}});
+        return Term{.value = TupleLiteral{.elements = move(elements)}};
     }
 
-    InsertValues insert_values(String8 text, const schema::Table& table, bool missing_as_null) {
-        InsertValues out{};
-        Parsed       parsed = parse(text);
-        if (!parsed.value) {
-            out.error = AutoString8("Could not decode JSON string as a map: ") + parsed.error;
-            return out;
+    Expected<Insert::NamesValues, AutoString8> parse_inserted_object(String8 text, const schema::Table& table, bool missing_as_null) {
+        auto parsed = parse(text);
+        if (!parsed) {
+            return Unexpected{AutoString8("Could not decode JSON string as a map: ") + parsed.error()};
         }
-        const Value& object = *parsed.value;
+        const Value& object = *parsed;
         if (object.kind == Value::Kind::Null) {
-            out.error = AutoString8("Got null for INSERT JSON values");
-            return out;
+            return Unexpected{AutoString8("Got null for INSERT JSON values")};
         }
         if (object.kind != Value::Kind::Object) {
-            out.error = AutoString8("Could not decode JSON string as a map: ") + text;
-            return out;
+            return Unexpected{AutoString8("Could not decode JSON string as a map: ") + text};
         }
-        DynamicArray<bool> named;
+        Insert::NamesValues out;
+        DynamicArray<bool>  named;
         resize(named, table.cols.length);
         for (U64 i = 0; i < object.items.length; i++) {
             AutoString8   name = identifier_of(object.keys[i]);
             Optional<U64> ci   = schema::find_column(table, name);
             if (!ci || table.cols[*ci].dropped) {
-                out.error = AutoString8("JSON values map contains unrecognized column: ") + object.keys[i];
-                return out;
+                return Unexpected{AutoString8("JSON values map contains unrecognized column: ") + object.keys[i]};
             }
             Converted value = term_from_value(object.items[i], table.cols[*ci].type);
-            if (!value.term) {
-                out.error = AutoString8("Error decoding JSON value for ") + table.cols[*ci].name + ": " + value.error;
-                return out;
+            if (!value) {
+                return Unexpected{AutoString8("Error decoding JSON value for ") + table.cols[*ci].name + ": " + value.error()};
             }
             named[*ci] = true;
             push_back(out.names, ColumnName{.identifier = AutoString8(table.cols[*ci].name)});
-            push_back(out.values, move(*value.term));
+            push_back(out.values, move(*value));
         }
         for (U64 ci = 0; ci < table.cols.length && missing_as_null; ci++) {
             const schema::Column& col = table.cols[ci];
@@ -625,5 +595,119 @@ namespace cql::json {
             }
         }
         return out;
+    }
+
+    // ========================================================================
+    // writing
+    // ========================================================================
+    AutoString8 quote(String8 s) {
+        AutoString8 out = AutoString8("\"");
+        for (U64 i = 0; i < s.length; i++) {
+            U8 c = U8(s.data[i]);
+            if (c == '"' || c == '\\') {
+                out = out + (c == '"' ? "\\\"" : "\\\\");
+            } else if (c == '\n') {
+                out = out + "\\n";
+            } else if (c == '\r') {
+                out = out + "\\r";
+            } else if (c == '\t') {
+                out = out + "\\t";
+            } else if (c < 0x20) {
+                char escaped[8];
+                int  n = snprintf(escaped, sizeof(escaped), "\\u%04x", unsigned(c));
+                out    = out + String8(escaped, U64(n));
+            } else {
+                out = out + String8(s.data + i, 1);
+            }
+        }
+        return out + "\"";
+    }
+
+    AutoString8 column_key(String8 name) {
+        bool lower = true;
+        for (U64 i = 0; i < name.length; i++) {
+            lower = lower && !(name.data[i] >= 'A' && name.data[i] <= 'Z');
+        }
+        return lower ? AutoString8(name) : AutoString8("\"") + name + "\"";
+    }
+
+    static AutoString8 basic_json(const ColumnValue& v, type::Basic t) {
+        switch (t) {
+            case type::Basic::tinyint:
+            case type::Basic::smallint:
+            case type::Basic::int_:
+            case type::Basic::bigint:
+            case type::Basic::counter:
+            case type::Basic::varint:
+            case type::Basic::decimal:
+            case type::Basic::boolean:
+                return value_text(v, t);
+            case type::Basic::float_:
+            case type::Basic::double_: {
+                // JSON has no NaN or infinities
+                F64 f = t == type::Basic::float_ ? F64(get<F32>(v)) : get<F64>(v);
+                return isnan(f) || isinf(f) ? AutoString8("null") : value_text(v, t);
+            }
+            case type::Basic::timestamp:
+                return quote(timestamp_text(get<S64>(v), " "));
+            default:
+                return quote(value_text(v, t));
+        }
+    }
+
+    AutoString8 to_json(const ColumnValue& v, const type::Type& t) {
+        if (type_matches_tag<Null>(v)) {
+            return AutoString8("null");
+        }
+        if (type_matches_tag<Empty>(v)) {
+            return AutoString8("\"\"");
+        }
+        return visit(t.value, [&](const auto& ty) -> AutoString8 {
+            using T = RemoveCVRef<decltype(ty)>;
+            AutoString8 out{};
+            auto        join = [&](String8 item) {
+                out = out + (out.length > 1 ? ", " : "") + item;
+            };
+            if constexpr (SameAs<T, type::Basic>) {
+                return basic_json(v, ty);
+            } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
+                out = AutoString8("[");
+                for (const auto& e : get<DynamicArray<NestedColumnValue>>(v)) {
+                    join(to_json(e.value, ty.element));
+                }
+                return out + "]";
+            } else if constexpr (SameAs<T, type::Set>) {
+                out = AutoString8("[");
+                for (const auto* e : sorted_set_elements(get<DynamicSet<NestedColumnValue>>(v), ty.key)) {
+                    join(to_json(e->value, ty.key));
+                }
+                return out + "]";
+            } else if constexpr (SameAs<T, type::Map>) {
+                // JSON keys are strings, so a key that is not text is its JSON text, quoted
+                bool text_key = type::is_text(ty.key);
+                out           = AutoString8("{");
+                for (const auto* e : sorted_map_entries(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(v), ty.key)) {
+                    AutoString8 key = text_key ? quote(get<AutoString8>(e->first.value)) : quote(to_json(e->first.value, ty.key));
+                    join(key + ": " + to_json(e->second.value, ty.value));
+                }
+                return out + "}";
+            } else if constexpr (SameAs<T, type::Tuple>) {
+                const auto& items = get<DynamicArray<NestedColumnValue>>(v);
+                out               = AutoString8("[");
+                for (U64 i = 0; i < ty.elements.length; i++) {
+                    join(i < items.length ? to_json(items[i].value, ty.elements[i]) : AutoString8("null"));
+                }
+                return out + "]";
+            } else {
+                static_assert(SameAs<T, type::UdtRef>, "missing type case in to_json");
+                const auto& fields = get<DynamicArray<NestedColumnValue>>(v);
+                out                = AutoString8("{");
+                for (U64 i = 0; i < ty.udt->field_names.length; i++) {
+                    AutoString8 value = i < fields.length ? to_json(fields[i].value, ty.udt->field_types[i]) : AutoString8("null");
+                    join(quote(column_key(ty.udt->field_names[i])) + ": " + value);
+                }
+                return out + "}";
+            }
+        });
     }
 }

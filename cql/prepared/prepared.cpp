@@ -120,13 +120,13 @@ namespace cql::prepared {
                 }
                 push_back(args, move(a));
             }
-            functions::Resolved resolved = functions::resolve(call.identifier, {args.ptr, args.length}, tbl);
-            if (!resolved.resolution) {
-                fail(move(resolved.error));
+            auto resolved = functions::resolve(call.identifier, {args.ptr, args.length}, tbl);
+            if (!resolved) {
+                fail(move(resolved.error()));
                 return {};
             }
-            parameters = move(resolved.resolution->parameters);
-            return resolved.resolution->return_type;
+            parameters = move(resolved->parameters);
+            return resolved->return_type;
         }
 
         // A marker whose type cannot be inferred is rejected rather than guessed.

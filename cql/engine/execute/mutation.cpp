@@ -1103,11 +1103,11 @@ namespace cql::engine {
             if (!text || !type_matches_tag<AutoString8>(*text)) {
                 co_return invalid(AutoString8("Got null for INSERT JSON values"));
             }
-            json::InsertValues parsed = json::insert_values(get<AutoString8>(*text), *tbl, clause.default_ == Insert::JsonClause::Default::NUL);
-            if (parsed.error.length > 0) {
-                co_return invalid(move(parsed.error));
+            auto parsed = json::parse_inserted_object(get<AutoString8>(*text), *tbl, clause.default_ == Insert::JsonClause::Default::NUL);
+            if (!parsed) {
+                co_return invalid(move(parsed.error()));
             }
-            from_json    = Insert::NamesValues{.names = move(parsed.names), .values = move(parsed.values)};
+            from_json    = move(*parsed);
             names_values = &from_json;
         } else {
             names_values = &get<Insert::NamesValues>(stmt.insert_clause);
@@ -1122,15 +1122,15 @@ namespace cql::engine {
             if (!ci || !type_matches_tag<type::Tuple>(tbl->cols[*ci].type.value) || !lit || !type_matches_tag<AutoString8>(lit->value)) {
                 continue;
             }
-            json::Converted converted = json::term_from_tuple_string(get<AutoString8>(lit->value), tbl->cols[*ci].type);
-            if (!converted.term) {
-                co_return invalid(move(converted.error));
+            auto converted = json::term_from_tuple_string(get<AutoString8>(lit->value), tbl->cols[*ci].type);
+            if (!converted) {
+                co_return invalid(move(converted.error()));
             }
             if (names_values != &from_strings) {
                 from_strings = *names_values;
                 names_values = &from_strings;
             }
-            from_strings.values[i] = move(*converted.term);
+            from_strings.values[i] = move(*converted);
         }
 
         co_return co_await [tx, ks, tbl, &stmt, ctx, time, target](const Insert::NamesValues& v) -> coroutine::Task<ExecutionResult> {

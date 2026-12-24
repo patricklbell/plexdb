@@ -268,6 +268,33 @@ export namespace plexdb {
         arr.length = 0;
     }
 
+    template<typename T, typename Size, typename V>
+    bool contains(const DynamicArray<T, Size>& arr, const V& value) {
+        for (const T& element : arr) {
+            if (element == value) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Removes every element equal to `value`, keeping the order of the rest.
+    template<typename T, typename Size, typename V>
+    void remove_value(DynamicArray<T, Size>& arr, const V& value) {
+        Size kept = 0;
+        for (Size i = 0; i < arr.length; ++i) {
+            if (!(arr.ptr[i] == value)) {
+                if (kept != i) {
+                    arr.ptr[kept] = move(arr.ptr[i]);
+                }
+                ++kept;
+            }
+        }
+        while (arr.length > kept) {
+            pop_back(arr);
+        }
+    }
+
     // @warn @perf requires shifting all subsequent entries by copy constructing each time, generally use a linked list instead
     template<typename T, typename Size, typename... Args>
         requires TriviallyCopyable<T>

@@ -147,6 +147,17 @@ export namespace cql {
         // ====================================================================
         // types as parsed: a UDT is named, not resolved (see schema::resolve_type_ast)
         // ====================================================================
+        bool is_integer(Basic t); // counters included
+        bool is_numeric(Basic t);
+        bool is_text(Basic t);
+        bool is_text(const Type& t);
+
+        // The type, when it is not a collection, vector, tuple or user type.
+        Optional<Basic> as_basic(const Type& t);
+
+        // Whether the type is a duration or has one inside.
+        bool contains_duration(const Type& t);
+
         namespace ast {
             struct ListAst;
             struct SetAst;
@@ -258,4 +269,8 @@ export namespace plexdb {
     // The type as Cassandra spells it in system_schema and error messages: frozen collections, user
     // types and every tuple as frozen<...>, user types by their unqualified name.
     AutoString8 to_str(cql::type::Type cdtype);
+
+    // The type as Cassandra spells it in a function's signature: as to_str(cql::type::Type), with
+    // user types as the statement wrote them.
+    AutoString8 to_str(const cql::type::ast::Type& t);
 }

@@ -76,8 +76,12 @@ export namespace plexdb {
     std::strong_ordering operator<=>(const String8& a, const String8& b);
     std::strong_ordering operator<=>(const String8& a, const char* b);
 
-    Optional<U64> find(const String8& str, char c);
+    // The first index at or after `from` holding `c`.
+    Optional<U64> find(const String8& str, char c, U64 from = 0);
     bool          contains(String8 haystack, String8 needle);
+    bool          starts_with(String8 str, String8 prefix);
+    // The bytes [from, to) of `str`, which the result points into.
+    String8 slice(String8 str, U64 from, U64 to);
 
     struct AutoString8 {
         char* c_str;

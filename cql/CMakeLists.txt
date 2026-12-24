@@ -52,13 +52,19 @@ target_sources(plexdb_cql
             column_types/column_types.cppm
             column_types/twos_complement.cppm
             column_types/vint.cppm
+            column_types/big_int.cppm
+            column_types/uuid.cppm
             crc/crc.cppm
             password/password.cppm
             engine/database.cppm
             language/language.cppm
             engine/engine.cppm
+            engine/tracing.cppm
             engine/execute/ddl.cppm
-            engine/execute/auth.cppm
+            engine/auth/resource.cppm
+            engine/auth/roles.cppm
+            engine/auth/authorize.cppm
+            engine/auth/role_statements.cppm
             engine/execute/mutation.cppm
             engine/execute/name_resolution.cppm
             engine/storage/indexes.cppm
@@ -73,6 +79,7 @@ target_sources(plexdb_cql
             engine/execute/evaluator.cppm
             engine/execute/functions.cppm
             engine/execute/json.cppm
+            engine/execute/value_text.cppm
             engine/execute/literal_widen.cppm
             language/statements.cppm
             language/types.cppm
@@ -111,11 +118,17 @@ target_sources(plexdb_cql
         column_types/column_types.cpp
         column_types/twos_complement.cpp
         column_types/vint.cpp
+        column_types/big_int.cpp
+        column_types/uuid.cpp
         engine/database.cpp
         engine/engine.cpp
+        engine/tracing.cpp
         password/password.cpp
         engine/execute/ddl.cpp
-        engine/execute/auth.cpp
+        engine/auth/resource.cpp
+        engine/auth/roles.cpp
+        engine/auth/authorize.cpp
+        engine/auth/role_statements.cpp
         engine/execute/mutation.cpp
         engine/execute/name_resolution.cpp
         engine/storage/indexes.cpp
@@ -130,6 +143,7 @@ target_sources(plexdb_cql
         engine/execute/evaluator.cpp
         engine/execute/functions.cpp
         engine/execute/json.cpp
+        engine/execute/value_text.cpp
         engine/execute/literal_widen.cpp
         language/statements.cpp
         language/types.cpp
