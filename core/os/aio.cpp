@@ -2,6 +2,7 @@ module;
 #include <plexdb/macros/macros.h>
 
 #if PLEXDB_OS_LINUX
+#include <errno.h>
 #include <linux/aio_abi.h>
 #include <sys/syscall.h>
 #include <sys/eventfd.h>
@@ -125,6 +126,7 @@ namespace plexdb::os {
         cbp->aio_data  = static_cast<U64>(slot);
 
         if (_io_submit(reinterpret_cast<aio_context_t>(ctx.ctx_ptr), 1, &cbp) != 1) {
+            assert_true_always(errno == EAGAIN, "file operation refused");
             ctx.in_use_ptr[slot] = false;
             return false;
         }
@@ -183,7 +185,7 @@ namespace plexdb::os {
         return aio_submit_iocb(ctx, U32(slot)) ? slot : INVALID_AIO_SLOT;
     }
 
-    U32 aio_collect_completions(AIOContext& ctx, U64* out_tokens, U32 max_count) {
+    U32 aio_collect_completions(AIOContext& ctx, AIOCompletion* out, U32 max_count) {
         // @todo loops rather than a single bounded _io_getevents call because
         // waiters were not getting wakeup and would hang forever.
         struct io_event events[64];
@@ -199,9 +201,9 @@ namespace plexdb::os {
                 break;
             }
             for (long i = 0; i < n; i++) {
-                U32 slot                       = static_cast<U32>(events[i].data);
-                ctx.in_use_ptr[slot]           = false;
-                out_tokens[collected + U32(i)] = static_cast<U64>(slot);
+                U32 slot                = static_cast<U32>(events[i].data);
+                ctx.in_use_ptr[slot]    = false;
+                out[collected + U32(i)] = AIOCompletion{.token = U64(slot), .result = events[i].res};
             }
             collected += U32(n);
             if (U32(n) < to_collect) {
@@ -242,7 +244,7 @@ namespace plexdb::os {
         static_assert(false);
         return INVALID_AIO_SLOT;
     }
-    U32 aio_collect_completions([[maybe_unused]] AIOContext&, [[maybe_unused]] U64*, [[maybe_unused]] U32) {
+    U32 aio_collect_completions([[maybe_unused]] AIOContext&, [[maybe_unused]] AIOCompletion*, [[maybe_unused]] U32) {
         static_assert(false);
         return 0;
     }

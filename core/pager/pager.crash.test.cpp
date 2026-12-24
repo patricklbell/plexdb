@@ -12,6 +12,7 @@ import plexdb.pager;
 import plexdb.pager.types;
 import plexdb.test.pager_helpers;
 import plexdb.test.sim_io;
+import plexdb.test.throwing_asserts;
 
 using namespace plexdb;
 
@@ -201,26 +202,6 @@ PAGER_TEST_CASE("crash at any write or sync recovers a prefix of the commit orde
 // creation
 // ============================================================================
 namespace {
-    struct AssertFailed {
-        const char* message;
-    };
-
-    // asserts throw AssertFailed instead of failing the test
-    struct ThrowingAsserts {
-        AssertHandler previous = g_assert_handler;
-
-        ThrowingAsserts() {
-            set_assert_handler([](const char* message, const char*, const char*, unsigned) {
-                throw AssertFailed{message};
-            });
-        }
-        ThrowingAsserts(const ThrowingAsserts&)            = delete;
-        ThrowingAsserts& operator=(const ThrowingAsserts&) = delete;
-        ~ThrowingAsserts() {
-            set_assert_handler(previous);
-        }
-    };
-
     // opens the disk's database and closes it again; false when the process stopped first
     coroutine::Task<bool> open_until_stopped(SimDisk& disk) {
         aio::FileIOContext ctx = sim_io_context(&disk);

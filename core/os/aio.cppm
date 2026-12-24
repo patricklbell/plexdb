@@ -32,11 +32,16 @@ export namespace plexdb::os {
     void   aio_notifier_drain(Handle notifier);
 
     // submit async operations. Returns the slot index (completion token),
-    // or INVALID_AIO_SLOT if no slots are available or submission fails.
+    // or INVALID_AIO_SLOT while every slot is in use.
     U64 aio_submit_read(AIOContext& ctx, Handle file, Rng1U64 rng, void* out);
     U64 aio_submit_write(AIOContext& ctx, Handle file, Rng1U64 rng, const void* in);
     U64 aio_submit_sync(AIOContext& ctx, Handle file);
 
-    // collect completed operations (non-blocking). Returns the count written to out_tokens.
-    U32 aio_collect_completions(AIOContext& ctx, U64* out_tokens, U32 max_count);
+    struct AIOCompletion {
+        U64 token;
+        S64 result; // bytes transferred, or a negated errno
+    };
+
+    // collect completed operations (non-blocking). Returns the count written to `out`.
+    U32 aio_collect_completions(AIOContext& ctx, AIOCompletion* out, U32 max_count);
 }
