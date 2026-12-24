@@ -1,13 +1,8 @@
-module;
-#include <coroutine>
-
 module cql.engine.auth.authorize;
 
 import plexdb.base;
-import plexdb.coroutine;
 import plexdb.dynamic.containers;
 import plexdb.dynamic.tagged_union;
-import plexdb.pager;
 import plexdb.tagged_union;
 
 import cql.engine.auth.resource;
@@ -22,31 +17,29 @@ namespace cql::engine::auth {
         return {.kind = FailureKind::Unauthorized, .message = move(message)};
     }
 
-    coroutine::Task<bool> has_permission(
-        const schema::Schema& schema, pager::ReadHandle tx, const Principal& principal, U16 permission,
-        const Resource& resource
-    ) {
+    bool has_permission(const Principal& principal, U16 permission, const Resource& resource) {
         if (principal.superuser) {
-            co_return true;
+            return true;
         }
         for (Optional<Resource> r = resource; r; r = parent(*r)) {
-            for (const AutoString8& role : principal.roles) {
-                if (co_await read_permissions(schema, tx, role, *r) & permission) {
-                    co_return true;
-                }
+            const U16* held = find(principal.permissions, to_key(*r));
+            if (held != nullptr && (*held & permission)) {
+                return true;
             }
         }
-        co_return false;
+        return false;
     }
 
-    coroutine::Task<Optional<Failure>> require_permission(
-        const schema::Schema& schema, pager::ReadHandle tx, const Principal& principal, U16 permission,
-        const Resource& resource
-    ) {
-        if (co_await has_permission(schema, tx, principal, permission, resource)) {
-            co_return Optional<Failure>{};
+    static Failure lacks_permission(String8 user, U16 permission, const Resource& resource) {
+        String8 name = permission_name(bit_count_trailing_zeros(permission));
+        return unauthorized("User "_as + user + " has no " + name + " permission on " + display_name(resource) + " or any of its parents");
+    }
+
+    Optional<Failure> require_permission(const Principal& principal, U16 permission, const Resource& resource) {
+        if (has_permission(principal, permission, resource)) {
+            return {};
         }
-        co_return unauthorized("User "_as + principal.name + " has no " + permission_name(bit_count_trailing_zeros(permission)) + " permission on " + display_name(resource) + " or any of its parents");
+        return lacks_permission(principal.name, permission, resource);
     }
 
     struct Requirement {
@@ -136,23 +129,20 @@ namespace cql::engine::auth {
         }
     }
 
-    coroutine::Task<Optional<Failure>> authorize(
-        const schema::Schema& schema, pager::ReadHandle tx, String8 user, String8 session_keyspace,
+    Optional<Failure> authorize(
+        const schema::Schema& schema, const Principals& principals, String8 user, String8 session_keyspace,
         const Statement& statement
     ) {
         DynamicArray<Requirement> requirements;
         visit(statement.value, [&](const auto& stmt) {
             collect_requirements(requirements, schema, session_keyspace, stmt);
         });
-        if (requirements.length == 0) {
-            co_return Optional<Failure>{};
-        }
-        Principal principal = co_await load_principal(schema, tx, user);
+        const Principal* principal = find(principals, AutoString8(user));
         for (const Requirement& r : requirements) {
-            if (Optional<Failure> failure = co_await require_permission(schema, tx, principal, r.permission, r.resource)) {
-                co_return failure;
+            if (principal == nullptr || !has_permission(*principal, r.permission, r.resource)) {
+                return lacks_permission(user, r.permission, r.resource);
             }
         }
-        co_return Optional<Failure>{};
+        return {};
     }
 }

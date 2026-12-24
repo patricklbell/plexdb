@@ -92,7 +92,8 @@ namespace cql::engine::auth {
         co_return out;
     }
 
-    coroutine::Task<void> write_role(const schema::Schema& schema, pager::WriteHandle tx, const Role& role) {
+    coroutine::Task<void> write_role(const schema::Schema& schema, pager::WriteHandle tx, RoleChanges& changes, const Role& role) {
+        changes.any              = true;
         const schema::Table& tbl = schema::store::builtin_table(schema, R::TABLE);
         row_store::Row       row = row_store::empty_row(tbl);
         row[R::role]             = text(role.name);
@@ -103,7 +104,8 @@ namespace cql::engine::auth {
         co_await row_store::put_row(tx, tbl, row);
     }
 
-    coroutine::Task<void> delete_role(const schema::Schema& schema, pager::WriteHandle tx, String8 name) {
+    coroutine::Task<void> delete_role(const schema::Schema& schema, pager::WriteHandle tx, RoleChanges& changes, String8 name) {
+        changes.any                = true;
         const schema::Table& roles = schema::store::builtin_table(schema, R::TABLE);
         row_store::Row       role  = row_store::empty_row(roles);
         role[R::role]              = text(name);
@@ -111,14 +113,14 @@ namespace cql::engine::auth {
         for (Role& other : co_await read_all_roles(schema, tx)) {
             if (contains(other.member_of, name)) {
                 remove_value(other.member_of, name);
-                co_await write_role(schema, tx, other);
+                co_await write_role(schema, tx, changes, other);
             }
         }
         const schema::Table& permissions = schema::store::builtin_table(schema, P::TABLE);
         row_store::Row       held        = row_store::empty_row(permissions);
         held[P::role]                    = text(name);
         co_await row_store::delete_rows(tx, permissions, held);
-        co_await remove_permissions_within(schema, tx, role_resource(name));
+        co_await remove_permissions_within(schema, tx, changes, role_resource(name));
     }
 
     coroutine::Task<bool> authenticate(const schema::Schema& schema, pager::ReadHandle tx, String8 role, String8 password) {
@@ -158,8 +160,10 @@ namespace cql::engine::auth {
     }
 
     coroutine::Task<void> write_permissions(
-        const schema::Schema& schema, pager::WriteHandle tx, String8 role, const Resource& resource, U16 permissions
+        const schema::Schema& schema, pager::WriteHandle tx, RoleChanges& changes, String8 role, const Resource& resource,
+        U16 permissions
     ) {
+        changes.any              = true;
         const schema::Table& tbl = schema::store::builtin_table(schema, P::TABLE);
         row_store::Row       row = row_store::empty_row(tbl);
         row[P::role]             = text(role);
@@ -178,42 +182,57 @@ namespace cql::engine::auth {
         co_await row_store::put_row(tx, tbl, row);
     }
 
-    coroutine::Task<void> remove_permissions_within(const schema::Schema& schema, pager::WriteHandle tx, const Resource& resource) {
+    coroutine::Task<void> remove_permissions_within(
+        const schema::Schema& schema, pager::WriteHandle tx, RoleChanges& changes, const Resource& resource
+    ) {
         const schema::Table& tbl    = schema::store::builtin_table(schema, P::TABLE);
         AutoString8          key    = to_key(resource);
         AutoString8          prefix = key + "/";
         for (row_store::Row& row : co_await row_store::read_all(tx, tbl)) {
             String8 held_on = get<AutoString8>(row[P::resource]);
             if (held_on == key || starts_with(held_on, prefix)) {
+                changes.any = true;
                 co_await row_store::delete_rows(tx, tbl, row, 1);
             }
         }
     }
 
-    coroutine::Task<Principal> load_principal(const schema::Schema& schema, pager::ReadHandle tx, String8 name, Membership membership) {
-        Principal                 p{.name = AutoString8(name), .roles = {}, .superuser = false};
-        DynamicArray<AutoString8> pending;
-        push_back(pending, AutoString8(name));
-        for (U64 depth = 0; pending.length > 0; depth++) {
-            DynamicArray<AutoString8> next;
-            for (const AutoString8& role_name : pending) {
-                if (contains(p.roles, role_name)) {
-                    continue;
+    coroutine::Task<Principals> load_principals(const schema::Schema& schema, pager::ReadHandle tx) {
+        DynamicMap<AutoString8, Role> roles;
+        for (Role& role : co_await read_all_roles(schema, tx)) {
+            AutoString8 name = role.name;
+            insert(roles, move(name), move(role));
+        }
+        DynamicMap<AutoString8, DynamicArray<PermissionEntry>> held;
+        for (PermissionEntry& entry : co_await read_all_permissions(schema, tx)) {
+            AutoString8 role = entry.role;
+            push_back(find_or_insert(held, role), move(entry));
+        }
+
+        Principals out;
+        for (const auto& named : roles) {
+            Principal p{.name = named.first, .roles = {named.first}, .permissions = {}};
+            for (U64 i = 0; i < p.roles.length; i++) {
+                const Role& role = *find(roles, p.roles[i]);
+                p.superuser      = p.superuser || role.superuser;
+                if (const auto* entries = find(held, role.name)) {
+                    for (const PermissionEntry& entry : *entries) {
+                        find_or_insert(p.permissions, entry.resource_key) |= entry.permissions;
+                    }
                 }
-                Optional<Role> role = co_await read_role(schema, tx, role_name);
-                if (!role) {
-                    continue;
-                }
-                push_back(p.roles, AutoString8(role_name));
-                p.superuser = p.superuser || role->superuser;
-                if (membership == Membership::Transitive || depth == 0) {
-                    for (AutoString8& granted : role->member_of) {
-                        push_back(next, move(granted));
+                for (const AutoString8& granted : role.member_of) {
+                    if (find(roles, granted) != nullptr && !contains(p.roles, granted)) {
+                        push_back(p.roles, granted);
                     }
                 }
             }
-            pending = move(next);
+            insert(out, named.first, move(p));
         }
-        co_return p;
+        co_return out;
+    }
+
+    Principal principal_named(const Principals& principals, String8 name) {
+        const Principal* found = find(principals, AutoString8(name));
+        return found != nullptr ? *found : Principal{.name = AutoString8(name), .roles = {}, .permissions = {}};
     }
 }

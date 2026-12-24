@@ -181,6 +181,7 @@ int main(int argc, char* argv[]) {
         };
         engine::Database database{
             .pager = &pager, .schemas = {},
+                 .roles = {},
                  .node = {.address = *listen_address, .native_port = port},
                  .timestamp_clock = {},
                  .traces = {}
@@ -278,6 +279,6 @@ static coroutine::Task<bool> open_database(engine::Database& database, aio::File
     if (created) {
         co_await engine::create_database(*database.pager);
     }
-    co_await engine::load_schema(database);
+    co_await engine::load_database(database);
     co_return created;
 }

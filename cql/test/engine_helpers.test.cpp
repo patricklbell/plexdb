@@ -64,8 +64,8 @@ namespace cql::test {
     }
 
     static void load(Database& d) {
-        d.database = engine::Database{.pager = &d.pager, .schemas = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
-        run_test_task(engine::load_schema(d.database));
+        d.database = engine::Database{.pager = &d.pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        run_test_task(engine::load_database(d.database));
     }
 
     static void unload(Database& d) {

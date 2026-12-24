@@ -57,6 +57,7 @@ target_sources(plexdb_cql
             crc/crc.cppm
             password/password.cppm
             engine/database.cppm
+            engine/versions.cppm
             language/language.cppm
             engine/engine.cppm
             engine/tracing.cppm

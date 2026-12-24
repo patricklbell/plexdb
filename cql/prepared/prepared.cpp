@@ -944,7 +944,7 @@ namespace cql::prepared {
         ZoneScopedN("prepared::prepare");
         U64             id     = prepared_id_for(query, keyspace);
         SchemaPin       pinned = pin_durable(database);
-        schema::Schema& schema = pinned.version->schema;
+        schema::Schema& schema = pinned.version->value;
 
         auto* existing = find(cache.entries, id);
         if (existing != nullptr && (existing->query != query || existing->keyspace != keyspace)) {
@@ -979,7 +979,7 @@ namespace cql::prepared {
             return nullptr;
         }
         SchemaPin       pinned = pin_durable(database);
-        schema::Schema& schema = pinned.version->schema;
+        schema::Schema& schema = pinned.version->value;
         if (statement->schema_version == schema.version) {
             return statement;
         }
@@ -1001,7 +1001,7 @@ namespace cql::prepared {
             return parse_failure(parsed);
         }
         SchemaPin      schema = pin_durable(database);
-        BindCollection binds  = collect_bind_variables(schema.version->schema, *parsed.statement, keyspace);
+        BindCollection binds  = collect_bind_variables(schema.version->value, *parsed.statement, keyspace);
         if (binds.error.length > 0) {
             return invalid(move(binds.error));
         }

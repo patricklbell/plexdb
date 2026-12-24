@@ -43,7 +43,7 @@ extra conditions, only the simpler, weaker statement is given.
 
 | Id | Guarantee | Holds in |
 |----|-----------|----------|
-| G1 | **Strict serializability.** There is a total order `<` over all requests, DDL included, in which each request takes effect atomically, and `resp(a) < inv(b) ⇒ a < b`. Every request reads one `S_n` across all tables, partitions and keys, and uses the schema of that `S_n`. | all |
+| G1 | **Strict serializability.** There is a total order `<` over all requests, DDL included, in which each request takes effect atomically, and `resp(a) < inv(b) ⇒ a < b`. Every request reads one `S_n` across all tables, partitions and keys, and uses the schema and permissions of that `S_n`. | all |
 | G2 | **Durability.** If `ok(w)` and the crash comes after `resp(w)`, the recovered state includes `w`. | `CQL` |
 | G3 | **Crash atomicity.** Recovery produces some `S_n` (a prefix of the commit order), so no request survives a crash in part. A crash at any point while the database is being created leaves files the next start opens or creates again. | `CQL` |
 | G4 | **Failed requests.** If `¬ok(w)`, `w` has no effect. A request that gets no response (lost connection, crash) takes effect entirely or not at all. | all |
@@ -83,9 +83,5 @@ Each item is a property a client might assume that the code does not provide.
   are kept in memory, for the latest traced requests only.
 - On `CQL` without `--auth-file`, `CREATE`, `ALTER` and `DROP ROLE`, `GRANT`, `REVOKE` and `LIST`
   fail as unauthorized: they need a logged-in role.
-- On `CQL` with `--auth-file`, that authorization is part of the request in G1. A statement's
-  permissions are checked in a read of their own, before the statement reads or writes, so a
-  `REVOKE` or `DROP ROLE` that commits between the two does not stop it, and the statement takes
-  effect after the `REVOKE` in the order of G1.
 - Any data surviving a `KV` process exit.
 - Replication, or anything across more than one process.

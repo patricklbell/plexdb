@@ -53,12 +53,13 @@ namespace {
 
     struct Outcomes {
         bool drop   = false;
+        bool revoke = false;
         bool insert = true;
         bool query  = true;
     };
 
-    coroutine::Task<> execute_into(engine::Database* database, String8 cql, bool* out) {
-        *out = succeeded(co_await execute(*database, cql, discard_rows()));
+    coroutine::Task<> execute_into(engine::Database* database, String8 cql, bool* out, engine::RequestOptions options = {}) {
+        *out = succeeded(co_await execute(*database, cql, discard_rows(), options));
     }
 
     // an INSERT and a SELECT arrive while a DROP TABLE's commit is held at its fsync
@@ -79,6 +80,24 @@ namespace {
         REQUIRE(!coroutine::running(drop));
         REQUIRE(!coroutine::running(insert));
         REQUIRE(!coroutine::running(query));
+    }
+
+    // alice's INSERT and SELECT arrive while the commit of a REVOKE from alice is held at its fsync
+    coroutine::Task<> revoke_while_others_wait(Database& d, SyncGate& gate, Outcomes& outcomes) {
+        coroutine::Job revoke;
+        coroutine::start(revoke, execute_into(&d.database, "REVOKE ALL ON ks.t FROM alice;", &outcomes.revoke, {.timestamp_us = {}, .user = String8("admin")}));
+        co_await settle();
+        REQUIRE(coroutine::running(revoke));
+        coroutine::Job insert;
+        coroutine::start(insert, execute_into(&d.database, "INSERT INTO ks.t (k, v) VALUES (1, 1);", &outcomes.insert, {.timestamp_us = {}, .user = String8("alice")}));
+        coroutine::Job query;
+        coroutine::start(query, execute_into(&d.database, "SELECT * FROM ks.t;", &outcomes.query, {.timestamp_us = {}, .user = String8("alice")}));
+        co_await settle();
+        REQUIRE(!coroutine::running(query));
+
+        co_await open(gate);
+        REQUIRE(!coroutine::running(revoke));
+        REQUIRE(!coroutine::running(insert));
     }
 }
 
@@ -111,9 +130,27 @@ TEST_CASE("a write after DDL uses its schema; a read during it sees the state be
     CHECK(outcomes.query);
 }
 
+TEST_CASE("a write after a REVOKE is refused; a read during it sees the permissions before it", "[cql.engine][isolation][auth]") {
+    SyncGate           gate{};
+    aio::FileIOContext gated = gated_context(&gate); // outlives the database, which closes through it
+    Database           d({.checkpoint_interval = MAX_U64});
+    run_test_task(engine::create_superuser_if_missing(d.database, "admin", "secret"));
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
+    exec(d, "CREATE ROLE alice;", "admin");
+    exec(d, "GRANT ALL ON ks.t TO alice;", "admin");
+    d.pager.storage.io = &gated;
+
+    Outcomes outcomes;
+    run_test_task(revoke_while_others_wait(d, gate, outcomes));
+    CHECK(outcomes.revoke);
+    CHECK(!outcomes.insert);
+    CHECK(outcomes.query);
+}
+
 namespace {
     bool has_table(engine::SchemaPin& pin, String8 table) {
-        schema::Keyspace* ks = schema::read_keyspace(pin.version->schema, "ks").value;
+        schema::Keyspace* ks = schema::read_keyspace(pin.version->value, "ks").value;
         return ks != nullptr && schema::read_table(*ks, table).value != nullptr;
     }
 

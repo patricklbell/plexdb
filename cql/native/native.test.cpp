@@ -678,9 +678,9 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
         Pager pager;
         run_test_task(create_test_pager(pager, db_file, db_file_wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         run_native_server_with_handshake(database, cache, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE pks;").opcode == op::RESULT);
@@ -694,9 +694,9 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
     {
         Pager pager;
         run_test_task(open_test_pager(pager, db_file, db_file_wal));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         run_native_server_with_handshake(database, cache, port2, [&](Socket& client, Notifier& interrupt) {
             Frame sel = send_query(client, "SELECT * FROM pks.data;");
@@ -730,9 +730,9 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
         Pager  pager;
         run_test_task(create_test_pager(pager, db, wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         run_native_server_with_handshake(database, cache, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE wks;").opcode == op::RESULT);
@@ -750,9 +750,9 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
         Handle wal = file_open(wal_path);
         Pager  pager;
         run_test_task(open_test_pager(pager, db, wal));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         run_native_server_with_handshake(database, cache, port2, [&](Socket& client, Notifier& interrupt) {
             Frame sel = send_query(client, "SELECT * FROM wks.journal;");
@@ -792,9 +792,9 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
         Pager pager;
         run_test_task(create_test_pager(pager, db_file, wal_file, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         run_native_server_with_handshake(database, cache, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE ks;").opcode == op::RESULT);
@@ -809,9 +809,9 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
     Handle wal2 = file_open(wal_path);
     Pager  pager2;
     run_test_task(open_test_pager(pager2, db2, wal2));
-    engine::Database        database2{.pager = &pager2, .schemas = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+    engine::Database        database2{.pager = &pager2, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
     prepared::PreparedCache cache2;
-    run_test_task(engine::load_schema(database2));
+    run_test_task(engine::load_database(database2));
 
     run_native_server_with_handshake(database2, cache2, port2, [&](Socket& client, Notifier& interrupt) {
         Frame sel = send_query(client, "SELECT * FROM ks.t WHERE pk = 7;");
@@ -864,9 +864,9 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
         Pager  pager;
         run_test_task(create_test_pager(pager, db, wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         Poll           poll{};
         Notifier       interrupt{};
@@ -904,9 +904,9 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
     Handle wal = file_open(wal_path);
     Pager  pager;
     run_test_task(open_test_pager(pager, db, wal));
-    engine::Database        database2{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+    engine::Database        database2{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
     prepared::PreparedCache cache2;
-    run_test_task(engine::load_schema(database2));
+    run_test_task(engine::load_database(database2));
 
     run_native_server_with_handshake(database2, cache2, port2, [&](Socket& client, Notifier& interrupt) {
         Frame sel = send_query(client, "SELECT * FROM ks.t;");

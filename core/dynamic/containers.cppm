@@ -567,6 +567,13 @@ export namespace plexdb {
         return &map.slots[slot_idx][pair_idx].second;
     }
 
+    // the value of `key`, default constructed if there was none
+    template<typename K, typename V>
+    V& find_or_insert(DynamicMap<K, V>& map, const K& key) {
+        V* found = find(map, key);
+        return found != nullptr ? *found : insert(map, key, V{});
+    }
+
     template<typename K, typename V>
     bool remove(DynamicMap<K, V>& map, const K& key) {
         U64 slot_idx, pair_idx;

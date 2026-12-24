@@ -9,7 +9,7 @@ needs:
 | SELECT                      | read, at the durable snapshot; rows go to the sink   |
 | INSERT, UPDATE, DELETE      | write                                                |
 | DDL                         | write; publishes the next schema version             |
-| roles and permissions       | write; LIST reads                                    |
+| roles and permissions       | write; publishes the next principals. LIST reads     |
 
 Statements and value types come from `cql.language`, shared with the parser and the protocol.
 A request reaches the engine through `cql.prepared` (parse, type and bind the values) and is answered by
@@ -31,12 +31,14 @@ type and every WHERE clause to exact keys and key ranges, or fails; `plan/` and
 `mutation/write` do not read rows. A batch plans all of its statements before it applies the first,
 and a conditional statement reads the rows it checks between the two steps.
 
-## Publishing schema versions
+## Published versions
 
-A published schema version is never changed. A DDL loads the next version inside its write
-transaction and publishes it before committing, tagged with the seq its commit takes. A read
-uses the newest version at or before its snapshot, a write uses the newest, and PREPARE uses
-the durable one.
+The schema and the principals (each role with everything it may do) are kept in memory as
+`Versions`. A published version is never changed. A transaction that writes the rows behind one
+builds the next inside the transaction and publishes it before committing, tagged with the seq its
+commit takes. A read uses the newest version at or before its snapshot, a write uses the newest,
+and PREPARE uses the durable one. So a statement is authorized by the roles of the snapshot it
+runs in, and there is no cache to expire.
 
 ## Where the schema lives
 

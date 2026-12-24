@@ -98,6 +98,60 @@ TEST_CASE("a role holds the permissions of the roles granted to it", "[cql.engin
     exec(d, "DROP TABLE ks.t;", "alice");
 }
 
+TEST_CASE("permissions follow every change to roles, and a restart", "[cql.engine][auth]") {
+    Database d;
+    setup(d);
+    auto may_read = [&d] {
+        return !type_matches_tag<engine::Failure>(run(d, "SELECT * FROM ks.t;", discard_rows(), "alice"));
+    };
+    exec(d, "CREATE ROLE readers;", "admin");
+    exec(d, "CREATE ROLE staff;", "admin");
+    exec(d, "GRANT readers TO staff;", "admin");
+    exec(d, "GRANT staff TO alice;", "admin");
+    CHECK_FALSE(may_read());
+    exec(d, "GRANT SELECT ON KEYSPACE ks TO readers;", "admin");
+    CHECK(may_read());
+
+    SECTION("restart") {
+        reopen(d);
+        CHECK(may_read());
+    }
+    SECTION("a failed statement") {
+        failure_of(d, "GRANT EXECUTE ON ks.t TO readers;", "admin");
+        CHECK(may_read());
+    }
+    SECTION("revoked from the role that held it") {
+        exec(d, "REVOKE SELECT ON KEYSPACE ks FROM readers;", "admin");
+        CHECK_FALSE(may_read());
+    }
+    SECTION("the role in between is revoked") {
+        exec(d, "REVOKE readers FROM staff;", "admin");
+        CHECK_FALSE(may_read());
+    }
+    SECTION("the role in between is dropped, and one of its name created") {
+        exec(d, "DROP ROLE staff;", "admin");
+        CHECK_FALSE(may_read());
+        exec(d, "CREATE ROLE staff;", "admin");
+        CHECK_FALSE(may_read());
+    }
+    SECTION("the keyspace is dropped and created again") {
+        exec(d, "DROP KEYSPACE ks;");
+        create_keyspace(d);
+        exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
+        CHECK_FALSE(may_read());
+    }
+    SECTION("the user itself is dropped") {
+        exec(d, "DROP ROLE alice;", "admin");
+        CHECK_FALSE(may_read());
+    }
+    SECTION("superuser status") {
+        exec(d, "ALTER ROLE staff WITH SUPERUSER = true;", "admin");
+        exec(d, "INSERT INTO ks.t (k) VALUES (1);", "alice");
+        exec(d, "ALTER ROLE staff WITH SUPERUSER = false;", "admin");
+        CHECK(failure_of(d, "INSERT INTO ks.t (k) VALUES (1);", "alice").kind == engine::FailureKind::Unauthorized);
+    }
+}
+
 TEST_CASE("the creator of a resource holds its permissions until it is dropped", "[cql.engine][auth]") {
     Database d;
     setup(d);
