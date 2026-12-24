@@ -344,6 +344,15 @@ namespace cql::schema {
         }
         return {*p};
     }
+    const Index* find_index(const Table& tbl, U64 col_idx, IndexKind kind) {
+        for (const Index& index : tbl.indexes) {
+            if (index.col_idx == col_idx && index.kind == kind) {
+                return &index;
+            }
+        }
+        return nullptr;
+    }
+
     Optional<U64> find_column(const Table& tbl, String8 name) {
         const U64* p = find(tbl.cols_by_name, name);
         return p == nullptr ? Optional<U64>{} : Optional<U64>{*p};

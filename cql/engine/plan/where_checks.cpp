@@ -365,6 +365,37 @@ namespace cql::planner {
         });
     }
 
+    static U64 listed_values(const WhereClause::Relation& relation, const schema::Table& tbl, const EvalContext& ctx) {
+        if (type_matches_tag<TupleRelation>(relation.value)) {
+            const auto& r = get<TupleRelation>(relation.value);
+            return r.operator_ == Operator::in ? r.values.length : 1;
+        }
+        if (!type_matches_tag<ColumnRelation>(relation.value)) {
+            return 1;
+        }
+        const auto& r = get<ColumnRelation>(relation.value);
+        if (r.operator_ != Operator::in || tbl.cols[*schema::find_column(tbl, r.column.identifier)].key_kind == schema::KeyKind::None) {
+            return 1;
+        }
+        Evaluated list = evaluate(r.value, ctx);
+        if (type_matches_tag<TupleLiteral>(list.value)) {
+            return get<TupleLiteral>(list.value).elements.length;
+        }
+        return type_matches_tag<ListOrVectorLiteral>(list.value) ? get<ListOrVectorLiteral>(list.value).elements.length : 0;
+    }
+
+    // @note every combination of the values of a primary key's IN lists is looked up
+    static Optional<AutoString8> combinations_error(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
+        U64 combinations = 1;
+        for (const auto& relation : where.relations) {
+            combinations *= max(listed_values(relation, tbl, ctx), U64(1));
+            if (combinations > MAX_IN_COMBINATIONS) {
+                return "The IN restrictions on the primary key select more than "_as + to_str(MAX_IN_COMBINATIONS) + " combinations of values";
+            }
+        }
+        return {};
+    }
+
     static Optional<AutoString8> where_error(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
         for (const auto& relation : where.relations) {
             if (auto error = unset_error(relation, tbl, ctx)) {
@@ -387,7 +418,7 @@ namespace cql::planner {
                 return error;
             }
         }
-        return {};
+        return combinations_error(where, tbl, ctx);
     }
 
     // ========================================================================

@@ -186,51 +186,26 @@ namespace cql::engine {
         entry.static_page = co_await write_blob_in_place(tx, entry.static_page, buf.ptr, buf.length);
     }
 
-    coroutine::Task<RowRange> create_table_range_it(pager::ReadHandle tx, schema::Table* tbl, const RowLocator& locator) {
-        auto copy_ck_bounds = [&](RowIterator& it) {
-            it.ck                 = locator.ck;
-            it.reverse_clustering = locator.reverse_clustering;
-        };
-
-        RowIterator start_it, stop_it;
-        bool        has_ck_bounds = locator.ck.has_begin || locator.ck.has_end;
-
-        if (locator.pk.is_equality) {
-            start_it = co_await create_table_eq_it(tx, tbl, locator.pk.begin);
-            stop_it  = create_table_end_it(tx, tbl);
-            if (start_it != stop_it) {
-                stop_it = co_await create_table_le_it(tx, tbl, locator.pk.begin);
-            }
+    coroutine::Task<RowRange> create_table_range_it(
+        pager::ReadHandle tx, schema::Table* tbl, const KeyBounds& partitions, TArrayView<const KeyBounds, U64> ranges, bool reverse_clustering
+    ) {
+        using btree::SearchStrategy;
+        RowIterator start        = create_table_end_it(tx, tbl);
+        RowIterator stop         = create_table_end_it(tx, tbl);
+        start.ranges             = ranges;
+        start.reverse_clustering = reverse_clustering;
+        start.single_partition   = partitions.is_equality;
+        if (partitions.is_equality) {
+            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::RequireEquality>(start.partition_btree, partitions.begin);
+        } else if (!partitions.has_begin) {
+            start.partition_it = co_await btree::begin<schema::PartitionEntry>(start.partition_btree);
+        } else if (partitions.begin_inclusive) {
+            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::FirstGreaterEqual>(start.partition_btree, partitions.begin);
         } else {
-            if (locator.pk.has_begin) {
-                if (locator.pk.begin_inclusive) {
-                    start_it = co_await create_table_ge_it(tx, tbl, locator.pk.begin);
-                } else {
-                    start_it = co_await create_table_gt_it(tx, tbl, locator.pk.begin);
-                }
-            } else {
-                start_it = co_await create_table_begin_it(tx, tbl);
-            }
-            if (locator.pk.has_end) {
-                if (locator.pk.end_inclusive) {
-                    stop_it = co_await create_table_le_it(tx, tbl, locator.pk.end);
-                } else {
-                    stop_it = co_await create_table_lt_it(tx, tbl, locator.pk.end);
-                }
-            } else {
-                stop_it = create_table_end_it(tx, tbl);
-            }
+            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::FirstGreater>(start.partition_btree, partitions.begin);
         }
-
-        // reverse_clustering re-runs setup with the reverse path even when there are no
-        // explicit CK bounds (clustering_it must start at the last key, not the first).
-        if (has_ck_bounds || locator.reverse_clustering) {
-            copy_ck_bounds(start_it);
-            co_await apply_ck_bounds_on_clustering(start_it);
-            co_await advance_past_empty_ck_partitions(start_it, stop_it);
-        }
-
-        co_return RowRange{move(start_it), move(stop_it)};
+        assert_true(partitions.is_equality || !partitions.has_end, "partitions are read by name or to the last");
+        co_await find_first_row(start, stop);
+        co_return RowRange{move(start), move(stop)};
     }
-
 }

@@ -14,7 +14,8 @@ using namespace plexdb;
 
 // turns a WHERE clause that where_checks accepts into the keys and indexes that find its rows
 export namespace cql::planner {
-    // the rows a SELECT reads: those `locator` finds that pass every one of `predicates`
+    // the rows a SELECT reads: those `locator` finds that pass every one of `predicates`, which hold
+    // only what the locator does not express
     struct SelectedRows {
         engine::RowLocator                  locator;
         DynamicArray<WhereClause::Relation> predicates;
@@ -28,8 +29,8 @@ export namespace cql::planner {
 
     SelectedRows select_rows(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx);
 
-    // every range in `clustering` of each partition
-    // @invariant at least one range, all disjoint
+    // every range in `clustering` of each partition: exactly the rows WHERE selects
+    // @invariant ranges are disjoint, in stored order; an empty IN list leaves none
     struct MutatedRows {
         DynamicArray<DynamicArray<U8>>  partitions;
         DynamicArray<engine::KeyBounds> clustering;

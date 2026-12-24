@@ -62,8 +62,7 @@ Each item is a property a client might assume that the code does not provide.
 - Time-consistent snapshots: TTL expiry and `WRITETIME` use the wall clock when the statement
   runs, so expiry can change what a SELECT returns from its `S_n`.
 - Detection of damage to the db file. Only the WAL, and the db file's header and page count, are
-  checksummed; storage that checksums its
-  blocks (e.g. btrfs or ZFS) provides this for the db file.
+  checksummed; storage that checksums its blocks (e.g. btrfs or ZFS) provides this for the db file.
 - Opening a database written by a build with another storage or WAL format. It is refused, not
   converted.
 - On `CQL`, that a later commit overwrites an earlier one. That holds only between writes that

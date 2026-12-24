@@ -65,5 +65,8 @@ export namespace cql::engine {
     // of `row` when it has any. row.values must hold every partition-key column.
     coroutine::Task<void> rewrite_static(pager::WriteHandle tx, schema::PartitionEntry& entry, const schema::Table* tbl, const cells::Row& row);
 
-    coroutine::Task<RowRange> create_table_range_it(pager::ReadHandle tx, schema::Table* tbl, const RowLocator& locator);
+    // the rows of `partitions` within `ranges`, which must outlive the result
+    coroutine::Task<RowRange> create_table_range_it(
+        pager::ReadHandle tx, schema::Table* tbl, const KeyBounds& partitions, TArrayView<const KeyBounds, U64> ranges, bool reverse_clustering
+    );
 }

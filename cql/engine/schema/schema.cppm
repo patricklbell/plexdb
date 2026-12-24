@@ -288,6 +288,7 @@ export namespace cql::schema {
     Result<Keyspace*>  read_keyspace(const Schema& schema, String8 name);
     Result<Table*>     read_table(const Keyspace& ks, String8 name);
     Optional<U64>      find_column(const Table& tbl, String8 name);
+    const Index*       find_index(const Table& tbl, U64 col_idx, IndexKind kind);
     Result<Index*>     read_index(Table& tbl, String8 name);
     Result<type::UDT*> read_udt(const Keyspace& ks, String8 name);
 

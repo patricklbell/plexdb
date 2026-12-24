@@ -103,14 +103,6 @@ namespace cql::planner {
         return key;
     }
 
-    static U64 longest_bound(const engine::KeyBounds& b) {
-        U64 longest = max(b.begin.length, b.end.length);
-        for (const auto& v : b.in_values) {
-            longest = max(longest, v.length);
-        }
-        return longest;
-    }
-
     // @note stored keys are addressed with 16-bit lengths, so a longer lookup key cannot be searched
     static Optional<AutoString8> oversized_lookup_error(const engine::RowLocator& locator, const schema::Table& tbl) {
         constexpr U64 limit      = io::MAX_CQL_KEY_VALUE_BYTES;
@@ -118,8 +110,14 @@ namespace cql::planner {
         for (const schema::Index& idx : tbl.indexes) {
             ck_indexed = ck_indexed || tbl.cols[idx.col_idx].key_kind == schema::KeyKind::ClusteringKey;
         }
-        U64 pk_length = longest_bound(locator.pk);
-        U64 ck_length = longest_bound(locator.ck);
+        U64 pk_length = 0;
+        U64 ck_length = 0;
+        for (U64 i = 0; locator.partitions && i < locator.partitions->length; i++) {
+            pk_length = max(pk_length, (*locator.partitions)[i].length);
+        }
+        for (const engine::KeyBounds& range : locator.clustering) {
+            ck_length = max(ck_length, max(range.begin.length, range.end.length));
+        }
         if (locator.index_key_prefix.length > limit || (ck_length > limit && ck_indexed)) {
             return "Index expression values may not be larger than 64K"_as;
         }
@@ -134,8 +132,7 @@ namespace cql::planner {
     static Expected<bool, AutoString8> reverses_clustering(
         const Select::OrderByClause& order_by, const SelectedRows& rows, const schema::Table& tbl
     ) {
-        const engine::KeyBounds& pk = rows.locator.pk;
-        if (!pk.is_equality && !pk.has_in) {
+        if (!rows.locator.partitions) {
             return Unexpected<AutoString8>{"ORDER BY is only supported when the partition key is restricted by an EQ or an IN."_as};
         }
         auto unsupported = [](const AutoString8& name) {
@@ -197,8 +194,7 @@ namespace cql::planner {
             }
         }
         if (stmt.distinct) {
-            bool key_range = !rows.locator.pk.is_equality && !rows.locator.pk.has_in;
-            if (Optional<AutoString8> error = distinct_selection_error(stmt.select, tbl, key_range)) {
+            if (Optional<AutoString8> error = distinct_selection_error(stmt.select, tbl, !rows.locator.partitions)) {
                 return fail(move(*error));
             }
         }

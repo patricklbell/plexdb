@@ -1,6 +1,7 @@
 module cql.engine.plan.row_locator;
 
 import plexdb.dynamic.tagged_union;
+import plexdb.os;
 import plexdb.sort;
 import plexdb.tagged_union;
 
@@ -27,7 +28,7 @@ namespace cql::planner {
         DynamicArray<Evaluated> in_values;
         bool                    in            = false;
         bool                    in_bound_list = false; // `IN ?`
-        bool                    in_tuple      = false; // the values are in ClusteringRestrictions::tuples
+        bool                    in_tuple      = false; // the values are in KeyRestrictions::clustering_tuples
         bool                    compared      = false; // by <, <=, >, >= or !=
         bool                    contains      = false; // CONTAINS or CONTAINS KEY
     };
@@ -54,11 +55,10 @@ namespace cql::planner {
     };
 
     struct KeyRestrictions {
-        DynamicArray<KeyRestriction>        partition;
-        DynamicArray<WhereClause::Relation> partition_equalities;
-        DynamicArray<KeyRestriction>        clustering;
-        DynamicArray<TupleIn>               clustering_tuples;
-        DynamicArray<Slice>                 clustering_slices;
+        DynamicArray<KeyRestriction> partition;
+        DynamicArray<KeyRestriction> clustering;
+        DynamicArray<TupleIn>        clustering_tuples;
+        DynamicArray<Slice>          clustering_slices;
     };
 
     static DynamicArray<Evaluated> in_list_values(const Evaluated& list, const EvalContext& ctx) {
@@ -78,6 +78,7 @@ namespace cql::planner {
     }
 
     static void add_key_restriction(KeyRestriction& key, const ColumnRelation& r, const EvalContext& ctx) {
+        assert_true(!is_fixed(key), "where_checks allows an equality or IN alone on a column");
         Evaluated value = evaluate(r.value, ctx);
         if (r.operator_ == Operator::eq) {
             key.equal = move(value);
@@ -158,9 +159,6 @@ namespace cql::planner {
             const auto& r = get<ColumnRelation>(relation.value);
             if (Optional<U64> position = key_position(tbl, tbl.partition_key_col_indices, r.column.identifier)) {
                 add_key_restriction(keys.partition[*position], r, ctx);
-                if (r.operator_ == Operator::eq) {
-                    push_back(keys.partition_equalities, relation);
-                }
             } else if (Optional<U64> position = key_position(tbl, tbl.clustering_key_col_indices, r.column.identifier)) {
                 add_key_restriction(keys.clustering[*position], r, ctx);
                 if (is_inequality(r.operator_)) {
@@ -208,15 +206,6 @@ namespace cql::planner {
         return false;
     }
 
-    static bool has_empty_in(const DynamicArray<KeyRestriction>& key) {
-        for (const KeyRestriction& r : key) {
-            if (r.in && !r.in_tuple && r.in_values.length == 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     // every combination of values the first `n` columns, all of them fixed, may take. The last
     // column varies fastest
     static DynamicArray<DynamicArray<Evaluated>> value_combinations(
@@ -258,47 +247,68 @@ namespace cql::planner {
         return combinations;
     }
 
-    static void push_unique(DynamicArray<DynamicArray<U8>>& keys, DynamicArray<U8> key) {
-        if (!contains(keys, key)) {
-            push_back(keys, move(key));
+    // whether every key is short enough to compare
+    // @note a statement naming a longer key fails, whatever the order of its keys
+    static bool comparable(const DynamicArray<DynamicArray<U8>>& keys) {
+        for (const DynamicArray<U8>& key : keys) {
+            if (key.length > MAX_U16) {
+                return false;
+            }
         }
+        return true;
     }
 
-    // the partitions of a fully fixed partition key, ordered by their key values as Cassandra
-    // returns them, rather than by token or by the order of an IN list
+    static bool bytes_less(const DynamicArray<U8>& a, const DynamicArray<U8>& b) {
+        int order = os::memory_compare(a.ptr, b.ptr, min(a.length, b.length));
+        return order != 0 ? order < 0 : a.length < b.length;
+    }
+
+    // the partitions of a fully fixed partition key, each once, ordered by their key values as
+    // Cassandra returns them, rather than by token or by the order of an IN list
     static DynamicArray<DynamicArray<U8>> fixed_partitions(const KeyRestrictions& keys, const schema::Table& tbl) {
         DynamicArray<DynamicArray<U8>> partitions;
         for (const auto& values : value_combinations(keys.partition, {}, keys.partition.length)) {
-            push_unique(partitions, key::encode_partition_key_from_evals(tbl, values));
+            push_back(partitions, key::encode_partition_key_from_evals(tbl, values));
         }
-        sort::sort<DynamicArray<U8>, U64>(partitions, [&tbl](const DynamicArray<U8>& a, const DynamicArray<U8>& b) {
-            DynamicArray<ColumnValue> a_values = key::decode_partition_key(tbl, a);
-            DynamicArray<ColumnValue> b_values = key::decode_partition_key(tbl, b);
-            for (U64 i = 0; i < a_values.length && i < b_values.length; i++) {
-                if (S32 order = compare_typed_values(a_values[i], b_values[i], tbl.cols[tbl.partition_key_col_indices[i]].type); order != 0) {
+        if (partitions.length < 2 || !comparable(partitions)) {
+            return partitions;
+        }
+        struct Named {
+            DynamicArray<U8>          key;
+            DynamicArray<ColumnValue> values;
+        };
+        DynamicArray<Named> named;
+        reserve(named, partitions.length);
+        for (DynamicArray<U8>& partition : partitions) {
+            DynamicArray<ColumnValue> values = key::decode_partition_key(tbl, partition);
+            push_back(named, Named{.key = move(partition), .values = move(values)});
+        }
+        // @note values that compare equal may be different partitions, such as the decimals 1.0 and 1.00
+        sort::sort<Named, U64>(named, [&tbl](const Named& a, const Named& b) {
+            for (U64 i = 0; i < a.values.length; i++) {
+                if (S32 order = compare_typed_values(a.values[i], b.values[i], tbl.cols[tbl.partition_key_col_indices[i]].type); order != 0) {
                     return order < 0;
                 }
             }
-            return false;
+            return bytes_less(a.key, b.key);
         });
+        clear(partitions);
+        for (Named& partition : named) {
+            if (partitions.length == 0 || partitions[partitions.length - 1] != partition.key) {
+                push_back(partitions, move(partition.key));
+            }
+        }
         return partitions;
     }
 
     // ========================================================================
     // clustering ranges
     // ========================================================================
-    static KeyBounds equal_to(DynamicArray<U8> key) {
-        KeyBounds bounds;
-        bounds.begin       = move(key);
-        bounds.has_begin   = true;
-        bounds.is_equality = true;
-        return bounds;
-    }
-
-    // whether the clustering keys that pass `slice` lie next to each other
-    static bool is_contiguous(const Slice& slice, const schema::Table& tbl) {
-        for (U64 i = 1; i < slice.values.length; i++) {
-            if (tbl.cols[tbl.clustering_key_col_indices[slice.first + i]].clustering_order != tbl.cols[tbl.clustering_key_col_indices[slice.first]].clustering_order) {
+    // whether the clustering keys within a slice of `count` columns from `first` lie next to each
+    // other
+    static bool is_contiguous(U64 first, U64 count, const schema::Table& tbl) {
+        for (U64 i = 1; i < count; i++) {
+            if (tbl.cols[tbl.clustering_key_col_indices[first + i]].clustering_order != tbl.cols[tbl.clustering_key_col_indices[first]].clustering_order) {
                 return false;
             }
         }
@@ -308,18 +318,13 @@ namespace cql::planner {
     // the clustering keys that start with `prefix` and lie within the slices of the column after
     // it
     static KeyBounds clustering_range(const DynamicArray<Evaluated>& prefix, const DynamicArray<Slice>& slices, const schema::Table& tbl) {
-        const U64 columns = tbl.clustering_key_col_indices.length;
         KeyBounds bounds;
         if (prefix.length > 0) {
-            bounds.begin            = key::encode_clustering_prefix(tbl, prefix);
-            bounds.has_begin        = true;
-            bounds.begin_is_partial = true;
-            bounds.end              = bounds.begin;
-            bounds.has_end          = true;
-            bounds.end_is_partial   = true;
+            bounds             = exactly(key::encode_clustering_prefix(tbl, prefix));
+            bounds.is_equality = prefix.length == tbl.clustering_key_col_indices.length;
         }
         for (const Slice& slice : slices) {
-            if (slice.first != prefix.length || !is_contiguous(slice, tbl)) {
+            if (slice.first != prefix.length || !is_contiguous(slice.first, slice.values.length, tbl)) {
                 continue;
             }
             DynamicArray<Evaluated> values = prefix;
@@ -330,20 +335,66 @@ namespace cql::planner {
             bool descending = tbl.cols[tbl.clustering_key_col_indices[slice.first]].clustering_order == Sort::DESC;
             bool greater    = slice.op == Operator::gt || slice.op == Operator::ge;
             bool inclusive  = slice.op == Operator::ge || slice.op == Operator::le;
-            bool partial    = values.length < columns;
             if (greater != descending) {
-                bounds.begin            = key::encode_clustering_prefix(tbl, values);
-                bounds.has_begin        = true;
-                bounds.begin_inclusive  = inclusive;
-                bounds.begin_is_partial = partial;
+                bounds.begin           = key::encode_clustering_prefix(tbl, values);
+                bounds.has_begin       = true;
+                bounds.begin_inclusive = inclusive;
             } else {
-                bounds.end            = key::encode_clustering_prefix(tbl, values);
-                bounds.has_end        = true;
-                bounds.end_inclusive  = inclusive;
-                bounds.end_is_partial = partial;
+                bounds.end           = key::encode_clustering_prefix(tbl, values);
+                bounds.has_end       = true;
+                bounds.end_inclusive = inclusive;
             }
         }
         return bounds;
+    }
+
+    // one range for each distinct combination of the leading fixed columns, in stored order
+    static DynamicArray<KeyBounds> clustering_ranges(const KeyRestrictions& keys, const schema::Table& tbl) {
+        DynamicArray<DynamicArray<Evaluated>> prefixes = value_combinations(keys.clustering, keys.clustering_tuples, fixed_prefix_length(keys.clustering));
+        DynamicArray<DynamicArray<U8>>        encoded;
+        DynamicArray<U64>                     order;
+        for (U64 i = 0; i < prefixes.length; i++) {
+            push_back(encoded, key::encode_clustering_prefix(tbl, prefixes[i]));
+            push_back(order, i);
+        }
+        if (comparable(encoded)) {
+            sort::sort<U64, U64>(order, [&](U64 a, U64 b) {
+                return key::compare_clustering(tbl, encoded[a], encoded[b]) == Ordering::Less;
+            });
+        }
+        DynamicArray<KeyBounds> ranges;
+        for (U64 i = 0; i < order.length; i++) {
+            // @note compared by value, so equal decimals of different scales name one row
+            bool repeated = i > 0 && comparable(encoded) && key::compare_clustering(tbl, encoded[order[i - 1]], encoded[order[i]]) == Ordering::Equal;
+            if (!repeated) {
+                push_back(ranges, clustering_range(prefixes[order[i]], keys.clustering_slices, tbl));
+            }
+        }
+        return ranges;
+    }
+
+    // Whether every row of the fixed partitions and clustering_ranges() passes `relation`. False for
+    // anything they do not express: a SELECT filters by it, and an UPDATE or DELETE fails.
+    static bool is_located(const WhereClause::Relation& relation, const KeyRestrictions& keys, const schema::Table& tbl) {
+        const U64 fixed = fixed_prefix_length(keys.clustering);
+        if (type_matches_tag<TupleRelation>(relation.value)) {
+            const auto& r     = get<TupleRelation>(relation.value);
+            const U64   first = *key_position(tbl, tbl.clustering_key_col_indices, r.columns[0].identifier);
+            if (r.operator_ == Operator::eq || r.operator_ == Operator::in) {
+                return first + r.columns.length <= fixed;
+            }
+            return is_inequality(r.operator_) && first == fixed && is_contiguous(first, r.columns.length, tbl);
+        }
+        if (!type_matches_tag<ColumnRelation>(relation.value)) {
+            return false;
+        }
+        const auto& r        = get<ColumnRelation>(relation.value);
+        const bool  equality = r.operator_ == Operator::eq || r.operator_ == Operator::in;
+        if (key_position(tbl, tbl.partition_key_col_indices, r.column.identifier)) {
+            return equality && all_fixed(keys.partition);
+        }
+        Optional<U64> position = key_position(tbl, tbl.clustering_key_col_indices, r.column.identifier);
+        return position && ((equality && *position < fixed) || (is_inequality(r.operator_) && *position == fixed));
     }
 
     // Cassandra restricts a clustering column only when each one before it is fixed
@@ -367,15 +418,6 @@ namespace cql::planner {
     // ========================================================================
     // indexes
     // ========================================================================
-    static const schema::Index* find_index(const schema::Table& tbl, U64 ci, schema::IndexKind kind) {
-        for (const schema::Index& index : tbl.indexes) {
-            if (index.col_idx == ci && index.kind == kind) {
-                return &index;
-            }
-        }
-        return nullptr;
-    }
-
     static const schema::Index* whole_value_index(const schema::Table& tbl, U64 ci) {
         for (const schema::Index& index : tbl.indexes) {
             if (index.col_idx == ci && schema::indexes_whole_value(tbl.cols[ci].type, index.kind)) {
@@ -419,7 +461,7 @@ namespace cql::planner {
             return false;
         }
         bool                 keys  = r.operator_ == Operator::contains_key;
-        const schema::Index* index = find_index(tbl, ci, keys ? schema::IndexKind::Keys : schema::IndexKind::Values);
+        const schema::Index* index = schema::find_index(tbl, ci, keys ? schema::IndexKind::Keys : schema::IndexKind::Values);
         if (index != nullptr) {
             use_index(locator, *index, key::encode_index_prefix(value, *type::contained_type(tbl.cols[ci].type, keys)));
         }
@@ -430,7 +472,7 @@ namespace cql::planner {
         RowLocator& locator, const WhereClause::SubscriptedRelation& r, const schema::Table& tbl, const EvalContext& ctx
     ) {
         U64                  ci    = *schema::find_column(tbl, r.column.identifier);
-        const schema::Index* index = find_index(tbl, ci, schema::IndexKind::Entries);
+        const schema::Index* index = schema::find_index(tbl, ci, schema::IndexKind::Entries);
         if (r.operator_ != Operator::eq || index == nullptr || locator.index_col_idx) {
             return false;
         }
@@ -449,49 +491,6 @@ namespace cql::planner {
     // ========================================================================
     // rows to read
     // ========================================================================
-    static void locate_partitions(SelectedRows& rows, const KeyRestrictions& keys, const schema::Table& tbl) {
-        KeyBounds& pk = rows.locator.pk;
-        if (has_empty_in(keys.partition)) {
-            pk.has_in = true;
-            return;
-        }
-        if (all_fixed(keys.partition)) {
-            DynamicArray<DynamicArray<U8>> partitions = fixed_partitions(keys, tbl);
-            if (keys.partition_equalities.length == keys.partition.length) {
-                pk = equal_to(move(partitions[0]));
-                return;
-            }
-            pk.has_in    = true;
-            pk.in_values = move(partitions);
-        }
-        for (const auto& relation : keys.partition_equalities) {
-            push_back(rows.predicates, relation);
-        }
-    }
-
-    static void locate_clustering(SelectedRows& rows, const KeyRestrictions& keys, const schema::Table& tbl) {
-        const DynamicArray<KeyRestriction>& key = keys.clustering;
-        KeyBounds&                          ck  = rows.locator.ck;
-        if (has_empty_in(key)) {
-            ck.has_in = true;
-            return;
-        }
-        U64 equal = 0;
-        while (equal < key.length && key[equal].equal) {
-            equal++;
-        }
-        if (all_fixed(key) && any_in(key)) {
-            ck.has_in = true;
-            for (const auto& values : value_combinations(key, keys.clustering_tuples, key.length)) {
-                push_unique(ck.in_values, key::encode_clustering(tbl, values));
-            }
-            return;
-        }
-        // @note after an IN the rows are not one range, so the rest is filtered
-        DynamicArray<Evaluated> prefix = value_combinations(key, {}, equal)[0];
-        ck                             = equal == key.length ? equal_to(key::encode_clustering(tbl, prefix)) : clustering_range(prefix, keys.clustering_slices, tbl);
-    }
-
     // whether the clustering restrictions select one slice of a partition
     static bool selects_clustering_slice(const DynamicArray<KeyRestriction>& clustering) {
         U64 fixed = fixed_prefix_length(clustering);
@@ -508,7 +507,7 @@ namespace cql::planner {
         const SelectedRows& rows, const KeyRestrictions& keys, const schema::Table& tbl, bool by_clustering_index
     ) {
         const RowLocator& locator         = rows.locator;
-        bool              partition_fixed = locator.pk.is_equality || locator.pk.has_in;
+        bool              partition_fixed = locator.partitions.has_value();
         U64               restricted      = count_restricted(keys.clustering);
         if (restricted == 0) {
             return false;
@@ -546,7 +545,6 @@ namespace cql::planner {
                         bool          found = use_column_index(rows.locator, r, tbl, ctx);
                         two_indexed_columns |= found && other && *other != ci;
                         rows.needs_allow_filtering |= !found;
-                        push_back(rows.predicates, relation);
                         return;
                     }
                     if (r.operator_ == Operator::eq) {
@@ -555,20 +553,16 @@ namespace cql::planner {
                     bool compared = r.operator_ != Operator::eq && r.operator_ != Operator::in;
                     bool contains = r.operator_ == Operator::contains || r.operator_ == Operator::contains_key;
                     rows.needs_allow_filtering |= contains || (compared && col.key_kind == schema::KeyKind::PartitionKey);
-                    if (col.key_kind == schema::KeyKind::PartitionKey && r.operator_ == Operator::eq) {
-                        return;
-                    }
                 } else if constexpr (SameAs<T, WhereClause::SubscriptedRelation>) {
                     rows.needs_allow_filtering |= !use_entry_index(rows.locator, r, tbl, ctx);
                 }
-                push_back(rows.predicates, relation);
             });
         }
 
-        locate_partitions(rows, keys, tbl);
-        if (keys.clustering.length > 0) {
-            locate_clustering(rows, keys, tbl);
+        if (all_fixed(keys.partition)) {
+            rows.locator.partitions = fixed_partitions(keys, tbl);
         }
+        rows.locator.clustering = clustering_ranges(keys, tbl);
 
         // @note an equality on an indexed clustering column is answered by its index, whatever the
         // columns before it
@@ -581,7 +575,7 @@ namespace cql::planner {
         }
 
         RowLocator& locator         = rows.locator;
-        bool        partition_fixed = locator.pk.is_equality || locator.pk.has_in;
+        bool        partition_fixed = locator.partitions.has_value();
         rows.needs_allow_filtering |= filters_clustering(rows, keys, tbl, by_clustering_index);
         rows.needs_allow_filtering |= two_indexed_columns && !partition_fixed;
         rows.needs_allow_filtering |= !partition_fixed && !locator.index_col_idx && count_restricted(keys.partition) > 0;
@@ -593,6 +587,12 @@ namespace cql::planner {
         if (partition_fixed) {
             locator.index_col_idx    = {};
             locator.index_key_prefix = {};
+        }
+        // @note an index lookup reads rows outside the clustering ranges
+        for (const auto& relation : where.relations) {
+            if (locator.index_col_idx || !is_located(relation, keys, tbl)) {
+                push_back(rows.predicates, relation);
+            }
         }
         return rows;
     }
@@ -609,26 +609,22 @@ namespace cql::planner {
         if (Optional<AutoString8> error = clustering_order_error(keys, tbl)) {
             return Unexpected<AutoString8>{move(*error)};
         }
-        const U64 fixed = fixed_prefix_length(keys.clustering);
         for (const Slice& slice : keys.clustering_slices) {
-            if (!is_contiguous(slice, tbl)) {
+            if (!is_contiguous(slice.first, slice.values.length, tbl)) {
                 return Unexpected<AutoString8>{"Multi-column slices over columns with different clustering orders are not supported in modification statements"_as};
             }
         }
-        MutatedRows                    rows{.partitions = fixed_partitions(keys, tbl), .clustering = {}, .restricts_clustering = count_restricted(keys.clustering) > 0, .lists_partitions = any_in(keys.partition), .lists_clustering = any_in(keys.clustering)};
-        DynamicArray<DynamicArray<U8>> seen;
-        for (const auto& prefix : value_combinations(keys.clustering, keys.clustering_tuples, fixed)) {
-            // @note a repeated IN value names the same range
-            DynamicArray<U8> encoded = key::encode_clustering_prefix(tbl, prefix);
-            if (contains(seen, encoded)) {
-                continue;
+        for (const auto& relation : where.relations) {
+            if (!is_located(relation, keys, tbl)) {
+                return Unexpected<AutoString8>{"Restrictions in modification statements must select whole ranges of the primary key"_as};
             }
-            push_back(
-                rows.clustering,
-                fixed > 0 && fixed == keys.clustering.length ? equal_to(encoded) : clustering_range(prefix, keys.clustering_slices, tbl)
-            );
-            push_back(seen, move(encoded));
         }
-        return rows;
+        return MutatedRows{
+            .partitions           = fixed_partitions(keys, tbl),
+            .clustering           = clustering_ranges(keys, tbl),
+            .restricts_clustering = count_restricted(keys.clustering) > 0,
+            .lists_partitions     = any_in(keys.partition),
+            .lists_clustering     = any_in(keys.clustering),
+        };
     }
 }

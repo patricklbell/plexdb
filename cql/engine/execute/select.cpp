@@ -511,15 +511,8 @@ namespace cql::engine {
     }
 
     // false once the pipeline wants no more rows, `p.resume` is then the next row if the page is full
-    // @note a partition with an empty clustering range yields a row only with `static_only_rows`
-    static coroutine::Task<bool> scan_range(
-        RowRange range, bool distinct, SelectPipeline& p, StoredRow& row, bool static_only_rows = true
-    ) {
+    static coroutine::Task<bool> scan_range(RowRange range, bool distinct, SelectPipeline& p, StoredRow& row) {
         while (range.start != range.stop) {
-            if (!static_only_rows && range.start.static_only_row) {
-                co_await range.start.advance(range.stop);
-                continue;
-            }
             bool live = co_await read_stored_row(range.start, p, row);
             if (live && !accept_row(p, row)) {
                 if (p.page_full) {
@@ -530,7 +523,7 @@ namespace cql::engine {
                 co_return false;
             }
             if (distinct) {
-                co_await range.start.advance_partition();
+                co_await range.start.advance_partition(range.stop);
             } else {
                 co_await range.start.advance(range.stop);
             }
@@ -538,89 +531,93 @@ namespace cql::engine {
         co_return true;
     }
 
-    // clustering bounds from `cursor` on, within `ck`
+    // what is left to read of `ranges` from `cursor` on
     // @note a cursor always holds a full clustering key
-    static KeyBounds clustering_from(const KeyBounds& ck, const PageCursor& cursor, bool reverse) {
-        KeyBounds out = ck;
-        if (cursor.clustering.length == 0 || ck.is_equality) {
-            return out;
-        }
-        if (reverse) {
-            out.has_end        = true;
-            out.end            = cursor.clustering;
-            out.end_inclusive  = cursor.inclusive;
-            out.end_is_partial = false;
-        } else {
-            out.has_begin        = true;
-            out.begin            = cursor.clustering;
-            out.begin_inclusive  = cursor.inclusive;
-            out.begin_is_partial = false;
-        }
-        return out;
-    }
-
-    // whether rows of the cursor's partition remain to be read
-    static bool partition_continues(const KeyBounds& ck, const PageCursor& cursor, bool distinct) {
-        return cursor.inclusive || (!distinct && cursor.clustering.length > 0 && !ck.is_equality);
-    }
-
-    // the locator of the single partition `partition_key` within `locator`
-    static RowLocator one_partition(const RowLocator& locator, const DynamicArray<U8>& partition_key) {
-        RowLocator one         = locator;
-        one.pk                 = {};
-        one.pk.begin           = partition_key;
-        one.pk.has_begin       = true;
-        one.pk.begin_inclusive = true;
-        one.pk.is_equality     = true;
-        return one;
-    }
-
-    // scans the rows `locator` selects, from `cursor` on when there is one. Returns false once the
-    // pipeline wants no more rows
-    static coroutine::Task<bool> scan_table(
-        pager::ReadHandle tx, schema::Table* tbl, const RowLocator& locator, bool distinct, const PageCursor* cursor,
-        SelectPipeline& p, StoredRow& row
+    static DynamicArray<KeyBounds> ranges_from(
+        const DynamicArray<KeyBounds>& ranges, const PageCursor& cursor, bool reverse,
+        const clustering_compare::ClusteringKeyComparator& compare
     ) {
-        if (cursor == nullptr) {
-            co_return co_await scan_range(co_await create_table_range_it(tx, tbl, locator), distinct, p, row);
+        if (cursor.clustering.length == 0) {
+            return ranges;
         }
-        if (partition_continues(locator.ck, *cursor, distinct)) {
-            RowLocator rest_of_partition = one_partition(locator, cursor->partition);
-            rest_of_partition.ck         = clustering_from(locator.ck, *cursor, locator.reverse_clustering);
-            // the partition's rows were read up to the cursor, so it is not a static-only row,
-            // unless the cursor is that row
-            bool at_static_only_row = cursor->inclusive && cursor->clustering.length == 0;
-            if (!co_await scan_range(co_await create_table_range_it(tx, tbl, rest_of_partition), distinct, p, row, at_static_only_row)) {
-                co_return false;
+        DynamicArray<KeyBounds> left;
+        for (const KeyBounds& range : ranges) {
+            if (!within(range, cursor.clustering, compare)) {
+                bool ahead = reverse ? (range.has_end && compare(range.end, cursor.clustering) != Ordering::Greater)
+                                     : (range.has_begin && compare(range.begin, cursor.clustering) != Ordering::Less);
+                if (ahead) {
+                    push_back(left, range);
+                }
+            } else if (range.is_equality) {
+                if (cursor.inclusive) {
+                    push_back(left, range);
+                }
+            } else {
+                KeyBounds rest = range;
+                if (reverse) {
+                    rest.has_end       = true;
+                    rest.end           = cursor.clustering;
+                    rest.end_inclusive = cursor.inclusive;
+                } else {
+                    rest.has_begin       = true;
+                    rest.begin           = cursor.clustering;
+                    rest.begin_inclusive = cursor.inclusive;
+                }
+                push_back(left, move(rest));
             }
         }
-        if (locator.pk.is_equality) {
+        return left;
+    }
+
+    // Scans `ranges` of the partition `partition_key`, from `cursor` on when there is one. Returns
+    // false once the pipeline wants no more rows.
+    static coroutine::Task<bool> scan_partition(
+        pager::ReadHandle tx, schema::Table* tbl, const DynamicArray<U8>& partition_key, const DynamicArray<KeyBounds>& ranges,
+        bool reverse, bool distinct, const PageCursor* cursor, SelectPipeline& p, StoredRow& row
+    ) {
+        const KeyBounds partition = exactly(partition_key);
+        if (cursor == nullptr) {
+            co_return co_await scan_range(co_await create_table_range_it(tx, tbl, partition, ranges, reverse), distinct, p, row);
+        }
+        // a cursor without a clustering key is at the partition's only row
+        if (!cursor->inclusive && (distinct || cursor->clustering.length == 0)) {
             co_return true;
         }
-        RowLocator later_partitions         = locator;
-        later_partitions.pk.begin           = cursor->partition;
-        later_partitions.pk.has_begin       = true;
-        later_partitions.pk.begin_inclusive = false;
-        co_return co_await scan_range(co_await create_table_range_it(tx, tbl, later_partitions), distinct, p, row);
+        const DynamicArray<KeyBounds> left = ranges_from(ranges, *cursor, reverse, {tbl->clustering_key_specs});
+        co_return co_await scan_range(co_await create_table_range_it(tx, tbl, partition, left, reverse), distinct, p, row);
     }
 
-    // @note partitions are read in IN-list order, which is the order Cassandra returns them in;
-    // the partition BTree is in token order. An empty IN list reads nothing.
-    // `cursor`, when there is one, names a partition of the IN list
-    static coroutine::Task<void> scan_partitions(
+    // scans the rows `locator` selects by key, from `cursor` on when there is one
+    static coroutine::Task<void> scan_table(
         pager::ReadHandle tx, schema::Table* tbl, const RowLocator& locator, bool distinct, const PageCursor* cursor,
         SelectPipeline& p, StoredRow& row
     ) {
-        U64 first = 0;
-        while (cursor != nullptr && first < locator.pk.in_values.length && locator.pk.in_values[first] != cursor->partition) {
-            first++;
+        const bool reverse = locator.reverse_clustering;
+        if (locator.clustering.length == 0) {
+            co_return;
         }
-        for (U64 i = first; i < locator.pk.in_values.length; i++) {
-            p.in_position = i;
-            if (!co_await scan_table(tx, tbl, one_partition(locator, locator.pk.in_values[i]), distinct, i == first ? cursor : nullptr, p, row)) {
+        if (locator.partitions) {
+            const DynamicArray<DynamicArray<U8>>& partitions = *locator.partitions;
+            U64                                   first      = 0;
+            while (cursor != nullptr && first < partitions.length && partitions[first] != cursor->partition) {
+                first++;
+            }
+            for (U64 i = first; i < partitions.length; i++) {
+                p.in_position = i;
+                if (!co_await scan_partition(tx, tbl, partitions[i], locator.clustering, reverse, distinct, i == first ? cursor : nullptr, p, row)) {
+                    co_return;
+                }
+            }
+            co_return;
+        }
+        KeyBounds partitions;
+        if (cursor != nullptr) {
+            if (!co_await scan_partition(tx, tbl, cursor->partition, locator.clustering, reverse, distinct, cursor, p, row)) {
                 co_return;
             }
+            partitions = KeyBounds{.begin = cursor->partition, .end = {}, .has_begin = true, .begin_inclusive = false};
         }
+        co_await scan_range(co_await create_table_range_it(tx, tbl, partitions, locator.clustering, reverse), distinct, p, row);
     }
 
     // Reads the row an index entry points to. The entry carries the row's pages, so this needs no
@@ -647,11 +644,12 @@ namespace cql::engine {
         pager::ReadHandle tx, schema::Table* tbl, const schema::Index& index, const RowLocator& locator,
         const PageCursor* cursor, SelectPipeline& p, StoredRow& row
     ) {
-        auto prefix = locator.index_key_prefix;
-        auto from   = cursor != nullptr ? cursor->index_key : prefix;
-        auto tree   = schema::index_btree(index, tx);
-        auto it     = co_await btree::find_it<schema::IndexEntry, btree::SearchStrategy::FirstGreaterEqual>(tree, from);
-        auto end    = btree::end<schema::IndexEntry>(tree);
+        const DynamicArray<KeyBounds> every_row{KeyBounds{}};
+        auto                          prefix = locator.index_key_prefix;
+        auto                          from   = cursor != nullptr ? cursor->index_key : prefix;
+        auto                          tree   = schema::index_btree(index, tx);
+        auto                          it     = co_await btree::find_it<schema::IndexEntry, btree::SearchStrategy::FirstGreaterEqual>(tree, from);
+        auto                          end    = btree::end<schema::IndexEntry>(tree);
         while (it != end) {
             auto key = it.key();
             if (key.length < prefix.length || os::memory_compare(key.ptr, prefix.ptr, prefix.length) != 0) {
@@ -667,7 +665,7 @@ namespace cql::engine {
                 resize(partition_key, U64(ck_start - prefix.length));
                 os::memory_copy(partition_key.ptr, key.ptr + prefix.length, ck_start - prefix.length);
                 co_await it.advance();
-                if (!co_await scan_table(tx, tbl, one_partition(RowLocator{}, partition_key), false, resumed, p, row)) {
+                if (!co_await scan_partition(tx, tbl, partition_key, every_row, false, false, resumed, p, row)) {
                     if (p.page_full) {
                         p.resume.source    = PageCursor::Source::Index;
                         p.resume.index_key = move(entry_key);
@@ -692,32 +690,19 @@ namespace cql::engine {
         }
     }
 
-    // Whether `key` lies within `bounds`; a partial bound compares equal to every key it starts.
-    static bool within(const KeyBounds& bounds, TArrayView<const U8, U16> key, const clustering_compare::ClusteringKeyComparator& compare) {
-        auto view = [](const DynamicArray<U8>& bytes) {
-            return bytes;
-        };
-        if (bounds.has_in) {
-            for (const auto& value : bounds.in_values) {
-                if (compare(key, view(value)) == Ordering::Equal) {
-                    return true;
-                }
-            }
+    static bool locates(
+        const RowLocator& locator, const DynamicArray<U8>& partition, const DynamicArray<U8>& clustering,
+        const clustering_compare::ClusteringKeyComparator& compare
+    ) {
+        if (locator.partitions && !contains(*locator.partitions, partition)) {
             return false;
         }
-        if (bounds.has_begin) {
-            Ordering o = compare(key, view(bounds.begin));
-            if (o == Ordering::Less || (o == Ordering::Equal && !bounds.begin_inclusive && !bounds.is_equality)) {
-                return false;
+        for (const KeyBounds& range : locator.clustering) {
+            if (within(range, clustering, compare)) {
+                return true;
             }
         }
-        if (bounds.has_end) {
-            Ordering o = compare(key, view(bounds.end));
-            if (o == Ordering::Greater || (o == Ordering::Equal && !bounds.end_inclusive)) {
-                return false;
-            }
-        }
-        return !bounds.is_equality || !bounds.has_begin || compare(key, view(bounds.begin)) == Ordering::Equal;
+        return false;
     }
 
     // Feeds a generated table's rows to the pipeline in the order a stored table's are read:
@@ -776,7 +761,7 @@ namespace cql::engine {
 
         const DynamicArray<U8>* last_partition = nullptr;
         for (const Keyed& k : keyed) {
-            if (!within(locator.pk, view(k.partition), partition_compare) || !within(locator.ck, view(k.clustering), clustering_compare)) {
+            if (!locates(locator, k.partition, k.clustering, clustering_compare)) {
                 continue;
             }
             if (cursor != nullptr) {
@@ -828,15 +813,6 @@ namespace cql::engine {
     // ========================================================================
     // statement
     // ========================================================================
-    static const schema::Index* find_index(const schema::Table& tbl, U64 col_idx, schema::IndexKind kind) {
-        for (const auto& idx : tbl.indexes) {
-            if (idx.col_idx == col_idx && idx.kind == kind) {
-                return &idx;
-            }
-        }
-        return nullptr;
-    }
-
     // SELECT JSON: each row as one text column, an object keyed by the selection's names
     struct JsonRows {
         RowSink                    inner;
@@ -875,29 +851,22 @@ namespace cql::engine {
 
     // whether `cursor` can be where this SELECT resumes: it comes from the same source and lies
     // within what the SELECT reads
-    static bool cursor_fits(const PageCursor& cursor, PageCursor::Source source, const schema::Table& tbl, const RowLocator& locator) {
+    static bool cursor_fits(const PageCursor& cursor, PageCursor::Source source, const RowLocator& locator) {
         if (cursor.source != source) {
             return false;
         }
-        auto view = [](const DynamicArray<U8>& bytes) {
-            return bytes;
-        };
         if (cursor.partition.length > MAX_U16 || cursor.clustering.length > MAX_U16 || cursor.index_key.length > MAX_U16) {
             return false;
         }
         switch (source) {
-            case PageCursor::Source::Rows: {
-                clustering_compare::ClusteringKeyComparator partition_compare{
-                    {tbl.partition_key_specs.ptr, tbl.partition_key_specs.length}
-                };
-                return cursor.partition.length > 0 && within(locator.pk, view(cursor.partition), partition_compare);
-            }
+            case PageCursor::Source::Rows:
+                return cursor.partition.length > 0 && (!locator.partitions || contains(*locator.partitions, cursor.partition));
             case PageCursor::Source::Index: {
                 const DynamicArray<U8>& prefix = locator.index_key_prefix;
                 return cursor.index_key.length >= prefix.length && os::memory_compare(cursor.index_key.ptr, prefix.ptr, prefix.length) == 0;
             }
             case PageCursor::Source::Sorted:
-                return cursor.in_position < locator.pk.in_values.length && !cursor.inclusive;
+                return locator.partitions && cursor.in_position < locator.partitions->length && !cursor.inclusive;
         }
         return false;
     }
@@ -964,17 +933,15 @@ namespace cql::engine {
         }
         const schema::Index* index = nullptr;
         if (plan.locator.index_col_idx) {
-            index = find_index(*tbl, *plan.locator.index_col_idx, plan.locator.index_kind);
+            index = schema::find_index(*tbl, *plan.locator.index_col_idx, plan.locator.index_kind);
             if (index == nullptr) {
                 co_return server_error("secondary index not found");
             }
         }
-        bool by_partition = plan.locator.pk.has_in;
-
         SelectOutput output = SelectOutput::Stream;
         if (plan.projection.is_aggregate || plan.group_by.length > 0) {
             output = SelectOutput::Aggregate;
-        } else if (stmt.order_by && by_partition && index == nullptr) {
+        } else if (stmt.order_by && plan.locator.partitions && plan.locator.partitions->length > 1 && index == nullptr) {
             output = SelectOutput::Sorted;
         }
         bool counts_rows_only = output == SelectOutput::Aggregate && plan.group_by.length == 0 && per_partition_limit == MAX_U64 && plan.predicates.length == 0;
@@ -999,7 +966,7 @@ namespace cql::engine {
         Optional<PagingState> state;
         if (page.state.length > 0) {
             state = decode_paging_state(page.state);
-            if (!state || !cursor_fits(state->cursor, source, *tbl, plan.locator) || state->returned >= limit) {
+            if (!state || !cursor_fits(state->cursor, source, plan.locator) || state->returned >= limit) {
                 co_return invalid_paging_state();
             }
         }
@@ -1038,8 +1005,6 @@ namespace cql::engine {
             scan_generated(generate_rows(node, traces, schema, *tbl), plan.locator, distinct, cursor, p, row);
         } else if (index != nullptr) {
             co_await scan_index(tx, tbl, *index, plan.locator, cursor, p, row);
-        } else if (by_partition) {
-            co_await scan_partitions(tx, tbl, plan.locator, distinct, cursor, p, row);
         } else {
             co_await scan_table(tx, tbl, plan.locator, distinct, cursor, p, row);
         }

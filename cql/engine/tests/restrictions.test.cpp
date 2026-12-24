@@ -135,3 +135,30 @@ TEST_CASE("a token relation compares with a token", "[cql.engine][restrictions]"
     CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(a, b) > 'a';").kind == engine::FailureKind::Invalid);
     CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(a, b) > 99999999999999999999;").kind == engine::FailureKind::Invalid);
 }
+
+TEST_CASE("IN lists on several key columns read each combination once, up to a limit", "[cql.engine][restrictions]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (x int, y decimal, c int, PRIMARY KEY ((x, y), c));");
+    exec(d, "INSERT INTO ks.t (x, y, c) VALUES (2, 1.0, 5);");
+    exec(d, "INSERT INTO ks.t (x, y, c) VALUES (2, 1.00, 6);");
+    exec(d, "INSERT INTO ks.t (x, y, c) VALUES (1, 3, 7);");
+    // equal decimals of different scales are different partitions
+    CHECK(select_text(d, "SELECT c FROM ks.t WHERE x IN (2, 1, 2) AND y IN (3, 1.0, 1.00, 1.0);") == "7 | 6 | 5");
+
+    AutoString8 thousand = "0"_as;
+    for (S64 i = 1; i < 1000; i++) {
+        thousand += ", "_as + to_str(i);
+    }
+    AutoString8 where = " WHERE x IN ("_as + thousand + ") AND y IN (" + thousand + ");";
+    CHECK(failure_of(d, "SELECT * FROM ks.t"_as + where).kind == engine::FailureKind::Invalid);
+    CHECK(failure_of(d, "DELETE FROM ks.t"_as + where).kind == engine::FailureKind::Invalid);
+}
+
+TEST_CASE("equal decimals of a clustering IN name one row", "[cql.engine][restrictions]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int, c decimal, n counter, PRIMARY KEY (k, c));");
+    exec(d, "UPDATE ks.t SET n = n + 1 WHERE k = 0 AND c IN (1.0, 1.00);");
+    CHECK(select_text(d, "SELECT n FROM ks.t WHERE k = 0 AND c IN (1.00, 1.0);") == "1");
+}
