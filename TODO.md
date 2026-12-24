@@ -52,8 +52,6 @@
 - avoid allocation in iterator
 - immutability check for cql frozen type
 - COMPACT STORAGE: deprecated Cassandra 2.x wire format; currently accepted and ignored
-- Per-element timestamps: a non-frozen collection or user type is stored as one cell, while Cassandra
-  and ScyllaDB store and reconcile a cell per element. Needs a row format with element cells.
 - @perf Patch-supplied diff for collection-index maintenance. `update_indexes` diffs
   old/new column values element-by-element (O(n+m) on the nested loop in
   `engine.cpp`).

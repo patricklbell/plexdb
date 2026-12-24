@@ -106,7 +106,7 @@ namespace cql::engine {
                 }
                 for (const planner::ColumnUpdate& update : get<DynamicArray<planner::ColumnUpdate>>(plan.change)) {
                     U64 size = change_bytes(update, tbl.cols[update.col_idx].type);
-                    if (type_matches_tag<planner::Assign>(update.change)) {
+                    if (type_matches_tag<planner::Assign>(update.change) || type_matches_tag<planner::ClearColumn>(update.change)) {
                         count_once(bytes, cell_id(row, update.col_idx), size);
                     } else {
                         bytes.total += size;

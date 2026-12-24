@@ -20,6 +20,8 @@ export namespace cql::planner {
     struct Assign {
         ColumnValue value; // Null clears the column
     };
+    // DELETE of a column. Unlike an Assign of null, it removes elements written with its timestamp
+    struct ClearColumn {};
     struct AddToCounter {
         S64 amount;
     };
@@ -46,8 +48,8 @@ export namespace cql::planner {
     };
 
     struct ColumnUpdate {
-        U64                                                                                             col_idx;
-        TaggedUnion<Assign, AddToCounter, Append, Prepend, Remove, SetElement, RemoveElement, SetField> change;
+        U64                                                                                                          col_idx;
+        TaggedUnion<Assign, ClearColumn, AddToCounter, Append, Prepend, Remove, SetElement, RemoveElement, SetField> change;
     };
 
     struct DeleteRows {};

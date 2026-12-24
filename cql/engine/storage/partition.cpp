@@ -135,7 +135,7 @@ namespace cql::engine {
         return b;
     }
 
-    static coroutine::Task<cells::Row> take_row(Cursor& c, const schema::Table* tbl) {
+    static coroutine::Task<cells::Row> take_row(Cursor& c, const schema::Table* tbl, S64 now_ms) {
         auto r_fn = [&c](U8* dst, U64 size) -> coroutine::Task<void> {
             os::memory_copy(dst, c.buf.ptr + c.off, size);
             c.off += size;
@@ -152,6 +152,11 @@ namespace cql::engine {
         for (U64 ci = 0; ci < column_count; ci++) {
             U64 word = os::memory_cast<U64>(c.buf.ptr + mask_off + (ci / io::MASK_BIT_COUNT) * io::MASK_BYTE_COUNT);
             if ((word & (1_u64 << (ci % io::MASK_BIT_COUNT))) == 0) {
+                continue;
+            }
+            if (type::is_multi_cell(tbl->cols[ci].type)) {
+                cells::set_elements(row, ci, cells::decode_elements(c.buf.ptr + c.off, tbl->cols[ci].type), tbl->cols[ci].type, now_ms);
+                c.off += cells::stored_elements_size(c.buf.ptr + c.off);
                 continue;
             }
             cells::CellHeader cell = co_await io::read_cell_header(io::to_reader(r_fn));
@@ -172,7 +177,7 @@ namespace cql::engine {
         co_return row;
     }
 
-    static coroutine::Task<StoredDeletions> decode_deletions_record(const schema::Table* tbl, const DynamicArray<U8>& buf) {
+    static coroutine::Task<StoredDeletions> decode_deletions_record(const schema::Table* tbl, const DynamicArray<U8>& buf, S64 now_ms) {
         StoredDeletions d;
         Cursor          c{.buf = buf};
         U8              flags = take<U8>(c);
@@ -190,14 +195,14 @@ namespace cql::engine {
             push_back(d.deletions.ranges, move(rt));
         }
         if ((flags & RECORD_HAS_STATIC) != 0) {
-            d.static_row = co_await take_row(c, tbl);
+            d.static_row = co_await take_row(c, tbl, now_ms);
         }
         U32 row_count = take<U32>(c);
         for (U32 i = 0; i < row_count; i++) {
             DeadRow r;
             r.ck = take_key(c);
             c.off += r.ck.length;
-            r.row = co_await take_row(c, tbl);
+            r.row = co_await take_row(c, tbl, now_ms);
             push_back(d.rows, move(r));
         }
         co_return d;
@@ -222,8 +227,8 @@ namespace cql::engine {
         bool                             row_removed   = false;
     };
 
-    static TArrayView<const type::Type* const, U64> slot_types(const PartitionState& p) {
-        return TArrayView<const type::Type* const, U64>(p.types.ptr, p.types.length);
+    static cells::SlotTypes slot_types(const PartitionState& p) {
+        return cells::SlotTypes(p.types.ptr, p.types.length);
     }
 
     static Ordering compare_ck(const schema::Table* tbl, KeyView a, KeyView b) {
@@ -264,20 +269,21 @@ namespace cql::engine {
     // Removes what the table's dropped columns shadow and what `outer` shadows, expires cells past
     // their TTL, and purges tombstones past gc_grace_seconds.
     static void purge_row(const PartitionState& p, cells::Row& row, cells::Deletion outer) {
-        cells::drop_shadowed(row, outer);
+        cells::drop_shadowed(row, outer, slot_types(p));
         for (U64 ci = 0; ci < p.tbl->cols.length; ci++) {
             if (p.tbl->cols[ci].dropped_at_us != MIN_S64) {
                 cells::drop_cells_written_until(row, ci, p.tbl->cols[ci].dropped_at_us);
             }
         }
-        cells::expire_and_purge(row, p.now_ms, p.gc_before_ms);
+        cells::expire_and_purge(row, slot_types(p), p.now_ms, p.gc_before_ms);
     }
 
     static void keep_slots(const schema::Table* tbl, cells::Row& row, bool (*keep)(const schema::Table*, U64)) {
         for (U64 ci = 0; ci < row.cells.length; ci++) {
             if (!keep(tbl, ci)) {
-                row.cells[ci]  = {};
-                row.values[ci] = ColumnValue{Null{}};
+                row.cells[ci]    = {};
+                row.values[ci]   = ColumnValue{Null{}};
+                row.elements[ci] = {};
             }
         }
     }
@@ -329,7 +335,7 @@ namespace cql::engine {
         DynamicArray<U8> buf;
         resize(buf, b.size_bytes);
         co_await blob::get(b, buf.ptr, buf.length, 0);
-        p.deleted = co_await decode_deletions_record(p.tbl, buf);
+        p.deleted = co_await decode_deletions_record(p.tbl, buf, p.now_ms);
     }
 
     // Fills key_values from the stored partition key when the write did not supply them.

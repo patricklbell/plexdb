@@ -277,7 +277,7 @@ namespace cql::planner {
             return fail("Invalid deletion of primary key part "_as + col.name);
         }
         if (!selection.access) {
-            return change_to(Assign{.value = Null{}});
+            return change_to(ClearColumn{});
         }
         if (type_matches_tag<SimpleSelection::FieldAccess>(*selection.access)) {
             if (!type_matches_tag<type::UdtRef>(col.type.value)) {
@@ -359,7 +359,9 @@ namespace cql::planner {
         }
         DynamicArray<ColumnUpdate> updates;
         DynamicArray<bool>         assigned;
+        DynamicArray<bool>         assigned_whole;
         resize(assigned, tbl.cols.length);
+        resize(assigned_whole, tbl.cols.length);
         bool only_static = true;
         for (const auto& assignment : stmt.assignments) {
             const AutoString8& name = assignment.target.column.identifier;
@@ -368,15 +370,18 @@ namespace cql::planner {
                 return fail("Undefined column name "_as + name);
             }
             const schema::Column& col = tbl.cols[*ci];
-            if (assigned[*ci] && !takes_several_changes(col)) {
-                return fail("Column "_as + name + " is assigned twice in UPDATE");
-            }
-            assigned[*ci] = true;
-            only_static   = only_static && col.is_static;
-            auto change   = plan_assignment(assignment, col, ctx);
+            only_static               = only_static && col.is_static;
+            auto change               = plan_assignment(assignment, col, ctx);
             if (!change) {
                 return fail(move(change.error()));
             }
+            // @note assigning the whole column leaves no meaning for another change to it
+            bool whole = *change && type_matches_tag<Assign>(**change);
+            if (assigned[*ci] && (whole || assigned_whole[*ci] || !takes_several_changes(col))) {
+                return fail("Multiple incompatible setting of column "_as + name);
+            }
+            assigned[*ci]       = true;
+            assigned_whole[*ci] = whole;
             if (*change) {
                 push_back(updates, ColumnUpdate{.col_idx = *ci, .change = move(**change)});
             }

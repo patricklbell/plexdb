@@ -94,15 +94,6 @@ TEST_CASE("a dynamic composite type names the type of each component", "[cql.eng
     CHECK(select(d, "SELECT c FROM ks.t WHERE k = 0;").rows.length == 1);
 }
 
-TEST_CASE("elements of one collection keep their own timestamps", "[cql.engine][missing][!shouldfail]") {
-    Database d;
-    create_keyspace(d);
-    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, m map<text, int>);");
-    exec(d, "UPDATE ks.t USING TIMESTAMP 20 SET m['a'] = 1 WHERE k = 0;");
-    exec(d, "UPDATE ks.t USING TIMESTAMP 10 SET m['b'] = 2 WHERE k = 0;");
-    CHECK(select_text(d, "SELECT m FROM ks.t;") == "{a: 1, b: 2}");
-}
-
 TEST_CASE("arithmetic runs in a selection", "[cql.engine][missing][!shouldfail]") {
     Database d;
     create_keyspace(d);

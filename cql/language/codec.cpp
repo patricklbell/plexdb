@@ -369,8 +369,7 @@ namespace cql::codec {
         return ColumnValue{Null{}};
     }
 
-    // one [bytes] value at `p`, advancing past it; -1 is null
-    static ColumnValue decode_value(const U8*& p, const U8* end, const type::Type& t) {
+    ColumnValue decode_value(const U8*& p, const U8* end, const type::Type& t) {
         assert_true(U64(end - p) >= LENGTH_PREFIX_BYTES, "truncated value length");
         S32 len = load_be<S32>(p);
         p += LENGTH_PREFIX_BYTES;

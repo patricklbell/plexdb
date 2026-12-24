@@ -19,7 +19,7 @@ import cql.language.types;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    coroutine::Task<void> drain_columns(const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present, DynamicArray<cells::CellHeader>* out_cells) {
+    coroutine::Task<void> drain_columns(const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present, DynamicArray<cells::CellHeader>* out_cells, DynamicArray<cells::Elements>* out_elements) {
         resize(values, tbl->cols.length);
         resize(present, tbl->cols.length);
         if (out_cells != nullptr) {
@@ -33,6 +33,9 @@ namespace cql::engine {
             values[ci]      = move(val);
             if (out_cells != nullptr) {
                 (*out_cells)[ci] = col_it.current_cell;
+            }
+            if (out_elements != nullptr && col_it.current_elements.length > 0) {
+                (*out_elements)[ci] = cells::decode_elements(col_it.current_elements.ptr, tbl->cols[ci].type);
             }
             co_await col_it.advance();
             ++ci;
@@ -51,7 +54,7 @@ namespace cql::engine {
         pager::ReadHandle tx, const schema::Table* tbl, U64 page_idx, U64 static_page_idx,
         DynamicArray<ColumnValue>& values, DynamicArray<bool>& present,
         io::RowHeader* out_header, DynamicArray<cells::CellHeader>* out_cells,
-        TArrayView<const U8, U16> ck_bytes
+        TArrayView<const U8, U16> ck_bytes, DynamicArray<cells::Elements>* out_elements
     ) {
         resize(values, tbl->cols.length);
         resize(present, tbl->cols.length);
@@ -76,14 +79,14 @@ namespace cql::engine {
         if (out_header != nullptr) {
             *out_header = col_it.header;
         }
-        co_await drain_columns(tbl, col_it, values, present, out_cells);
+        co_await drain_columns(tbl, col_it, values, present, out_cells, out_elements);
     }
 
     coroutine::Task<cells::Row> read_row_cells(pager::ReadHandle tx, const schema::Table* tbl, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes) {
         cells::Row         row = cells::empty_row(tbl->cols.length);
         DynamicArray<bool> present;
         io::RowHeader      header;
-        co_await read_row_into(tx, tbl, page_idx, static_page_idx, row.values, present, &header, &row.cells, ck_bytes);
+        co_await read_row_into(tx, tbl, page_idx, static_page_idx, row.values, present, &header, &row.cells, ck_bytes, &row.elements);
         row.marker   = header.marker;
         row.deletion = header.deletion;
         co_return row;
@@ -145,7 +148,9 @@ namespace cql::engine {
         io::write_row_header(write, header);
         io::write_column_mask(write, io::to_checker(is_stored), tbl->cols.length);
         for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-            if (is_stored(ci)) {
+            if (is_stored(ci) && type::is_multi_cell(tbl->cols[ci].type)) {
+                cells::append_elements(out, row.elements[ci], tbl->cols[ci].type);
+            } else if (is_stored(ci)) {
                 cells::CellHeader cell = row.cells[ci];
                 bool              live = !cells::is_tombstone(cell);
                 cell.flags             = U8((cell.flags & ~cells::CELL_EMPTY) | (live && type_matches_tag<Empty>(row.values[ci]) ? cells::CELL_EMPTY : 0));

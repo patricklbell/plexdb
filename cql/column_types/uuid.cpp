@@ -41,19 +41,23 @@ namespace cql::column_types {
         return uuid;
     }
 
-    UUID now_timeuuid() {
+    U64 unique_ticks() {
         // @note the clock has millisecond resolution, so ties take the tick after the last one used
         static std::atomic<U64> last{0};
         U64                     now      = ticks_from_unix_ms(S64(os::unix_ms_now()));
         U64                     previous = last.load(std::memory_order_relaxed);
         while (!last.compare_exchange_weak(previous, max(now, previous + 1), std::memory_order_relaxed)) {
         }
+        return max(now, previous + 1);
+    }
+
+    UUID now_timeuuid() {
         Array<U8, 8> clock_and_node{};
         os::random_bytes(clock_and_node.values, 2);
         clock_and_node.values[0] = U8(0x80 | (clock_and_node.values[0] & 0x3f));
         Array<U8, 6> node        = os::get_node_id();
         os::memory_copy(clock_and_node.values + 2, node.values, 6);
-        return timeuuid_at(max(now, previous + 1), clock_and_node);
+        return timeuuid_at(unique_ticks(), clock_and_node);
     }
 
     // @note the least and greatest clock and node, as signed bytes

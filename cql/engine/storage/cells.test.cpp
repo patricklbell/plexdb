@@ -2,6 +2,7 @@
 
 import plexdb.base;
 import plexdb.dynamic.containers;
+import plexdb.os;
 import plexdb.tagged_union;
 
 import cql.column_types;
@@ -13,7 +14,8 @@ using namespace cql;
 using namespace cql::column_types;
 
 namespace {
-    constexpr U64 SLOTS  = 3;
+    constexpr U64 SLOTS  = 4;
+    constexpr U64 MAP    = 3; // the slot that holds a map<int, int>
     constexpr S64 NOW_MS = 1000;
 
     struct Random {
@@ -36,7 +38,25 @@ namespace {
         if (r.next(4) == 0) {
             row.deletion = cells::Deletion{.ts_us = S64(r.next(5)), .deleted_at_ms = S64(r.next(3))};
         }
-        for (U64 i = 0; i < SLOTS; i++) {
+        if (r.next(4) == 0) {
+            row.elements[MAP].deletion = cells::Deletion{.ts_us = S64(r.next(5)), .deleted_at_ms = S64(r.next(3))};
+        }
+        for (S32 key = 0; key < 3; key++) {
+            if (r.next(3) == 0) {
+                continue;
+            }
+            bool        live = r.next(3) != 0;
+            ColumnValue value{Null{}};
+            if (live) {
+                value = S32(r.next(3));
+            }
+            push_back(row.elements[MAP].cells, cells::ElementCell{
+                                                   .path  = cells::key_path(key, type::create_basic(type::Basic::int_)),
+                                                   .cell  = live ? cells::live_cell(S64(r.next(5)), r.next(3) == 0 ? NOW_MS + S64(r.next(3)) : 0) : cells::tombstone_cell(S64(r.next(5)), S64(r.next(3))),
+                                                   .value = move(value),
+                                               });
+        }
+        for (U64 i = 0; i < MAP; i++) {
             switch (r.next(4)) {
                 case 0:
                     break;
@@ -59,28 +79,44 @@ namespace {
         return get<S32>(a) == get<S32>(b);
     }
 
+    bool same_header(const cells::CellHeader& a, const cells::CellHeader& b) {
+        return a.ts_us == b.ts_us && a.flags == b.flags && a.dead_from_ms == b.dead_from_ms;
+    }
+
+    bool same_elements(const cells::Elements& a, const cells::Elements& b) {
+        bool eq = a.deletion.ts_us == b.deletion.ts_us && a.deletion.deleted_at_ms == b.deletion.deleted_at_ms && a.cells.length == b.cells.length;
+        for (U64 i = 0; eq && i < a.cells.length; i++) {
+            eq = a.cells[i].path == b.cells[i].path && same_header(a.cells[i].cell, b.cells[i].cell) && same_value(a.cells[i].value, b.cells[i].value);
+        }
+        return eq;
+    }
+
     bool same(const cells::Row& a, const cells::Row& b) {
         bool eq = a.marker.ts_us == b.marker.ts_us && a.marker.expiry_ms == b.marker.expiry_ms
                && a.deletion.ts_us == b.deletion.ts_us && a.deletion.deleted_at_ms == b.deletion.deleted_at_ms;
         for (U64 i = 0; i < SLOTS; i++) {
-            eq = eq && a.cells[i].ts_us == b.cells[i].ts_us && a.cells[i].flags == b.cells[i].flags
-              && a.cells[i].dead_from_ms == b.cells[i].dead_from_ms && same_value(a.values[i], b.values[i]);
+            eq = eq && same_header(a.cells[i], b.cells[i]) && same_elements(a.elements[i], b.elements[i]) && (i == MAP || same_value(a.values[i], b.values[i]));
         }
         return eq;
     }
 
     struct Reconciler {
         type::Type                      int_type = type::create_basic(type::Basic::int_);
+        type::Type                      map_type = type::create_map(type::create_basic(type::Basic::int_), type::create_basic(type::Basic::int_));
         DynamicArray<const type::Type*> types;
 
         Reconciler() {
             for (U64 i = 0; i < SLOTS; i++) {
-                push_back(types, static_cast<const type::Type*>(&int_type));
+                push_back(types, static_cast<const type::Type*>(i == MAP ? &map_type : &int_type));
             }
         }
 
+        cells::SlotTypes slot_types() const {
+            return {types.ptr, types.length};
+        }
+
         cells::Row operator()(cells::Row a, cells::Row b) const {
-            cells::reconcile_row(a, move(b), TArrayView<const type::Type* const, U64>(types.ptr, types.length), NOW_MS);
+            cells::reconcile_row(a, move(b), slot_types(), NOW_MS);
             return a;
         }
     };
@@ -124,7 +160,7 @@ TEST_CASE("an expired cell becomes a tombstone that still shadows older writes",
     cells::Row row = cells::empty_row(SLOTS);
     row.cells[0]   = cells::live_cell(20, NOW_MS - 1);
     row.values[0]  = S32(1);
-    cells::expire_and_purge(row, NOW_MS, 0);
+    cells::expire_and_purge(row, reconcile.slot_types(), NOW_MS, 0);
     CHECK(cells::is_tombstone(row.cells[0]));
 
     cells::Row older = cells::empty_row(SLOTS);
@@ -132,6 +168,30 @@ TEST_CASE("an expired cell becomes a tombstone that still shadows older writes",
     older.values[0]  = S32(2);
     CHECK(cells::is_tombstone(reconcile(row, older).cells[0]));
 
-    cells::expire_and_purge(row, NOW_MS, NOW_MS);
+    cells::expire_and_purge(row, reconcile.slot_types(), NOW_MS, NOW_MS);
     CHECK(!cells::is_written(row.cells[0]));
+}
+
+TEST_CASE("elements survive being stored", "[cql][cells]") {
+    Reconciler reconcile;
+    Random     r{.state = 0x2545f4914f6cdd1dULL};
+    for (int i = 0; i < 200; i++) {
+        cells::Elements  elements = random_row(r).elements[MAP];
+        DynamicArray<U8> stored;
+        cells::append_elements(stored, elements, reconcile.map_type);
+        CHECK(cells::stored_elements_size(stored.ptr) == stored.length);
+        CHECK(same_elements(cells::decode_elements(stored.ptr, reconcile.map_type), elements));
+        cells::Assembled assembled = cells::assemble_stored_elements(stored.ptr, reconcile.map_type, NOW_MS);
+        CHECK(same_header(assembled.cell, cells::assemble_elements(elements, reconcile.map_type, NOW_MS).cell));
+    }
+}
+
+TEST_CASE("list positions keep the order elements were added in", "[cql][cells]") {
+    DynamicArray<U8> first  = cells::appended_path();
+    DynamicArray<U8> second = cells::appended_path();
+    DynamicArray<U8> before = cells::prepended_path();
+    DynamicArray<U8> ahead  = cells::prepended_path();
+    CHECK(os::memory_compare(first.ptr, second.ptr, first.length) < 0);
+    CHECK(os::memory_compare(before.ptr, first.ptr, first.length) < 0);
+    CHECK(os::memory_compare(ahead.ptr, before.ptr, first.length) < 0);
 }

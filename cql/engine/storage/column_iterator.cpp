@@ -87,6 +87,26 @@ namespace cql {
         blob::skip(cursor, size);
     }
 
+    static coroutine::Task<U64> elements_size(blob::BlobCursor& cursor) {
+        U8 size[cells::ELEMENTS_SIZE_BYTES];
+        co_await blob::get(cursor.blob, size, sizeof(size), cursor.offset);
+        co_return cells::stored_elements_size(size);
+    }
+
+    static coroutine::Task<void> skip_cell(blob::BlobCursor& cursor, const type::Type& type) {
+        if (type::is_multi_cell(type)) {
+            blob::skip(cursor, co_await elements_size(cursor));
+            co_return;
+        }
+        auto r_fn = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
+            co_await blob::read(cursor, dst, size);
+        };
+        cells::CellHeader cell = co_await io::read_cell_header(io::to_reader(r_fn));
+        if (cells::has_stored_value(cell)) {
+            co_await skip_value(cursor, type);
+        }
+    }
+
     // The partition-key preamble: one stored value per partition-key column, in key_position
     // order, with no mask since partition-key values are never null.
     static coroutine::Task<void> read_pk_preamble(blob::BlobCursor& cursor, const schema::Table* table, DynamicArray<ColumnValue>& out) {
@@ -164,6 +184,7 @@ namespace cql {
         ZoneScopedN("it::column_read");
         assert_true(this->table != nullptr, "cannot dereference an end iterator, this should never happen!");
         this->current_cell = {};
+        clear(this->current_elements);
 
         if (this->current_column_idx >= this->table->cols.length) {
             co_return ColumnValue{Null{}};
@@ -183,7 +204,16 @@ namespace cql {
         }
 
         blob::BlobCursor& cursor = current_is_static(*this) ? this->static_cursor : this->row_cursor;
-        auto              r_fn   = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
+        const type::Type& type   = this->table->cols[this->current_column_idx].type;
+        if (type::is_multi_cell(type)) {
+            resize(this->current_elements, co_await elements_size(cursor));
+            co_await blob::read(cursor, this->current_elements.ptr, this->current_elements.length);
+            cells::Assembled assembled   = cells::assemble_stored_elements(this->current_elements.ptr, type, S64(os::unix_ms_now()));
+            this->current_cell           = assembled.cell;
+            this->current_value_consumed = true;
+            co_return move(assembled.value);
+        }
+        auto r_fn = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
             co_await blob::read(cursor, dst, size);
         };
         this->current_cell           = co_await io::read_cell_header(io::to_reader(r_fn));
@@ -191,7 +221,7 @@ namespace cql {
         if (cells::is_tombstone(this->current_cell)) {
             co_return ColumnValue{Null{}};
         }
-        ColumnValue result = cells::has_stored_value(this->current_cell) ? co_await read_value(cursor, this->table->cols[this->current_column_idx].type) : ColumnValue{Empty{}};
+        ColumnValue result = cells::has_stored_value(this->current_cell) ? co_await read_value(cursor, type) : ColumnValue{Empty{}};
         // @note an expired cell reads as absent
         if (!cells::is_live(this->current_cell, S64(os::unix_ms_now()))) {
             co_return ColumnValue{Null{}};
@@ -208,14 +238,7 @@ namespace cql {
         }
 
         if (!current_is_null(*this) && !this->current_value_consumed) {
-            blob::BlobCursor& cursor = current_is_static(*this) ? this->static_cursor : this->row_cursor;
-            auto              r_fn   = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
-                co_await blob::read(cursor, dst, size);
-            };
-            cells::CellHeader cell = co_await io::read_cell_header(io::to_reader(r_fn));
-            if (cells::has_stored_value(cell)) {
-                co_await skip_value(cursor, this->table->cols[this->current_column_idx].type);
-            }
+            co_await skip_cell(current_is_static(*this) ? this->static_cursor : this->row_cursor, this->table->cols[this->current_column_idx].type);
         }
         this->current_value_consumed = false;
         this->current_column_idx++;

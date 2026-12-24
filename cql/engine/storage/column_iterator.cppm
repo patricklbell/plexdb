@@ -40,6 +40,8 @@ export namespace cql {
         // Set by deref() to the cell it just read: a tombstone or an expired cell reads as Null
         // but keeps its CellHeader here. Empty when the column has no stored cell.
         cells::CellHeader current_cell{};
+        // The stored elements deref() read, for a multi-cell column that has any; else empty.
+        DynamicArray<U8> current_elements;
 
         const schema::Table* table = nullptr;
 

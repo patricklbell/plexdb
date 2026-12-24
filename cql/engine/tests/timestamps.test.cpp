@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 import plexdb.base;
 import plexdb.dynamic.containers;
@@ -228,4 +229,78 @@ TEST_CASE("an index on a static column finds every row of the partition", "[cql.
     exec(d, "INSERT INTO ks.u (pk, c) VALUES (1, 2);");
     exec(d, "CREATE INDEX ON ks.u (s);");
     CHECK(select_text(d, "SELECT pk, c FROM ks.u WHERE s = 5;") == "1, 1 | 1, 2");
+}
+
+TEST_CASE("elements of one collection keep their own timestamps", "[cql.engine][timestamps]") {
+    Database d;
+    create(d, "CREATE TABLE ks.t (k int PRIMARY KEY, m map<text, int>, s set<int>, l list<int>);");
+    exec(d, "UPDATE ks.t USING TIMESTAMP 20 SET m['a'] = 1, s = s + {1}, l = l + [1] WHERE k = 0;");
+
+    SECTION("an older write to another element is kept") {
+        exec(d, "UPDATE ks.t USING TIMESTAMP 10 SET m['b'] = 2, s = s + {2}, l = l + [2] WHERE k = 0;");
+        CHECK(select_text(d, "SELECT m, s, l FROM ks.t;") == "{a: 1, b: 2}, {1, 2}, [1, 2]");
+    }
+
+    SECTION("an older write to the same element is not") {
+        exec(d, "UPDATE ks.t USING TIMESTAMP 10 SET m['a'] = 9, s = s - {1} WHERE k = 0;");
+        exec(d, "DELETE m['a'] FROM ks.t USING TIMESTAMP 19 WHERE k = 0;");
+        CHECK(select_text(d, "SELECT m, s FROM ks.t;") == "{a: 1}, {1}");
+    }
+
+    SECTION("a removed element hides older writes that arrive later") {
+        exec(d, "UPDATE ks.t USING TIMESTAMP 30 SET m = m - {'a'}, s = s - {1} WHERE k = 0;");
+        exec(d, "UPDATE ks.t USING TIMESTAMP 25 SET m['a'] = 5, m['b'] = 2, s = s + {1, 2} WHERE k = 0;");
+        CHECK(select_text(d, "SELECT m, s FROM ks.t;") == "{b: 2}, {2}");
+    }
+
+    SECTION("assigning the collection hides only older elements") {
+        exec(d, "UPDATE ks.t USING TIMESTAMP 15 SET m = {'b': 2} WHERE k = 0;");
+        exec(d, "UPDATE ks.t USING TIMESTAMP 14 SET m['c'] = 3 WHERE k = 0;");
+        CHECK(select_text(d, "SELECT m FROM ks.t;") == "{a: 1, b: 2}");
+        exec(d, "UPDATE ks.t USING TIMESTAMP 21 SET m = {'d': 4} WHERE k = 0;");
+        CHECK(select_text(d, "SELECT m FROM ks.t;") == "{d: 4}");
+    }
+
+    SECTION("at the elements' timestamp, an assignment merges and a deletion removes") {
+        exec(d, "UPDATE ks.t USING TIMESTAMP 20 SET m = {'b': 2} WHERE k = 0;");
+        CHECK(select_text(d, "SELECT m FROM ks.t;") == "{a: 1, b: 2}");
+        exec(d, "DELETE m FROM ks.t USING TIMESTAMP 20 WHERE k = 0;");
+        CHECK(select_text(d, "SELECT m FROM ks.t;") == "null");
+    }
+}
+
+TEST_CASE("fields of one user type keep their own timestamps", "[cql.engine][timestamps]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TYPE ks.p (a int, b text);");
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, u p);");
+    exec(d, "UPDATE ks.t USING TIMESTAMP 20 SET u.a = 1 WHERE k = 0;");
+    exec(d, "UPDATE ks.t USING TIMESTAMP 10 SET u.b = 'x' WHERE k = 0;");
+    CHECK(select_text(d, "SELECT u.a, u.b FROM ks.t;") == "1, x");
+    exec(d, "UPDATE ks.t USING TIMESTAMP 15 SET u = {b: 'y'} WHERE k = 0;");
+    CHECK(select_text(d, "SELECT u.a, u.b FROM ks.t;") == "1, y");
+}
+
+TEST_CASE("an index on a collection finds the elements that older writes added", "[cql.engine][timestamps]") {
+    Database d;
+    create(d, "CREATE TABLE ks.t (k int PRIMARY KEY, s set<int>);");
+    exec(d, "CREATE INDEX ON ks.t (s);");
+    exec(d, "UPDATE ks.t USING TIMESTAMP 20 SET s = s + {1} WHERE k = 0;");
+    exec(d, "UPDATE ks.t USING TIMESTAMP 10 SET s = s + {2} WHERE k = 0;");
+    CHECK(select_text(d, "SELECT k FROM ks.t WHERE s CONTAINS 1;") == "0");
+    CHECK(select_text(d, "SELECT k FROM ks.t WHERE s CONTAINS 2;") == "0");
+    exec(d, "UPDATE ks.t USING TIMESTAMP 21 SET s = {} WHERE k = 0;");
+    CHECK(select_text(d, "SELECT k FROM ks.t WHERE s CONTAINS 1;") == "");
+}
+
+TEST_CASE("a deleted counter does not come back", "[cql.engine][timestamps]") {
+    Database d;
+    create(d, "CREATE TABLE ks.c (k int, c int, n counter, PRIMARY KEY (k, c));");
+    exec(d, "UPDATE ks.c SET n = n + 5 WHERE k = 0 AND c = 0;");
+    String8 deletion = GENERATE(as<String8>{}, "DELETE n FROM ks.c WHERE k = 0 AND c = 0;", "DELETE FROM ks.c WHERE k = 0 AND c = 0;", "DELETE FROM ks.c WHERE k = 0 AND c >= 0;", "DELETE FROM ks.c WHERE k = 0;");
+    exec(d, deletion);
+    exec(d, "UPDATE ks.c SET n = n + 1 WHERE k = 0 AND c = 0;");
+    CHECK(select_text(d, "SELECT n FROM ks.c;") == "");
+    exec(d, "UPDATE ks.c SET n = n + 1 WHERE k = 1 AND c = 0;");
+    CHECK(select_text(d, "SELECT n FROM ks.c;") == "1");
 }

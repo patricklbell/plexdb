@@ -40,9 +40,10 @@ namespace cql::engine {
         bool       any = false;
         for (U64 i = 0; i < tbl.cols.length; i++) {
             if (keep(&tbl, i) && cells::is_written(row.cells[i])) {
-                out.cells[i]  = row.cells[i];
-                out.values[i] = row.values[i];
-                any           = true;
+                out.cells[i]    = row.cells[i];
+                out.values[i]   = row.values[i];
+                out.elements[i] = row.elements[i];
+                any             = true;
             }
         }
         return any ? Optional<cells::Row>{move(out)} : Optional<cells::Row>{};
@@ -227,11 +228,7 @@ namespace cql::engine {
             if (!values[ci] || tbl.cols[ci].key_kind != schema::KeyKind::None) {
                 continue;
             }
-            bool is_null  = is_stored_as_null(*values[ci], tbl.cols[ci].type);
-            row.cells[ci] = stamped_cell(stamp, is_null);
-            if (!is_null) {
-                row.values[ci] = move(*values[ci]);
-            }
+            assign_column(row, ci, move(*values[ci]), tbl.cols[ci].type, stamp);
         }
         write.static_row = cells_in_slots(tbl, row, is_static_slot);
         if (clustering_row) {
@@ -393,10 +390,10 @@ namespace cql::engine {
     ) {
         const bool names_row = ck.is_equality || !schema::has_clustering_keys(tbl);
         cells::Row current   = cells::empty_row(tbl.cols.length);
-        if (reads_row(updates)) {
+        if (reads_row(tbl, updates)) {
             current = co_await read_live_row(tx, &tbl, write.pk, ck.is_equality ? ck.begin : DynamicArray<U8>{});
         }
-        auto update = updated_cells(tbl, move(current), updates, stamp);
+        auto update = updated_cells(tbl, current, updates, stamp);
         if (!update) {
             co_return move(update.error());
         }

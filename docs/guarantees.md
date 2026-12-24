@@ -33,9 +33,10 @@ extra conditions, only the simpler, weaker statement is given.
 - On `CQL`, each cell, row deletion, range deletion and partition deletion carries a write
   timestamp, and a write merges into `S_{n-1}` by last-write-wins: the higher timestamp wins, a
   deletion wins a tie, and a deletion hides everything it covers with an equal or lower
-  timestamp. The timestamp is `USING TIMESTAMP`, else the request's protocol default timestamp,
+  timestamp. Each element of a non-frozen collection, and each field of a non-frozen user type, is
+  a cell of its own. The timestamp is `USING TIMESTAMP`, else the request's protocol default timestamp,
   else the server's clock, which increases with commit order. A counter update instead adds to
-  the stored value.
+  the stored value, and a deletion hides a counter whatever the timestamps.
 
 ## Guarantees
 
@@ -66,9 +67,8 @@ Each item is a property a client might assume that the code does not provide.
 - On `CQL`, that a later commit overwrites an earlier one. That holds only between writes that
   both use server timestamps; a client-supplied timestamp can lose to, or hide, writes that
   committed after it.
-- On `CQL`, that the elements of a collection, or the fields of a user type, reconcile one by one.
-  The whole value is one cell with one timestamp, so an element written with an older timestamp
-  than the value's is lost even if no other write touched that element.
+- On `CQL`, that a deleted counter can be used again. Updates to it have no effect until the
+  deletion is purged (see `gc_grace_seconds` below).
 - On `CQL`, that a deletion keeps hiding late writes with older timestamps forever. Its tombstone
   may be purged once `gc_grace_seconds` have passed, the next time its partition is written.
 - On `CQL`, that the pages of a paged SELECT read one `S_n`. Each page is a request of its own

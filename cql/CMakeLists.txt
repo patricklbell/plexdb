@@ -185,6 +185,7 @@ target_sources(plexdb_cql
         engine/storage/key.cpp
         engine/storage/rows.cpp
         engine/storage/cells.cpp
+        engine/storage/elements.cpp
         engine/storage/partition.cpp
         engine/storage/token.cpp
         log/log.cpp

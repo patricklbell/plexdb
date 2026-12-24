@@ -105,6 +105,7 @@ TEST_CASE("the changes an UPDATE makes to one map reconcile whatever their order
     CHECK(map_after("m[1] = 9, m = m - {1}") == "{2: 2}");
     CHECK(map_after("m = m - {1}, m[1] = 9") == "{2: 2}");
     CHECK(map_after("m[1] = 5, m[1] = 4") == "{1: 5, 2: 2}");
+    CHECK(failure_of(d, "UPDATE ks.t SET m = {1: 1}, m[2] = 2 WHERE k = 0 AND a = 0 AND b = 0 AND c = 0;").message == "Multiple incompatible setting of column m");
 }
 
 TEST_CASE("a frozen collection set to null is null and set to empty is empty", "[cql.engine][mutation]") {
