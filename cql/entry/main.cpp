@@ -6,6 +6,7 @@
 import plexdb.base;
 import plexdb.coroutine;
 import plexdb.debug;
+import plexdb.net.ipv4;
 import plexdb.os;
 import plexdb.os.uring;
 import plexdb.tagged_union;
@@ -32,7 +33,7 @@ static void                                         assert_handler(const char* m
 static void                                         crash_handler(int signal_number);
 static void                                         signal_handler(int);
 static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override = {});
-static coroutine::Task<bool>                        open_database(engine::Database& database, aio::FileIOContext& io, pager::PagerFiles files, pager::Config config);
+static coroutine::Task<bool>                        open_database(engine::Database& database, aio::FileIOContext& io, pager::PagerOptions options);
 
 int main(int argc, char* argv[]) {
     plexdb::threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
@@ -75,13 +76,13 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    String8                db_path             = argparse::get_positional(args, db_path_arg);
-    U16                    port                = u16_from_str(argparse::get_option(args, port_arg));
-    U64                    checkpoint_interval = u64_from_str(argparse::get_option(args, checkpoint_interval_arg));
-    U64                    page_cache_pages    = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
-    bool                   no_uring            = argparse::has_flag(args, no_uring_arg);
-    U64                    wal_initial_bytes   = u64_from_str(argparse::get_option(args, wal_initial_bytes_arg));
-    Optional<Array<U8, 4>> listen_address      = os::parse_ipv4(AutoString8(argparse::get_option(args, listen_address_arg)).c_str);
+    String8                   db_path             = argparse::get_positional(args, db_path_arg);
+    U16                       port                = u16_from_str(argparse::get_option(args, port_arg));
+    U64                       checkpoint_interval = u64_from_str(argparse::get_option(args, checkpoint_interval_arg));
+    U64                       page_cache_pages    = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
+    bool                      no_uring            = argparse::has_flag(args, no_uring_arg);
+    U64                       wal_initial_bytes   = u64_from_str(argparse::get_option(args, wal_initial_bytes_arg));
+    Optional<os::IPv4Address> listen_address      = net::parse_ipv4(argparse::get_option(args, listen_address_arg));
     if (!listen_address) {
         println("Invalid listen address");
         return 1;
@@ -141,18 +142,19 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
-        os::File          wal1{os::file_open(db_path + ".wal1"_as)};
-        os::File          wal2{os::file_open(db_path + ".wal2"_as)};
-        pager::PagerFiles files = pager::pager_files(db_file, wal1, wal2);
-        for (os::Handle wal : files.wal) {
-            os::file_try_disable_cow(wal);
-        }
+        os::File wal1{os::file_open(db_path + ".wal1"_as)};
+        os::File wal2{os::file_open(db_path + ".wal2"_as)};
+        os::file_try_disable_cow(wal1);
+        os::file_try_disable_cow(wal2);
 
-        Pager         pager;
-        pager::Config pager_config{
-            .checkpoint_interval = checkpoint_interval,
-            .page_cache_pages    = page_cache_pages,
-            .wal_initial_bytes   = wal_initial_bytes,
+        Pager               pager;
+        pager::PagerOptions pager_options{
+            .db     = db_file,
+            .wal    = {               wal1,wal2                                           },
+            .config = {
+                       .checkpoint_interval = checkpoint_interval,
+                       .page_cache_pages    = page_cache_pages,.wal_initial_bytes   = wal_initial_bytes,
+                       },
         };
         engine::Database database{
             .pager = &pager, .schemas = {},
@@ -161,7 +163,7 @@ int main(int argc, char* argv[]) {
         };
         prepared::PreparedCache prepared_statements;
 
-        if (aio::run(io_poll, open_database(database, file_io_ctx, files, pager_config), file_io_consumer)) {
+        if (aio::run(io_poll, open_database(database, file_io_ctx, pager_options), file_io_consumer)) {
             println("created new database \"", db_path, "\"");
         }
         // the db and WAL files may have just been created; their entries must be durable before
@@ -250,8 +252,8 @@ static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(Tagge
 }
 
 // opens the database, creating it when its file is empty; true when it created one
-static coroutine::Task<bool> open_database(engine::Database& database, aio::FileIOContext& io, pager::PagerFiles files, pager::Config config) {
-    bool created = co_await pager::open(*database.pager, io, files, config);
+static coroutine::Task<bool> open_database(engine::Database& database, aio::FileIOContext& io, pager::PagerOptions options) {
+    bool created = co_await pager::open(*database.pager, io, options);
     if (created) {
         co_await engine::create_database(*database.pager);
     }

@@ -25,33 +25,45 @@ export namespace cql {
 
         struct Type {
             HybridTaggedUnion<TypeList<Basic>, TypeList<List, Set, Map, Vector, Tuple, UdtRef>> value;
+
+            bool operator==(const Type&) const = default;
         };
 
         struct List {
             Type element;
             bool frozen;
+
+            bool operator==(const List&) const = default;
         };
 
         struct Set {
             Type key;
             bool frozen;
+
+            bool operator==(const Set&) const = default;
         };
 
         struct Map {
             Type key;
             Type value;
             bool frozen;
+
+            bool operator==(const Map&) const = default;
         };
 
         struct Vector {
             Type element;
             U64  count;
             bool frozen;
+
+            bool operator==(const Vector&) const = default;
         };
 
         struct Tuple {
             DynamicArray<Type> elements;
             bool               frozen;
+
+            bool operator==(const Tuple&) const = default;
         };
 
         // @warn the String8 / DynamicArray<String8> fields are non-owning views into the parent
@@ -69,42 +81,12 @@ export namespace cql {
         struct UdtRef {
             UDT* udt;
             bool frozen;
+
+            bool operator==(const UdtRef&) const = default;
         };
 
-        bool operator==(const Type& a, const Type& b);
-
-        inline bool operator==(const List& a, const List& b) {
-            return a.element == b.element && a.frozen == b.frozen;
-        }
-        inline bool operator==(const Set& a, const Set& b) {
-            return a.key == b.key && a.frozen == b.frozen;
-        }
-        inline bool operator==(const Map& a, const Map& b) {
-            return a.key == b.key && a.value == b.value && a.frozen == b.frozen;
-        }
-        inline bool operator==(const Vector& a, const Vector& b) {
-            return a.element == b.element && a.count == b.count && a.frozen == b.frozen;
-        }
-        inline bool operator==(const Tuple& a, const Tuple& b) {
-            if (a.frozen != b.frozen || a.elements.length != b.elements.length) {
-                return false;
-            }
-            for (U64 i = 0; i < a.elements.length; i++) {
-                if (!(a.elements[i] == b.elements[i])) {
-                    return false;
-                }
-            }
-            return true;
-        }
         inline bool operator==(const UDT& a, const UDT& b) {
             return a.keyspace == b.keyspace && a.name == b.name;
-        }
-        inline bool operator==(const UdtRef& a, const UdtRef& b) {
-            return a.udt == b.udt && a.frozen == b.frozen;
-        }
-
-        inline bool operator==(const Type& a, const Type& b) {
-            return a.value == b.value;
         }
 
         inline Type create_basic(Basic d) {
@@ -175,34 +157,48 @@ export namespace cql {
 
             struct Type {
                 HybridTaggedUnion<TypeList<Basic>, TypeList<ListAst, SetAst, MapAst, VectorAst, TupleAst, UdtRef>> value;
+
+                bool operator==(const Type&) const = default;
             };
 
             struct ListAst {
                 Type element;
                 bool frozen;
+
+                bool operator==(const ListAst&) const = default;
             };
             struct SetAst {
                 Type key;
                 bool frozen;
+
+                bool operator==(const SetAst&) const = default;
             };
             struct MapAst {
                 Type key;
                 Type value;
                 bool frozen;
+
+                bool operator==(const MapAst&) const = default;
             };
             struct VectorAst {
                 Type element;
                 U64  count;
                 bool frozen;
+
+                bool operator==(const VectorAst&) const = default;
             };
             struct TupleAst {
                 DynamicArray<Type> elements;
                 bool               frozen;
+
+                bool operator==(const TupleAst&) const = default;
             };
             struct UdtRef {
                 AutoString8 keyspace; // may be empty (defaulted to current keyspace at resolve time)
                 AutoString8 name;
                 bool        frozen;
+
+                bool operator==(const UdtRef&) const = default;
             };
 
             inline Type create_basic(Basic d) {
@@ -239,35 +235,6 @@ export namespace cql {
                 };
             }
 
-            inline bool operator==(const Type& a, const Type& b) {
-                return a.value == b.value;
-            }
-            inline bool operator==(const ListAst& a, const ListAst& b) {
-                return a.element == b.element && a.frozen == b.frozen;
-            }
-            inline bool operator==(const SetAst& a, const SetAst& b) {
-                return a.key == b.key && a.frozen == b.frozen;
-            }
-            inline bool operator==(const MapAst& a, const MapAst& b) {
-                return a.key == b.key && a.value == b.value && a.frozen == b.frozen;
-            }
-            inline bool operator==(const VectorAst& a, const VectorAst& b) {
-                return a.element == b.element && a.count == b.count && a.frozen == b.frozen;
-            }
-            inline bool operator==(const TupleAst& a, const TupleAst& b) {
-                if (a.frozen != b.frozen || a.elements.length != b.elements.length) {
-                    return false;
-                }
-                for (U64 i = 0; i < a.elements.length; i++) {
-                    if (!(a.elements[i] == b.elements[i])) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            inline bool operator==(const UdtRef& a, const UdtRef& b) {
-                return a.keyspace == b.keyspace && a.name == b.name && a.frozen == b.frozen;
-            }
         }
     }
 

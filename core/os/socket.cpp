@@ -98,11 +98,11 @@ namespace plexdb::os {
         return ::connect(fd, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
 
-    bool socket_bind(Handle socket, Array<U8, 4> address, U16 port) {
+    bool socket_bind(Handle socket, IPv4Address address, U16 port) {
         int         fd = handle_to_fd(socket);
         sockaddr_in addr{};
         addr.sin_family      = AF_INET;
-        addr.sin_addr.s_addr = htonl(U32(address[0]) << 24 | U32(address[1]) << 16 | U32(address[2]) << 8 | U32(address[3]));
+        addr.sin_addr.s_addr = memory_cast<U32>(address.octets.values);
         addr.sin_port        = htons(port);
         return ::bind(fd, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
@@ -111,13 +111,11 @@ namespace plexdb::os {
         return ::listen(handle_to_fd(socket), backlog) == 0;
     }
 
-    Optional<Array<U8, 4>> parse_ipv4(const char* text) {
-        in_addr addr{};
-        if (inet_pton(AF_INET, text, &addr) != 1) {
-            return {};
-        }
-        U32 host = ntohl(addr.s_addr);
-        return Array<U8, 4>{U8(host >> 24), U8(host >> 16), U8(host >> 8), U8(host)};
+    U16 socket_local_port(Handle socket) {
+        sockaddr_in addr{};
+        socklen_t   length = sizeof(addr);
+        assert_true_always(::getsockname(handle_to_fd(socket), (sockaddr*)&addr, &length) == 0, "socket is bound");
+        return ntohs(addr.sin_port);
     }
 
     Handle socket_accept(Handle socket) {
@@ -292,11 +290,11 @@ namespace plexdb::os {
         return ::connect(s, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
 
-    bool socket_bind(Handle socket, Array<U8, 4> address, U16 port) {
+    bool socket_bind(Handle socket, IPv4Address address, U16 port) {
         SOCKET      s = handle_to_sock(socket);
         sockaddr_in addr{};
         addr.sin_family      = AF_INET;
-        addr.sin_addr.s_addr = htonl(U32(address[0]) << 24 | U32(address[1]) << 16 | U32(address[2]) << 8 | U32(address[3]));
+        addr.sin_addr.s_addr = memory_cast<U32>(address.octets.values);
         addr.sin_port        = htons(port);
         return ::bind(s, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
@@ -305,13 +303,11 @@ namespace plexdb::os {
         return ::listen(handle_to_sock(socket), backlog) == 0;
     }
 
-    Optional<Array<U8, 4>> parse_ipv4(const char* text) {
-        in_addr addr{};
-        if (InetPtonA(AF_INET, text, &addr) != 1) {
-            return {};
-        }
-        U32 host = ntohl(addr.s_addr);
-        return Array<U8, 4>{U8(host >> 24), U8(host >> 16), U8(host >> 8), U8(host)};
+    U16 socket_local_port(Handle socket) {
+        sockaddr_in addr{};
+        int         length = sizeof(addr);
+        assert_true_always(::getsockname(handle_to_sock(socket), (sockaddr*)&addr, &length) == 0, "socket is bound");
+        return ntohs(addr.sin_port);
     }
 
     Handle socket_accept(Handle socket) {

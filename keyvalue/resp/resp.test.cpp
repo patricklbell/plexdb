@@ -1,7 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <coroutine>
-#include <atomic>
 #include <initializer_list>
 #include <cstring>
 
@@ -18,13 +17,6 @@ using namespace plexdb;
 using namespace keyvalue;
 
 namespace {
-    constexpr int    RESP_TEST_PORT_BASE = 25000;
-    std::atomic<int> port_counter{0};
-
-    int get_unique_port() {
-        return RESP_TEST_PORT_BASE + port_counter.fetch_add(1);
-    }
-
     // ========================================================================
     // client helpers
     // ========================================================================
@@ -131,24 +123,24 @@ namespace {
     }
 
     template<typename ClientFn>
-    void run_test(int port, ClientFn&& client_fn) {
+    void run_test(U16 port, ClientFn&& client_fn) {
         engine::InMemoryEngine eng{};
         run_server_test(
             "resp-client",
             forward<ClientFn>(client_fn),
             [&](auto on_ready, auto& signal_consumer, auto& poll) {
-                resp::run(Array<U8, 4>{127, 0, 0, 1}, (U16)port, eng, on_ready, false, signal_consumer, poll);
+                resp::run(os::IPV4_LOOPBACK, port, eng, on_ready, false, signal_consumer, poll);
             }
         );
     }
 }
 
 TEST_CASE("RESP PING", "[keyvalue.resp]") {
-    int port = get_unique_port();
+    U16 port = free_port();
     run_test(port, [port](os::Notifier& interrupt) {
         os::Socket client{os::socket_open()};
         os::socket_set_timeout(client, 2000);
-        CHECK(os::socket_connect(client, "127.0.0.1", (U16)port));
+        CHECK(os::socket_connect(client, "127.0.0.1", port));
 
         auto cmd = make_resp({"PING"});
         send_cmd(client, cmd);
@@ -167,11 +159,11 @@ TEST_CASE("RESP PING", "[keyvalue.resp]") {
 }
 
 TEST_CASE("RESP SET and GET", "[keyvalue.resp]") {
-    int port = get_unique_port();
+    U16 port = free_port();
     run_test(port, [port](os::Notifier& interrupt) {
         os::Socket client{os::socket_open()};
         os::socket_set_timeout(client, 2000);
-        CHECK(os::socket_connect(client, "127.0.0.1", (U16)port));
+        CHECK(os::socket_connect(client, "127.0.0.1", port));
 
         send_cmd(client, make_resp({"SET", "foo", "bar"}));
         auto r = recv_resp(client);
@@ -193,11 +185,11 @@ TEST_CASE("RESP SET and GET", "[keyvalue.resp]") {
 }
 
 TEST_CASE("RESP DEL and EXISTS", "[keyvalue.resp]") {
-    int port = get_unique_port();
+    U16 port = free_port();
     run_test(port, [port](os::Notifier& interrupt) {
         os::Socket client{os::socket_open()};
         os::socket_set_timeout(client, 2000);
-        CHECK(os::socket_connect(client, "127.0.0.1", (U16)port));
+        CHECK(os::socket_connect(client, "127.0.0.1", port));
 
         send_cmd(client, make_resp({"SET", "k1", "v1"}));
         recv_resp(client);
@@ -224,11 +216,11 @@ TEST_CASE("RESP DEL and EXISTS", "[keyvalue.resp]") {
 }
 
 TEST_CASE("RESP MSET and MGET", "[keyvalue.resp]") {
-    int port = get_unique_port();
+    U16 port = free_port();
     run_test(port, [port](os::Notifier& interrupt) {
         os::Socket client{os::socket_open()};
         os::socket_set_timeout(client, 2000);
-        CHECK(os::socket_connect(client, "127.0.0.1", (U16)port));
+        CHECK(os::socket_connect(client, "127.0.0.1", port));
 
         send_cmd(client, make_resp({"MSET", "a", "1", "b", "2", "c", "3"}));
         auto r = recv_resp(client);
@@ -249,11 +241,11 @@ TEST_CASE("RESP MSET and MGET", "[keyvalue.resp]") {
 }
 
 TEST_CASE("RESP KEYS and SCAN", "[keyvalue.resp]") {
-    int port = get_unique_port();
+    U16 port = free_port();
     run_test(port, [port](os::Notifier& interrupt) {
         os::Socket client{os::socket_open()};
         os::socket_set_timeout(client, 2000);
-        CHECK(os::socket_connect(client, "127.0.0.1", (U16)port));
+        CHECK(os::socket_connect(client, "127.0.0.1", port));
 
         send_cmd(client, make_resp({"MSET", "user:1", "alice", "user:2", "bob", "other", "x"}));
         recv_resp(client);
@@ -275,11 +267,11 @@ TEST_CASE("RESP KEYS and SCAN", "[keyvalue.resp]") {
 }
 
 TEST_CASE("RESP SET NX and XX flags", "[keyvalue.resp]") {
-    int port = get_unique_port();
+    U16 port = free_port();
     run_test(port, [port](os::Notifier& interrupt) {
         os::Socket client{os::socket_open()};
         os::socket_set_timeout(client, 2000);
-        CHECK(os::socket_connect(client, "127.0.0.1", (U16)port));
+        CHECK(os::socket_connect(client, "127.0.0.1", port));
 
         send_cmd(client, make_resp({"SET", "nx_key", "first", "NX"}));
         auto r = recv_resp(client);
@@ -305,11 +297,11 @@ TEST_CASE("RESP SET NX and XX flags", "[keyvalue.resp]") {
 }
 
 TEST_CASE("RESP QUIT closes connection", "[keyvalue.resp]") {
-    int port = get_unique_port();
+    U16 port = free_port();
     run_test(port, [port](os::Notifier& interrupt) {
         os::Socket client{os::socket_open()};
         os::socket_set_timeout(client, 2000);
-        CHECK(os::socket_connect(client, "127.0.0.1", (U16)port));
+        CHECK(os::socket_connect(client, "127.0.0.1", port));
 
         send_cmd(client, make_resp({"QUIT"}));
         auto r = recv_resp(client);
@@ -321,11 +313,11 @@ TEST_CASE("RESP QUIT closes connection", "[keyvalue.resp]") {
 }
 
 TEST_CASE("RESP pipelining", "[keyvalue.resp]") {
-    int port = get_unique_port();
+    U16 port = free_port();
     run_test(port, [port](os::Notifier& interrupt) {
         os::Socket client{os::socket_open()};
         os::socket_set_timeout(client, 2000);
-        CHECK(os::socket_connect(client, "127.0.0.1", (U16)port));
+        CHECK(os::socket_connect(client, "127.0.0.1", port));
 
         AutoString8 batch;
         batch += make_resp({"SET", "pipe1", "a"});
@@ -348,11 +340,11 @@ TEST_CASE("RESP pipelining", "[keyvalue.resp]") {
 }
 
 TEST_CASE("RESP inline command", "[keyvalue.resp]") {
-    int port = get_unique_port();
+    U16 port = free_port();
     run_test(port, [port](os::Notifier& interrupt) {
         os::Socket client{os::socket_open()};
         os::socket_set_timeout(client, 2000);
-        CHECK(os::socket_connect(client, "127.0.0.1", (U16)port));
+        CHECK(os::socket_connect(client, "127.0.0.1", port));
 
         send_cmd(client, "PING\r\n");
         auto r = recv_resp(client);

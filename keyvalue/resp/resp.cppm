@@ -22,7 +22,7 @@ export namespace keyvalue::resp {
     concept OnReady = requires(F f) { f(); };
 
     Optional<String8> run(
-        Array<U8, 4>        address,
+        os::IPv4Address     address,
         U16                 port,
         Engine auto&        engine,
         const OnReady auto& on_ready_callback,

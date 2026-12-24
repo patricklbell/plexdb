@@ -41,9 +41,6 @@ export namespace plexdb {
             constexpr bool operator==(const Iterator& other) const {
                 return curr == other.curr;
             }
-            constexpr bool operator!=(const Iterator& other) const {
-                return curr != other.curr;
-            }
         };
 
         struct ConstIterator {
@@ -70,9 +67,6 @@ export namespace plexdb {
 
             constexpr bool operator==(const ConstIterator& other) const {
                 return curr == other.curr;
-            }
-            constexpr bool operator!=(const ConstIterator& other) const {
-                return curr != other.curr;
             }
         };
 
@@ -184,10 +178,6 @@ export namespace plexdb {
             return true;
         }
 
-        constexpr bool operator!=(const Array& other) const {
-            return !(*this == other);
-        }
-
         // ====================================================================
         // Fill
         // ====================================================================
@@ -230,6 +220,15 @@ export namespace plexdb {
         using Base = Array<T, N>;
         U64 cap    = 0;
 
+        constexpr CappedArray() = default;
+
+        template<typename... Ts>
+            requires(sizeof...(Ts) >= 1 && sizeof...(Ts) <= N && (ConvertibleTo<const Ts&, T> && ...))
+        constexpr CappedArray(const Ts&... elements)
+            : Base(static_cast<T>(elements)...)
+            , cap(sizeof...(Ts)) {
+        }
+
         // ====================================================================
         // Iteration
         // ====================================================================
@@ -248,13 +247,13 @@ export namespace plexdb {
         // ====================================================================
         template<typename I>
         constexpr T& operator[](I i) noexcept {
-            assert_true(U64(i) < cap, "out of range");
+            assert_true(i >= 0 && static_cast<U64>(i) < cap, "out of range");
             return Base::operator[](i);
         }
 
         template<typename I>
         constexpr const T& operator[](I i) const noexcept {
-            assert_true(U64(i) < cap, "out of range");
+            assert_true(i >= 0 && static_cast<U64>(i) < cap, "out of range");
             return Base::operator[](i);
         }
 
@@ -273,9 +272,17 @@ export namespace plexdb {
         // ====================================================================
         // Comparison
         // ====================================================================
-        // @todo
-        constexpr bool operator==(const CappedArray& other) const = delete;
-        constexpr bool operator!=(const CappedArray& other) const = delete;
+        constexpr bool operator==(const CappedArray& other) const {
+            if (cap != other.cap) {
+                return false;
+            }
+            for (U64 i = 0; i < cap; ++i) {
+                if (!(this->values[i] == other.values[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
     };
 
     template<typename T, U64 N>
@@ -351,9 +358,6 @@ export namespace plexdb {
 
             bool operator==(const Iterator& other) const {
                 return curr == other.curr;
-            }
-            bool operator!=(const Iterator& other) const {
-                return !(*this == other);
             }
         };
 
@@ -510,9 +514,6 @@ export namespace plexdb {
 
             bool operator==(const Iterator& other) const {
                 return curr == other.curr;
-            }
-            bool operator!=(const Iterator& other) const {
-                return !(*this == other);
             }
         };
 
@@ -676,9 +677,6 @@ export namespace plexdb {
             bool operator==(const Iterator& other) const {
                 return node == other.node;
             }
-            bool operator!=(const Iterator& other) const {
-                return !(*this == other);
-            }
         };
 
         Iterator begin() noexcept {
@@ -759,9 +757,6 @@ export namespace plexdb {
             }
             bool operator==(const Iterator& other) const {
                 return idx == other.idx;
-            }
-            bool operator!=(const Iterator& other) const {
-                return idx != other.idx;
             }
 
             void skip_empty() {
@@ -865,10 +860,6 @@ export namespace plexdb {
         constexpr bool operator==(const OccupancyArray& other) const {
             return this->array == other.array && this->occupancy == other.occupancy;
         }
-
-        constexpr bool operator!=(const OccupancyArray& other) const {
-            return !(*this == other);
-        }
     };
 
     template<typename T, U64 element_count, typename O, typename I>
@@ -966,9 +957,6 @@ export namespace plexdb {
 
             bool operator==(const Iterator& other) const {
                 return this->map == other.map && this->slot_idx == other.slot_idx;
-            }
-            bool operator!=(const Iterator& other) const {
-                return !(*this == other);
             }
         };
 

@@ -67,7 +67,7 @@ namespace {
         engine::Database database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}};
 
         Database() {
-            run_test_task(create_test_pager(pager, pager::pager_files(db, os::Handle(wal)), 4_kb, pager::Config{.checkpoint_interval = MAX_U64}));
+            run_test_task(create_test_pager(pager, {.db = db, .wal = {wal}, .config = {.checkpoint_interval = MAX_U64}}));
             run_test_task(engine::create_database(pager));
             run_test_task(engine::load_schema(database));
         }

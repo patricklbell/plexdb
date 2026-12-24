@@ -169,7 +169,7 @@ namespace cql::engine {
         const schema::Table& tbl    = schema::store::builtin_table(schema.version->schema, S::TABLE);
         row_store::Row       row    = row_store::empty_row(tbl);
         column_types::Inet   coordinator;
-        coordinator.v4 = database.node.address;
+        coordinator.v4 = database.node.address.octets;
         DynamicMap<NestedColumnValue, NestedColumnValue> parameters;
         for (const auto& p : trace.parameters) {
             insert(parameters, NestedColumnValue{ColumnValue{AutoString8(p.first)}}, NestedColumnValue{ColumnValue{AutoString8(p.second)}});
@@ -190,7 +190,7 @@ namespace cql::engine {
         for (const TraceEvent& event : trace.events) {
             row_store::Row     e = row_store::empty_row(table);
             column_types::Inet source;
-            source.v4            = database.node.address;
+            source.v4            = database.node.address.octets;
             e[E::session_id]     = ColumnValue{trace.id};
             e[E::event_id]       = ColumnValue{event.id};
             e[E::activity]       = ColumnValue{AutoString8(event.activity)};

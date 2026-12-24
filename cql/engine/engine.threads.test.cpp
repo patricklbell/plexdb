@@ -70,7 +70,7 @@ namespace {
         os::Handle file = os::file_tmp();
         os::Handle wal  = os::file_tmp();
         Pager      p;
-        aio::run(poll, pager::open(p, io, pager::pager_files(file, wal), TEST_PAGER_CONFIG), consumer);
+        aio::run(poll, pager::open(p, io, {.db = file, .wal = {wal}, .config = TEST_PAGER_CONFIG}), consumer);
         aio::run(poll, engine::create_database(p), consumer);
 
         // @note heap: the prepared cache is large for a thread stack

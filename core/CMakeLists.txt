@@ -88,6 +88,7 @@ target_sources(plexdb_core
             dynamic/shared.cppm
             dynamic/shared_list.cppm
             dynamic/tagged_union.cppm
+            net/ipv4.cppm
             os/aio.cppm
             os/core.cppm
             os/os.cppm
@@ -128,6 +129,7 @@ target_sources(plexdb_core
         blob/implementations/blob.paged.detail.cpp
         debug/debug.cpp
         directory/directory.cpp
+        net/ipv4.cpp
         os/aio.cpp
         os/core.cpp
         os/signal.cpp

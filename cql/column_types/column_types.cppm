@@ -23,44 +23,17 @@ export namespace cql::column_types {
         static constexpr U64 length = 16_u64;
         Array<U8, length>    value;
 
-        bool operator==(const UUID& o) const {
-            for (U64 i = 0; i < length; i++) {
-                if (value[i] != o.value[i]) {
-                    return false;
-                }
-            }
-            return true;
-        }
+        bool operator==(const UUID&) const = default;
     };
     struct Hex {
         DynamicArray<U8> value;
 
-        bool operator==(const Hex& o) const {
-            if (value.length != o.value.length) {
-                return false;
-            }
-            for (U64 i = 0; i < value.length; i++) {
-                if (value[i] != o.value[i]) {
-                    return false;
-                }
-            }
-            return true;
-        }
+        bool operator==(const Hex&) const = default;
     };
     struct Blob {
         DynamicArray<U8> value;
 
-        bool operator==(const Blob& o) const {
-            if (value.length != o.value.length) {
-                return false;
-            }
-            for (U64 i = 0; i < value.length; i++) {
-                if (value[i] != o.value[i]) {
-                    return false;
-                }
-            }
-            return true;
-        }
+        bool operator==(const Blob&) const = default;
     };
 
     struct Inet {
@@ -109,57 +82,30 @@ export namespace cql::column_types {
             return *this;
         }
         bool operator==(const Inet& o) const {
-            if (is_v6 != o.is_v6) {
-                return false;
-            }
-            if (is_v6) {
-                for (int i = 0; i < 16; i++) {
-                    if (v6[i] != o.v6[i]) {
-                        return false;
-                    }
-                }
-            } else {
-                for (int i = 0; i < 4; i++) {
-                    if (v4[i] != o.v4[i]) {
-                        return false;
-                    }
-                }
-            }
-            return true;
+            return is_v6 == o.is_v6 && (is_v6 ? v6 == o.v6 : v4 == o.v4);
         }
     };
 
     struct VarInt {
         bool             negative = false;
         DynamicArray<U8> magnitude; // big-endian bytes
-        bool             operator==(const VarInt& o) const {
-            if (negative != o.negative || magnitude.length != o.magnitude.length) {
-                return false;
-            }
-            for (U64 i = 0; i < magnitude.length; i++) {
-                if (magnitude[i] != o.magnitude[i]) {
-                    return false;
-                }
-            }
-            return true;
-        }
+
+        bool operator==(const VarInt&) const = default;
     };
 
     struct Decimal {
         S32    scale = 0;
         VarInt unscaled;
-        bool   operator==(const Decimal& o) const {
-            return scale == o.scale && unscaled == o.unscaled;
-        }
+
+        bool operator==(const Decimal&) const = default;
     };
 
     struct Duration {
-        S32  months      = 0;
-        S32  days        = 0;
-        S64  nanoseconds = 0;
-        bool operator==(const Duration& o) const {
-            return months == o.months && days == o.days && nanoseconds == o.nanoseconds;
-        }
+        S32 months      = 0;
+        S32 days        = 0;
+        S64 nanoseconds = 0;
+
+        bool operator==(const Duration&) const = default;
     };
 
     inline U64 hash(const UUID& uuid) {

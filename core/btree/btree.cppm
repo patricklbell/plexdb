@@ -57,9 +57,6 @@ export namespace plexdb::btree {
         bool operator==(const Iterator& other) const {
             return impl == other.impl;
         }
-        bool operator!=(const Iterator& other) const {
-            return !(*this == other);
-        }
     };
 
     // ========================================================================

@@ -5,6 +5,7 @@
 
 import plexdb.base;
 import plexdb.debug;
+import plexdb.net.ipv4;
 import plexdb.os;
 import plexdb.aio;
 import plexdb.argparse;
@@ -63,9 +64,9 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    U16                    port           = u16_from_str(argparse::get_option(args, port_arg));
-    bool                   no_uring       = argparse::has_flag(args, no_uring_arg);
-    Optional<Array<U8, 4>> listen_address = os::parse_ipv4(AutoString8(argparse::get_option(args, address_arg)).c_str);
+    U16                       port           = u16_from_str(argparse::get_option(args, port_arg));
+    bool                      no_uring       = argparse::has_flag(args, no_uring_arg);
+    Optional<os::IPv4Address> listen_address = net::parse_ipv4(argparse::get_option(args, address_arg));
     if (!listen_address) {
         println("Invalid listen address");
         return 1;

@@ -35,10 +35,10 @@ namespace plexdb::pager {
         co_await aio::file_sync(*storage.io, storage.db);
         storage.page_size = page_size;
 
-        // @todo group awaits
-        for (U64 idx = 0; idx < storage.wals.cap; idx++) {
-            co_await wal::create(storage.wals[idx], *storage.io, page_size, idx + 1);
-        }
+        U64 generation = 0;
+        co_await coroutine::when_all(TArrayView<Wal, U64>(storage.wals), [&](Wal& wal) {
+            return wal::create(wal, *storage.io, page_size, ++generation);
+        });
         storage.active = 0;
     }
 
@@ -59,31 +59,39 @@ namespace plexdb::pager {
         }
     }
 
+    struct WalKey {
+        U32           wal_idx;
+        Optional<U64> generation; // absent for a file still to create
+    };
+
+    static coroutine::Task<> load_wal(Storage& storage, WalKey& key) {
+        Wal&            wal = storage.wals[key.wal_idx];
+        wal::LoadResult res = co_await wal::load(wal, *storage.io, storage.page_size);
+        assert_true_always(res != wal::LoadResult::Unsupported, "WAL was written by another format version: checkpoint it with the build that wrote it, or delete it if the database was shut down cleanly");
+        assert_true_always(res != wal::LoadResult::Corrupt, "WAL is corrupt: committed records or its current header were damaged after they were written");
+        if (res == wal::LoadResult::Loaded) {
+            key.generation = wal.header.generation;
+        }
+    }
+
     static coroutine::Task<> recover(Storage& storage) {
         aio::FileIOContext& io = *storage.io;
 
-        struct Key {
-            Optional<U64> generation; // absent for a file still to create
-            U32           wal_idx;
-        };
-        Array<Key, MAX_WAL_FILE_COUNT> keys{};
+        CappedArray<WalKey, MAX_WAL_FILE_COUNT> keys;
         for (U32 wal_idx = 0; wal_idx < storage.wals.cap; wal_idx++) {
-            Wal&            wal = storage.wals[wal_idx];
-            wal::LoadResult res = co_await wal::load(wal, io, storage.page_size);
-            assert_true_always(res != wal::LoadResult::Unsupported, "WAL was written by another format version: checkpoint it with the build that wrote it, or delete it if the database was shut down cleanly");
-            assert_true_always(res != wal::LoadResult::Corrupt, "WAL is corrupt: committed records or its current header were damaged after they were written");
-            keys[wal_idx] = {.generation = res == wal::LoadResult::Loaded ? Optional<U64>{wal.header.generation} : Optional<U64>{}, .wal_idx = wal_idx};
+            push_back(keys, WalKey{.wal_idx = wal_idx, .generation = {}});
         }
+        co_await coroutine::when_all(TArrayView<WalKey, U64>(keys), [&](WalKey& key) { return load_wal(storage, key); });
 
         // lowest generation first, so newer frames overwrite older; files still to create last
-        sort::sort(TArrayView<Key, U64>{keys.values, storage.wals.cap}, [](const Key& a, const Key& b) {
+        sort::sort(TArrayView<WalKey, U64>(keys), [](const WalKey& a, const WalKey& b) {
             return a.generation && (!b.generation || *a.generation < *b.generation);
         });
 
         U64  generation = 0;
         bool needs_sync = false;
-        for (U32 key_idx = 0; key_idx < storage.wals.cap; key_idx++) {
-            Key& key = keys[key_idx];
+        for (U32 key_idx = 0; key_idx < keys.cap; key_idx++) {
+            WalKey& key = keys[key_idx];
             if (!key.generation) {
                 continue;
             }
@@ -103,9 +111,9 @@ namespace plexdb::pager {
 
         // @note always reset, even with nothing committed, so a new generation never follows stale
         // records; oldest first, so a crash in between cannot leave it to replay over a newer one
-        for (U32 key_idx = 0; key_idx < storage.wals.cap; key_idx++) {
-            Key& key = keys[key_idx];
-            Wal& wal = storage.wals[key.wal_idx];
+        for (U32 key_idx = 0; key_idx < keys.cap; key_idx++) {
+            WalKey& key = keys[key_idx];
+            Wal&    wal = storage.wals[key.wal_idx];
             generation += 1;
             if (key.generation) {
                 co_await wal::reset(wal, io, generation);
@@ -124,17 +132,19 @@ namespace plexdb::pager {
         aio::file_resize(*storage.io, storage.db, writer.extent * storage.page_size);
     }
 
-    coroutine::Task<bool> open(Pager& p, aio::FileIOContext& io, PagerFiles files, Config config) {
+    coroutine::Task<bool> open(Pager& p, aio::FileIOContext& io, PagerOptions options) {
         assert_true(p.storage.io == nullptr, "pager opened twice");
-        wal::Sizing sizing = {.initial_bytes = config.wal_initial_bytes};
-        p.config           = config;
-        p.storage.io       = &io;
-        p.storage.db       = files.db;
-        for (os::Handle wal : files.wal) {
+        assert_true_always(options.wal.cap > 0, "a pager needs at least one WAL file");
+        const Config& config = options.config;
+        wal::Sizing   sizing = {.initial_bytes = config.wal_initial_bytes};
+        p.config             = config;
+        p.storage.io         = &io;
+        p.storage.db         = options.db;
+        for (os::Handle wal : options.wal) {
             emplace_back(p.storage.wals, Wal{.file = wal, .sizing = sizing});
         }
 
-        bool created = aio::file_size(io, files.db) == 0;
+        bool created = aio::file_size(io, options.db) == 0;
         if (created) {
             co_await format(p.storage, config.page_size);
         } else {

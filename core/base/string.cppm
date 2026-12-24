@@ -54,18 +54,27 @@ export namespace plexdb {
         String8(const char* in_c_str);
         String8(const AutoString8& str);
 
+        // @note implicit so a string passes directly to C APIs. The price is that the compiler also
+        // offers the pointer's operators, which ignore the length: every one of them is defined for
+        // the text or deleted, here and below
         constexpr operator const char*() const {
             return this->data;
         }
+        explicit operator bool() const = delete;
 
         const char* c_str() const;
+
+        char operator[](U64 i) const {
+            assert_true(i < this->length, "out of range");
+            return this->data[i];
+        }
     };
 
-    bool operator==(const String8& a, const String8& b);
-    bool operator==(const char* a, const String8& b);
-    // Byte-wise lexicographic, a prefix first.
-    // @note declared so that `<` does not compare the strings' pointers through `const char*`
-    bool operator<(const String8& a, const String8& b);
+    // Bytes are compared as unsigned, and a prefix orders first.
+    bool                 operator==(const String8& a, const String8& b);
+    bool                 operator==(const String8& a, const char* b);
+    std::strong_ordering operator<=>(const String8& a, const String8& b);
+    std::strong_ordering operator<=>(const String8& a, const char* b);
 
     Optional<U64> find(const String8& str, char c);
     bool          contains(String8 haystack, String8 needle);
@@ -92,12 +101,41 @@ export namespace plexdb {
 
         AutoString8& operator+=(const String8& rhs);
 
+        // @note implicit for the same reason, and at the same price, as String8's
         operator const char*() const;
+        explicit operator bool() const = delete;
+
+        char& operator[](U64 i) {
+            assert_true(i < this->length, "out of range");
+            return this->c_str[i];
+        }
+        char operator[](U64 i) const {
+            assert_true(i < this->length, "out of range");
+            return this->c_str[i];
+        }
 
         bool operator==(const String8& b) const;
         bool operator==(const char* b) const;
         bool operator==(const AutoString8& b) const;
+
+        std::strong_ordering operator<=>(const String8& b) const;
+        std::strong_ordering operator<=>(const char* b) const;
+        std::strong_ordering operator<=>(const AutoString8& b) const;
     };
+
+    template<typename T>
+    concept IsString8 = Either<T, String8, AutoString8>;
+
+    template<IsString8 S, Integer I>
+    void operator+(const S&, I) = delete;
+    template<IsString8 S, Integer I>
+    void operator+(I, const S&) = delete;
+    template<IsString8 S, Integer I>
+    void operator-(const S&, I) = delete;
+    template<IsString8 A, IsString8 B>
+    void operator-(const A&, const B&) = delete;
+    template<IsString8 S>
+    void operator*(const S&) = delete;
 
     void resize(AutoString8& str, U64 size);
     void push_back(AutoString8& str, const char& c);

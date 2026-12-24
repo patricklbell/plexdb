@@ -20,7 +20,7 @@ namespace cql::engine {
 
     static ColumnValue address_of(const LocalNode& node) {
         Inet address;
-        address.v4 = node.address;
+        address.v4 = node.address.octets;
         return ColumnValue{move(address)};
     }
 

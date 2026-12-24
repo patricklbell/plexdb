@@ -86,12 +86,7 @@ namespace {
     struct MetricKey {
         uint32_t producer_id;
         uint32_t stat_id;
-        bool     operator<(const MetricKey& o) const {
-            if (producer_id != o.producer_id) {
-                return producer_id < o.producer_id;
-            }
-            return stat_id < o.stat_id;
-        }
+        auto     operator<=>(const MetricKey&) const = default;
     };
 
     struct Instrument {

@@ -151,6 +151,18 @@ export namespace plexdb {
                 plexdb::push_back(*this, v);
             }
         }
+
+        bool operator==(const DynamicArray& other) const {
+            if (length != other.length) {
+                return false;
+            }
+            for (Size i = 0; i < length; ++i) {
+                if (!(ptr[i] == other.ptr[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
     };
 
     template<typename T, typename Size>
@@ -307,9 +319,7 @@ export namespace plexdb {
             U64               slot_idx = 0;
             U64               pair_idx = 0;
 
-            bool operator!=(const Iterator& other) const {
-                return map != other.map || slot_idx != other.slot_idx || pair_idx != other.pair_idx;
-            }
+            bool operator==(const Iterator&) const = default;
 
             Pair<K, V>& operator*() {
                 return map->slots[slot_idx][pair_idx];
@@ -336,9 +346,7 @@ export namespace plexdb {
             U64                     slot_idx = 0;
             U64                     pair_idx = 0;
 
-            bool operator!=(const ConstIterator& other) const {
-                return map != other.map || slot_idx != other.slot_idx || pair_idx != other.pair_idx;
-            }
+            bool operator==(const ConstIterator&) const = default;
 
             const Pair<K, V>& operator*() const {
                 return map->slots[slot_idx][pair_idx];
@@ -620,9 +628,7 @@ export namespace plexdb {
             U64            slot_idx = 0;
             U64            key_idx  = 0;
 
-            bool operator!=(const Iterator& other) const {
-                return set != other.set || slot_idx != other.slot_idx || key_idx != other.key_idx;
-            }
+            bool operator==(const Iterator&) const = default;
 
             K& operator*() {
                 return set->slots[slot_idx][key_idx];
@@ -650,9 +656,7 @@ export namespace plexdb {
             U64                  slot_idx = 0;
             U64                  key_idx  = 0;
 
-            bool operator!=(const ConstIterator& other) const {
-                return set != other.set || slot_idx != other.slot_idx || key_idx != other.key_idx;
-            }
+            bool operator==(const ConstIterator&) const = default;
 
             const K& operator*() const {
                 return set->slots[slot_idx][key_idx];

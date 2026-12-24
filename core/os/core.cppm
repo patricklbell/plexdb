@@ -19,9 +19,6 @@ export namespace plexdb::os {
     constexpr inline bool operator==(Handle a, Handle b) {
         return a.u64[0] == b.u64[0];
     }
-    constexpr inline bool operator!=(Handle a, Handle b) {
-        return a.u64[0] != b.u64[0];
-    }
     constexpr inline U64 hash(Handle h) {
         return plexdb::hash(h.u64[0]);
     }
@@ -173,7 +170,7 @@ export namespace plexdb::os {
         File& operator=(File&& other) noexcept;
 
         operator Handle() const;
-        operator bool() const {
+        explicit operator bool() const {
             return !os::is_zero_handle(this->handle);
         }
     };

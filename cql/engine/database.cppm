@@ -5,6 +5,7 @@ module;
 export module cql.engine.database;
 
 import plexdb.base;
+import plexdb.os;
 import plexdb.coroutine;
 import plexdb.pager;
 
@@ -61,8 +62,8 @@ export namespace cql::engine {
     // The node serving the database: the address and port it listens on, which system.local
     // reports.
     struct LocalNode {
-        Array<U8, 4> address     = {127, 0, 0, 1};
-        U16          native_port = 9042;
+        os::IPv4Address address     = os::IPV4_LOOPBACK;
+        U16             native_port = 9042;
     };
 
     // Hands out write timestamps, in microseconds, each greater than the last: with one writer at a

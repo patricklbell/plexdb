@@ -30,9 +30,6 @@ export namespace cql {
         bool operator==(const ColumnIterator& other) const {
             return (table == nullptr && other.table == nullptr) || (table == other.table && current_column_idx == other.current_column_idx);
         }
-        bool operator!=(const ColumnIterator& other) const {
-            return !(*this == other);
-        }
 
         friend coroutine::Task<> load(ColumnIterator& it, pager::ReadHandle tx, const schema::Table* table, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes);
 
@@ -127,9 +124,6 @@ export namespace cql {
         bool operator==(const RowIterator& other) const {
             assert_true(table == other.table || table == nullptr || other.table == nullptr, "invalid iterator comparison");
             return partition_it == other.partition_it;
-        }
-        bool operator!=(const RowIterator& other) const {
-            return !(*this == other);
         }
     };
 

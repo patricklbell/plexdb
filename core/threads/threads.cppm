@@ -40,7 +40,7 @@ export namespace plexdb::threads {
         operator os::Handle() const {
             return handle;
         }
-        operator bool() const;
+        explicit operator bool() const;
     };
 
     Thread launch(AutoFunctor<void()> fn, const char* name = nullptr);

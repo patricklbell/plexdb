@@ -10,25 +10,18 @@ import plexdb.aio;
 import plexdb.coroutine;
 
 export namespace plexdb::pager {
-    // @note files are owned by the caller
-    struct PagerFiles {
-        os::Handle db = os::zero_handle();
-        // @note more than one hides a checkpoint's latency from commits
+    // @note the files are owned by the caller
+    struct PagerOptions {
+        os::Handle db;
+        // @note at least one; more than one hides a checkpoint's latency from commits
         CappedArray<os::Handle, MAX_WAL_FILE_COUNT> wal;
+        Config                                      config = {};
     };
 
-    template<typename... Wal>
-    PagerFiles pager_files(os::Handle db, const Wal&... wal) {
-        static_assert(sizeof...(Wal) >= 1 && sizeof...(Wal) <= MAX_WAL_FILE_COUNT, "a pager takes one WAL file up to MAX_WAL_FILE_COUNT");
-        PagerFiles files{.db = db, .wal = {}};
-        (push_back(files.wal, os::Handle(wal)), ...);
-        return files;
-    }
-
-    // Opens the database, recovering the WAL, or formats `files.db` as a new database when it is
+    // Opens the database, recovering the WAL, or formats `options.db` as a new database when it is
     // empty. Returns true when it formatted one.
     // @note `io` must outlive the pager
-    coroutine::Task<bool> open(Pager& pager, aio::FileIOContext& io, PagerFiles files, Config config = {});
+    coroutine::Task<bool> open(Pager& pager, aio::FileIOContext& io, PagerOptions options);
     // ends the write transaction, if any, and waits for background work; no reader may be active
     coroutine::Task<> close(Pager& pager);
 

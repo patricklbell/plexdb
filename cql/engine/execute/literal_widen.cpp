@@ -4,6 +4,7 @@ module;
 module cql.engine.execute.literal_widen;
 
 import plexdb.base;
+import plexdb.net.ipv4;
 import plexdb.os;
 import plexdb.dynamic.containers;
 import cql.column_types;
@@ -149,33 +150,6 @@ namespace cql {
         return decimal_from_chars(buf, res.ptr);
     }
 
-    static bool parse_ipv4(String8 s, U8 out[4]) {
-        U64 i = 0;
-        for (int part = 0; part < 4; part++) {
-            if (part > 0) {
-                if (i >= s.length || s.data[i] != '.') {
-                    return false;
-                }
-                i++;
-            }
-            if (i >= s.length || s.data[i] < '0' || s.data[i] > '9') {
-                return false;
-            }
-            U32 val     = 0;
-            U32 ndigits = 0;
-            while (i < s.length && s.data[i] >= '0' && s.data[i] <= '9') {
-                val = val * 10 + U32(s.data[i] - '0');
-                i++;
-                ndigits++;
-                if (ndigits > 3 || val > 255) {
-                    return false;
-                }
-            }
-            out[part] = U8(val);
-        }
-        return i == s.length;
-    }
-
     // Standard colon-hex form with at most one "::" compression run. Does not support the
     // embedded-IPv4 suffix form (e.g. "::ffff:192.168.1.1").
     static bool parse_ipv6(String8 s, U8 out[16]) {
@@ -269,9 +243,9 @@ namespace cql {
     }
 
     Optional<Inet> inet_from_string(String8 s) {
-        Inet v4{};
-        if (parse_ipv4(s, &v4.v4[0])) {
-            v4.is_v6 = false;
+        if (Optional<os::IPv4Address> address = net::parse_ipv4(s)) {
+            Inet v4{};
+            v4.v4 = address->octets;
             return v4;
         }
         Inet v6{};

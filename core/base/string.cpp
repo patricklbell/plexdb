@@ -57,24 +57,23 @@ namespace plexdb {
         }
         return true;
     }
-    bool operator<(const String8& a, const String8& b) {
-        U64 n = min(a.length, b.length);
-        for (U64 i = 0; i < n; i++) {
-            if (a.data[i] != b.data[i]) {
-                return U8(a.data[i]) < U8(b.data[i]);
-            }
-        }
-        return a.length < b.length;
+    std::strong_ordering operator<=>(const String8& a, const String8& b) {
+        U64 shared = min(a.length, b.length);
+        S32 order  = shared > 0 ? os::memory_compare(a.data, b.data, shared) : 0;
+        return order != 0 ? order <=> 0 : a.length <=> b.length;
+    }
+    std::strong_ordering operator<=>(const String8& a, const char* b) {
+        return a <=> String8(b);
     }
 
-    bool operator==(const char* a, const String8& b) {
+    bool operator==(const String8& a, const char* b) {
         U64 i = 0;
-        for (; a[i] != '\0' && i < b.length; i++) {
-            if (a[i] != b.data[i]) {
+        for (; b[i] != '\0' && i < a.length; i++) {
+            if (a.data[i] != b[i]) {
                 return false;
             }
         }
-        return i == b.length && a[i] == '\0';
+        return i == a.length && b[i] == '\0';
     }
 
     Optional<U64> find(const String8& str, char c) {
@@ -173,31 +172,24 @@ namespace plexdb {
     }
 
     bool AutoString8::operator==(const String8& b) const {
-        if (this->length != b.length) {
-            return false;
-        }
-
-        for (U64 i = 0; i < b.length; i++) {
-            if (b.data[i] != this->c_str[i]) {
-                return false;
-            }
-        }
-        return true;
+        return String8(*this) == b;
     }
     bool AutoString8::operator==(const char* b) const {
-        return strcmp(this->c_str, b) == 0;
+        return String8(*this) == b;
     }
     bool AutoString8::operator==(const AutoString8& b) const {
-        if (this->length != b.length) {
-            return false;
-        }
-        for (U64 i = 0; i < this->length; i++) {
-            if (this->c_str[i] != b.c_str[i]) {
-                return false;
-            }
-        }
-        return true;
+        return String8(*this) == String8(b);
     }
+    std::strong_ordering AutoString8::operator<=>(const String8& b) const {
+        return String8(*this) <=> b;
+    }
+    std::strong_ordering AutoString8::operator<=>(const char* b) const {
+        return String8(*this) <=> b;
+    }
+    std::strong_ordering AutoString8::operator<=>(const AutoString8& b) const {
+        return String8(*this) <=> String8(b);
+    }
+
     U64 hash(const AutoString8& s) {
         U64 result = XXHash64::hash(s.c_str, s.length, 0);
         return result | (result == 0);

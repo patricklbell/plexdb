@@ -1,5 +1,4 @@
 module;
-#include <atomic>
 #include <coroutine>
 
 module cql.test_helpers;
@@ -12,6 +11,7 @@ import plexdb.coroutine;
 import plexdb.dynamic.containers;
 
 import plexdb.test.pager_helpers;
+import plexdb.test.server_helpers;
 
 import cql.engine;
 import cql.crc;
@@ -22,10 +22,6 @@ using namespace cql;
 using namespace cql::column_types;
 
 namespace {
-    constexpr int    PORT_BASE  = 23000;
-    constexpr int    PORT_LIMIT = 27000;
-    std::atomic<int> g_port_count{0};
-
     // Negotiated per-connection protocol version, set by handshake() and
     // consulted by send_frame/recv_frame. Each test's client runs on its own
     // dedicated background thread with exactly one connection.
@@ -71,13 +67,8 @@ namespace {
 
 namespace cql::test {
 
-    U16 next_test_port() {
-        int n = g_port_count.fetch_add(1);
-        return U16(PORT_BASE + (n % (PORT_LIMIT - PORT_BASE)));
-    }
-
     coroutine::Task<void> open_server(ServerFixture& f) {
-        f.port     = next_test_port();
+        f.port     = free_port();
         f.db_file  = file_tmp();
         f.wal_file = file_tmp();
         assert_true(!is_zero_handle(f.db_file) && !is_zero_handle(f.wal_file), "open_server failed to create temp files");

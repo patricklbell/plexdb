@@ -668,8 +668,8 @@ static coroutine::Task<> init_database(Pager& pager) {
 }
 
 TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
-    U16    port1       = next_test_port();
-    U16    port2       = next_test_port();
+    U16    port1       = free_port();
+    U16    port2       = free_port();
     Handle db_file     = file_tmp();
     Handle db_file_wal = file_tmp();
     REQUIRE(!is_zero_handle(db_file));
@@ -711,8 +711,8 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
 }
 
 TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.native]") {
-    U16         port1    = next_test_port();
-    U16         port2    = next_test_port();
+    U16         port1    = free_port();
+    U16         port2    = free_port();
     Handle      pid      = process_get_handle();
     AutoString8 db_path  = fmt("/tmp/plexdb_cql::wal_%" PLEXDB_FMT_U64 "_db", pid.u64[0]);
     AutoString8 wal_path = fmt("/tmp/plexdb_cql::wal_%" PLEXDB_FMT_U64 "_wal", pid.u64[0]);
@@ -770,8 +770,8 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
 }
 
 TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
-    U16         port1    = next_test_port();
-    U16         port2    = next_test_port();
+    U16         port1    = free_port();
+    U16         port2    = free_port();
     Handle      pid      = process_get_handle();
     AutoString8 db_path  = fmt("/tmp/plexdb_cql::static_%" PLEXDB_FMT_U64 "_db", pid.u64[0]);
     AutoString8 wal_path = fmt("/tmp/plexdb_cql::static_%" PLEXDB_FMT_U64 "_wal", pid.u64[0]);
@@ -848,8 +848,8 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
         file_delete(wal_path);
     }
 
-    U16 port1 = next_test_port();
-    U16 port2 = next_test_port();
+    U16 port1 = free_port();
+    U16 port2 = free_port();
 
     int confirmed_count = GENERATE(take(1, random(5, 20)));
 

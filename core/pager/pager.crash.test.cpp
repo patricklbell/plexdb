@@ -58,19 +58,20 @@ namespace {
         pager::validate(*w->pager);
     }
 
-    // the disk's files: the db file, then the WAL files
-    pager::PagerFiles crash_files(bool two_segments) {
-        os::Handle db{.u64 = {0}};
-        os::Handle wal1{.u64 = {1}};
-        os::Handle wal2{.u64 = {2}};
-        return two_segments ? pager::pager_files(db, wal1, wal2) : pager::pager_files(db, wal1);
-    }
-
     constexpr pager::Config CRASH_CONFIG{
         .page_size           = CRASH_PAGE_SIZE,
         .checkpoint_interval = 5,
         .wal_initial_bytes   = TEST_WAL_SIZING.initial_bytes,
     };
+
+    // the disk's files: the db file, then the WAL files
+    pager::PagerOptions crash_options(bool two_segments) {
+        pager::PagerOptions options{.db = {.u64 = {0}}, .wal = {os::Handle{.u64 = {1}}}, .config = CRASH_CONFIG};
+        if (two_segments) {
+            push_back(options.wal, os::Handle{.u64 = {2}});
+        }
+        return options;
+    }
 
     // runs the workload on `disk`, capturing a crash image just before op `crash_at`
     coroutine::Task<> run_crash_workload(SimDisk& disk, Workload& w, bool two_segments, bool concurrent, U64& base_ops) {
@@ -80,7 +81,7 @@ namespace {
         aio::FileIOContext ctx = sim_io_context(&disk);
 
         Pager p;
-        REQUIRE(co_await pager::open(p, ctx, crash_files(two_segments), CRASH_CONFIG));
+        REQUIRE(co_await pager::open(p, ctx, crash_options(two_segments)));
         w.pager = &p;
         w.disk  = &disk;
         {
@@ -118,7 +119,7 @@ namespace {
         SimDisk            restarted = sim_restart(disk);
         aio::FileIOContext ctx       = sim_io_context(&restarted);
         Pager              p;
-        REQUIRE(!co_await pager::open(p, ctx, crash_files(two_segments), CRASH_CONFIG));
+        REQUIRE(!co_await pager::open(p, ctx, crash_options(two_segments)));
         pager::validate(p);
         DynamicArray<U8> state;
         {

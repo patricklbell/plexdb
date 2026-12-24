@@ -66,8 +66,6 @@ export namespace cql::test {
         U64                     page_size = 4_kb;
     };
 
-    U16 next_test_port();
-
     coroutine::Task<void> open_server(ServerFixture& f);
     void                  close_server(ServerFixture& f);
 

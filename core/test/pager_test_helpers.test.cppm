@@ -30,11 +30,11 @@ export {
 
     // opens an existing database
     coroutine::Task<> open_test_pager(Pager & p, os::Handle f, os::Handle wal);
-    coroutine::Task<> open_test_pager(Pager & p, pager::PagerFiles files, pager::Config config);
+    coroutine::Task<> open_test_pager(Pager & p, pager::PagerOptions options);
 
     // formats an empty file
     coroutine::Task<> create_test_pager(Pager & p, os::Handle f, os::Handle wal, U64 page_size);
-    coroutine::Task<> create_test_pager(Pager & p, pager::PagerFiles files, U64 page_size, pager::Config config);
+    coroutine::Task<> create_test_pager(Pager & p, pager::PagerOptions options);
 
     coroutine::Task<> close_test_pager(Pager & p);
 

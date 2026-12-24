@@ -24,23 +24,24 @@ aio::FileIOContext test_io_context(aio::FileReadFunctor read, aio::FileWriteFunc
     return ctx;
 }
 
-coroutine::Task<> open_test_pager(Pager& p, pager::PagerFiles files, pager::Config config) {
-    bool created = co_await pager::open(p, g_test_sync_file_io_ctx, files, config);
+coroutine::Task<> open_test_pager(Pager& p, pager::PagerOptions options) {
+    bool created = co_await pager::open(p, g_test_sync_file_io_ctx, move(options));
     assert_true(!created, "expected an existing database");
 }
 
 coroutine::Task<> open_test_pager(Pager& p, os::Handle f, os::Handle wal) {
-    co_await open_test_pager(p, pager::pager_files(f, wal), TEST_PAGER_CONFIG);
+    co_await open_test_pager(p, {.db = f, .wal = {wal}, .config = TEST_PAGER_CONFIG});
 }
 
-coroutine::Task<> create_test_pager(Pager& p, pager::PagerFiles files, U64 page_size, pager::Config config) {
-    config.page_size = page_size;
-    bool created     = co_await pager::open(p, g_test_sync_file_io_ctx, files, config);
+coroutine::Task<> create_test_pager(Pager& p, pager::PagerOptions options) {
+    bool created = co_await pager::open(p, g_test_sync_file_io_ctx, move(options));
     assert_true(created, "expected an empty file");
 }
 
 coroutine::Task<> create_test_pager(Pager& p, os::Handle f, os::Handle wal, U64 page_size) {
-    co_await create_test_pager(p, pager::pager_files(f, wal), page_size, TEST_PAGER_CONFIG);
+    pager::Config config = TEST_PAGER_CONFIG;
+    config.page_size     = page_size;
+    co_await create_test_pager(p, {.db = f, .wal = {wal}, .config = config});
 }
 
 coroutine::Task<> close_test_pager(Pager& p) {
