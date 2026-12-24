@@ -32,7 +32,6 @@ Module layers: `cql.parsers` → `cql.engine` (see `cql/engine/README.md`) → `
 Non-obvious invariants:
 - Tables with clustering keys use a two-level BTree: the partition BTree value points to a per-partition clustering BTree root (plus an optional static row page). Tables without clustering keys store the row blob page directly in the partition BTree value.
 - Partition, clustering and index keys are compared per component (`clustering_compare::ClusteringKeyComparator`), not by `memcmp`. A partition key is its token followed by its columns. Any change to stored key or record layout must bump `schema::SCHEMA_FORMAT_VERSION`.
-- Frozen collection types (LIST, SET, MAP) are parsed and stored but treated identically to non-frozen counterparts; this is intentional.
 - Row count from `btree::size` is incorrect for filtered or range queries; always count from actual iteration.
 
 ## Guarantees
@@ -49,6 +48,7 @@ Non-obvious invariants:
 
 ## Testing
 - Tests use [Catch2](https://github.com/catchorg/Catch2/blob/devel/docs/). Create tests for your changes.
+- Before writing a test helper, look for one in core or a `test/` folder. Add a new one there if it is useful to other tests, or to core if it is useful outside them.
 - Additional test-file conventions (applied to `*.test.cpp`) are in `.github/instructions/tests.instructions.md`.
 - Test executables: `build/core/core_tests`, `build/cql/cql_tests`, `build/resp/resp_tests`. Use `--skip-benchmarks` for normal runs.
 - Configure test builds with `-DPLEXDB_DEBUG=ON`, as CI does: without it `assert_true` checks are compiled out and debug-only tests skip.

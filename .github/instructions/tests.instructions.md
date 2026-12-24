@@ -11,10 +11,8 @@ When writing or modifying test files, follow these guidelines:
 - Reference: https://github.com/catchorg/Catch2/blob/devel/docs/
 
 ## Conventions
-- Test files are named `*.test.cpp` and placed alongside the code they test. Tests that run CQL statements against a whole engine are in `cql/engine/tests/` and use `cql/test/engine_helpers.test.cppm`
+- Test files are named `*.test.cpp` and placed alongside the code they test
 - Tests may use STL but should prefer the `plexdb` library where possible
-- Before writing a helper, look for one in core (`join`, `contains`, `sort`, ...) or in the `test/` folders; add a generally useful one there rather than in the test file
-- A feature that is missing gets a test of how it should behave, tagged `[!shouldfail]`, rather than a test that it is rejected
 - Use descriptive test case and section names
 
 ## Test Structure
