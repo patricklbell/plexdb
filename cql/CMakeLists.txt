@@ -61,6 +61,7 @@ target_sources(plexdb_cql
             engine/engine.cppm
             engine/tracing.cppm
             engine/execute/ddl.cppm
+            engine/execute/describe.cppm
             engine/auth/resource.cppm
             engine/auth/roles.cppm
             engine/auth/authorize.cppm
@@ -140,6 +141,7 @@ target_sources(plexdb_cql
         engine/tracing.cpp
         password/password.cpp
         engine/execute/ddl.cpp
+        engine/execute/describe.cpp
         engine/auth/resource.cpp
         engine/auth/roles.cpp
         engine/auth/authorize.cpp

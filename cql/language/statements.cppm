@@ -691,6 +691,35 @@ export namespace cql {
     inline constexpr const char* UNSUPPORTED_VECTOR_SEARCH =
         "Vector search (ORDER BY ... ANN OF and similarity_* functions) is not supported";
 
+    // ========================================================================
+    // description
+    // ========================================================================
+    struct Describe {
+        enum class Kind : U8 {
+            Cluster,
+            Schema,
+            Keyspaces,
+            Tables,
+            Types,
+            Functions,
+            Aggregates,
+            Keyspace,
+            Table,
+            Type,
+            Index,
+            Function,
+            Aggregate,
+            MaterializedView,
+            // a keyspace, or anything in one, named without saying which
+            Any,
+        };
+        Kind                kind;
+        Optional<TableName> name           = {};    // `table_name` is the element's; empty: the session's keyspace
+        bool                with_builtin   = false; // FULL SCHEMA
+        bool                only_keyspace  = false; // ONLY KEYSPACE: without what it holds
+        bool                with_internals = false; // adds table ids and dropped columns
+    };
+
     struct Statement {
         TaggedUnion<
             CreateKeyspace,
@@ -717,7 +746,8 @@ export namespace cql {
             RoleGrant,
             PermissionGrant,
             ListRoles,
-            ListPermissions>
+            ListPermissions,
+            Describe>
             value;
     };
 }

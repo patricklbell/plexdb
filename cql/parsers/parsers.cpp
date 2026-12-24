@@ -3016,9 +3016,90 @@ namespace cql::parsers {
             );
         };
 
+        // ====================================================================
+        // description
+        // ====================================================================
+        // a kind that names no element
+        struct describe_listing {
+            static constexpr auto kinds = lexy::symbol_table<Describe::Kind>.case_folding(dsl::ascii::case_folding).map<LEXY_SYMBOL("cluster")>(Describe::Kind::Cluster).map<LEXY_SYMBOL("schema")>(Describe::Kind::Schema).map<LEXY_SYMBOL("keyspaces")>(Describe::Kind::Keyspaces).map<LEXY_SYMBOL("tables")>(Describe::Kind::Tables).map<LEXY_SYMBOL("columnfamilies")>(Describe::Kind::Tables).map<LEXY_SYMBOL("types")>(Describe::Kind::Types).map<LEXY_SYMBOL("functions")>(Describe::Kind::Functions).map<LEXY_SYMBOL("aggregates")>(Describe::Kind::Aggregates);
+
+            static constexpr auto rule  = dsl::symbol<kinds>(dsl::identifier(dsl::ascii::alpha_digit_underscore));
+            static constexpr auto value = lexy::callback<Describe>([](Describe::Kind kind) { return Describe{.kind = kind}; });
+        };
+        struct describe_element {
+            static constexpr auto kinds = lexy::symbol_table<Describe::Kind>.case_folding(dsl::ascii::case_folding).map<LEXY_SYMBOL("table")>(Describe::Kind::Table).map<LEXY_SYMBOL("columnfamily")>(Describe::Kind::Table).map<LEXY_SYMBOL("type")>(Describe::Kind::Type).map<LEXY_SYMBOL("index")>(Describe::Kind::Index).map<LEXY_SYMBOL("function")>(Describe::Kind::Function).map<LEXY_SYMBOL("aggregate")>(Describe::Kind::Aggregate);
+
+            static constexpr auto rule  = dsl::symbol<kinds>(dsl::identifier(dsl::ascii::alpha_digit_underscore)) >> dsl::p<ws> + dsl::p<table_name>;
+            static constexpr auto value = lexy::callback<Describe>(
+                [](Describe::Kind kind, TableName&& name) { return Describe{.kind = kind, .name = move(name)}; }
+            );
+        };
+        struct describe_full_schema {
+            static constexpr auto rule = [] {
+                auto key = LEXY_LIT_CI("full") + dsl::p<ws> + LEXY_LIT_CI("schema") + word_end;
+                return dsl::peek(key) >> key;
+            }();
+            static constexpr auto value = lexy::callback<Describe>([] { return Describe{.kind = Describe::Kind::Schema, .with_builtin = true}; });
+        };
+        struct only_modifier {
+            static constexpr auto rule = [] {
+                auto key = LEXY_LIT_CI("only") + word_end;
+                return dsl::opt(dsl::peek(key + dsl::p<ws> + kw_keyspace) >> key);
+            }();
+            static constexpr auto value = lexy::callback<bool>([](lexy::nullopt) { return false; }, [] { return true; });
+        };
+        struct describe_keyspace {
+            static constexpr auto rule = [] {
+                auto key  = dsl::p<only_modifier> + dsl::p<ws> + kw_keyspace + word_end;
+                auto name = dsl::peek_not(kw_with + word_end) + dsl::peek_not(dsl::lit_c<';'>) + dsl::peek_not(dsl::eof);
+                return dsl::peek(key) >> key + dsl::p<ws> + dsl::opt(dsl::peek(name) >> dsl::p<identifier>);
+            }();
+            static constexpr auto value = lexy::callback<Describe>(
+                [](bool only, lexy::nullopt) { return Describe{.kind = Describe::Kind::Keyspace, .only_keyspace = only}; },
+                [](bool only, AutoString8&& name) {
+                    return Describe{
+                        .kind = Describe::Kind::Keyspace, .name = TableName{.keyspace_name = {}, .table_name = move(name)},
+                             .only_keyspace = only
+                    };
+                }
+            );
+        };
+        struct describe_view {
+            static constexpr auto rule = [] {
+                auto key = kw_materialized + dsl::p<ws> + kw_view + word_end;
+                return dsl::peek(kw_materialized + word_end) >> key + dsl::p<ws> + dsl::p<table_name>;
+            }();
+            static constexpr auto value = lexy::callback<Describe>(
+                [](TableName&& name) { return Describe{.kind = Describe::Kind::MaterializedView, .name = move(name)}; }
+            );
+        };
+        struct describe_any {
+            static constexpr auto rule  = dsl::p<table_name>;
+            static constexpr auto value = lexy::callback<Describe>(
+                [](TableName&& name) { return Describe{.kind = Describe::Kind::Any, .name = move(name)}; }
+            );
+        };
+        struct with_internals {
+            static constexpr auto rule  = dsl::opt(kw_with >> dsl::p<ws> + LEXY_LIT_CI("internals") + word_end);
+            static constexpr auto value = lexy::callback<bool>([](lexy::nullopt) { return false; }, [] { return true; });
+        };
+        struct describe_stmt {
+            static constexpr auto rule = [] {
+                auto key    = LEXY_LIT_CI("desc") + dsl::if_(LEXY_LIT_CI("ribe")) + word_end;
+                auto target = dsl::p<describe_full_schema> | dsl::p<describe_keyspace> | dsl::p<describe_view> | dsl::p<describe_listing> | dsl::p<describe_element> | dsl::else_ >> dsl::p<describe_any>;
+                return dsl::peek(key) >> key + dsl::p<ws> + target + dsl::p<ws> + dsl::p<with_internals>;
+            }();
+            static constexpr auto value = lexy::callback<Describe>(
+                [](Describe&& describe, bool with_internals) {
+                    describe.with_internals = with_internals;
+                    return move(describe);
+                }
+            );
+        };
+
         struct statement {
             static constexpr auto rule = [] {
-                auto stmt = dsl::p<use_stmt> | dsl::p<create_keyspace_stmt> | dsl::p<alter_keyspace_stmt> | dsl::p<drop_keyspace_stmt> | dsl::p<create_table_stmt> | dsl::p<create_index_stmt> | dsl::p<drop_index_stmt> | dsl::p<create_type_stmt> | dsl::p<alter_type_stmt> | dsl::p<drop_type_stmt> | dsl::p<alter_table_stmt> | dsl::p<drop_table_stmt> | dsl::p<truncate_stmt> | dsl::p<batch_stmt> | dsl::p<insert_stmt> | dsl::p<update_stmt> | dsl::p<delete_stmt> | dsl::p<select_stmt> | dsl::p<create_role_stmt> | dsl::p<create_user_stmt> | dsl::p<alter_role_stmt> | dsl::p<alter_user_stmt> | dsl::p<drop_role_stmt> | dsl::p<drop_user_stmt> | dsl::p<permission_grant_stmt> | dsl::p<role_grant_stmt> | dsl::p<list_roles_stmt> | dsl::p<list_permissions_stmt>;
+                auto stmt = dsl::p<use_stmt> | dsl::p<create_keyspace_stmt> | dsl::p<alter_keyspace_stmt> | dsl::p<drop_keyspace_stmt> | dsl::p<create_table_stmt> | dsl::p<create_index_stmt> | dsl::p<drop_index_stmt> | dsl::p<create_type_stmt> | dsl::p<alter_type_stmt> | dsl::p<drop_type_stmt> | dsl::p<alter_table_stmt> | dsl::p<drop_table_stmt> | dsl::p<truncate_stmt> | dsl::p<batch_stmt> | dsl::p<insert_stmt> | dsl::p<update_stmt> | dsl::p<delete_stmt> | dsl::p<select_stmt> | dsl::p<create_role_stmt> | dsl::p<create_user_stmt> | dsl::p<alter_role_stmt> | dsl::p<alter_user_stmt> | dsl::p<drop_role_stmt> | dsl::p<drop_user_stmt> | dsl::p<permission_grant_stmt> | dsl::p<role_grant_stmt> | dsl::p<list_roles_stmt> | dsl::p<list_permissions_stmt> | dsl::p<describe_stmt>;
                 return dsl::p<ws> + stmt + dsl::p<ws> + dsl::while_(dsl::lit_c<';'> >> dsl::p<ws>) + dsl::eof;
             }();
 
@@ -3047,7 +3128,8 @@ namespace cql::parsers {
                 [](RoleGrant&& s) -> Statement { return {.value = move(s)}; },
                 [](PermissionGrant&& s) -> Statement { return {.value = move(s)}; },
                 [](ListRoles&& s) -> Statement { return {.value = move(s)}; },
-                [](ListPermissions&& s) -> Statement { return {.value = move(s)}; }
+                [](ListPermissions&& s) -> Statement { return {.value = move(s)}; },
+                [](Describe&& s) -> Statement { return {.value = move(s)}; }
             );
         };
 

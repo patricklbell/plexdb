@@ -66,6 +66,9 @@ export namespace cql::engine {
         os::IPv4Address address     = os::IPV4_LOOPBACK;
         U16             native_port = 9042;
     };
+    inline constexpr char CLUSTER_NAME[] = "cql";
+    // the one token of the ring, which the node owns whole
+    inline constexpr char NODE_TOKEN[] = "0";
 
     // Hands out write timestamps, in microseconds, each greater than the last: with one writer at a
     // time, timestamp order is commit order.

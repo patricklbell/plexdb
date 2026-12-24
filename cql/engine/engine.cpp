@@ -14,6 +14,7 @@ import cql.engine.auth.resource;
 import cql.engine.auth.role_statements;
 import cql.engine.auth.roles;
 import cql.engine.execute.ddl;
+import cql.engine.execute.describe;
 import cql.engine.execute.evaluator;
 import cql.engine.execute.name_resolution;
 import cql.engine.execute.select;
@@ -35,7 +36,7 @@ namespace cql::engine {
     };
 
     using SessionStatements      = TypeList<UseKeyspace>;
-    using ReadStatements         = TypeList<Select>;
+    using ReadStatements         = TypeList<Select, Describe>;
     using WriteStatements        = TypeList<Insert, Update, Delete, Batch>;
     using SchemaChangeStatements = TypeList<
         CreateKeyspace, AlterKeyspace, DropKeyspace,
@@ -84,13 +85,17 @@ namespace cql::engine {
     }
 
     static coroutine::Task<ExecutionResult> execute_read(
-        Database& database, const Select& stmt, String8 keyspace, RowSink sink, PageRequest page
+        Database& database, const auto& stmt, String8 keyspace, RowSink sink, PageRequest page
     ) {
-        ReadSnapshot snapshot = co_await begin_read(database);
-        co_return co_await execute_select(
-            database.node, database.traces, snapshot.schema.version->schema, snapshot.tx.handle, stmt, EvalContext{}, keyspace, sink,
-            page
-        );
+        ReadSnapshot          snapshot = co_await begin_read(database);
+        const schema::Schema& schema   = snapshot.schema.version->schema;
+        if constexpr (SameAs<RemoveCVRef<decltype(stmt)>, Describe>) {
+            co_return co_await execute_describe(database.node, schema, snapshot.tx.handle, stmt, keyspace, sink);
+        } else {
+            co_return co_await execute_select(
+                database.node, database.traces, schema, snapshot.tx.handle, stmt, EvalContext{}, keyspace, sink, page
+            );
+        }
     }
 
     template<typename T>

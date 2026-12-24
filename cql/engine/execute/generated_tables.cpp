@@ -32,7 +32,7 @@ namespace cql::engine {
         row[L::bootstrapped]            = text("COMPLETED");
         row[L::broadcast_address]       = address_of(node);
         row[L::broadcast_port]          = ColumnValue{S32(node.native_port)};
-        row[L::cluster_name]            = text("cql");
+        row[L::cluster_name]            = text(CLUSTER_NAME);
         row[L::cql_version]             = text("3.4.7");
         row[L::data_center]             = text("datacenter1");
         row[L::host_id]                 = ColumnValue{UUID{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}};
@@ -48,7 +48,7 @@ namespace cql::engine {
         row[L::rpc_port]        = ColumnValue{S32(node.native_port)};
         row[L::schema_version]  = ColumnValue{schema.digest};
         DynamicSet<NestedColumnValue> tokens{};
-        insert(tokens, NestedColumnValue{text("0")});
+        insert(tokens, NestedColumnValue{text(NODE_TOKEN)});
         row[L::tokens]     = ColumnValue{move(tokens)};
         row[L::extensions] = ColumnValue{DynamicMap<NestedColumnValue, NestedColumnValue>{}};
         return row;
@@ -57,7 +57,7 @@ namespace cql::engine {
     static void settings_rows(const LocalNode& node, const schema::Table& tbl, DynamicArray<Row>& out) {
         using S                                     = spec::system_views::settings;
         const Pair<String8, AutoString8> settings[] = {
-            {                           "cluster_name",                                         AutoString8("cql")},
+            {                           "cluster_name",                                  AutoString8(CLUSTER_NAME)},
             {                            "partitioner", AutoString8("org.apache.cassandra.dht.Murmur3Partitioner")},
             {                  "native_transport_port",                              to_str(U64(node.native_port))},
             {         "user_defined_functions_enabled",                                       AutoString8("false")},
