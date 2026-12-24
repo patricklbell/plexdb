@@ -166,6 +166,9 @@ int main(int argc, char* argv[]) {
         os::File wal2{os::file_open(db_path + ".wal2"_as)};
         os::file_try_disable_cow(wal1);
         os::file_try_disable_cow(wal2);
+        // @note before opening: a durable database header must never name a WAL file whose directory
+        // entry is not
+        os::directory_sync_parent(db_path);
 
         Pager               pager;
         pager::PagerOptions pager_options{
@@ -187,9 +190,6 @@ int main(int argc, char* argv[]) {
         if (aio::run(io_poll, open_database(database, file_io_ctx, pager_options), file_io_consumer)) {
             println("created new database \"", db_path, "\"");
         }
-        // the db and WAL files may have just been created; their entries must be durable before
-        // any commit in them is acknowledged
-        os::directory_sync_parent(db_path);
 
         auto on_ready = [&port]() {
             println("listening on port ", to_str(port));

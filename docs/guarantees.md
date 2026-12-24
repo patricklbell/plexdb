@@ -19,10 +19,11 @@ extra conditions, only the simpler, weaker statement is given.
 
 - A1. Only plexdb opens its files (`<db>`, `<db>.wal1`, `<db>.wal2`). A second server on the
   same `<db>` refuses to start (it is locked), but other programs are not stopped.
-- A2. A completed `fdatasync` means the written data survives power loss, and synced data is
-  never altered afterwards except as covered by G6.
+- A2. A completed `fsync` or `fdatasync` means the file's contents and size survive power loss, and
+  synced data is never altered afterwards except as covered by G6. Nothing is assumed of a write
+  or resize before that: a crash may keep it, drop it, reorder it or leave garbage in its place.
 - A3. The directory containing `<db>` already exists durably. The server syncs it after creating
-  its files, but not its ancestors.
+  its files and before using them, but not its ancestors.
 
 ## Model
 
@@ -44,10 +45,10 @@ extra conditions, only the simpler, weaker statement is given.
 |----|-----------|----------|
 | G1 | **Strict serializability.** There is a total order `<` over all requests, DDL included, in which each request takes effect atomically, and `resp(a) < inv(b) ⇒ a < b`. Every request reads one `S_n` across all tables, partitions and keys, and uses the schema of that `S_n`. | all |
 | G2 | **Durability.** If `ok(w)` and the crash comes after `resp(w)`, the recovered state includes `w`. | `CQL` |
-| G3 | **Crash atomicity.** Recovery produces some `S_n` (a prefix of the commit order), so no request survives a crash in part. | `CQL` |
+| G3 | **Crash atomicity.** Recovery produces some `S_n` (a prefix of the commit order), so no request survives a crash in part. A crash at any point while the database is being created leaves files the next start opens or creates again. | `CQL` |
 | G4 | **Failed requests.** If `¬ok(w)`, `w` has no effect. A request that gets no response (lost connection, crash) takes effect entirely or not at all. | all |
 | G5 | **Connection order.** A connection's requests take effect in the order they were sent, and are answered in that order, pipelined or not. | `KV` |
-| G6 | **WAL corruption detection.** If a WAL record that was already synced is damaged, the server refuses to start rather than drop committed requests. An unsynced torn tail is discarded. | `CQL` |
+| G6 | **WAL corruption detection.** If a WAL record that was already synced is damaged, or a WAL file is missing, empty or another database's, the server refuses to start rather than drop committed requests. An unsynced torn tail is discarded. | `CQL` |
 | G7 | **Fail-stop on I/O errors.** A failed file read, write or sync aborts the process before any request that depends on it is answered. | `CQL` |
 | G8 | **Conditional writes.** A statement or batch with `IF`, `IF EXISTS` or `IF NOT EXISTS` writes exactly when its conditions hold in the `S_n` it reads, and no commit comes between that read and its write. `[applied]` reports which. | `CQL` |
 
@@ -60,7 +61,8 @@ Each item is a property a client might assume that the code does not provide.
   requests on one connection. Only `resp < inv` orders them.
 - Time-consistent snapshots: TTL expiry and `WRITETIME` use the wall clock when the statement
   runs, so expiry can change what a SELECT returns from its `S_n`.
-- Detection of damage to the db file. Only the WAL is checksummed; storage that checksums its
+- Detection of damage to the db file. Only the WAL, and the db file's header and page count, are
+  checksummed; storage that checksums its
   blocks (e.g. btrfs or ZFS) provides this for the db file.
 - Opening a database written by a build with another storage or WAL format. It is refused, not
   converted.

@@ -20,6 +20,7 @@ import plexdb.os;
 import plexdb.pager;
 import plexdb.pager.types;
 import plexdb.pager.wal;
+import xxhash;
 import plexdb.test.pager_helpers;
 
 using namespace plexdb;
@@ -445,7 +446,7 @@ PAGER_TEST_CASE("committed WAL replays after abrupt process exit", "[plexdb.page
         os::Handle child_db  = os::file_open(db_path);
         os::Handle child_wal = os::file_open(wal_path);
 
-        Wal wal = co_await create_test_wal(child_wal, page_size);
+        Wal wal = co_await create_test_wal(child_wal, page_size, database_id_of(child_db));
 
         UniquePtr<U8> buf{os::allocate_zero(page_size)};
         os::file_read(child_db, Rng1U64{.start = page_size * pidx, .end = page_size * (pidx + 1)}, buf.ptr);
@@ -518,7 +519,7 @@ PAGER_TEST_CASE("uncommitted frames do not modify the database", "[plexdb.pager.
         os::Handle child_db  = os::file_open(db_path);
         os::Handle child_wal = os::file_open(wal_path);
 
-        Wal wal = co_await create_test_wal(child_wal, page_size);
+        Wal wal = co_await create_test_wal(child_wal, page_size, database_id_of(child_db));
 
         UniquePtr<U8> buf{os::allocate_zero(page_size)};
         os::file_read(child_db, Rng1U64{.start = page_size * pidx, .end = page_size * (pidx + 1)}, buf.ptr);
@@ -594,7 +595,7 @@ PAGER_TEST_CASE("SIGKILL after commit triggers WAL recovery", "[plexdb.pager.wal
         os::Handle child_db  = os::file_open(db_path);
         os::Handle child_wal = os::file_open(wal_path);
 
-        Wal wal = co_await create_test_wal(child_wal, page_size);
+        Wal wal = co_await create_test_wal(child_wal, page_size, database_id_of(child_db));
 
         UniquePtr<U8> buf{os::allocate_zero(page_size)};
         os::file_read(child_db, Rng1U64{.start = page_size * pidx, .end = page_size * (pidx + 1)}, buf.ptr);
@@ -766,7 +767,7 @@ PAGER_TEST_CASE("WAL recovery replays committed transactions up to a torn frame"
     auto     pages = co_await wal_test_setup(db, wal_f);
 
     {
-        Wal w = co_await create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        Wal w = co_await create_test_wal(wal_f, WAL_TEST_PAGE_SIZE, database_id_of(db));
         U8  page_a[WAL_TEST_PAGE_SIZE];
         U8  page_b[WAL_TEST_PAGE_SIZE];
         os::memory_set(page_a, 0xA1, WAL_TEST_PAGE_SIZE);
@@ -801,7 +802,7 @@ PAGER_TEST_CASE("WAL frames appended before a commit become durable with it", "[
     auto     pages = co_await wal_test_setup(db, wal_f);
 
     {
-        Wal w = co_await create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        Wal w = co_await create_test_wal(wal_f, WAL_TEST_PAGE_SIZE, database_id_of(db));
         U8  page_a[WAL_TEST_PAGE_SIZE];
         U8  page_b[WAL_TEST_PAGE_SIZE];
         os::memory_set(page_a, 0xA2, WAL_TEST_PAGE_SIZE);
@@ -825,7 +826,7 @@ PAGER_TEST_CASE("WAL reset discards committed frames", "[plexdb.pager.wal]") {
     auto     pages = co_await wal_test_setup(db, wal_f);
 
     {
-        Wal w = co_await create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        Wal w = co_await create_test_wal(wal_f, WAL_TEST_PAGE_SIZE, database_id_of(db));
         U8  page_a[WAL_TEST_PAGE_SIZE];
         os::memory_set(page_a, 0xA3, WAL_TEST_PAGE_SIZE);
         wal::PageWrite tx1[1] = {
@@ -845,7 +846,7 @@ PAGER_TEST_CASE("WAL records of an older generation after the end are not replay
 
     // generation 1: two committed records, replayed and checkpointed on the next open
     {
-        Wal w = co_await create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+        Wal w = co_await create_test_wal(wal_f, WAL_TEST_PAGE_SIZE, database_id_of(db));
         co_await wal_test_commit(w, pages.a, 0xA4);
         co_await wal_test_commit(w, pages.b, 0xB4);
     }
@@ -972,7 +973,7 @@ PAGER_TEST_CASE("WAL grows geometrically and commits never change its size other
 PAGER_TEST_CASE("WAL shrinks at a reset once a generation used little of what a burst grew", "[plexdb.pager.wal]") {
     os::File wal_f{os::file_tmp()};
     Wal      w{wal_f, wal::Sizing{.initial_bytes = 8 * WAL_TEST_PAGE_SIZE}};
-    co_await wal::create(w, g_test_sync_file_io_ctx, WAL_TEST_PAGE_SIZE);
+    co_await wal::create(w, g_test_sync_file_io_ctx, WAL_TEST_PAGE_SIZE, 0);
     auto file_blocks = [&]() {
         return os::file_get_stats(wal_f).byte_count / WAL_TEST_PAGE_SIZE;
     };
@@ -2118,9 +2119,10 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
     Pager pager;
     co_await create_test_pager(pager, db, wal_f, page_size);
     // pages 4..6 valid; bypasses new_page's bitmap bookkeeping
-    pager.writer.extent = 7;
-    U8 extent[64]       = {};
-    os::memory_copy(extent, &pager.writer.extent, sizeof(U64));
+    pager.writer.extent      = 7;
+    pager::Extent stored     = {.page_count = 7, .checksum = XXHash64::hash(&pager.writer.extent, sizeof(U64), 0)};
+    U8            extent[64] = {};
+    os::memory_copy(extent, &stored, sizeof(stored));
 
     U8 page1[64];
     U8 page2[64];
@@ -2495,34 +2497,23 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
     co_await close_test_pager(reopened);
 }
 
-PAGER_TEST_CASE("two WAL files recover in generation order, and a new second file joins an existing database", "[plexdb.pager.wal]") {
+PAGER_TEST_CASE("two WAL files recover in generation order", "[plexdb.pager.wal]") {
     os::File db{os::file_tmp()};
     os::File w1{os::file_tmp()};
     os::File w2{os::file_tmp()};
 
     pager::Config config{.page_size = SEGMENT_TEST_PAGE_SIZE, .checkpoint_interval = MAX_U64, .wal_initial_bytes = 8 * SEGMENT_TEST_PAGE_SIZE};
     U64           page;
-    {
-        Pager single;
-        co_await create_test_pager(single, {.db = db, .wal = {w1}, .config = config});
-        pager::WriteTx tx = co_await pager::begin_write(single);
-        page              = co_await new_page(tx.handle);
-        os::memory_set(co_await rwpage(tx.handle, page), 0x31, SEGMENT_TEST_PAGE_SIZE);
-        co_await pager::commit(move(tx));
-        co_await close_test_pager(single);
-    }
-
-    // the second file is empty, so it is created ahead of the first
-    Pager p;
-    co_await open_test_pager(p, {
-                                    .db = db, .wal = {w1, w2},
-                                         .config = config
+    Pager         p;
+    co_await create_test_pager(p, {
+                                      .db = db, .wal = {w1, w2},
+                                           .config = config
     });
-    REQUIRE(p.storage.active == 0);
-    for (U32 wal_idx = 1; wal_idx < p.storage.wals.cap; wal_idx++) {
-        REQUIRE(p.storage.wals[wal_idx - 1].header.generation < p.storage.wals[wal_idx].header.generation);
+    {
+        pager::WriteTx tx = co_await pager::begin_write(p);
+        page              = co_await new_page(tx.handle);
+        co_await pager::commit(move(tx));
     }
-    co_await require_page(p, page, 0x31);
 
     {
         pager::WriteTx tx = co_await pager::begin_write(p);

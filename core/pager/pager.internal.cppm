@@ -6,6 +6,7 @@ import :core;
 
 import plexdb.base;
 import plexdb.coroutine;
+import plexdb.pager.types;
 import plexdb.plugin;
 
 // Functions shared by the pager's implementation units, each defined in the unit named above it.
@@ -80,5 +81,7 @@ namespace plexdb::pager {
     // ========================================================================
     // pager.open.cpp
     // ========================================================================
-    coroutine::Task<> load_extent(Storage& storage, WriteState& writer);
+    Extent make_extent(U64 page_count);
+    // the page count of the db file
+    coroutine::Task<U64> read_extent(Storage& storage);
 }

@@ -7,6 +7,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
 import plexdb.pager;
+import plexdb.pager.types;
 import plexdb.pager.wal;
 import plexdb.coroutine;
 
@@ -48,10 +49,16 @@ coroutine::Task<> close_test_pager(Pager& p) {
     co_await pager::close(p);
 }
 
-coroutine::Task<Wal> create_test_wal(os::Handle f, U64 page_size) {
+coroutine::Task<Wal> create_test_wal(os::Handle f, U64 page_size, U64 database_id) {
     Wal w{.file = f, .sizing = TEST_WAL_SIZING};
-    co_await wal::create(w, g_test_sync_file_io_ctx, page_size);
+    co_await wal::create(w, g_test_sync_file_io_ctx, page_size, database_id);
     co_return move(w);
+}
+
+U64 database_id_of(os::Handle db) {
+    pager::Header header;
+    os::file_read(db, Rng1U64{.start = 0, .end = sizeof(header)}, &header);
+    return header.database_id;
 }
 
 coroutine::Task<> settle() {

@@ -52,6 +52,12 @@ static void capture_crash(SimDisk& disk) {
     }
     for (const SimWrite& w : disk.pending) {
         DynamicArray<U8>& image = disk.files[w.file_idx].crashed;
+        if (w.resize) {
+            if (below(disk.rng, 2) == 0) {
+                resize_zero(image, *w.resize);
+            }
+            continue;
+        }
         switch (below(disk.rng, 3)) {
             case 0:
                 break;
@@ -60,8 +66,16 @@ static void capture_crash(SimDisk& disk) {
                 break;
             default:
                 for (U64 at = 0; at < w.bytes.length; at += SIM_SECTOR_BYTES) {
-                    if (below(disk.rng, 2) == 0) {
-                        apply(image, w.offset + at, w.bytes.ptr + at, min(SIM_SECTOR_BYTES, w.bytes.length - at));
+                    U64 sector_bytes = min(SIM_SECTOR_BYTES, w.bytes.length - at);
+                    U64 fate         = below(disk.rng, 5);
+                    if (fate < 2) {
+                        apply(image, w.offset + at, w.bytes.ptr + at, sector_bytes);
+                    } else if (fate == 2) {
+                        U8 garbage[SIM_SECTOR_BYTES];
+                        for (U8& byte : garbage) {
+                            byte = U8(next(disk.rng) >> 32);
+                        }
+                        apply(image, w.offset + at, garbage, sector_bytes);
                     }
                 }
                 break;
@@ -73,6 +87,9 @@ static void capture_crash(SimDisk& disk) {
 static void before_op(SimDisk& disk) {
     if (!disk.crashed && disk.ops == disk.crash_at) {
         capture_crash(disk);
+    }
+    if (disk.ops >= disk.stop_at) {
+        throw SimStopped{};
     }
     disk.ops++;
 }
@@ -110,7 +127,7 @@ aio::FileIOContext sim_io_context(SimDisk* disk) {
         }},
         aio::FileWriteFunctor{[disk](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
             before_op(*disk);
-            SimWrite w{.file_idx = f.u64[0], .offset = rng.start, .bytes = {}};
+            SimWrite w{.file_idx = f.u64[0], .offset = rng.start, .bytes = {}, .resize = {}};
             apply(w.bytes, 0, static_cast<const U8*>(in), rng.end - rng.start);
             apply(file_of(*disk, f).current, rng.start, w.bytes.ptr, w.bytes.length);
             push_back(disk->pending, move(w));
@@ -130,7 +147,9 @@ aio::FileIOContext sim_io_context(SimDisk* disk) {
             co_return;
         }},
         aio::FileResizeFunctor{[disk](os::Handle f, U64 byte_count) {
+            before_op(*disk);
             resize_zero(file_of(*disk, f).current, byte_count);
+            push_back(disk->pending, SimWrite{.file_idx = f.u64[0], .offset = 0, .bytes = {}, .resize = byte_count});
         }},
         aio::FileSizeFunctor{[disk](os::Handle f) {
             return file_of(*disk, f).current.length;

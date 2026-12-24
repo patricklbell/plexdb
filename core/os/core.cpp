@@ -207,7 +207,7 @@ namespace plexdb::os {
 
         int fd  = handle_to_fd(file);
         int err = ftruncate(fd, off_t{(S64)new_byte_count});
-        assert_true(err == 0, "file truncate error");
+        assert_true_always(err == 0, "file truncate error");
     }
     bool file_try_disable_cow(Handle file) {
         int fd    = handle_to_fd(file);
@@ -227,7 +227,7 @@ namespace plexdb::os {
 
         struct stat stat;
         int         err = fstat(fd, &stat);
-        assert_true(err == 0, "file stat error");
+        assert_true_always(err == 0, "file stat error");
         return FileStats{
             .byte_count = static_cast<U64>(stat.st_size),
         };

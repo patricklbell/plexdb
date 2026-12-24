@@ -196,3 +196,173 @@ PAGER_TEST_CASE("crash at any write or sync recovers a prefix of the commit orde
         }
     }
 }
+
+// ============================================================================
+// creation
+// ============================================================================
+namespace {
+    struct AssertFailed {
+        const char* message;
+    };
+
+    // asserts throw AssertFailed instead of failing the test
+    struct ThrowingAsserts {
+        AssertHandler previous = g_assert_handler;
+
+        ThrowingAsserts() {
+            set_assert_handler([](const char* message, const char*, const char*, unsigned) {
+                throw AssertFailed{message};
+            });
+        }
+        ThrowingAsserts(const ThrowingAsserts&)            = delete;
+        ThrowingAsserts& operator=(const ThrowingAsserts&) = delete;
+        ~ThrowingAsserts() {
+            set_assert_handler(previous);
+        }
+    };
+
+    // opens the disk's database and closes it again; false when the process stopped first
+    coroutine::Task<bool> open_until_stopped(SimDisk& disk) {
+        aio::FileIOContext ctx = sim_io_context(&disk);
+        Pager              p;
+        try {
+            co_await pager::open(p, ctx, crash_options(true));
+        } catch (const SimStopped&) {
+            p.storage.io = nullptr;
+            co_return false;
+        }
+        co_await pager::close(p);
+        co_return true;
+    }
+
+    // why opening the disk's database is refused, or empty when it opens
+    coroutine::Task<AutoString8> refusal(SimDisk& disk) {
+        ThrowingAsserts    throwing;
+        aio::FileIOContext ctx = sim_io_context(&disk);
+        Pager              p;
+        try {
+            co_await pager::open(p, ctx, crash_options(true));
+        } catch (const AssertFailed& failed) {
+            p.storage.io = nullptr;
+            co_return AutoString8(failed.message);
+        }
+        co_await pager::close(p);
+        co_return AutoString8{};
+    }
+
+    void add_files(SimDisk& disk) {
+        for (U64 i = 0; i < 3; i++) {
+            sim_file(disk);
+        }
+    }
+
+    // a whole database holding one page filled with `fill`
+    coroutine::Task<U64> create_with_page(SimDisk& disk, U8 fill) {
+        add_files(disk);
+        aio::FileIOContext ctx = sim_io_context(&disk);
+        Pager              p;
+        REQUIRE(co_await pager::open(p, ctx, crash_options(true)));
+        U64 page;
+        {
+            pager::WriteTx tx = co_await pager::begin_write(p);
+            page              = co_await pager::new_page(tx.handle);
+            os::memory_set(co_await pager::rwpage(tx.handle, page), fill, CRASH_PAGE_SIZE);
+            co_await pager::commit(move(tx));
+        }
+        co_await pager::close(p);
+        co_return page;
+    }
+}
+
+PAGER_TEST_CASE("a database whose creation was interrupted any number of times still opens", "[plexdb.pager.crash]") {
+    for (U64 seed = 1; seed <= 1000; seed++) {
+        SimRng  rng{.state = seed * 0x9E3779B97F4A7C15};
+        SimDisk disk;
+        disk.rng = SimRng{.state = next(rng)};
+        add_files(disk);
+        INFO("seed " << seed);
+        for (U64 attempt = 0; attempt < 6; attempt++) {
+            bool power_loss = below(rng, 2) == 0;
+            U64  end        = disk.ops + below(rng, 40);
+            disk.stop_at    = end;
+            disk.crash_at   = power_loss ? end : MAX_U64;
+            co_await open_until_stopped(disk);
+            if (power_loss) {
+                finish(disk);
+                disk     = sim_restart(disk);
+                disk.rng = SimRng{.state = next(rng)};
+            }
+        }
+        disk.stop_at  = MAX_U64;
+        disk.crash_at = MAX_U64;
+
+        aio::FileIOContext ctx = sim_io_context(&disk);
+        U64                page;
+        {
+            Pager p;
+            co_await pager::open(p, ctx, crash_options(true));
+            pager::WriteTx tx = co_await pager::begin_write(p);
+            page              = co_await pager::new_page(tx.handle);
+            os::memory_set(co_await pager::rwpage(tx.handle, page), 0x7E, CRASH_PAGE_SIZE);
+            co_await pager::commit(move(tx));
+            co_await pager::close(p);
+        }
+        finish(disk);
+        SimDisk            restarted     = sim_restart(disk);
+        aio::FileIOContext restarted_ctx = sim_io_context(&restarted);
+        Pager              p;
+        REQUIRE(!co_await pager::open(p, restarted_ctx, crash_options(true)));
+        {
+            pager::ReadTx tx = co_await pager::begin_read(p);
+            REQUIRE((co_await pager::rpage(tx.handle, page))[0] == 0x7E);
+        }
+        co_await pager::close(p);
+    }
+}
+
+PAGER_TEST_CASE("files that may hold data are refused, never replaced", "[plexdb.pager.crash]") {
+    SimDisk disk;
+    co_await create_with_page(disk, 0x11);
+    DynamicArray<U8>& db  = disk.files[0].current;
+    DynamicArray<U8>& wal = disk.files[1].current;
+    AutoString8       reason;
+
+    SECTION("a damaged header") {
+        db[sizeof(pager::HEADER_MAGIC) + 4] ^= 0xFF;
+        reason = "database header is damaged";
+    }
+    SECTION("a zeroed header") {
+        os::memory_zero(db.ptr, CRASH_PAGE_SIZE);
+        reason = "not a plexdb database file";
+    }
+    SECTION("another program's file") {
+        os::memory_set(db.ptr, 'x', db.length);
+        resize(db, 100_u64);
+        resize(wal, 0_u64);
+        resize(disk.files[2].current, 0_u64);
+        reason = "not a plexdb database file";
+    }
+    SECTION("a missing WAL file") {
+        resize(wal, 0_u64);
+        reason = "a WAL file of this database is missing or empty: it may have held committed transactions";
+    }
+    SECTION("another database's WAL file") {
+        SimDisk other;
+        co_await create_with_page(other, 0x22);
+        wal    = other.files[1].current;
+        reason = "WAL file belongs to another database";
+    }
+    SECTION("a damaged extent") {
+        {
+            aio::FileIOContext ctx = sim_io_context(&disk);
+            Pager              p;
+            co_await pager::open(p, ctx, crash_options(true));
+            co_await pager::close(p);
+        }
+        db[pager::EXTENT_PAGE * CRASH_PAGE_SIZE] -= 1;
+        reason = "database extent is damaged";
+    }
+    U64 byte_count = db.length;
+    CHECK(co_await refusal(disk) == reason);
+    CHECK(db.length == byte_count);
+}

@@ -30,6 +30,7 @@ namespace plexdb::wal {
         x.add(&h.magic, sizeof(h.magic));
         x.add(&h.version, sizeof(h.version));
         x.add(&h.page_size, sizeof(h.page_size));
+        x.add(&h.database_id, sizeof(h.database_id));
         x.add(&h.salt, sizeof(h.salt));
         x.add(&h.generation, sizeof(h.generation));
         return x.hash();
@@ -167,20 +168,21 @@ namespace plexdb::wal {
         co_return false;
     }
 
-    coroutine::Task<> create(Wal& wal, aio::FileIOContext& ctx, U64 page_size, U64 generation) {
+    coroutine::Task<> create(Wal& wal, aio::FileIOContext& ctx, U64 page_size, U64 database_id, U64 generation) {
         assert_true(!os::is_zero_handle(wal.file), "wal::create requires valid file handle");
         assert_true(page_size >= sizeof(Header) && page_size >= sizeof(RecordHeader), "wal: page size too small for a header block");
 
         aio::file_resize(ctx, wal.file, 0);
 
         wal.header = Header{
-            .magic      = MAGIC,
-            .version    = CURRENT_VERSION,
-            .reserved   = {},
-            .page_size  = page_size,
-            .salt       = next_salt(wal.file.u64[0]),
-            .generation = generation,
-            .checksum   = 0,
+            .magic       = MAGIC,
+            .version     = CURRENT_VERSION,
+            .reserved    = {},
+            .page_size   = page_size,
+            .database_id = database_id,
+            .salt        = next_salt(wal.file.u64[0]),
+            .generation  = generation,
+            .checksum    = 0,
         };
         wal.header.checksum = header_checksum(wal.header);
         wal.capacity_blocks = 0;
@@ -197,6 +199,10 @@ namespace plexdb::wal {
         if (file_bytes == 0) {
             co_return LoadResult::Empty;
         }
+
+        // @note an earlier process may have stopped before its sync; the next header write replaces
+        // the older copy, so the one read here must be durable
+        co_await aio::file_sync(ctx, wal.file);
 
         U64           head_bytes = min(file_bytes, HEADER_SLOTS * page_size);
         UniquePtr<U8> head{os::allocate_zero(HEADER_SLOTS * page_size)};

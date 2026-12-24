@@ -9,6 +9,7 @@ import :internal;
 import plexdb.base;
 import plexdb.os;
 import plexdb.plugin;
+import plexdb.sort;
 import plexdb.aio;
 import plexdb.coroutine;
 import plexdb.pager.wal;
@@ -30,28 +31,6 @@ namespace plexdb::pager {
         U64 first; // into the sorted pages
         U64 count;
     };
-
-    static void sift_down(TArrayView<CheckpointPage> pages, U64 root, U64 end) {
-        while (2 * root + 1 < end) {
-            U64 child = 2 * root + 1;
-            child += U64(child + 1 < end && pages[child].page_idx < pages[child + 1].page_idx);
-            if (pages[root].page_idx >= pages[child].page_idx) {
-                return;
-            }
-            swap(pages[root], pages[child]);
-            root = child;
-        }
-    }
-
-    static void sort_by_page(TArrayView<CheckpointPage> pages) {
-        for (U64 i = pages.length / 2; i > 0; i--) {
-            sift_down(pages, i - 1, pages.length);
-        }
-        for (U64 end = pages.length; end > 1; end--) {
-            swap(pages[0], pages[end - 1]);
-            sift_down(pages, 0, end - 1);
-        }
-    }
 
     static coroutine::Task<> checkpoint_worker(Storage* storage, Wal* wal, TArrayView<const CheckpointPage> pages, TArrayView<const CheckpointRun> runs, U64* next_run, U8* buffer) {
         U64 page_size = storage->page_size;
@@ -126,7 +105,9 @@ namespace plexdb::pager {
             }
             push_back(pages, CheckpointPage{.page_idx = pair.first, .frame = pair.second, .data = data});
         }
-        sort_by_page(TArrayView<CheckpointPage>{pages.ptr, pages.length});
+        sort::sort<CheckpointPage, U64>(pages, [](const CheckpointPage& a, const CheckpointPage& b) {
+            return a.page_idx < b.page_idx;
+        });
 
         U64                         max_run_pages = max(pager.config.checkpoint_max_write_bytes / page_size, 1_u64);
         DynamicArray<CheckpointRun> runs;
@@ -152,10 +133,7 @@ namespace plexdb::pager {
         }
 
         // the db file now holds the extent as of the checkpoint's snapshot
-        U64 extent        = 0;
-        U64 extent_offset = EXTENT_PAGE * page_size;
-        co_await aio::file_read(*storage.io, storage.db, Rng1U64{.start = extent_offset, .end = extent_offset + sizeof(extent)}, &extent);
-        aio::file_resize(*storage.io, storage.db, extent * page_size);
+        aio::file_resize(*storage.io, storage.db, co_await read_extent(storage) * page_size);
         co_await aio::file_sync(*storage.io, storage.db);
         // later misses read the db file, which now holds every page of the WAL; wait out reads
         // already in flight against it before its frames can be discarded

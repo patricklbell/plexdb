@@ -38,7 +38,9 @@ export {
 
     coroutine::Task<> close_test_pager(Pager & p);
 
-    coroutine::Task<Wal> create_test_wal(os::Handle f, U64 page_size);
+    // an empty WAL; pass the id of the database that is to open it
+    coroutine::Task<Wal> create_test_wal(os::Handle f, U64 page_size, U64 database_id = 0);
+    U64                  database_id_of(os::Handle db);
 
     // Runs a test coroutine to completion from a plain test body.
     template<typename T>

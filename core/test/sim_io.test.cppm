@@ -25,23 +25,29 @@ export {
         DynamicArray<U8> crashed; // as left by the crash, once captured
     };
 
-    // written but not yet synced
+    // a write or resize not yet synced
     struct SimWrite {
         U64              file_idx = 0;
         U64              offset   = 0;
         DynamicArray<U8> bytes;
+        Optional<U64>    resize; // the new size
     };
+
+    // thrown by the op a disk stops at
+    struct SimStopped {};
 
     // An in-memory disk that loses unsynced writes on power loss. Its files are named by handles
     // from `sim_file` and only reachable through `sim_io_context`. Just before op `crash_at` (a
-    // write or sync) it captures what the disk could hold after a crash: the durable bytes with
-    // each pending write dropped, applied, or applied to a random subset of its sectors.
-    // @note a resize becomes durable with the next sync of its file
+    // write, resize or sync) it captures what the disk could hold after a crash: the durable bytes
+    // with each pending resize dropped or applied, and each pending write dropped, applied, or
+    // applied to a random subset of its sectors with garbage in others. The process ends without
+    // power loss at op `stop_at`: the next one sees what this one wrote, synced or not.
     struct SimDisk {
         DynamicArray<SimFile>  files;
         DynamicArray<SimWrite> pending;
         U64                    ops      = 0;
         U64                    crash_at = MAX_U64;
+        U64                    stop_at  = MAX_U64;
         bool                   crashed  = false;
         SimRng                 rng;
     };

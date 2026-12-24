@@ -142,7 +142,9 @@ export namespace plexdb::os {
     void   file_delete(String8 path);
     void   file_read(Handle file, Rng1U64 rng, void* out);
     void   file_write(Handle file, Rng1U64 rng, const void* in);
-    void   file_sync(Handle file);
+    // the file's contents and size survive power loss once it returns
+    // @note until then, any part of a write or resize may have been kept, in any order
+    void file_sync(Handle file);
     // exclusive advisory lock held until the file is closed; false if another open file holds it
     bool file_try_lock(Handle file);
     // makes the directory entries of files created next to `path` survive power loss
