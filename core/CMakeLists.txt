@@ -48,6 +48,7 @@ target_sources(plexdb_core
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
         FILES
             aio/aio.cppm
+            aio/worker.cppm
             argparse/argparse.cppm
             arena/arena.cppm
             base/base.cppm
@@ -117,6 +118,7 @@ target_sources(plexdb_core
             threads/threads.cppm
     PRIVATE
         aio/aio.cpp
+        aio/worker.cpp
         coroutine/base.cpp
         coroutine/job.cpp
         coroutine/sync.cpp

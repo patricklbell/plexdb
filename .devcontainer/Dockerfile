@@ -37,6 +37,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     clang-tools-19 \
     # io_uring support (required by plexdb)
     liburing-dev \
+    # password hashing
+    libsodium-dev \
     # gRPC / Protobuf (required by log_otel plugin)
     libgrpc++-dev \
     libprotobuf-dev \

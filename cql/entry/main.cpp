@@ -15,6 +15,7 @@ import plexdb.argparse;
 import plexdb.threads;
 import plexdb.arena;
 import plexdb.aio;
+import plexdb.aio.worker;
 import plexdb.dynamic.tagged_union;
 
 import cql.engine;
@@ -179,12 +180,14 @@ int main(int argc, char* argv[]) {
                        .page_cache_pages    = page_cache_pages,.wal_initial_bytes   = wal_initial_bytes,
                        },
         };
+        aio::Worker      worker{io_poll};
         engine::Database database{
             .pager = &pager, .schemas = {},
                  .roles = {},
                  .node = {.address = *listen_address, .native_port = port},
                  .timestamp_clock = {},
-                 .traces = {}
+                 .traces = {},
+                 .worker = &worker
         };
         prepared::PreparedCache prepared_statements;
 

@@ -3,6 +3,7 @@ module;
 
 module cql.engine;
 
+import plexdb.aio.worker;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.pager.types;
@@ -227,8 +228,17 @@ namespace cql::engine {
     static coroutine::Task<ExecutionResult> execute_role_write(
         Database& database, const Statement& statement, String8 keyspace, String8 user
     ) {
+        const T&              stmt = get<T>(statement.value);
+        Optional<AutoString8> salted_hash;
+        if constexpr (SameAs<T, CreateRole> || SameAs<T, AlterRole>) {
+            if (Optional<AutoString8> password = auth::plain_password(stmt.options)) {
+                // @note before the transaction begins, which holds up other writers
+                salted_hash = co_await aio::run_on<AutoString8>(database.worker, AutoFunctor<AutoString8()>{[password = move(*password)] {
+                                                                    return password::hash(password);
+                                                                }});
+            }
+        }
         WriteSnapshot           snapshot   = co_await begin_write(database);
-        const T&                stmt       = get<T>(statement.value);
         const schema::Schema&   schema     = snapshot.schema.version->value;
         const auth::Principals& principals = snapshot.roles.version->value;
         const auth::Principal   actor      = auth::principal_named(principals, user);
@@ -236,9 +246,9 @@ namespace cql::engine {
         auth::RoleChanges       changes;
         ExecutionResult         result;
         if constexpr (SameAs<T, CreateRole>) {
-            result = co_await auth::create_role(schema, tx, changes, actor, stmt);
+            result = co_await auth::create_role(schema, tx, changes, actor, stmt, move(salted_hash));
         } else if constexpr (SameAs<T, AlterRole>) {
-            result = co_await auth::alter_role(schema, tx, changes, actor, stmt);
+            result = co_await auth::alter_role(schema, tx, changes, actor, stmt, move(salted_hash));
         } else if constexpr (SameAs<T, DropRole>) {
             result = co_await auth::drop_role(schema, tx, changes, actor, stmt);
         } else if constexpr (SameAs<T, RoleGrant>) {
@@ -298,9 +308,24 @@ namespace cql::engine {
         });
     }
 
-    coroutine::Task<bool> authenticate(Database& database, String8 role, String8 password) {
+    static coroutine::Task<Optional<auth::Role>> read_stored_role(Database& database, String8 name) {
         ReadSnapshot snapshot = co_await begin_read(database);
-        co_return co_await auth::authenticate(snapshot.schema.version->value, snapshot.tx.handle, role, password);
+        co_return co_await auth::read_role(snapshot.schema.version->value, snapshot.tx.handle, name);
+    }
+
+    coroutine::Task<bool> authenticate(Database& database, String8 role, String8 password) {
+        const Optional<auth::Role> stored = co_await read_stored_role(database, role);
+        Optional<AutoString8>      salted_hash;
+        if (stored && stored->can_login) {
+            salted_hash = stored->salted_hash;
+        }
+        co_return co_await aio::run_on<bool>(database.worker, AutoFunctor<bool()>{[password = AutoString8(password), salted_hash = move(salted_hash)] {
+                                                 if (!salted_hash) {
+                                                     password::verify_nothing(password);
+                                                     return false;
+                                                 }
+                                                 return password::verify(password, *salted_hash);
+                                             }});
     }
 
     coroutine::Task<void> create_superuser_if_missing(Database& database, String8 role, String8 password) {

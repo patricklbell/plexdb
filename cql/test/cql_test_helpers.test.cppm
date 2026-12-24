@@ -6,6 +6,7 @@ export module cql.test_helpers;
 import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
+import plexdb.aio.worker;
 import plexdb.threads;
 import plexdb.pager;
 import plexdb.coroutine;
@@ -186,7 +187,11 @@ export namespace cql::test {
     // receives the port so it can open extra connections.
     template<typename ClientFn>
     void run_native_server_with_config(ServerFixture& f, const native::ServerConfig& config, ClientFn&& client_fn) {
-        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(f.port, f.database, f.cache, on_ready, false, g_test_sync_consumer, server_interrupt, poll, {}, config); });
+        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) {
+            aio::Worker worker{poll};
+            f.database.worker = &worker;
+            native::run(f.port, f.database, f.cache, on_ready, false, g_test_sync_consumer, server_interrupt, poll, {}, config);
+            f.database.worker = nullptr; });
     }
 
     // Variant for multi-session / WAL / crash tests where the caller manages

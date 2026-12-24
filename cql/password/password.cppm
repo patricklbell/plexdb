@@ -4,19 +4,18 @@ import plexdb.base;
 
 using namespace plexdb;
 
-// salted password hashes for stored roles: PBKDF2-HMAC-SHA256 (RFC 8018), kept as
-// `pbkdf2_sha256$<iterations>$<salt hex>$<hash hex>`
+// salted password hashes for stored roles: Argon2id (RFC 9106), in its standard string form
+// @note a hash takes 64 MiB and tens of milliseconds by design, so keep it off the event loop
 export namespace cql::password {
-    constexpr U64 SHA256_BYTE_COUNT = 32;
-
-    void sha256(const U8* data, U64 length, U8 (&out)[SHA256_BYTE_COUNT]);
-
     // a hash of `password` under a fresh random salt
     AutoString8 hash(String8 password);
 
     // whether `password` hashes to `stored`; false for a value that is not such a hash
     bool verify(String8 password, String8 stored);
 
-    // whether `stored` has the form `hash` produces
+    // takes as long as `verify`, so that a missing role answers no sooner than a wrong password
+    void verify_nothing(String8 password);
+
+    // whether `stored` has the form and cost `hash` produces
     bool is_hash(String8 stored);
 }

@@ -67,13 +67,24 @@ namespace cql::engine::auth {
         return "";
     }
 
+    Optional<AutoString8> plain_password(const DynamicArray<RoleOption>& options) {
+        for (const RoleOption& option : options) {
+            if (option.kind == RoleOption::Kind::Password) {
+                return option.text;
+            }
+        }
+        return {};
+    }
+
     struct RoleSettings {
         Optional<AutoString8> salted_hash;
         Optional<bool>        login;
         Optional<bool>        superuser;
     };
 
-    static ExpandTaggedUnion<TypeList<RoleSettings, Failure>> parse_role_options(const DynamicArray<RoleOption>& options) {
+    static ExpandTaggedUnion<TypeList<RoleSettings, Failure>> parse_role_options(
+        const DynamicArray<RoleOption>& options, Optional<AutoString8> salted_hash
+    ) {
         U8 seen = 0;
         for (const RoleOption& o : options) {
             U8 bit = U8(1 << U8(o.kind));
@@ -89,7 +100,8 @@ namespace cql::engine::auth {
         for (const RoleOption& o : options) {
             switch (o.kind) {
                 case RoleOption::Kind::Password:
-                    out.salted_hash = password::hash(o.text);
+                    assert_true(salted_hash.has_value(), "a plain password is hashed before its statement runs");
+                    out.salted_hash = move(salted_hash);
                     break;
                 case RoleOption::Kind::HashedPassword:
                     if (!password::is_hash(o.text)) {
@@ -113,12 +125,13 @@ namespace cql::engine::auth {
     }
 
     coroutine::Task<ExecutionResult> create_role(
-        const schema::Schema& schema, pager::WriteHandle tx, RoleChanges& changes, const Principal& actor, const CreateRole& stmt
+        const schema::Schema& schema, pager::WriteHandle tx, RoleChanges& changes, const Principal& actor, const CreateRole& stmt,
+        Optional<AutoString8> salted_hash
     ) {
         if (stmt.name.length == 0) {
             co_return invalid(String8("Role name can't be an empty string"));
         }
-        auto parsed = parse_role_options(stmt.options);
+        auto parsed = parse_role_options(stmt.options, move(salted_hash));
         if (type_matches_tag<Failure>(parsed)) {
             co_return move(get<Failure>(parsed));
         }
@@ -171,9 +184,10 @@ namespace cql::engine::auth {
     }
 
     coroutine::Task<ExecutionResult> alter_role(
-        const schema::Schema& schema, pager::WriteHandle tx, RoleChanges& changes, const Principal& actor, const AlterRole& stmt
+        const schema::Schema& schema, pager::WriteHandle tx, RoleChanges& changes, const Principal& actor, const AlterRole& stmt,
+        Optional<AutoString8> salted_hash
     ) {
-        auto parsed = parse_role_options(stmt.options);
+        auto parsed = parse_role_options(stmt.options, move(salted_hash));
         if (type_matches_tag<Failure>(parsed)) {
             co_return move(get<Failure>(parsed));
         }

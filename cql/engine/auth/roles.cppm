@@ -38,9 +38,6 @@ export namespace cql::engine::auth {
     // deletes the role, its memberships, the permissions it holds and those held on it
     coroutine::Task<void> delete_role(const schema::Schema& schema, pager::WriteHandle tx, RoleChanges& changes, String8 name);
 
-    // whether `role` exists, may log in, and has `password`
-    coroutine::Task<bool> authenticate(const schema::Schema& schema, pager::ReadHandle tx, String8 role, String8 password);
-
     // the permissions a role holds on one resource, not counting those on the resource's parents
     struct PermissionEntry {
         AutoString8 role;

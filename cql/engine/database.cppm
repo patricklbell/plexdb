@@ -3,6 +3,7 @@ module;
 
 export module cql.engine.database;
 
+import plexdb.aio.worker;
 import plexdb.base;
 import plexdb.os;
 import plexdb.coroutine;
@@ -48,6 +49,7 @@ export namespace cql::engine {
         LocalNode                  node;
         MonotonicTimestampClock    timestamp_clock;
         RecentTraces               traces;
+        aio::Worker*               worker = nullptr; // hashes passwords; without one the event loop does
     };
 
     // Makes `next` the schema new requests pin, under the version number after the current one's.

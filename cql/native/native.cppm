@@ -9,6 +9,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.os.uring;
 import plexdb.aio;
+import plexdb.aio.worker;
 import plexdb.dynamic.containers;
 import plexdb.coroutine;
 import plexdb.tcp;
@@ -83,7 +84,9 @@ export namespace cql::native {
 
             on_ready_callback();
 
-            aio::run(io_poll, coroutine::wait(interrupt.fired), file_io_consumer, interrupt.consumer, tcp_server.consumer);
+            aio::EventConsumer  no_worker{};
+            aio::EventConsumer& worker_consumer = database.worker != nullptr ? database.worker->consumer : no_worker;
+            aio::run(io_poll, coroutine::wait(interrupt.fired), file_io_consumer, worker_consumer, interrupt.consumer, tcp_server.consumer);
         }
 
         return {};

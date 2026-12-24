@@ -17,7 +17,6 @@ import cql.engine.schema.builtin;
 import cql.engine.schema.store;
 import cql.engine.storage.row_store;
 import cql.language.statements;
-import cql.password;
 
 using namespace cql::column_types;
 
@@ -121,11 +120,6 @@ namespace cql::engine::auth {
         held[P::role]                    = text(name);
         co_await row_store::delete_rows(tx, permissions, held);
         co_await remove_permissions_within(schema, tx, changes, role_resource(name));
-    }
-
-    coroutine::Task<bool> authenticate(const schema::Schema& schema, pager::ReadHandle tx, String8 role, String8 password) {
-        Optional<Role>                                  r = co_await read_role(schema, tx, role);
-        co_return r && r->can_login && r->salted_hash&& password::verify(password, *r->salted_hash);
     }
 
     static U16 read_permission_set(ColumnValue& v) {

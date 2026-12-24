@@ -16,7 +16,7 @@ Pre-built server binaries are attached to each [release](../../releases/latest).
 
 ### Servers
 
-Requires: CMake ≥ 3.28, liburing-devel ≥ 2.0. Tested with: Ninja, Clang ≥ 19.
+Requires: CMake ≥ 3.28, liburing-devel ≥ 2.0. libsodium is built from source unless libsodium-devel is installed. Tested with: Ninja, Clang ≥ 19.
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release
