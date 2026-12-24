@@ -129,15 +129,16 @@ namespace cql::native {
             co_return {};
         }
 
-        trace_query(trace, query);
         trace_step(trace, "Parsing statement");
         String8               keyspace = raw.params.keyspace ? *raw.params.keyspace : session.keyspace;
         prepared::ParseResult parsed   = prepared::parse(database, query, keyspace);
         if (type_matches_tag<engine::Failure>(parsed)) {
+            trace_query(trace, query, nullptr);
             co_await send_failure(c, stream, get<engine::Failure>(parsed));
             co_return {};
         }
         auto& statement = get<prepared::ParsedStatement>(parsed);
+        trace_query(trace, query, &statement.statement);
         if (!co_await decode_and_bind(c, stream, r, raw, statement, trace)) {
             co_return {};
         }
@@ -204,7 +205,7 @@ namespace cql::native {
             co_return {};
         }
         auto& bound = get<prepared::ParsedStatement>(parsed);
-        trace_query(trace, statement->query);
+        trace_query(trace, statement->query, &bound.statement);
         if (!co_await decode_and_bind(c, stream, r, raw, bound, trace)) {
             co_return {};
         }

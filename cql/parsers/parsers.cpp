@@ -22,6 +22,7 @@ import plexdb.dynamic.tagged_union;
 
 import plexdb.support.lexy.error_callback;
 
+import cql.language.recorded_text;
 import cql.log;
 
 namespace cql::parsers {
@@ -3281,14 +3282,15 @@ namespace cql::parsers {
 
     ParseResult parse(String8 bytes) {
         ZoneScopedN("parsers::parse");
-        log::db_query_text(bytes);
-
         auto input = lexy::string_input<lexy::utf8_char_encoding>(bytes.data, bytes.length);
 
         ParseResult pr;
         auto        result = lexy::parse<grammar::statement>(input, support::lexy::FirstErrorSink{&pr.err});
         if (result.is_success()) {
             pr.statement = result.value();
+        }
+        log::db_query_text(recorded_text(bytes, pr.statement ? &*pr.statement : nullptr));
+        if (pr.statement) {
             return pr;
         }
         if (const char* unsupported = unsupported_feature(input)) {

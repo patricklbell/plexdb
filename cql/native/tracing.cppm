@@ -19,7 +19,7 @@ export namespace cql::native {
     RequestTrace begin_trace(String8 request, bool keep_session);
     S64          elapsed_us(const RequestTrace& trace);
     void         trace_step(RequestTrace& trace, String8 activity);
-    void         trace_query(RequestTrace& trace, String8 query);
+    void         trace_query(RequestTrace& trace, String8 query, const Statement* parsed);
     void         trace_bound_values(RequestTrace& trace, const DynamicArray<Term>& values);
     // fixes the session's duration and makes it readable by clients
     void finish_trace(RequestTrace& trace, engine::RecentTraces& traces);

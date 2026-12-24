@@ -3,6 +3,7 @@ module cql.native.tracing;
 import plexdb.os;
 
 import cql.column_types.uuid;
+import cql.language.recorded_text;
 import cql.language.term_text;
 import cql.log;
 
@@ -48,9 +49,9 @@ namespace cql::native {
         }
     }
 
-    void trace_query(RequestTrace& trace, String8 query) {
+    void trace_query(RequestTrace& trace, String8 query, const Statement* parsed) {
         if (trace.session) {
-            push_back(trace.session->parameters, Pair<AutoString8, AutoString8>{"query"_as, shortened(query, MAX_TRACED_QUERY_LENGTH)});
+            push_back(trace.session->parameters, Pair<AutoString8, AutoString8>{"query"_as, shortened(recorded_text(query, parsed), MAX_TRACED_QUERY_LENGTH)});
         }
     }
 

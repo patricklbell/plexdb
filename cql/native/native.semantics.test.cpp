@@ -139,6 +139,14 @@ CQL_NATIVE_TEST_CASE("a traced query can be read from system_traces under the id
         CHECK(body_contains(session, "INSERT INTO tr.t (k, v) VALUES (1, 'traced');"));
         CHECK(body_contains(session, "Execute CQL3 query"));
 
+        DynamicArray<U8> role = build_query("CREATE ROLE r WITH PASSWORD = 'secret';");
+        role[1] |= 0x02;
+        send_frame(s, role);
+        CHECK(recv_frame(s).opcode == op::ERROR);
+        Frame sessions = send_query(s, "SELECT parameters FROM system_traces.sessions;");
+        CHECK(body_contains(sessions, "CREATE ROLE r WITH PASSWORD *******"));
+        CHECK_FALSE(body_contains(sessions, "secret"));
+
         Frame steps = send_query(s, AutoString8("SELECT activity FROM system_traces.events") + where);
         CHECK(result_kind(steps) == result::ROWS);
         CHECK(body_contains(steps, "Executing statement"));

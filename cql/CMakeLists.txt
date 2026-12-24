@@ -94,6 +94,7 @@ target_sources(plexdb_cql
             engine/execute/json.cppm
             engine/execute/value_text.cppm
             engine/execute/literal_widen.cppm
+            language/recorded_text.cppm
             language/statements.cppm
             language/term_text.cppm
             language/types.cppm
@@ -174,6 +175,7 @@ target_sources(plexdb_cql
         engine/execute/json.cpp
         engine/execute/value_text.cpp
         engine/execute/literal_widen.cpp
+        language/recorded_text.cpp
         language/statements.cpp
         language/term_text.cpp
         language/types.cpp
