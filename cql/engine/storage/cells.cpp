@@ -77,23 +77,29 @@ namespace cql::cells {
         return slot < row.values.length && !type_matches_tag<Null>(row.values[slot]);
     }
 
-    // Orders values as their serialized bytes, which is how Cassandra breaks timestamp ties.
-    static Ordering compare_values(const ColumnValue& a, const ColumnValue& b, const type::Type& type) {
+    static Ordering ordering_of(S64 difference) {
+        if (difference == 0) {
+            return Ordering::Equal;
+        }
+        return difference < 0 ? Ordering::Less : Ordering::Greater;
+    }
+
+    static Ordering compare_bytes(const DynamicArray<U8>& a, const DynamicArray<U8>& b) {
+        S32 order = os::memory_compare(a.ptr, b.ptr, min(a.length, b.length));
+        return ordering_of(order != 0 ? S64(order) : S64(a.length) - S64(b.length));
+    }
+
+    Ordering compare_values(const ColumnValue& a, const ColumnValue& b, const type::Type& type) {
         bool a_null = type_matches_tag<Null>(a);
         bool b_null = type_matches_tag<Null>(b);
         if (a_null || b_null) {
-            return a_null == b_null ? Ordering::Equal : a_null ? Ordering::Less
-                                                               : Ordering::Greater;
+            return ordering_of(S32(b_null) - S32(a_null));
         }
-        DynamicArray<U8> ab, bb;
-        codec::append_stored(ab, a, type);
-        codec::append_stored(bb, b, type);
-        int c = os::memory_compare(ab.ptr, bb.ptr, min(ab.length, bb.length));
-        if (c != 0) {
-            return c < 0 ? Ordering::Less : Ordering::Greater;
-        }
-        return ab.length == bb.length ? Ordering::Equal : ab.length < bb.length ? Ordering::Less
-                                                                                : Ordering::Greater;
+        DynamicArray<U8> a_bytes;
+        DynamicArray<U8> b_bytes;
+        codec::append_body(a_bytes, a, type);
+        codec::append_body(b_bytes, b, type);
+        return compare_bytes(a_bytes, b_bytes);
     }
 
     static void derive_multi_cell_slots(Row& row, SlotTypes types, S64 now_ms) {
@@ -194,15 +200,14 @@ namespace cql::cells {
         keep_elements(elements, [ts_us](const ElementCell& e) { return e.cell.ts_us > ts_us; });
     }
 
-    Ordering compare_paths(const DynamicArray<U8>& a, const DynamicArray<U8>& b) {
-        int c = os::memory_compare(a.ptr, b.ptr, min(a.length, b.length));
-        if (c != 0) {
-            return c < 0 ? Ordering::Less : Ordering::Greater;
+    Ordering compare_paths(const DynamicArray<U8>& a, const DynamicArray<U8>& b, const type::Type& type) {
+        const Ordering bytes = compare_bytes(a, b);
+        const bool     keyed = type_matches_tag<type::Set>(type.value) || type_matches_tag<type::Map>(type.value);
+        if (!keyed || bytes == Ordering::Equal) {
+            return bytes;
         }
-        if (a.length == b.length) {
-            return Ordering::Equal;
-        }
-        return a.length < b.length ? Ordering::Less : Ordering::Greater;
+        const type::Type& key = *type::contained_type(type, type_matches_tag<type::Map>(type.value));
+        return ordering_of(compare_typed_values(codec::decode_body(a.ptr, a.length, key), codec::decode_body(b.ptr, b.length, key), key));
     }
 
     void reconcile_elements(Elements& elements, Elements update, const type::Type& type, S64 now_ms) {
@@ -216,7 +221,7 @@ namespace cql::cells {
             if (a == elements.cells.length) {
                 order = Ordering::Greater;
             } else if (b < update.cells.length) {
-                order = compare_paths(elements.cells[a].path, update.cells[b].path);
+                order = compare_paths(elements.cells[a].path, update.cells[b].path, type);
             }
             if (order == Ordering::Less) {
                 push_back(merged, move(elements.cells[a++]));

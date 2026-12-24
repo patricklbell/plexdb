@@ -138,8 +138,17 @@ namespace cql::cells {
         return assembled(move(a));
     }
 
-    static bool path_before(const ElementCell& a, const ElementCell& b) {
-        return compare_paths(a.path, b.path) == Ordering::Less;
+    // a value sent by a client may name one element by several keys
+    static void merge_equal_paths(DynamicArray<ElementCell>& cells, const type::Type& type) {
+        U64 merged = 0;
+        for (ElementCell& e : cells) {
+            if (merged == 0 || compare_paths(cells[merged - 1].path, e.path, type) != Ordering::Equal) {
+                cells[merged++] = move(e);
+            } else if (compare_values(e.value, cells[merged - 1].value, element_type(type, e.path)) == Ordering::Greater) {
+                cells[merged - 1] = move(e);
+            }
+        }
+        resize(cells, merged);
     }
 
     Elements elements_of(const ColumnValue& value, const type::Type& type, const CellHeader& cell) {
@@ -164,7 +173,10 @@ namespace cql::cells {
                 }
             }
         }
-        sort::sort(TArrayView(out.cells.ptr, out.cells.length), path_before);
+        sort::sort(TArrayView(out.cells.ptr, out.cells.length), [&](const ElementCell& a, const ElementCell& b) {
+            return compare_paths(a.path, b.path, type) == Ordering::Less;
+        });
+        merge_equal_paths(out.cells, type);
         return out;
     }
 

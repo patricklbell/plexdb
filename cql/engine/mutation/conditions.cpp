@@ -122,13 +122,12 @@ namespace cql::engine {
         if (is_null(key)) {
             return invalid("Invalid null value for "_as + (is_list ? "list index" : "map key"));
         }
-        Optional<ColumnValue> resolved = io::resolve_evaluated(
-            key, is_list ? type::create_basic(type::Basic::int_) : *type::contained_type(col.type, true), ctx
-        );
+        type::Type            key_type = is_list ? type::create_basic(type::Basic::int_) : *type::contained_type(col.type, true);
+        Optional<ColumnValue> resolved = io::resolve_evaluated(key, key_type, ctx);
         if (!resolved) {
             return invalid("Invalid element key for column "_as + col.name);
         }
-        condition.part = ResolvedCondition::Element{move(*resolved)};
+        condition.part = ResolvedCondition::Element{.key = move(*resolved), .key_type = move(key_type)};
         condition.type = *type::contained_type(col.type, false);
         return {};
     }
@@ -216,6 +215,16 @@ namespace cql::engine {
     // ========================================================================
     // checking
     // ========================================================================
+    static bool values_equal(const ColumnValue& a, const ColumnValue& b, const type::Type& type) {
+        bool a_null = type_matches_tag<Null>(a);
+        bool b_null = type_matches_tag<Null>(b);
+        if (a_null || b_null) {
+            return a_null == b_null;
+        }
+        // @note a duration has equality but no order
+        return type::contains_duration(type) ? NestedColumnValue{a} == NestedColumnValue{b} : compare_typed_values(a, b, type) == 0;
+    }
+
     // Null when the column holds no such part
     static ColumnValue compared_part(const ResolvedCondition& condition, const ColumnValue& column_value) {
         return visit(condition.part, [&](const auto& part) -> ColumnValue {
@@ -232,22 +241,15 @@ namespace cql::engine {
                     return index >= 0 && U64(index) < list.length ? list[U64(index)].value : ColumnValue{Null{}};
                 }
                 if (type_matches_tag<Map>(column_value)) {
-                    const NestedColumnValue* value = find(get<Map>(column_value), NestedColumnValue{part.key});
-                    return value != nullptr ? value->value : ColumnValue{Null{}};
+                    for (const auto& entry : get<Map>(column_value)) {
+                        if (values_equal(entry.first.value, part.key, part.key_type)) {
+                            return entry.second.value;
+                        }
+                    }
                 }
                 return ColumnValue{Null{}};
             }
         });
-    }
-
-    static bool values_equal(const ColumnValue& a, const ColumnValue& b, const type::Type& type) {
-        bool a_null = type_matches_tag<Null>(a);
-        bool b_null = type_matches_tag<Null>(b);
-        if (a_null || b_null) {
-            return a_null == b_null;
-        }
-        // @note a duration has equality but no order
-        return type::contains_duration(type) ? NestedColumnValue{a} == NestedColumnValue{b} : compare_typed_values(a, b, type) == 0;
     }
 
     static bool contains_value(const ColumnValue& collection, const ColumnValue& value, bool keys, const type::Type& type) {
@@ -258,13 +260,14 @@ namespace cql::engine {
                 }
             }
         } else if (type_matches_tag<Set>(collection)) {
-            return contains(get<Set>(collection), NestedColumnValue{value});
-        } else if (type_matches_tag<Map>(collection)) {
-            if (keys) {
-                return find(get<Map>(collection), NestedColumnValue{value}) != nullptr;
+            for (const NestedColumnValue& element : get<Set>(collection)) {
+                if (values_equal(element.value, value, type)) {
+                    return true;
+                }
             }
+        } else if (type_matches_tag<Map>(collection)) {
             for (const auto& entry : get<Map>(collection)) {
-                if (values_equal(entry.second.value, value, type)) {
+                if (values_equal(keys ? entry.first.value : entry.second.value, value, type)) {
                     return true;
                 }
             }

@@ -27,6 +27,11 @@ export namespace cql {
     // user type with no element or field, which holds no cell
     bool is_stored_as_null(const ColumnValue& value, const type::Type& type);
 
+    // A set or map of what a literal lists. Keys that compare equal are one, the first given, and a
+    // map keeps the last value given for them.
+    DynamicSet<NestedColumnValue>                    set_of(DynamicArray<NestedColumnValue> elements, const type::Type& element_type);
+    DynamicMap<NestedColumnValue, NestedColumnValue> map_of(DynamicArray<Pair<NestedColumnValue, NestedColumnValue>> entries, const type::Type& key_type);
+
     // Set elements / map entries in Cassandra's order (by element / key).
     DynamicArray<const NestedColumnValue*>                          sorted_set_elements(const DynamicSet<NestedColumnValue>& set, const type::Type& element_type);
     DynamicArray<const Pair<NestedColumnValue, NestedColumnValue>*> sorted_map_entries(const DynamicMap<NestedColumnValue, NestedColumnValue>& map, const type::Type& key_type);

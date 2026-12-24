@@ -88,6 +88,48 @@ namespace cql {
         return entries;
     }
 
+    // positions of `length` keys by key, equal ones as given
+    static DynamicArray<U64> sorted_positions(U64 length, auto&& key_at, const type::Type& key_type) {
+        DynamicArray<U64> positions;
+        for (U64 i = 0; i < length; i++) {
+            push_back(positions, i);
+        }
+        sort::sort<U64, U64>(positions, [&](U64 a, U64 b) {
+            S32 order = compare_typed_values(key_at(a), key_at(b), key_type);
+            return order != 0 ? order < 0 : a < b;
+        });
+        return positions;
+    }
+
+    DynamicSet<NestedColumnValue> set_of(DynamicArray<NestedColumnValue> elements, const type::Type& element_type) {
+        auto key_at = [&](U64 i) -> const ColumnValue& {
+            return elements[i].value;
+        };
+        const DynamicArray<U64>       positions = sorted_positions(elements.length, key_at, element_type);
+        DynamicSet<NestedColumnValue> set;
+        for (U64 i = 0; i < positions.length; i++) {
+            if (i == 0 || compare_typed_values(key_at(positions[i - 1]), key_at(positions[i]), element_type) != 0) {
+                insert(set, elements[positions[i]]);
+            }
+        }
+        return set;
+    }
+
+    DynamicMap<NestedColumnValue, NestedColumnValue> map_of(DynamicArray<Pair<NestedColumnValue, NestedColumnValue>> entries, const type::Type& key_type) {
+        auto key_at = [&](U64 i) -> const ColumnValue& {
+            return entries[i].first.value;
+        };
+        const DynamicArray<U64>                          positions = sorted_positions(entries.length, key_at, key_type);
+        DynamicMap<NestedColumnValue, NestedColumnValue> map;
+        for (U64 first = 0, last = 0; first < positions.length; first = ++last) {
+            while (last + 1 < positions.length && compare_typed_values(key_at(positions[first]), key_at(positions[last + 1]), key_type) == 0) {
+                last++;
+            }
+            insert(map, entries[positions[first]].first, move(entries[positions[last]].second));
+        }
+        return map;
+    }
+
     static S32 compare_sequences(const DynamicArray<NestedColumnValue>& a, const DynamicArray<NestedColumnValue>& b, auto&& type_at) {
         U64 n = min(a.length, b.length);
         for (U64 i = 0; i < n; i++) {

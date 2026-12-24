@@ -68,6 +68,10 @@ Each item is a property a client might assume that the code does not provide.
 - On `CQL`, that a later commit overwrites an earlier one. That holds only between writes that
   both use server timestamps; a client-supplied timestamp can lose to, or hide, writes that
   committed after it.
+- On `CQL`, that a list keeps the order its elements were added in. An element's position is the
+  server's clock when it was added, so elements appended after a restart sort before older ones if
+  the clock was set back in between. `USING TIMESTAMP` does not change the position. Within one
+  server process the order holds.
 - On `CQL`, that a deleted counter can be used again. Updates to it have no effect until the
   deletion is purged (see `gc_grace_seconds` below).
 - On `CQL`, that a deletion keeps hiding late writes with older timestamps forever. Its tombstone

@@ -82,10 +82,11 @@ export namespace cql::cells {
     struct Elements {
         // Hides the elements written at or before it, as assigning the whole column does.
         Deletion                  deletion;
-        DynamicArray<ElementCell> cells; // in the byte order of their paths, which are distinct
+        DynamicArray<ElementCell> cells; // in the order of their paths, which are distinct
     };
 
-    // @note a list orders its elements by position. Appended ones come after every position this
+    // @note keys that compare equal name one element, whatever their bytes: 1.0 and 1.00.
+    // A list orders its elements by position. Appended ones come after every position this
     // process gave out before, prepended ones ahead of them
     DynamicArray<U8> key_path(const ColumnValue& key, const type::Type& key_type);
     DynamicArray<U8> field_path(U64 field);
@@ -208,5 +209,8 @@ namespace cql::cells {
     // the type of the element's value; for a set, which stores none, its key's
     const type::Type& element_type(const type::Type& type, const DynamicArray<U8>& path);
     const type::Type& element_type(const type::Type& type, const U8* path);
-    Ordering          compare_paths(const DynamicArray<U8>& a, const DynamicArray<U8>& b);
+    // orders values as their serialized bytes, which is how Cassandra breaks timestamp ties
+    Ordering compare_values(const ColumnValue& a, const ColumnValue& b, const type::Type& type);
+    // orders the paths of a column of `type`: keys by value, positions and fields by number
+    Ordering compare_paths(const DynamicArray<U8>& a, const DynamicArray<U8>& b, const type::Type& type);
 }

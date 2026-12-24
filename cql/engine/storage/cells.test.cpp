@@ -195,3 +195,29 @@ TEST_CASE("list positions keep the order elements were added in", "[cql][cells]"
     CHECK(os::memory_compare(before.ptr, first.ptr, first.length) < 0);
     CHECK(os::memory_compare(ahead.ptr, before.ptr, first.length) < 0);
 }
+
+TEST_CASE("equal keys of a client's value become one element, the greater value", "[cql][cells]") {
+    const type::Type decimal = type::create_basic(type::Basic::decimal);
+    const type::Type map     = type::create_map(decimal, type::create_basic(type::Basic::int_));
+    // a client may send both, 1.0 and 1.00
+    DynamicMap<NestedColumnValue, NestedColumnValue> sent;
+    insert(sent, NestedColumnValue{
+                     Decimal{.scale = 1, .unscaled = {.magnitude = {10}}}
+    },
+           NestedColumnValue{S32(3)});
+    insert(sent, NestedColumnValue{
+                     Decimal{.scale = 2, .unscaled = {.magnitude = {100}}}
+    },
+           NestedColumnValue{S32(4)});
+    cells::Elements elements = cells::elements_of(ColumnValue{move(sent)}, map, cells::live_cell(1, 0));
+    REQUIRE(elements.cells.length == 1);
+    CHECK(get<S32>(elements.cells[0].value) == 4);
+}
+
+TEST_CASE("timestamp ties go to the greater bytes, not the longer value", "[cql][cells]") {
+    const type::Type        text = type::create_basic(type::Basic::text);
+    const cells::CellHeader cell = cells::live_cell(1, 0);
+    CHECK(cells::cell_wins(cell, "b"_as, cell, "aa"_as, text, NOW_MS));
+    CHECK_FALSE(cells::cell_wins(cell, "aa"_as, cell, "b"_as, text, NOW_MS));
+    CHECK(cells::cell_wins(cell, "aa"_as, cell, "a"_as, text, NOW_MS));
+}

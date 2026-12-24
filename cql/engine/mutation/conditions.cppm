@@ -21,6 +21,7 @@ export namespace cql::engine {
         struct WholeColumn {};
         struct Element {
             ColumnValue key; // a list index or map key
+            type::Type  key_type;
         };
         struct Field {
             U64 position; // in the user type

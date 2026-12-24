@@ -343,31 +343,31 @@ namespace cql::io {
                 if (!type_matches_tag<type::Set>(cdtype.value)) {
                     return {};
                 }
-                const type::Type&             key_type = get<type::Set>(cdtype.value).key;
-                DynamicSet<NestedColumnValue> s{};
+                const type::Type&               key_type = get<type::Set>(cdtype.value).key;
+                DynamicArray<NestedColumnValue> elements;
                 for (U64 i = 0; i < cv.keys.length; i++) {
                     Optional<ColumnValue> ev = resolve_evaluated(evaluate(cv.keys[i], ctx), key_type, ctx);
                     if (!ev.has_value()) {
                         return {};
                     }
-                    insert(s, NestedColumnValue{move(*ev)});
+                    push_back(elements, NestedColumnValue{move(*ev)});
                 }
-                return ColumnValue{move(s)};
+                return ColumnValue{set_of(move(elements), key_type)};
             } else if constexpr (SameAs<T, MapLiteral>) {
                 if (!type_matches_tag<type::Map>(cdtype.value)) {
                     return {};
                 }
-                const auto&                                      m = get<type::Map>(cdtype.value);
-                DynamicMap<NestedColumnValue, NestedColumnValue> out{};
+                const auto&                                              m = get<type::Map>(cdtype.value);
+                DynamicArray<Pair<NestedColumnValue, NestedColumnValue>> entries;
                 for (U64 i = 0; i < cv.key_values.length; i++) {
                     Optional<ColumnValue> k = resolve_evaluated(evaluate(cv.key_values[i].first, ctx), m.key, ctx);
                     Optional<ColumnValue> v = resolve_evaluated(evaluate(cv.key_values[i].second, ctx), m.value, ctx);
                     if (!k.has_value() || !v.has_value()) {
                         return {};
                     }
-                    insert(out, NestedColumnValue{move(*k)}, NestedColumnValue{move(*v)});
+                    push_back(entries, Pair<NestedColumnValue, NestedColumnValue>{NestedColumnValue{move(*k)}, NestedColumnValue{move(*v)}});
                 }
-                return ColumnValue{move(out)};
+                return ColumnValue{map_of(move(entries), m.key)};
             } else if constexpr (SameAs<T, TupleLiteral>) {
                 if (!type_matches_tag<type::Tuple>(cdtype.value)) {
                     return {};
