@@ -13,8 +13,9 @@
 - Never reference specific tasks, fixes, callers, or changes in comments. No "added for X", "changed to Y", "round-trip:", "old/new path:", or any annotation that will rot as the code evolves.
 
 ## Coroutines
-- Suspend through `coroutine::Awaitable`, the primitives in `core/coroutine/sync.cppm` (`WaitQueue`, `Event`, `Mutex`), or `Task`/`Job`/`JobSet`/`when_all`, rather than a hand-written awaiter. A hand-written awaiter must suspend and resume through `Suspension` (`suspend`/`resumed`), otherwise Tracy captures break for every coroutine above it.
-- Wakes are deferred: `wake`, `wake_one`, `wake_all`, `set` and `unlock` only queue the coroutine, which runs later from the scheduler, never on the waker's stack. Store an operation's result where the waiting coroutine can read it (its own frame) before waking it, and do not rely on shared state still being valid when it runs. Waiting is Mesa-style: re-check the condition in a loop (`while (!ready) co_await wait(q);` or `wait_until`).
+- `core/coroutine/README.md` lists what to use when. Never write an awaiter by hand: wrap an external event in `coroutine::Awaitable`, which also keeps Tracy captures and async stacks correct.
+- To wait for several independent operations at once use `when_all`. Await one after the other when their order matters, e.g. writes that must reach the WAL in sequence.
+- Wakes are deferred: `wake`, `wake_one`, `wake_all`, `set` and `unlock` only queue the coroutine, which runs later from the scheduler, never on the waker's stack. Store an operation's result where the waiting coroutine can read it (its own frame) before waking it, and do not rely on shared state still being valid when it runs. Waiting is Mesa-style: re-check the condition in a loop (`while (!ready) co_await wait(q);`).
 - `Task` is lazy and only ever `co_await`ed. To run work alongside the caller, start it in a `Job` (`start`/`join`/`cancel`) or spawn it into a `JobSet` (`spawn`/`join_all`); nothing runs inside `start`/`spawn`. Join or cancel a `Job` before it is destroyed, and never cancel a job from inside its own task.
 - `coroutine::run` (or `aio::run` with an event loop) is the only bridge from plain code into coroutines: call it from plain code, never from inside a coroutine (it asserts when nested). Tests that need `co_await` use `PAGER_TEST_CASE`/`IO_TEST_CASE`; inside a test coroutine, `co_await settle()` lets everything already woken run. A test that starts a server (which runs its own event loop) is a plain `TEST_CASE` that does its async setup and teardown through `run_test_task`.
 - Coroutine parameters: the C++20 coroutine frame copies reference parameters as references (not their referents). A `const T&` parameter whose referent is a temporary will dangle after the first suspension point. Pass by value for any parameter whose address is captured or reinterpreted inside the coroutine body (e.g. as a byte span), or whenever the coroutine may outlive the call site.
@@ -26,7 +27,7 @@
 
 ## Architecture
 
-Module layers: `cql.parsers` → `cql.engine` (types, schema, key, iterator, statements, engine) → `cql.native`.
+Module layers: `cql.parsers` → `cql.engine` (see `cql/engine/README.md`) → `cql.native`.
 
 Non-obvious invariants:
 - Tables with clustering keys use a two-level BTree: the partition BTree value points to a per-partition clustering BTree root (plus an optional static row page). Tables without clustering keys store the row blob page directly in the partition BTree value.
