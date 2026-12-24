@@ -18,18 +18,19 @@ using namespace cql::column_types;
 // eventually writing past the end of a page. Reproduces with a single connection
 // and fully serial requests, so it is a data-volume threshold, not a race.
 //
-// @note [.] hides this from default runs: at N=20000 it takes 10+ minutes
-// (real WAL fsync per transaction, worse under ASan/Debug, and severely worse
-// again once the corruption threshold is crossed around row ~14000). Run
-// explicitly with a long timeout: cql_tests "[cql.native][bulk]" --skip-benchmarks
+// @note each transaction syncs the WAL, and a sync can stall for most of the client's receive
+// timeout, so rows go in batches: one sync per batch. A batch stays under the batch size warning.
+// @note [.] hides this from default runs: run it with cql_tests "[cql.native][bulk]".
 CQL_NATIVE_TEST_CASE("bulk insert: many partition keys into a single table", "[cql.native][bulk][.]") {
-    constexpr int N = 20000;
+    constexpr int N              = 20000;
+    constexpr int ROWS_PER_BATCH = 20;
 
     // @note catch2 is not thread safe so we need to capture then check in main thread
     bool        create_ks_ok    = false;
     bool        create_tbl_ok   = false;
     int         first_bad_index = -1;
     std::string first_bad_key;
+    bool        count_ok = false;
 
     test::run_native_server_with_handshake(fixture, [&](Socket& client, Notifier& interrupt) {
         create_ks_ok  = test::send_query(client, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'};").opcode == test::op::RESULT;
@@ -59,14 +60,23 @@ CQL_NATIVE_TEST_CASE("bulk insert: many partition keys into a single table", "[c
             keys[i] = make_key();
         }
 
-        for (int i = 0; i < N && first_bad_index < 0; i++) {
-            std::string q  = "INSERT INTO ks.t (k, c0, c1, c2, c3, c4) VALUES ('" + keys[i] + "', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'cccccccccccccccccccccccccccccccccc', 'dddddddddddddddddddddddddddddddddd', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee');";
+        for (int i = 0; i < N && first_bad_index < 0; i += ROWS_PER_BATCH) {
+            std::string q = "BEGIN UNLOGGED BATCH ";
+            for (int j = i; j < N && j < i + ROWS_PER_BATCH; j++) {
+                q += "INSERT INTO ks.t (k, c0, c1, c2, c3, c4) VALUES ('" + keys[j] + "', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'cccccccccccccccccccccccccccccccccc', 'dddddddddddddddddddddddddddddddddd', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'); ";
+            }
+            q += "APPLY BATCH;";
             test::Frame fr = test::send_query(client, String8(q.c_str(), q.size()));
-            if (fr.opcode != test::op::RESULT) {
+            if (fr.opcode != test::op::RESULT || test::body_contains(fr, "Batch for")) {
                 first_bad_index = i;
                 first_bad_key   = keys[i];
-                break;
             }
+        }
+
+        if (first_bad_index < 0) {
+            const U8    expected_count[] = {0, 0, 0, 8, 0, 0, 0, 0, 0, 0, U8(N >> 8), U8(N & 0xff)};
+            test::Frame count            = test::send_query(client, "SELECT COUNT(*) FROM ks.t;");
+            count_ok                     = count.opcode == test::op::RESULT && test::body_contains(count, expected_count, sizeof(expected_count));
         }
 
         signal_notify_safe(interrupt);
@@ -74,6 +84,7 @@ CQL_NATIVE_TEST_CASE("bulk insert: many partition keys into a single table", "[c
 
     CHECK(create_ks_ok);
     CHECK(create_tbl_ok);
-    INFO("first failing row index=" << first_bad_index << " key=" << first_bad_key);
+    INFO("first row of the first failing batch: index=" << first_bad_index << " key=" << first_bad_key);
     REQUIRE(first_bad_index < 0);
+    CHECK(count_ok);
 }
