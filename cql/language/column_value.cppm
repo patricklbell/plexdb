@@ -18,6 +18,9 @@ export namespace plexdb {
 }
 
 export namespace cql {
+    ColumnValue text_value(String8 text);
+    ColumnValue bool_value(bool value);
+
     // Cassandra's ordering for a value of `type`: scalars by their type's comparator,
     // lists/vectors/tuples/UDTs field by field (null first), sets by sorted elements and maps by
     // sorted (key, value) entries.

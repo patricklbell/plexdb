@@ -19,7 +19,10 @@ import cql.language.types;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    coroutine::Task<void> drain_columns(const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present, DynamicArray<cells::CellHeader>* out_cells, DynamicArray<cells::Elements>* out_elements) {
+    coroutine::Task<void> drain_columns(
+        const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present,
+        DynamicArray<cells::CellHeader>* out_cells, DynamicArray<cells::Elements>* out_elements
+    ) {
         resize(values, tbl->cols.length);
         resize(present, tbl->cols.length);
         if (out_cells != nullptr) {

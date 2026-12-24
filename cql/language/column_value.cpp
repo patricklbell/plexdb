@@ -62,6 +62,14 @@ namespace plexdb {
 }
 
 namespace cql {
+    ColumnValue text_value(String8 text) {
+        return ColumnValue{AutoString8(text)};
+    }
+
+    ColumnValue bool_value(bool value) {
+        return ColumnValue{U8(value)};
+    }
+
     // ========================================================================
     // typed comparison
     // ========================================================================

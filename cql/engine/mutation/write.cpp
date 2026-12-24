@@ -22,10 +22,6 @@ import cql.language.types;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    static Unexpected<Failure> fail(AutoString8 message) {
-        return Unexpected<Failure>{invalid(move(message))};
-    }
-
     // @note names Cassandra's limit when the key exceeds it, and the storage's otherwise
     static Optional<AutoString8> key_length_error(U64 length, U64 stored_limit) {
         if (length <= stored_limit) {

@@ -92,8 +92,10 @@ namespace cql::engine::row_store {
 
         if (!entry) {
             schema::PartitionEntry created{};
-            created.data_page = co_await btree::create_paged(tx, schema::make_clustering_key_policy(tbl), btree::FixedValuePolicy<sizeof(U64)>{});
-            co_await rewrite_static(tx, created, &tbl, cells::Row{.marker = {}, .deletion = {}, .values = row, .cells = cells::empty_row(tbl.cols.length).cells, .elements = {}});
+            created.data_page     = co_await btree::create_paged(tx, schema::make_clustering_key_policy(tbl), btree::FixedValuePolicy<sizeof(U64)>{});
+            cells::Row static_row = cells::empty_row(tbl.cols.length);
+            static_row.values     = row;
+            co_await rewrite_static(tx, created, &tbl, move(static_row));
             co_await btree::tinsert(partitions, view(pk_bytes), created);
             entry = created;
         }

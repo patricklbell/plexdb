@@ -22,7 +22,10 @@ export namespace cql::engine {
 
     // Drains `col_it` into values/present (and out_cells, out_elements when non-null), one slot per table column.
     // Every slot is written, so the arrays can be reused from row to row.
-    coroutine::Task<void> drain_columns(const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present, DynamicArray<cells::CellHeader>* out_cells = nullptr, DynamicArray<cells::Elements>* out_elements = nullptr);
+    coroutine::Task<void> drain_columns(
+        const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present,
+        DynamicArray<cells::CellHeader>* out_cells = nullptr, DynamicArray<cells::Elements>* out_elements = nullptr
+    );
 
     // Pass empty ck_bytes for a static-only read or a table without clustering keys.
     coroutine::Task<void> read_row_into(

@@ -104,7 +104,8 @@ namespace cql::native {
     static void broadcast_schema_change(const SchemaChangeSubscribers& subscribers, RequestTasks& tasks, const engine::SchemaChanged& change) {
         for (ConnectionState* c : subscribers) {
             if (!c->transport.write_failed) {
-                coroutine::spawn(tasks, send_schema_change(ConnectionUse{c, &ConnectionState::events}, engine::schema_changed(change.change, change.target, String8(change.keyspace), String8(change.name))));
+                engine::SchemaChanged copy = change;
+                coroutine::spawn(tasks, send_schema_change(ConnectionUse{c, &ConnectionState::events}, move(copy)));
             }
         }
     }
@@ -245,7 +246,10 @@ namespace cql::native {
     }
 
     // Returns false once the connection must close.
-    static coroutine::Task<bool> dispatch_envelope(ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& tasks, TArrayView<const U8> envelope) {
+    static coroutine::Task<bool> dispatch_envelope(
+        ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
+        SchemaChangeSubscribers& subscribers, RequestTasks& tasks, TArrayView<const U8> envelope
+    ) {
         log::native_info(fmt("RX frame: op=%02x(%s) version=%d stream=%d body_len=%llu", envelope.ptr[4], (const char*)op_codes_to_str(envelope.ptr[4]), (int)(envelope.ptr[0] & 0x7Fu), (int)read_be_s16(envelope.ptr + 2), (unsigned long long)(envelope.length - V4_FRAME_HEADER_BYTE_COUNT)));
         if (!runs_concurrently(c.session, envelope.ptr[4])) {
             while (c.requests > 0) {
@@ -274,7 +278,10 @@ namespace cql::native {
         co_return true;
     }
 
-    static coroutine::Task<> connection_loop(ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& tasks) {
+    static coroutine::Task<> connection_loop(
+        ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
+        SchemaChangeSubscribers& subscribers, RequestTasks& tasks
+    ) {
         Connection&      t = c.transport;
         DynamicArray<U8> buf{};
         DynamicArray<U8> payload{};
@@ -391,7 +398,10 @@ namespace cql::native {
         }
     }
 
-    coroutine::Task<void> handle_connection(engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& tasks, const tcp::Request& req) {
+    coroutine::Task<void> handle_connection(
+        engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
+        SchemaChangeSubscribers& subscribers, RequestTasks& tasks, const tcp::Request& req
+    ) {
         auto* c          = new (os::allocate_zero(sizeof(ConnectionState))) ConnectionState{};
         c->transport.req = &req;
         if (config.tls != nullptr) {

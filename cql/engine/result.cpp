@@ -68,6 +68,10 @@ namespace cql::engine {
         return {.kind = FailureKind::Invalid, .message = AutoString8(msg)};
     }
 
+    Unexpected<Failure> fail(AutoString8 msg) {
+        return Unexpected<Failure>{invalid(move(msg))};
+    }
+
     Failure system_keyspace_unauthorized(String8 keyspace_name) {
         return {.kind = FailureKind::Unauthorized, .message = AutoString8(keyspace_name) + " keyspace is not user-modifiable."};
     }

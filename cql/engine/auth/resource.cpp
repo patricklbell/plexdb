@@ -12,11 +12,13 @@ namespace cql::engine::auth {
         "CREATE", "ALTER", "DROP", "SELECT", "MODIFY", "AUTHORIZE", "DESCRIBE", "EXECUTE", "UNMASK", "SELECT_MASKED"
     };
 
-    constexpr U16 DATA_PERMISSIONS          = permission::CREATE | permission::ALTER | permission::DROP | permission::SELECT | permission::MODIFY | permission::AUTHORIZE | permission::UNMASK | permission::SELECT_MASKED;
+    constexpr U16 SCHEMA_PERMISSIONS        = permission::CREATE | permission::ALTER | permission::DROP | permission::AUTHORIZE;
+    constexpr U16 ROW_PERMISSIONS           = permission::SELECT | permission::MODIFY | permission::UNMASK | permission::SELECT_MASKED;
+    constexpr U16 DATA_PERMISSIONS          = SCHEMA_PERMISSIONS | ROW_PERMISSIONS;
     constexpr U16 TABLE_PERMISSIONS         = DATA_PERMISSIONS & ~permission::CREATE;
-    constexpr U16 ALL_ROLES_PERMISSIONS     = permission::CREATE | permission::ALTER | permission::DROP | permission::AUTHORIZE | permission::DESCRIBE;
+    constexpr U16 ALL_ROLES_PERMISSIONS     = SCHEMA_PERMISSIONS | permission::DESCRIBE;
     constexpr U16 ROLE_PERMISSIONS          = ALL_ROLES_PERMISSIONS & ~permission::CREATE;
-    constexpr U16 ALL_FUNCTIONS_PERMISSIONS = permission::CREATE | permission::ALTER | permission::DROP | permission::AUTHORIZE | permission::EXECUTE;
+    constexpr U16 ALL_FUNCTIONS_PERMISSIONS = SCHEMA_PERMISSIONS | permission::EXECUTE;
     constexpr U16 FUNCTION_PERMISSIONS      = ALL_FUNCTIONS_PERMISSIONS & ~permission::CREATE;
 
     Resource all_keyspaces() {

@@ -4,6 +4,7 @@ export module cql.engine.result;
 
 import plexdb.base;
 import plexdb.dynamic.containers;
+import plexdb.expected;
 import plexdb.tagged_union;
 
 import cql.column_types;
@@ -94,6 +95,8 @@ export namespace cql::engine {
 
     Failure invalid(AutoString8 msg);
     Failure invalid(String8 msg);
+    // an `invalid` to return as an Expected's error
+    Unexpected<Failure> fail(AutoString8 msg);
 
     Failure system_keyspace_unauthorized(String8 keyspace_name);
 

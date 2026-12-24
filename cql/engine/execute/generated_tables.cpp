@@ -4,6 +4,7 @@ import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
 import cql.column_types;
+import cql.language.column_value;
 import cql.engine.schema.builtin;
 import cql.engine.schema.store;
 
@@ -13,10 +14,6 @@ namespace cql::engine {
     namespace spec = schema::builtin;
 
     using Row = row_store::Row;
-
-    static ColumnValue text(String8 s) {
-        return ColumnValue{AutoString8(s)};
-    }
 
     static ColumnValue address_of(const LocalNode& node) {
         Inet address;
@@ -28,27 +25,27 @@ namespace cql::engine {
         using L = spec::system::local;
         Row row = row_store::empty_row(tbl);
 
-        row[L::key]                     = text("local");
-        row[L::bootstrapped]            = text("COMPLETED");
+        row[L::key]                     = text_value("local");
+        row[L::bootstrapped]            = text_value("COMPLETED");
         row[L::broadcast_address]       = address_of(node);
         row[L::broadcast_port]          = ColumnValue{S32(node.native_port)};
-        row[L::cluster_name]            = text(CLUSTER_NAME);
-        row[L::cql_version]             = text("3.4.7");
-        row[L::data_center]             = text("datacenter1");
+        row[L::cluster_name]            = text_value(CLUSTER_NAME);
+        row[L::cql_version]             = text_value("3.4.7");
+        row[L::data_center]             = text_value("datacenter1");
         row[L::host_id]                 = ColumnValue{UUID{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}};
         row[L::listen_address]          = address_of(node);
         row[L::listen_port]             = ColumnValue{S32(node.native_port)};
-        row[L::native_protocol_version] = text("5");
-        row[L::partitioner]             = text("org.apache.cassandra.dht.Murmur3Partitioner");
-        row[L::rack]                    = text("rack1");
+        row[L::native_protocol_version] = text_value("5");
+        row[L::partitioner]             = text_value("org.apache.cassandra.dht.Murmur3Partitioner");
+        row[L::rack]                    = text_value("rack1");
         // @note must be consistent with the advertised protocol (v5) and CQL (3.4.7) versions:
         // drivers ignore a host offering v5 that reports a release before 4.0
-        row[L::release_version] = text("5.0.8");
+        row[L::release_version] = text_value("5.0.8");
         row[L::rpc_address]     = address_of(node);
         row[L::rpc_port]        = ColumnValue{S32(node.native_port)};
         row[L::schema_version]  = ColumnValue{schema.digest};
         DynamicSet<NestedColumnValue> tokens{};
-        insert(tokens, NestedColumnValue{text(NODE_TOKEN)});
+        insert(tokens, NestedColumnValue{text_value(NODE_TOKEN)});
         row[L::tokens]     = ColumnValue{move(tokens)};
         row[L::extensions] = ColumnValue{DynamicMap<NestedColumnValue, NestedColumnValue>{}};
         return row;
@@ -66,8 +63,8 @@ namespace cql::engine {
         };
         for (const auto& [name, value] : settings) {
             Row row       = row_store::empty_row(tbl);
-            row[S::name]  = text(name);
-            row[S::value] = text(value);
+            row[S::name]  = text_value(name);
+            row[S::value] = text_value(value);
             push_back(out, move(row));
         }
     }
@@ -81,16 +78,16 @@ namespace cql::engine {
             }
             if (tbl.builtin == vs::keyspaces::TABLE) {
                 Row row                           = row_store::empty_row(tbl);
-                row[vs::keyspaces::keyspace_name] = text(ks.name);
+                row[vs::keyspaces::keyspace_name] = text_value(ks.name);
                 push_back(out, move(row));
                 continue;
             }
             for (const schema::Table& t : ks.tbls) {
                 if (tbl.builtin == vs::tables::TABLE) {
                     Row row                        = row_store::empty_row(tbl);
-                    row[vs::tables::keyspace_name] = text(ks.name);
-                    row[vs::tables::table_name]    = text(t.name);
-                    row[vs::tables::comment]       = text("");
+                    row[vs::tables::keyspace_name] = text_value(ks.name);
+                    row[vs::tables::table_name]    = text_value(t.name);
+                    row[vs::tables::comment]       = text_value("");
                     push_back(out, move(row));
                     continue;
                 }
@@ -108,17 +105,17 @@ namespace cql::engine {
         for (const TraceSession& session : traces.sessions) {
             DynamicMap<NestedColumnValue, NestedColumnValue> parameters;
             for (const auto& [name, value] : session.parameters) {
-                insert(parameters, NestedColumnValue{text(name)}, NestedColumnValue{text(value)});
+                insert(parameters, NestedColumnValue{text_value(name)}, NestedColumnValue{text_value(value)});
             }
             Row row                  = row_store::empty_row(tbl);
             row[S::session_id]       = ColumnValue{session.id};
             row[S::client]           = address_of(node);
-            row[S::command]          = text("QUERY");
+            row[S::command]          = text_value("QUERY");
             row[S::coordinator]      = address_of(node);
             row[S::coordinator_port] = ColumnValue{S32(node.native_port)};
             row[S::duration]         = ColumnValue{session.duration_us};
             row[S::parameters]       = ColumnValue{move(parameters)};
-            row[S::request]          = text(session.request);
+            row[S::request]          = text_value(session.request);
             row[S::started_at]       = ColumnValue{session.started_at_ms};
             push_back(out, move(row));
         }
@@ -131,11 +128,11 @@ namespace cql::engine {
                 Row row                = row_store::empty_row(tbl);
                 row[E::session_id]     = ColumnValue{session.id};
                 row[E::event_id]       = ColumnValue{event.id};
-                row[E::activity]       = text(event.activity);
+                row[E::activity]       = text_value(event.activity);
                 row[E::source]         = address_of(node);
                 row[E::source_elapsed] = ColumnValue{event.elapsed_us};
                 row[E::source_port]    = ColumnValue{S32(node.native_port)};
-                row[E::thread]         = text("native");
+                row[E::thread]         = text_value("native");
                 push_back(out, move(row));
             }
         }

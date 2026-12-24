@@ -317,6 +317,27 @@ namespace cql::functions {
         return ColumnValue{key::compute_partition_token(*ctx.table, {row.ptr, row.length})};
     }
 
+    constexpr type::Basic SUMMABLE_TYPES[] = {
+        type::Basic::tinyint,
+        type::Basic::smallint,
+        type::Basic::int_,
+        type::Basic::bigint,
+        type::Basic::float_,
+        type::Basic::double_,
+        type::Basic::decimal,
+        type::Basic::varint,
+        type::Basic::counter,
+    };
+
+    static CallResult to_json_text(const Native&, TArrayView<const ColumnValue> args, const CallContext& ctx) {
+        return ColumnValue{json::to_json(args[0], ctx.parameters[0])};
+    }
+
+    // @note fromJson() takes its receiver's type, so the evaluator converts it where that is known
+    static CallResult from_json_in_selection(const Native&, TArrayView<const ColumnValue>, const CallContext&) {
+        return Unexpected{"fromJson() cannot be used in the selection clause of a SELECT statement"_as};
+    }
+
     static DynamicArray<Native> build_natives() {
         DynamicArray<Native> natives;
         auto                 add = [&](const char* name, Optional<type::Basic> p0, Optional<type::Basic> p1, U8 arity, type::Basic ret, Impl impl) {
@@ -416,16 +437,16 @@ namespace cql::functions {
             Native{.name = "count"_as, .aggregate = Aggregate::Count, .arity = 1, .params = {}, .return_type = type::Basic::bigint}
         );
         for (String8 name : {String8("tojson"), String8("to_json")}) {
-            push_back(natives, Native{.name = AutoString8(name), .arity = 1, .params = {}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue> args, const CallContext& ctx) -> CallResult {
-                                          return ColumnValue{json::to_json(args[0], ctx.parameters[0])};
-                                      },
-                                      .called_on_null = true});
+            push_back(
+                natives,
+                Native{.name = AutoString8(name), .arity = 1, .params = {}, .return_type = type::Basic::text, .impl = to_json_text, .called_on_null = true}
+            );
         }
-        // @note fromJson() takes its receiver's type, so the evaluator converts it where that is known
         for (String8 name : {String8("fromjson"), String8("from_json")}) {
-            push_back(natives, Native{.name = AutoString8(name), .arity = 1, .params = {type::Basic::text}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue>, const CallContext&) -> CallResult {
-                                          return Unexpected{"fromJson() cannot be used in the selection clause of a SELECT statement"_as};
-                                      }});
+            push_back(
+                natives,
+                Native{.name = AutoString8(name), .arity = 1, .params = {type::Basic::text}, .return_type = type::Basic::text, .impl = from_json_in_selection}
+            );
         }
         push_back(
             natives,
@@ -435,16 +456,16 @@ namespace cql::functions {
             natives,
             Native{.name = "min"_as, .aggregate = Aggregate::Min, .arity = 1, .params = {}, .returns = Returns::FirstArgument}
         );
-        for (type::Basic t : {type::Basic::tinyint, type::Basic::smallint, type::Basic::int_, type::Basic::bigint, type::Basic::float_, type::Basic::double_, type::Basic::decimal, type::Basic::varint, type::Basic::counter}) {
-            type::Basic ret = t == type::Basic::counter ? type::Basic::bigint : t;
-            push_back(natives, Native{
-                                   .name = "sum"_as, .aggregate = Aggregate::Sum, .arity = 1, .params = {t, {}},
-                                              .return_type = ret
-            });
-            push_back(natives, Native{
-                                   .name = "avg"_as, .aggregate = Aggregate::Avg, .arity = 1, .params = {t, {}},
-                                              .return_type = ret
-            });
+        for (type::Basic t : SUMMABLE_TYPES) {
+            const type::Basic ret = t == type::Basic::counter ? type::Basic::bigint : t;
+            push_back(
+                natives,
+                Native{.name = "sum"_as, .aggregate = Aggregate::Sum, .arity = 1, .params = {t}, .return_type = ret}
+            );
+            push_back(
+                natives,
+                Native{.name = "avg"_as, .aggregate = Aggregate::Avg, .arity = 1, .params = {t}, .return_type = ret}
+            );
         }
         return natives;
     }

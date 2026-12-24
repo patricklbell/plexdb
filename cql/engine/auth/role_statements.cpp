@@ -12,6 +12,7 @@ import plexdb.sort;
 import plexdb.tagged_union;
 
 import cql.column_types;
+import cql.language.column_value;
 import cql.engine.auth.authorize;
 import cql.engine.auth.resource;
 import cql.engine.auth.roles;
@@ -25,14 +26,6 @@ import cql.password;
 using namespace cql::column_types;
 
 namespace cql::engine::auth {
-    static ColumnValue text(String8 s) {
-        return ColumnValue{AutoString8(s)};
-    }
-
-    static ColumnValue flag(bool b) {
-        return ColumnValue{U8(b)};
-    }
-
     static Failure does_not_exist(String8 what) {
         return invalid(AutoString8(what) + " doesn't exist");
     }
@@ -403,10 +396,13 @@ namespace cql::engine::auth {
                 continue;
             }
             if (stmt.user_syntax) {
-                const ColumnValue values[]{text(name), flag(role.superuser), text("ALL")};
+                const ColumnValue values[]{text_value(name), bool_value(role.superuser), text_value("ALL")};
                 sink.row(sink.context, {values, 3});
             } else {
-                const ColumnValue values[]{text(name), flag(role.superuser), flag(role.can_login), ColumnValue{DynamicMap<NestedColumnValue, NestedColumnValue>{}}, text("ALL")};
+                const ColumnValue no_options{DynamicMap<NestedColumnValue, NestedColumnValue>{}};
+                const ColumnValue values[]{
+                    text_value(name), bool_value(role.superuser), bool_value(role.can_login), no_options, text_value("ALL")
+                };
                 sink.row(sink.context, {values, 5});
             }
             count++;
@@ -485,7 +481,7 @@ namespace cql::engine::auth {
         for (const ListedPermission& row : listed) {
             Optional<Resource> resource = parse_key(row.resource_key);
             assert_true(resource.has_value(), "stored resource keys are written by to_key");
-            const ColumnValue values[]{text(row.role), text(row.role), text(display_name(*resource)), text(permission_name(row.bit))};
+            const ColumnValue values[]{text_value(row.role), text_value(row.role), text_value(display_name(*resource)), text_value(permission_name(row.bit))};
             sink.row(sink.context, {values, 4});
         }
         co_return Rows{.count = listed.length};

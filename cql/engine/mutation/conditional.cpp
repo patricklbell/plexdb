@@ -20,10 +20,6 @@ import cql.language.types;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    static Unexpected<Failure> fail(AutoString8 message) {
-        return Unexpected<Failure>{invalid(move(message))};
-    }
-
     bool is_conditional(const Insert& stmt) {
         return stmt.if_not_exists;
     }
@@ -109,8 +105,11 @@ namespace cql::engine {
             if (type_matches_tag<planner::DeleteRows>(get<planner::MutationPlan>(write->change).change)) {
                 return fail("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to delete non static columns"_as);
             }
+            if (checks_regular_column(*check, tbl) && deletes) {
+                return fail("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to use IF conditions on non static columns"_as);
+            }
             if (checks_regular_column(*check, tbl)) {
-                return fail(deletes ? "DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to use IF conditions on non static columns"_as : "Some clustering keys are missing: "_as + tbl.cols[tbl.clustering_key_col_indices[0]].name);
+                return fail("Some clustering keys are missing: "_as + tbl.cols[tbl.clustering_key_col_indices[0]].name);
             }
         }
         return ConditionalWrite{.write = move(*write), .row = move(*row), .check = move(check)};

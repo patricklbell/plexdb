@@ -25,7 +25,9 @@ export namespace cql::engine {
     };
 
     // @note USE returns the new keyspace in KeyspaceSet
-    coroutine::Task<ExecutionResult> execute(Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options = {});
+    coroutine::Task<ExecutionResult> execute(
+        Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options = {}
+    );
 
     // whether `role` may log in with `password`
     coroutine::Task<bool> authenticate(Database& database, String8 role, String8 password);

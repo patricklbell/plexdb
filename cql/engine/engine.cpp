@@ -149,7 +149,10 @@ namespace cql::engine {
             co_return move(*failure);
         }
         // @note taken once the transaction begins, so server timestamps follow commit order
-        WriteTime             time{.timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.timestamp_clock), .now_ms = S64(os::unix_ms_now())};
+        WriteTime time{
+            .timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.timestamp_clock),
+            .now_ms       = S64(os::unix_ms_now()),
+        };
         Optional<AutoString8> call_error;
         ExecutionResult       result = co_await execute_mutation(
             snapshot.schema.version->value, snapshot.tx.handle, EvalContext{.call_error = &call_error}, time, keyspace,
@@ -334,7 +337,13 @@ namespace cql::engine {
             co_await pager::abort(move(snapshot.tx));
             co_return;
         }
-        auth::Role        superuser{.name = AutoString8(role), .can_login = true, .superuser = true, .member_of = {}, .salted_hash = password::hash(password)};
+        auth::Role superuser{
+            .name        = AutoString8(role),
+            .can_login   = true,
+            .superuser   = true,
+            .member_of   = {},
+            .salted_hash = password::hash(password),
+        };
         auth::RoleChanges changes;
         co_await auth::write_role(snapshot.schema.version->value, snapshot.tx.handle, changes, superuser);
         co_await publish_roles(database, snapshot, changes);

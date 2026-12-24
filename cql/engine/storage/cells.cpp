@@ -163,7 +163,9 @@ namespace cql::cells {
             if (!is_written(update.cells[i])) {
                 continue;
             }
-            bool wins = type::is_counter(*types[i]) ? counter_update_wins(update.cells[i], row.cells[i]) : cell_wins(update.cells[i], update.values[i], row.cells[i], row.values[i], *types[i], now_ms);
+            bool wins = type::is_counter(*types[i])
+                          ? counter_update_wins(update.cells[i], row.cells[i])
+                          : cell_wins(update.cells[i], update.values[i], row.cells[i], row.values[i], *types[i], now_ms);
             if (wins) {
                 row.cells[i]  = update.cells[i];
                 row.values[i] = move(update.values[i]);

@@ -24,8 +24,10 @@ export namespace plexdb::wal {
         U64                                page_size;
         U64                                database_id; // as in the db file's header
         U64                                salt;        // rotated on every reset; records with another salt are not part of the log
-        U64                                generation;  // increases on every reset; the valid copy with the larger one is current, and with two WAL files the lower one replays first
-        U64                                checksum;    // xxh64 over the fields above
+        // increases on every reset: the valid copy with the larger one is current, and of two WAL
+        // files the one with the lower replays first
+        U64 generation;
+        U64 checksum; // xxh64 over the fields above
     };
 
     struct RecordHeader {

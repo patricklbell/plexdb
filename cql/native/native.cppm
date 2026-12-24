@@ -41,7 +41,10 @@ namespace cql::native {
     // requests and event sends, which may outlive their connection
     using RequestTasks = coroutine::JobSet;
 
-    coroutine::Task<void> handle_connection(engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req);
+    coroutine::Task<void> handle_connection(
+        engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
+        SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req
+    );
 
     // each credential becomes a superuser role that may log in, unless a role of its name exists
     coroutine::Task<void> create_login_roles(engine::Database& database, const ServerConfig& config);

@@ -10,10 +10,6 @@ namespace cql::engine {
     using Set  = DynamicSet<NestedColumnValue>;
     using Map  = DynamicMap<NestedColumnValue, NestedColumnValue>;
 
-    static Unexpected<Failure> fail(AutoString8 message) {
-        return Unexpected<Failure>{invalid(move(message))};
-    }
-
     static Unexpected<Failure> fail_syntax(AutoString8 message) {
         return Unexpected<Failure>{
             Failure{.kind = FailureKind::SyntaxError, .message = move(message)}
@@ -78,7 +74,9 @@ namespace cql::engine {
         }
         DynamicArray<Evaluated> values;
         if (type_matches_tag<TupleLiteral>(evaluated.value) || type_matches_tag<ListOrVectorLiteral>(evaluated.value)) {
-            const DynamicArray<Term>& elements = type_matches_tag<TupleLiteral>(evaluated.value) ? get<TupleLiteral>(evaluated.value).elements : get<ListOrVectorLiteral>(evaluated.value).elements;
+            const DynamicArray<Term>& elements = type_matches_tag<TupleLiteral>(evaluated.value)
+                                                   ? get<TupleLiteral>(evaluated.value).elements
+                                                   : get<ListOrVectorLiteral>(evaluated.value).elements;
             for (const Term& element : elements) {
                 push_back(values, evaluate(element, ctx));
             }

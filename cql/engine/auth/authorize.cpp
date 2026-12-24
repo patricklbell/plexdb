@@ -125,7 +125,10 @@ namespace cql::engine::auth {
         } else if constexpr (SameAs<T, DropType>) {
             require(out, schema, permission::DROP, keyspace_of(stmt.name));
         } else {
-            static_assert(IsInTypeList<T, TypeList<UseKeyspace, CreateRole, AlterRole, DropRole, RoleGrant, PermissionGrant, ListRoles, ListPermissions, Describe>>, "statement type has no permission rule");
+            using CheckedElsewhere = TypeList<
+                UseKeyspace, CreateRole, AlterRole, DropRole, RoleGrant, PermissionGrant, ListRoles,
+                ListPermissions, Describe>;
+            static_assert(IsInTypeList<T, CheckedElsewhere>, "statement type has no permission rule");
         }
     }
 

@@ -196,22 +196,25 @@ int main(int argc, char* argv[]) {
         os::directory_sync_parent(db_path);
 
         Pager               pager;
+        const pager::Config config{
+            .checkpoint_interval = checkpoint_interval,
+            .page_cache_pages    = page_cache_pages,
+            .wal_initial_bytes   = wal_initial_bytes,
+        };
         pager::PagerOptions pager_options{
             .db     = db_file,
-            .wal    = {               wal1,wal2                                           },
-            .config = {
-                       .checkpoint_interval = checkpoint_interval,
-                       .page_cache_pages    = page_cache_pages,.wal_initial_bytes   = wal_initial_bytes,
-                       },
+            .wal    = {wal1, wal2},
+            .config = config,
         };
         aio::Worker      worker{io_poll};
         engine::Database database{
-            .pager = &pager, .schemas = {},
-                 .roles = {},
-                 .node = {.address = *listen_address, .native_port = port},
-                 .timestamp_clock = {},
-                 .traces = {},
-                 .worker = &worker
+            .pager           = &pager,
+            .schemas         = {},
+            .roles           = {},
+            .node            = {.address = *listen_address, .native_port = port},
+            .timestamp_clock = {},
+            .traces          = {},
+            .worker          = &worker,
         };
         prepared::PreparedCache prepared_statements;
 

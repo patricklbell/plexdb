@@ -141,8 +141,11 @@ namespace cql::engine {
     ) {
         bool              is_map   = type_matches_tag<type::Map>(collection_type.value);
         const type::Type& key_type = is_map ? get<type::Map>(collection_type.value).key : get<type::Set>(collection_type.value).key;
-        auto              in_range = [&](const ColumnValue& key) {
-            return (from == nullptr || type_matches_tag<Null>(*from) || compare_typed_values(key, *from, key_type) >= 0) && (to == nullptr || type_matches_tag<Null>(*to) || compare_typed_values(key, *to, key_type) <= 0);
+        auto              bounds   = [](const ColumnValue* bound) {
+            return bound != nullptr && !type_matches_tag<Null>(*bound);
+        };
+        auto in_range = [&](const ColumnValue& key) {
+            return (!bounds(from) || compare_typed_values(key, *from, key_type) >= 0) && (!bounds(to) || compare_typed_values(key, *to, key_type) <= 0);
         };
         if (is_map) {
             const auto& map = get<DynamicMap<NestedColumnValue, NestedColumnValue>>(collection);
@@ -448,7 +451,10 @@ namespace cql::engine {
                 });
                 U64 first = 0;
                 if (sorted_resume) {
-                    while (first < p.sorted.length && compare_sorted(p, p.sorted[first].clustering_key, p.sorted[first].in_position, sorted_resume->clustering, sorted_resume->in_position) != Ordering::Greater) {
+                    auto is_after_resume = [&](const SortedRow& row) {
+                        return compare_sorted(p, row.clustering_key, row.in_position, sorted_resume->clustering, sorted_resume->in_position) == Ordering::Greater;
+                    };
+                    while (first < p.sorted.length && !is_after_resume(p.sorted[first])) {
                         first++;
                     }
                 }
@@ -459,7 +465,15 @@ namespace cql::engine {
                 p.page_full = first + count < p.sorted.length && count < p.limit;
                 if (p.page_full) {
                     const SortedRow& last = p.sorted[first + count - 1];
-                    p.resume              = PageCursor{.source = PageCursor::Source::Sorted, .inclusive = false, .partition = {}, .clustering = last.clustering_key, .index_key = {}, .in_position = last.in_position};
+
+                    p.resume = PageCursor{
+                        .source      = PageCursor::Source::Sorted,
+                        .inclusive   = false,
+                        .partition   = {},
+                        .clustering  = last.clustering_key,
+                        .index_key   = {},
+                        .in_position = last.in_position,
+                    };
                 }
                 return count;
             }
@@ -946,7 +960,8 @@ namespace cql::engine {
         }
         bool counts_rows_only = output == SelectOutput::Aggregate && plan.group_by.length == 0 && per_partition_limit == MAX_U64 && plan.predicates.length == 0;
         for (const auto& n : plan.projection.nodes) {
-            counts_rows_only &= type_matches_tag<planner::SelectNode::AggregateCall>(n.value) && get<planner::SelectNode::AggregateCall>(n.value).kind == functions::Aggregate::CountRows;
+            using Call = planner::SelectNode::AggregateCall;
+            counts_rows_only &= type_matches_tag<Call>(n.value) && get<Call>(n.value).kind == functions::Aggregate::CountRows;
         }
         RowRead read = RowRead::Values;
         if (reads_cell_meta(plan.projection)) {

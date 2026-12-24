@@ -11,6 +11,7 @@ import plexdb.pager;
 import plexdb.tagged_union;
 
 import cql.column_types;
+import cql.language.column_value;
 import cql.engine.auth.resource;
 import cql.engine.schema;
 import cql.engine.schema.builtin;
@@ -23,14 +24,6 @@ using namespace cql::column_types;
 namespace cql::engine::auth {
     using R = schema::builtin::system_auth::roles;
     using P = schema::builtin::system_auth::role_permissions;
-
-    static ColumnValue text(String8 s) {
-        return ColumnValue{AutoString8(s)};
-    }
-
-    static ColumnValue flag(bool b) {
-        return ColumnValue{U8(b)};
-    }
 
     static bool read_flag(const ColumnValue& v) {
         return type_matches_tag<U8>(v) && get<U8>(v) != 0;
@@ -52,7 +45,7 @@ namespace cql::engine::auth {
         }
         DynamicSet<NestedColumnValue> set{};
         for (const AutoString8& v : values) {
-            insert(set, NestedColumnValue{text(v)});
+            insert(set, NestedColumnValue{text_value(v)});
         }
         return ColumnValue{move(set)};
     }
@@ -74,7 +67,7 @@ namespace cql::engine::auth {
     coroutine::Task<Optional<Role>> read_role(const schema::Schema& schema, pager::ReadHandle tx, String8 name) {
         const schema::Table& tbl          = schema::store::builtin_table(schema, R::TABLE);
         row_store::Row       key          = row_store::empty_row(tbl);
-        key[R::role]                      = text(name);
+        key[R::role]                      = text_value(name);
         DynamicArray<row_store::Row> rows = co_await row_store::read_rows(tx, tbl, key);
         if (rows.length == 0) {
             co_return Optional<Role>{};
@@ -95,11 +88,11 @@ namespace cql::engine::auth {
         changes.any              = true;
         const schema::Table& tbl = schema::store::builtin_table(schema, R::TABLE);
         row_store::Row       row = row_store::empty_row(tbl);
-        row[R::role]             = text(role.name);
-        row[R::can_login]        = flag(role.can_login);
-        row[R::is_superuser]     = flag(role.superuser);
+        row[R::role]             = text_value(role.name);
+        row[R::can_login]        = bool_value(role.can_login);
+        row[R::is_superuser]     = bool_value(role.superuser);
         row[R::member_of]        = text_set(role.member_of);
-        row[R::salted_hash]      = role.salted_hash ? text(*role.salted_hash) : ColumnValue{Null{}};
+        row[R::salted_hash]      = role.salted_hash ? text_value(*role.salted_hash) : ColumnValue{Null{}};
         co_await row_store::put_row(tx, tbl, row);
     }
 
@@ -107,7 +100,7 @@ namespace cql::engine::auth {
         changes.any                = true;
         const schema::Table& roles = schema::store::builtin_table(schema, R::TABLE);
         row_store::Row       role  = row_store::empty_row(roles);
-        role[R::role]              = text(name);
+        role[R::role]              = text_value(name);
         co_await row_store::delete_rows(tx, roles, role);
         for (Role& other : co_await read_all_roles(schema, tx)) {
             if (contains(other.member_of, name)) {
@@ -117,7 +110,7 @@ namespace cql::engine::auth {
         }
         const schema::Table& permissions = schema::store::builtin_table(schema, P::TABLE);
         row_store::Row       held        = row_store::empty_row(permissions);
-        held[P::role]                    = text(name);
+        held[P::role]                    = text_value(name);
         co_await row_store::delete_rows(tx, permissions, held);
         co_await remove_permissions_within(schema, tx, changes, role_resource(name));
     }
@@ -147,8 +140,8 @@ namespace cql::engine::auth {
     coroutine::Task<U16> read_permissions(const schema::Schema& schema, pager::ReadHandle tx, String8 role, const Resource& resource) {
         const schema::Table& tbl          = schema::store::builtin_table(schema, P::TABLE);
         row_store::Row       key          = row_store::empty_row(tbl);
-        key[P::role]                      = text(role);
-        key[P::resource]                  = text(to_key(resource));
+        key[P::role]                      = text_value(role);
+        key[P::resource]                  = text_value(to_key(resource));
         DynamicArray<row_store::Row> rows = co_await row_store::read_rows(tx, tbl, key, 1);
         co_return rows.length == 0 ? U16(0) : read_permission_set(rows[0][P::permissions]);
     }
@@ -160,8 +153,8 @@ namespace cql::engine::auth {
         changes.any              = true;
         const schema::Table& tbl = schema::store::builtin_table(schema, P::TABLE);
         row_store::Row       row = row_store::empty_row(tbl);
-        row[P::role]             = text(role);
-        row[P::resource]         = text(to_key(resource));
+        row[P::role]             = text_value(role);
+        row[P::resource]         = text_value(to_key(resource));
         if (permissions == 0) {
             co_await row_store::delete_rows(tx, tbl, row, 1);
             co_return;
