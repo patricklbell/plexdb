@@ -17,10 +17,12 @@ import plexdb.aio;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.support.openssl.tls;
+import plexdb.tcp;
 import plexdb.test.pager_helpers;
 import plexdb.test.server_helpers;
 
 import cql.native;
+import cql.native.secure_transport;
 import cql.test_helpers;
 
 using namespace plexdb;
@@ -220,6 +222,228 @@ TEST_CASE("a certificate and key that do not belong together are refused", "[cql
     TestCertificate b{"tls_b"};
     CHECK_FALSE(support::tls::create_server_context(a.certificate_path, b.key_path));
     CHECK_FALSE(support::tls::create_server_context("missing.pem", a.key_path));
+}
+
+// ============================================================================
+// faults
+// ============================================================================
+namespace {
+    void append_bytes(DynamicArray<U8>& out, const U8* bytes, U64 byte_count) {
+        U64 start = out.length;
+        resize(out, start + byte_count);
+        if (byte_count > 0) {
+            os::memory_copy(out.ptr + start, bytes, byte_count);
+        }
+    }
+
+    // A client and the network between it and the server, all in memory.
+    struct SimPeer {
+        SSL_CTX*            context;
+        SSL*                ssl;
+        AutoString8         message;             // sent once the handshake is done
+        AutoString8         answered;            // what the client received
+        DynamicArray<U8>    in_flight;           // to the server
+        U64                 delivered = 0;       // bytes the server received
+        U64                 sends     = 0;       // that the server began
+        U64                 chunk     = 64_kb;   // most bytes per receive
+        U64                 cut_at    = MAX_U64; // the connection closes after this many bytes
+        U64                 damage_at = MAX_U64; // the byte that arrives changed
+        U64                 fail_send = MAX_U64; // the send that fails
+        coroutine::Event*   hold      = nullptr; // sends wait for it
+        tcp::ReceiveFunctor receive;
+        tcp::SendFunctor    send;
+        tcp::Request        request;
+
+        explicit SimPeer(String8 in)
+            : context(SSL_CTX_new(TLS_client_method()))
+            , ssl(SSL_new(context))
+            , message(in)
+            , receive([this](tcp::Connection*, DynamicArray<U8>* out) { return deliver(this, out); })
+            , send([this](tcp::Connection*, const U8* data, U64 byte_count) { return accept(this, data, byte_count); })
+            , request{.connection = nullptr, .receive = &receive, .send = &send} {
+            SSL_set_bio(ssl, BIO_new(BIO_s_mem()), BIO_new(BIO_s_mem()));
+            SSL_set_connect_state(ssl);
+        }
+        ~SimPeer() {
+            SSL_free(ssl);
+            SSL_CTX_free(context);
+        }
+        SimPeer(const SimPeer&)            = delete;
+        SimPeer& operator=(const SimPeer&) = delete;
+
+        // the client reacts to what it received
+        void step() {
+            if (!SSL_is_init_finished(ssl)) {
+                SSL_do_handshake(ssl);
+                if (SSL_is_init_finished(ssl)) {
+                    SSL_write(ssl, message.c_str, int(message.length));
+                }
+            }
+            char bytes[4096];
+            for (int count = 0; (count = SSL_read(ssl, bytes, sizeof(bytes))) > 0;) {
+                answered += String8(bytes, U64(count));
+            }
+            for (int count = 0; (count = BIO_read(SSL_get_wbio(ssl), bytes, sizeof(bytes))) > 0;) {
+                append_bytes(in_flight, reinterpret_cast<const U8*>(bytes), U64(count));
+            }
+            ERR_clear_error();
+        }
+
+        static coroutine::Task<tcp::Error> deliver(SimPeer* peer, DynamicArray<U8>* out) {
+            peer->step();
+            U64 count = min(min(peer->in_flight.length, peer->chunk), peer->cut_at - peer->delivered);
+            if (count == 0) {
+                co_return tcp::Error::ConnectionClosed;
+            }
+            U64 damaged = peer->damage_at - peer->delivered;
+            if (damaged < count) {
+                peer->in_flight[damaged] ^= 0x04;
+            }
+            append_bytes(*out, peer->in_flight.ptr, count);
+            DynamicArray<U8> rest;
+            append_bytes(rest, peer->in_flight.ptr + count, peer->in_flight.length - count);
+            peer->in_flight = move(rest);
+            peer->delivered += count;
+            co_return tcp::Error::None;
+        }
+
+        static coroutine::Task<tcp::Error> accept(SimPeer* peer, const U8* data, U64 byte_count) {
+            bool fails = peer->sends++ == peer->fail_send;
+            if (peer->hold != nullptr) {
+                co_await coroutine::wait(*peer->hold);
+            }
+            if (fails) {
+                co_return tcp::Error::Other;
+            }
+            BIO_write(SSL_get_rbio(peer->ssl), data, int(byte_count));
+            co_return tcp::Error::None;
+        }
+    };
+
+    // sends back whatever arrives until the connection ends, and returns all of it
+    coroutine::Task<AutoString8> echo(native::SecureTransport& transport) {
+        AutoString8 received;
+        while (true) {
+            DynamicArray<U8> plain;
+            if (co_await tcp::receive(transport.secured, plain) != tcp::Error::None) {
+                co_return received;
+            }
+            received += String8(reinterpret_cast<const char*>(plain.ptr), plain.length);
+            if (co_await tcp::send(transport.secured, plain.ptr, plain.length) != tcp::Error::None) {
+                co_return received;
+            }
+        }
+    }
+
+    bool is_prefix(const AutoString8& prefix, const AutoString8& whole) {
+        return prefix.length <= whole.length && String8(whole.c_str, prefix.length) == String8(prefix);
+    }
+
+    support::tls::ServerContext test_context(const TestCertificate& certificate) {
+        return move(*support::tls::create_server_context(certificate.certificate_path, certificate.key_path));
+    }
+}
+
+TEST_CASE("a TLS stream arrives whole however the network splits it", "[cql.native][tls][faults]") {
+    TestCertificate certificate{"tls_split"};
+    auto            context = test_context(certificate);
+    AutoString8     message;
+    for (U64 i = 0; i < 4000; i++) {
+        message += "0123456789";
+    }
+    for (U64 chunk : {1_u64, 2_u64, 5_u64, 6_u64, 1000_u64, 64_kb}) {
+        SimPeer peer{message};
+        peer.chunk = chunk;
+        native::SecureTransport transport{peer.request, context};
+        CAPTURE(chunk);
+        CHECK(run_test_task(echo(transport)) == message);
+        peer.step();
+        CHECK(peer.answered == message);
+    }
+}
+
+TEST_CASE("a TLS stream cut or damaged at any byte never delivers an altered message", "[cql.native][tls][faults]") {
+    TestCertificate certificate{"tls_damage"};
+    auto            context = test_context(certificate);
+    AutoString8     message{"a message in one record"};
+    U64             byte_count = 0;
+    {
+        SimPeer                 peer{message};
+        native::SecureTransport transport{peer.request, context};
+        REQUIRE(run_test_task(echo(transport)) == message);
+        byte_count = peer.delivered;
+    }
+    for (U64 at = 0; at < byte_count; at++) {
+        CAPTURE(at, byte_count);
+        {
+            SimPeer peer{message};
+            peer.cut_at = at;
+            native::SecureTransport transport{peer.request, context};
+            CHECK(run_test_task(echo(transport)).length == 0);
+        }
+        {
+            SimPeer peer{message};
+            peer.damage_at = at;
+            native::SecureTransport transport{peer.request, context};
+            // @note some header bytes are ignored by the protocol
+            AutoString8 received = run_test_task(echo(transport));
+            CHECK((received.length == 0 || received == message));
+            CHECK((peer.answered.length == 0 || peer.answered == message));
+        }
+    }
+}
+
+TEST_CASE("any failed send ends a TLS connection", "[cql.native][tls][faults]") {
+    TestCertificate certificate{"tls_send"};
+    auto            context = test_context(certificate);
+    AutoString8     message{"a message"};
+    U64             send_count = 0;
+    {
+        SimPeer                 peer{message};
+        native::SecureTransport transport{peer.request, context};
+        run_test_task(echo(transport));
+        send_count = peer.sends;
+    }
+    REQUIRE(send_count > 1);
+    for (U64 at = 0; at < send_count; at++) {
+        CAPTURE(at, send_count);
+        SimPeer peer{message};
+        peer.fail_send = at;
+        native::SecureTransport transport{peer.request, context};
+        CHECK(is_prefix(run_test_task(echo(transport)), message));
+        U8 byte = 0;
+        CHECK(run_test_task(tcp::send(transport.secured, &byte, 1)) != tcp::Error::None);
+        CHECK(peer.sends == at + 1);
+    }
+}
+
+TEST_CASE("a TLS send waiting for another never touches a closed connection", "[cql.native][tls][faults]") {
+    TestCertificate         certificate{"tls_closed"};
+    auto                    context = test_context(certificate);
+    SimPeer                 peer{"hello"_as};
+    native::SecureTransport transport{peer.request, context};
+    run_test_task(echo(transport));
+
+    coroutine::Event hold;
+    peer.hold         = &hold;
+    peer.sends        = 0;
+    tcp::Error first  = tcp::Error::None;
+    tcp::Error second = tcp::Error::None;
+    U8         byte   = 0;
+    auto       send   = [&](tcp::Error& result) -> coroutine::Task<> {
+        result = co_await tcp::send(transport.secured, &byte, 1);
+    };
+    run_test_task([&]() -> coroutine::Task<> {
+        coroutine::JobSet sends;
+        coroutine::spawn(sends, send(first));
+        coroutine::spawn(sends, send(second));
+        co_await settle();
+        transport.closed = true;
+        coroutine::set(hold);
+        co_await coroutine::join_all(sends);
+    }());
+    CHECK(second == tcp::Error::ConnectionClosed);
+    CHECK(peer.sends == 1);
 }
 
 #endif
