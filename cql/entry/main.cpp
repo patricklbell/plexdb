@@ -115,11 +115,12 @@ int main(int argc, char* argv[]) {
     native::ServerConfig server_config{};
     server_config.max_in_flight_per_connection = u64_from_str(argparse::get_option(args, max_connection_requests_arg));
     if (String8 auth_file_path = argparse::get_option(args, auth_file_arg); auth_file_path.length > 0) {
-        Optional<String8> err = native::load_credentials(auth_file_path, server_config.credentials);
-        if (err) {
-            println(*err);
+        auto credentials = native::load_credentials(auth_file_path);
+        if (!credentials) {
+            println(credentials.error());
             return 1;
         }
+        server_config.credentials = move(*credentials);
         println("authentication enabled for ", to_str(server_config.credentials.length), " user(s)");
     }
 

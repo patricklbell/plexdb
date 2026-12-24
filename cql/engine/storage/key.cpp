@@ -66,11 +66,6 @@ namespace cql::key {
         return out;
     }
 
-    DynamicArray<U8> encode_clustering_single(const schema::Table& tbl, const Evaluated& val) {
-        assert_true(tbl.clustering_key_col_indices.length >= 1, "table has no clustering key");
-        return encode_clustering_prefix(tbl, {&val, 1});
-    }
-
     DynamicArray<U8> encode_clustering(const schema::Table& tbl, TArrayView<const Evaluated, U64> clustering_vals) {
         assert_true(clustering_vals.length == tbl.clustering_key_col_indices.length, "clustering val count must match clustering key column count");
         return encode_clustering_prefix(tbl, clustering_vals);

@@ -39,8 +39,7 @@ export namespace cql::engine {
         TArrayView<const U8> state = {nullptr, 0};
     };
 
-    // @note the encoding holds a list of cursors, so a SELECT read from several sources at once
-    // can resume each; one is written today
+    // Empty from decode_paging_state when the bytes are no paging state.
     DynamicArray<U8>      encode_paging_state(const PagingState& state);
     Optional<PagingState> decode_paging_state(TArrayView<const U8> bytes);
 }

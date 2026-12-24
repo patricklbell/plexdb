@@ -10,7 +10,7 @@ import plexdb.dynamic.containers;
 
 import cql.language.column_value;
 import cql.engine.storage.io;
-import cql.engine.execute.planner;
+import cql.engine.storage.locator;
 import cql.engine.schema;
 import cql.language.statements;
 
@@ -102,7 +102,7 @@ export namespace cql {
         bool static_only_row = false; // @note true when partition has static data but no clustering rows
 
         // CK iteration bounds; applied per-partition in setup_clustering_for_partition.
-        planner::KeyBounds ck;
+        engine::KeyBounds ck;
 
         // @note when reverse_clustering is true, clustering_end_it is rend
         // (leaf=nullptr) and the lower bound is checked on each advance.

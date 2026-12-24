@@ -2,8 +2,8 @@ export module cql.native.auth;
 
 import plexdb.base;
 import plexdb.dynamic.containers;
+import plexdb.expected;
 
-// PasswordAuthenticator: credentials and SASL PLAIN.
 export namespace cql::native {
     using namespace plexdb;
 
@@ -12,9 +12,9 @@ export namespace cql::native {
         AutoString8 password;
     };
 
-    // Appends the `username:password` lines of the file at `path`; blank lines and lines
-    // starting with '#' are skipped. Returns an error message on failure.
-    Optional<String8> load_credentials(String8 path, DynamicArray<AuthCredential>& out);
+    // The `username:password` lines of the file at `path`, at least one; blank lines and lines
+    // starting with '#' are skipped.
+    Expected<DynamicArray<AuthCredential>, String8> load_credentials(String8 path);
 
     struct SaslPlain {
         String8 username;

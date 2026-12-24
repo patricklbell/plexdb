@@ -28,18 +28,6 @@ using namespace cql::test;
 namespace {
     constexpr S32 ERR_INVALID = 0x2200;
 
-    DynamicArray<U8> int_value(S32 x) {
-        DynamicArray<U8> v;
-        append_cql_bind_s32(v, x);
-        return v;
-    }
-
-    DynamicArray<U8> text_value(String8 s) {
-        DynamicArray<U8> v;
-        append_cql_bind_str(v, s);
-        return v;
-    }
-
     DynamicArray<U8> length_only(S32 n) {
         DynamicArray<U8> v;
         append_be_s32(v, n);

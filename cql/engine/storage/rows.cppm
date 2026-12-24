@@ -11,7 +11,7 @@ import plexdb.pager;
 import cql.column_types;
 import cql.engine.storage.io;
 import cql.engine.storage.column_iterator;
-import cql.engine.execute.planner;
+import cql.engine.storage.locator;
 import cql.engine.schema;
 
 using namespace plexdb;
@@ -65,5 +65,5 @@ export namespace cql::engine {
     // of `row` when it has any. row.values must hold every partition-key column.
     coroutine::Task<void> rewrite_static(pager::WriteHandle tx, schema::PartitionEntry& entry, const schema::Table* tbl, const cells::Row& row);
 
-    coroutine::Task<RowRange> create_table_range_it(pager::ReadHandle tx, schema::Table* tbl, const planner::RowLocator& locator);
+    coroutine::Task<RowRange> create_table_range_it(pager::ReadHandle tx, schema::Table* tbl, const RowLocator& locator);
 }

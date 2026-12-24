@@ -74,18 +74,6 @@ namespace {
         return v;
     }
 
-    DynamicArray<U8> int_value(S32 x) {
-        DynamicArray<U8> v;
-        append_cql_bind_s32(v, x);
-        return v;
-    }
-
-    DynamicArray<U8> text_value(String8 s) {
-        DynamicArray<U8> v;
-        append_cql_bind_str(v, s);
-        return v;
-    }
-
     Frame send_auth(Socket& s, String8 user, String8 pass) {
         DynamicArray<U8> token;
         append_u8(token, 0);

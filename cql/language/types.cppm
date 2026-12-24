@@ -158,6 +158,16 @@ export namespace cql {
         // Whether the type is a duration or has one inside.
         bool contains_duration(const Type& t);
 
+        bool is_counter(const Type& t);
+        bool is_collection(const Type& t); // a list, set or map
+        // Whether a column of the type stores one cell per element or field: a non-frozen collection
+        // or user type.
+        bool is_multi_cell(const Type& t);
+
+        // What CONTAINS (or with `keys`, CONTAINS KEY) searches a value of type `t` for, or null when
+        // it does not apply to `t`.
+        const Type* contained_type(const Type& t, bool keys);
+
         namespace ast {
             struct ListAst;
             struct SetAst;

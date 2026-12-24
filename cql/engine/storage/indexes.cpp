@@ -338,24 +338,4 @@ namespace cql::engine {
         }
         co_return Optional<AutoString8>{};
     }
-
-    coroutine::Task<void> read_old_row_for_reindex(
-        pager::ReadHandle tx, schema::Table* tbl, U64 row_page, U64 static_page, TArrayView<const U8, U16> ck_bytes, bool have_indexes,
-        DynamicArray<ColumnValue>& old_cv, DynamicArray<bool>& old_present
-    ) {
-        if (have_indexes) {
-            co_await read_row_into(tx, tbl, row_page, static_page, old_cv, old_present, nullptr, nullptr, ck_bytes);
-        }
-    }
-
-    coroutine::Task<void> clear_indexes_for_deleted_row(
-        pager::WriteHandle tx, schema::Table* tbl, TArrayView<const U8, U16> pk_bytes, TArrayView<const U8, U16> ck_bytes, bool have_indexes,
-        const DynamicArray<ColumnValue>& old_cv, const DynamicArray<bool>& old_present
-    ) {
-        if (have_indexes) {
-            DynamicArray<ColumnValue> empty_cv;
-            DynamicArray<bool>        empty_present;
-            co_await update_indexes(tx, tbl, pk_bytes, ck_bytes, schema::IndexEntry{0, 0}, old_cv, old_present, empty_cv, empty_present);
-        }
-    }
 }

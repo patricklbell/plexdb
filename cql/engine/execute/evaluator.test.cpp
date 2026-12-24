@@ -211,7 +211,7 @@ TEST_CASE("evaluator - nested expression evaluation in collection writes", "[cql
 
     type::Type       list_type = type::create_list(type::Basic::bigint);
     DynamicArray<U8> buf;
-    write_evaluated_as_column_value(buf, evaluated, list_type, ctx);
+    write_column_value(buf, *resolve_evaluated(evaluated, list_type, ctx), list_type);
 
     REQUIRE(codec::stored_size(buf.ptr, list_type) == buf.length);
     auto out = codec::decode_stored(buf.ptr, buf.length, list_type);

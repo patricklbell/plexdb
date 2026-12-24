@@ -22,7 +22,6 @@ export namespace cql::key {
     // @note clustering-key bytes are not memcmp-orderable; always compare via this.
     Ordering compare_clustering(const schema::Table& tbl, TArrayView<const U8, U16> a, TArrayView<const U8, U16> b);
 
-    DynamicArray<U8> encode_clustering_single(const schema::Table& tbl, const Evaluated& val);
     DynamicArray<U8> encode_clustering(const schema::Table& tbl, TArrayView<const Evaluated, U64> clustering_vals);
     DynamicArray<U8> encode_clustering_prefix(const schema::Table& tbl, TArrayView<const Evaluated, U64> vals);
 

@@ -126,10 +126,6 @@ namespace cql::cells {
         return m.expiry_ms != 0 ? m.expiry_ms : MAX_S64;
     }
 
-    static bool is_counter(const type::Type& type) {
-        return type_matches_tag<type::Basic>(type.value) && get<type::Basic>(type.value) == type::Basic::counter;
-    }
-
     void reconcile_row(Row& row, Row update, TArrayView<const type::Type* const, U64> types, S64 now_ms) {
         if (update.marker.ts_us > row.marker.ts_us || (update.marker.ts_us == row.marker.ts_us && marker_rank(update.marker) > marker_rank(row.marker))) {
             row.marker = update.marker;
@@ -138,7 +134,7 @@ namespace cql::cells {
         for (U64 i = 0; i < update.cells.length && i < row.cells.length; i++) {
             // @note a counter update already holds the sum it read, so it replaces the stored
             // cell rather than reconciling with it
-            bool counter_update = is_counter(*types[i]) && is_live(update.cells[i], now_ms);
+            bool counter_update = type::is_counter(*types[i]) && is_live(update.cells[i], now_ms);
             if (is_written(update.cells[i]) && (counter_update || cell_wins(update.cells[i], update.values[i], row.cells[i], row.values[i], *types[i], now_ms))) {
                 row.cells[i]  = update.cells[i];
                 row.values[i] = move(update.values[i]);

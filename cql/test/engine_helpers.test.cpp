@@ -28,14 +28,12 @@ namespace cql::test {
     }
 
     static void collect_row(void* context, TArrayView<const ColumnValue> values) {
-        auto&       rows = *static_cast<CollectedRows*>(context);
-        AutoString8 text{""};
-        String8     separator = "";
+        auto&                     rows = *static_cast<CollectedRows*>(context);
+        DynamicArray<AutoString8> texts;
         for (U64 i = 0; i < values.length; i++) {
-            text      = text + separator + to_str(values[i], rows.columns[i].type);
-            separator = ", ";
+            push_back(texts, to_str(values[i], rows.columns[i].type));
         }
-        push_back(rows.rows, move(text));
+        push_back(rows.rows, join(texts, ", "));
     }
 
     static void collect_warning(void* context, String8 message) {
@@ -50,9 +48,19 @@ namespace cql::test {
     }
     static void ignore_row(void*, TArrayView<const ColumnValue>) {
     }
+    static void ignore_warning(void*, String8) {
+    }
 
     engine::RowSink discard_rows() {
-        return {.context = nullptr, .begin = ignore_begin, .row = ignore_row, .warn = nullptr};
+        return {.context = nullptr, .begin = ignore_begin, .row = ignore_row, .warn = ignore_warning};
+    }
+
+    AutoString8 column_names(const CollectedRows& rows) {
+        DynamicArray<AutoString8> names;
+        for (const auto& column : rows.columns) {
+            push_back(names, column.name);
+        }
+        return join(names, ", ");
     }
 
     static void load(Database& d) {
@@ -64,8 +72,8 @@ namespace cql::test {
         d.database = engine::Database{};
     }
 
-    Database::Database() {
-        run_test_task(create_test_pager(pager, static_cast<os::Handle>(db), static_cast<os::Handle>(wal), 4_kb));
+    Database::Database(const pager::Config& config) {
+        run_test_task(create_test_pager(pager, {.db = db, .wal = {wal}, .config = config}));
         run_test_task(engine::create_database(pager));
         load(*this);
     }
@@ -84,24 +92,24 @@ namespace cql::test {
         load(d);
     }
 
-    static coroutine::Task<engine::ExecutionResult> execute(Database* d, String8 cql, engine::RowSink sink, Optional<String8> user, engine::PageRequest page = {}) {
-        auto pr = parsers::parse(cql);
-        if (!pr.statement) {
-            co_return engine::Failure{.kind = engine::FailureKind::SyntaxError, .message = AutoString8(cql)};
+    coroutine::Task<engine::ExecutionResult> execute(engine::Database& database, String8 cql, engine::RowSink sink, engine::RequestOptions options) {
+        auto parsed = parsers::parse(cql);
+        if (!parsed.statement) {
+            co_return engine::Failure{.kind = engine::FailureKind::SyntaxError, .message = AutoString8("cannot parse: ") + cql};
         }
-        co_return co_await engine::execute(d->database, *pr.statement, "", sink, engine::RequestOptions{.timestamp_us = {}, .user = user, .page = page});
+        co_return co_await engine::execute(database, *parsed.statement, "", sink, options);
     }
 
-    engine::ExecutionResult run(Database& d, String8 cql, engine::RowSink sink) {
-        return run_test_task(execute(&d, cql, sink, {}));
+    bool succeeded(const engine::ExecutionResult& result) {
+        return !type_matches_tag<engine::Failure>(result);
     }
 
-    engine::ExecutionResult run_as(Database& d, String8 user, String8 cql, engine::RowSink sink) {
-        return run_test_task(execute(&d, cql, sink, user));
+    engine::ExecutionResult run(Database& d, String8 cql, engine::RowSink sink, String8 user) {
+        return run_test_task(execute(d.database, cql, sink, {.timestamp_us = {}, .user = user.length > 0 ? Optional<String8>{user} : Optional<String8>{}, .page = {}}));
     }
 
     engine::ExecutionResult run_page(Database& d, String8 cql, engine::PageRequest page, engine::RowSink sink) {
-        return run_test_task(execute(&d, cql, sink, {}, page));
+        return run_test_task(execute(d.database, cql, sink, {.timestamp_us = {}, .user = {}, .page = page}));
     }
 
     PagedRows select_pages(Database& d, String8 cql, U64 page_size) {
@@ -131,24 +139,40 @@ namespace cql::test {
         return out;
     }
 
-    void exec(Database& d, String8 cql) {
-        INFO(cql);
-        auto result = run(d, cql, discard_rows());
+    static void require_success(const engine::ExecutionResult& result) {
         if (type_matches_tag<engine::Failure>(result)) {
             FAIL(get<engine::Failure>(result).message);
         }
     }
 
-    CollectedRows select(Database& d, String8 cql) {
+    void exec(Database& d, String8 cql, String8 user) {
         INFO(cql);
-        CollectedRows rows;
-        auto          result = run(d, cql, collect_rows(rows));
-        if (type_matches_tag<engine::Failure>(result)) {
-            FAIL(get<engine::Failure>(result).message);
-        }
+        require_success(run(d, cql, discard_rows(), user));
+    }
+
+    engine::Failure failure_of(Database& d, String8 cql, String8 user) {
+        INFO(cql);
+        engine::ExecutionResult result = run(d, cql, discard_rows(), user);
+        REQUIRE(type_matches_tag<engine::Failure>(result));
+        return move(get<engine::Failure>(result));
+    }
+
+    CollectedRows select(Database& d, String8 cql, String8 user) {
+        INFO(cql);
+        CollectedRows           rows;
+        engine::ExecutionResult result = run(d, cql, collect_rows(rows), user);
+        require_success(result);
         REQUIRE(type_matches_tag<engine::Rows>(result));
         CHECK(rows.begins == 1);
         CHECK(get<engine::Rows>(result).count == rows.rows.length);
         return rows;
+    }
+
+    AutoString8 select_text(Database& d, String8 cql, String8 user) {
+        return join(select(d, cql, user).rows, " | ");
+    }
+
+    void create_keyspace(Database& d) {
+        exec(d, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};");
     }
 }

@@ -58,7 +58,6 @@ namespace cql::engine {
         put_u64(out, state.returned);
         put_u64(out, state.partition_count);
         put_bytes(out, state.counted_partition);
-        push_back(out, U8(1));
         const PageCursor& c = state.cursor;
         push_back(out, U8(c.source));
         push_back(out, U8(c.inclusive));
@@ -78,16 +77,13 @@ namespace cql::engine {
         state.returned          = get_u64(r);
         state.partition_count   = get_u64(r);
         state.counted_partition = get_bytes(r);
-        if (get_u8(r) != 1) {
-            return {};
-        }
-        PageCursor& c         = state.cursor;
-        U8          source    = get_u8(r);
-        U8          inclusive = get_u8(r);
-        c.partition           = get_bytes(r);
-        c.clustering          = get_bytes(r);
-        c.index_key           = get_bytes(r);
-        c.in_position         = get_u64(r);
+        PageCursor& c           = state.cursor;
+        U8          source      = get_u8(r);
+        U8          inclusive   = get_u8(r);
+        c.partition             = get_bytes(r);
+        c.clustering            = get_bytes(r);
+        c.index_key             = get_bytes(r);
+        c.in_position           = get_u64(r);
         if (!r.ok || r.at != bytes.length || source > U8(PageCursor::Source::Sorted) || inclusive > 1) {
             return {};
         }

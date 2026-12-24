@@ -29,12 +29,9 @@ export namespace cql::engine {
     // value per column, and `warn` for each warning for the client.
     // @note what the sink is given is valid only until `execute` returns
     struct RowSink {
-        void* context                                                    = nullptr;
-        void (*begin)(void* context, const ResultSpec& spec)             = nullptr;
-        void (*row)(void* context, TArrayView<const ColumnValue> values) = nullptr;
-        void (*warn)(void* context, String8 message)                     = nullptr;
+        void* context;
+        void (*begin)(void* context, const ResultSpec& spec);
+        void (*row)(void* context, TArrayView<const ColumnValue> values);
+        void (*warn)(void* context, String8 message);
     };
-
-    // Gives the client a warning, when the sink takes warnings.
-    void warn(RowSink sink, String8 message);
 }

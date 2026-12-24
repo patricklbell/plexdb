@@ -65,13 +65,24 @@ target_sources(plexdb_cql
             engine/auth/roles.cppm
             engine/auth/authorize.cppm
             engine/auth/role_statements.cppm
-            engine/execute/mutation.cppm
+            engine/mutation/using_parameters.cppm
+            engine/mutation/column_updates.cppm
+            engine/mutation/write.cppm
+            engine/mutation/conditions.cppm
+            engine/mutation/conditional.cppm
+            engine/mutation/batch_size.cppm
+            engine/mutation/mutation.cppm
             engine/execute/name_resolution.cppm
             engine/storage/indexes.cppm
             prepared/prepared.cppm
             engine/result.cppm
             engine/row_sink.cppm
-            engine/execute/planner.cppm
+            engine/plan/values.cppm
+            engine/plan/where_checks.cppm
+            engine/plan/row_locator.cppm
+            engine/plan/selection.cppm
+            engine/plan/select_plan.cppm
+            engine/plan/mutation_plan.cppm
             engine/execute/select.cppm
             engine/execute/paging.cppm
             language/codec.cppm
@@ -82,6 +93,7 @@ target_sources(plexdb_cql
             engine/execute/value_text.cppm
             engine/execute/literal_widen.cppm
             language/statements.cppm
+            language/term_text.cppm
             language/types.cppm
             engine/schema/schema.cppm
             engine/schema/schema.types.cppm
@@ -91,6 +103,7 @@ target_sources(plexdb_cql
             engine/storage/row_store.cppm
             engine/storage/clustering_compare.cppm
             engine/storage/column_iterator.cppm
+            engine/storage/locator.cppm
             engine/storage/io.codec.cppm
             engine/storage/io.cppm
             engine/storage/io.evaluator.cppm
@@ -104,6 +117,7 @@ target_sources(plexdb_cql
             parsers/parsers.cppm
             native/native.cppm
             native/request.cppm
+            native/tracing.cppm
             native/session.cppm
             native/protocol.cppm
             native/auth.cppm
@@ -129,12 +143,23 @@ target_sources(plexdb_cql
         engine/auth/roles.cpp
         engine/auth/authorize.cpp
         engine/auth/role_statements.cpp
-        engine/execute/mutation.cpp
+        engine/mutation/using_parameters.cpp
+        engine/mutation/column_updates.cpp
+        engine/mutation/write.cpp
+        engine/mutation/conditions.cpp
+        engine/mutation/conditional.cpp
+        engine/mutation/batch_size.cpp
+        engine/mutation/mutation.cpp
         engine/execute/name_resolution.cpp
         engine/storage/indexes.cpp
         prepared/prepared.cpp
         engine/result.cpp
-        engine/execute/planner.cpp
+        engine/plan/values.cpp
+        engine/plan/where_checks.cpp
+        engine/plan/row_locator.cpp
+        engine/plan/selection.cpp
+        engine/plan/select_plan.cpp
+        engine/plan/mutation_plan.cpp
         engine/execute/select.cpp
         engine/execute/paging.cpp
         engine/row_sink.cpp
@@ -146,6 +171,7 @@ target_sources(plexdb_cql
         engine/execute/value_text.cpp
         engine/execute/literal_widen.cpp
         language/statements.cpp
+        language/term_text.cpp
         language/types.cpp
         engine/schema/schema.cpp
         engine/schema/schema.types.cpp
@@ -165,6 +191,7 @@ target_sources(plexdb_cql
         parsers/parsers.cpp
         native/native.cpp
         native/request.cpp
+        native/tracing.cpp
         native/session.cpp
         native/auth.cpp
         native/decode.cpp

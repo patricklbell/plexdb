@@ -224,6 +224,9 @@ export namespace cql {
         like
     };
 
+    // The operator as CQL spells it.
+    String8 operator_text(Operator op);
+
     struct SimpleSelection {
         struct Subscript {
             Term index;

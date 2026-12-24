@@ -18,9 +18,11 @@ using namespace plexdb;
 
 export namespace cql::engine {
     struct RequestOptions {
-        Optional<S64>     timestamp_us;
-        Optional<String8> user;      // the role the client logged in as; absent while authentication is off, which permits every statement but those about roles
-        PageRequest       page = {}; // which page of a SELECT's rows to return
+        Optional<S64> timestamp_us;
+        // The role the client logged in as. Absent while authentication is off, which permits every
+        // statement but those about roles.
+        Optional<String8> user;
+        PageRequest       page = {};
     };
 
     // `keyspace` resolves unqualified names. USE returns the new keyspace in KeyspaceSet.

@@ -156,6 +156,10 @@ export namespace cql::test {
     void append_cql_bind_f64(DynamicArray<U8>& buf, F64 v);     // [bytes] of 8
     void append_cql_bind_str(DynamicArray<U8>& buf, String8 s); // [bytes] of s.length
 
+    // One bind value on its own.
+    DynamicArray<U8> int_value(S32 v);
+    DynamicArray<U8> text_value(String8 s);
+
     // Named-value prefix: [string] name then the bind value bytes
     void append_cql_named_s32(DynamicArray<U8>& buf, String8 name, S32 v);
     void append_cql_named_s64(DynamicArray<U8>& buf, String8 name, S64 v);

@@ -181,7 +181,7 @@ namespace cql::engine {
         entry.static_page = co_await write_blob_in_place(tx, entry.static_page, buf.ptr, buf.length);
     }
 
-    coroutine::Task<RowRange> create_table_range_it(pager::ReadHandle tx, schema::Table* tbl, const planner::RowLocator& locator) {
+    coroutine::Task<RowRange> create_table_range_it(pager::ReadHandle tx, schema::Table* tbl, const RowLocator& locator) {
         auto copy_ck_bounds = [&](RowIterator& it) {
             it.ck                 = locator.ck;
             it.reverse_clustering = locator.reverse_clustering;

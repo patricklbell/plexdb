@@ -74,7 +74,7 @@ namespace cql::engine {
         return {};
     }
 
-    static Optional<AutoString8> term_text(const Term& term) {
+    static Optional<AutoString8> option_text(const Term& term) {
         if (!type_matches_tag<Literal>(term.value)) {
             return {};
         }
@@ -138,8 +138,8 @@ namespace cql::engine {
         DynamicMap<NestedColumnValue, NestedColumnValue> m;
         bool                                             has_class = false;
         for (const auto& [key_term, value_term] : get<MapLiteral>(v).key_values) {
-            Optional<AutoString8> key   = term_text(key_term);
-            Optional<AutoString8> value = term_text(value_term);
+            Optional<AutoString8> key   = option_text(key_term);
+            Optional<AutoString8> value = option_text(value_term);
             if (!key || !value) {
                 return syntax_error(AutoString8("Invalid value for property '") + cstr(o.name) + "'");
             }
@@ -287,7 +287,7 @@ namespace cql::engine {
             }
             U64 non_class_count = 0;
             for (const auto& kv : get<MapLiteral>(value).key_values) {
-                Optional<AutoString8> name = term_text(kv.first);
+                Optional<AutoString8> name = option_text(kv.first);
                 non_class_count += name && *name != "class" ? 1 : 0;
             }
             if (non_class_count == 0) {
@@ -432,8 +432,7 @@ namespace cql::engine {
             return false;
         }
         for (const type::Type& f : get<type::UdtRef>(t.value).udt->field_types) {
-            bool non_frozen = (type_matches_tag<type::List>(f.value) && !get<type::List>(f.value).frozen) || (type_matches_tag<type::Set>(f.value) && !get<type::Set>(f.value).frozen) || (type_matches_tag<type::Map>(f.value) && !get<type::Map>(f.value).frozen);
-            if (non_frozen) {
+            if (type::is_collection(f) && type::is_multi_cell(f)) {
                 return true;
             }
         }
@@ -645,7 +644,7 @@ namespace cql::engine {
             }
             bool counter_table = false;
             for (const schema::Column& col : tbl.cols) {
-                counter_table = counter_table || (!col.dropped && col.key_kind == schema::KeyKind::None && type_matches_tag<type::Basic>(col.type.value) && get<type::Basic>(col.type.value) == type::Basic::counter);
+                counter_table = counter_table || (!col.dropped && col.key_kind == schema::KeyKind::None && type::is_counter(col.type));
             }
             bool counter_column = ast_is_basic(def.type, type::Basic::counter);
             if (counter_table != counter_column) {
@@ -830,20 +829,20 @@ namespace cql::engine {
             return AutoString8("Cannot create secondary index on the only partition key column ") + col.name;
         }
         for (const auto& other : tbl.cols) {
-            if (!other.dropped && type_matches_tag<type::Basic>(other.type.value) && get<type::Basic>(other.type.value) == type::Basic::counter) {
+            if (!other.dropped && type::is_counter(other.type)) {
                 return AutoString8("Secondary indexes are not supported on counter tables");
             }
         }
-        if (type_matches_tag<type::Basic>(type.value) && get<type::Basic>(type.value) == type::Basic::duration) {
+        if (type == type::create_basic(type::Basic::duration)) {
             return AutoString8("Secondary indexes are not supported on duration columns");
         }
-        bool is_collection = type_matches_tag<type::List>(type.value) || type_matches_tag<type::Set>(type.value) || type_matches_tag<type::Map>(type.value);
+        bool is_collection = type::is_collection(type);
         if (type::contains_duration(type)) {
             const char* kind_name = is_collection ? "collections" : type_matches_tag<type::Tuple>(type.value) ? "tuples"
                                                                                                               : "UDTs";
             return fmt("Secondary indexes are not supported on %s containing durations", kind_name);
         }
-        if (type_matches_tag<type::UdtRef>(type.value) && !get<type::UdtRef>(type.value).frozen) {
+        if (type_matches_tag<type::UdtRef>(type.value) && type::is_multi_cell(type)) {
             return AutoString8("Cannot create index on non-frozen UDT column ") + col.name;
         }
         if (!is_collection) {
@@ -852,14 +851,7 @@ namespace cql::engine {
             }
             return {};
         }
-        bool              frozen = visit(type.value, [](const auto& v) -> bool {
-            using T = RemoveCVRef<decltype(v)>;
-            if constexpr (SameAs<T, type::List> || SameAs<T, type::Set> || SameAs<T, type::Map>) {
-                return v.frozen;
-            } else {
-                return false;
-            }
-        });
+        bool              frozen = !type::is_multi_cell(type);
         schema::IndexKind kind   = selector ? *selector : schema::IndexKind::Values;
         if (frozen && kind != schema::IndexKind::Full) {
             return fmt("Cannot create %s() index on frozen column %s. Frozen collections only support full() indexes", index_kind_name(kind), col.name.c_str);

@@ -13,6 +13,7 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 export namespace plexdb {
+    // @note sets and maps print in Cassandra's order
     AutoString8 to_str(const cql::column_types::ColumnValue& value, const cql::type::Type& cdtype);
 }
 
@@ -21,6 +22,10 @@ export namespace cql {
     // lists/vectors/tuples/UDTs field by field (null first), sets by sorted elements and maps by
     // sorted (key, value) entries.
     S32 compare_typed_values(const ColumnValue& a, const ColumnValue& b, const type::Type& type);
+
+    // Whether a column of type `type` stores `value` as null: a null, or a non-frozen collection or
+    // user type with no element or field, which holds no cell.
+    bool is_stored_as_null(const ColumnValue& value, const type::Type& type);
 
     // Set elements / map entries in Cassandra's order (by element / key).
     DynamicArray<const NestedColumnValue*>                          sorted_set_elements(const DynamicSet<NestedColumnValue>& set, const type::Type& element_type);

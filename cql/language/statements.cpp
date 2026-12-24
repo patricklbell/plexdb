@@ -13,6 +13,34 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 namespace cql {
+    String8 operator_text(Operator op) {
+        switch (op) {
+            case Operator::eq:
+                return "=";
+            case Operator::lt:
+                return "<";
+            case Operator::gt:
+                return ">";
+            case Operator::le:
+                return "<=";
+            case Operator::ge:
+                return ">=";
+            case Operator::ne:
+                return "!=";
+            case Operator::in:
+                return "IN";
+            case Operator::contains:
+                return "CONTAINS";
+            case Operator::contains_key:
+                return "CONTAINS KEY";
+            case Operator::is_not:
+                return "IS NOT";
+            case Operator::like:
+                return "LIKE";
+        }
+        return "";
+    }
+
     bool is_inequality(Operator op) {
         return op == Operator::lt || op == Operator::le || op == Operator::gt || op == Operator::ge;
     }

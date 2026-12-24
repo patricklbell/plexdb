@@ -17,6 +17,8 @@ export namespace cql::prepared {
         type::Type  type;
         // The list of an IN relation, whose elements may be null.
         bool in_list = false;
+
+        bool operator==(const BindVariable&) const = default;
     };
 
     // A request's statement before its values are bound. `bind_variables` are in query-text order,

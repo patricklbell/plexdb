@@ -204,6 +204,15 @@ namespace cql::schema {
         return tbl.clustering_key_col_indices.length > 0;
     }
 
+    bool has_counters(const Table& tbl) {
+        for (const Column& col : tbl.cols) {
+            if (!col.dropped && type::is_counter(col.type)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     ClusteringKeyPolicy make_clustering_key_policy(const Table& tbl) {
         return ClusteringKeyPolicy{
             clustering_compare::ClusteringKeyComparator{
@@ -331,13 +340,6 @@ namespace cql::schema {
             return {nullptr, Error::MissingTable};
         }
         return {*p};
-    }
-    Result<Column*> read_column(Table& tbl, String8 name) {
-        const U64* p = find(tbl.cols_by_name, name);
-        if (p == nullptr) {
-            return {nullptr, Error::MissingColumn};
-        }
-        return {&tbl.cols[*p]};
     }
     Optional<U64> find_column(const Table& tbl, String8 name) {
         const U64* p = find(tbl.cols_by_name, name);

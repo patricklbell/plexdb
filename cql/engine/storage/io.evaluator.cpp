@@ -21,22 +21,6 @@ using namespace cql::column_types;
 using namespace cql::io;
 
 namespace cql::io {
-    bool evaluated_exceeds_max_key_size(const Evaluated& eval) {
-        if (!type_matches_tag<Literal>(eval.value)) {
-            return false;
-        }
-        return visit(get<Literal>(eval.value).value, [](const auto& v) -> bool {
-            using T = Decay<decltype(v)>;
-            if constexpr (SameAs<T, AutoString8>) {
-                return v.length > MAX_CQL_KEY_VALUE_BYTES;
-            } else if constexpr (SameAs<T, Blob> || SameAs<T, Hex>) {
-                return v.value.length > MAX_CQL_KEY_VALUE_BYTES;
-            } else {
-                return false;
-            }
-        });
-    }
-
     static bool is_stored_as_integer(type::Basic b) {
         return b == type::Basic::tinyint || b == type::Basic::smallint || b == type::Basic::int_ || b == type::Basic::date || b == type::Basic::bigint || b == type::Basic::timestamp || b == type::Basic::counter || b == type::Basic::time;
     }
@@ -432,15 +416,5 @@ namespace cql::io {
                 return {};
             }
         });
-    }
-
-    bool can_write_evaluated_as_column_value(const Evaluated& evaluated, const type::Type& cdtype, const EvalContext& ctx) {
-        return resolve_evaluated(evaluated, cdtype, ctx).has_value();
-    }
-
-    void write_evaluated_as_column_value(DynamicArray<U8>& out, const Evaluated& evaluated, const type::Type& cdtype, const EvalContext& ctx) {
-        Optional<ColumnValue> cv = resolve_evaluated(evaluated, cdtype, ctx);
-        assert_true(cv.has_value(), "invalid evaluated value for write");
-        write_column_value(out, *cv, cdtype);
     }
 }

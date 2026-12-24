@@ -37,21 +37,6 @@ namespace {
     constexpr U64 V5_PAYLOAD_CRC32_BYTE_COUNT = 4;
     constexpr U64 V5_MAX_PAYLOAD_BYTE_COUNT   = 131071u;
 
-    bool buf_contains(const U8* hay, U64 hay_len, const U8* needle, U64 needle_len) {
-        if (needle_len == 0) {
-            return true;
-        }
-        if (hay_len < needle_len) {
-            return false;
-        }
-        for (U64 i = 0; i + needle_len <= hay_len; i++) {
-            if (memory_compare(hay + i, needle, needle_len) == 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     bool recv_all(Socket& socket, U8* out, U64 byte_count) {
         U64 got = 0;
         while (got < byte_count) {
@@ -402,25 +387,14 @@ namespace cql::test {
     }
 
     bool body_contains(const Frame& f, String8 needle) {
-        return buf_contains(f.body.ptr, f.body.length, reinterpret_cast<const U8*>(needle.data), needle.length);
+        return contains(body_str(f), needle);
     }
     bool body_contains(const Frame& f, const U8* needle, U64 needle_len) {
-        return buf_contains(f.body.ptr, f.body.length, needle, needle_len);
+        return body_contains(f, String8(reinterpret_cast<const char*>(needle), needle_len));
     }
     U64 body_index_of(const Frame& f, String8 needle) {
-        if (needle.length == 0) {
-            return 0;
-        }
-        if (f.body.length < needle.length) {
-            return MAX_U64;
-        }
-        const U8* n = reinterpret_cast<const U8*>(needle.data);
-        for (U64 i = 0; i + needle.length <= f.body.length; i++) {
-            if (memory_compare(f.body.ptr + i, n, needle.length) == 0) {
-                return i;
-            }
-        }
-        return MAX_U64;
+        Optional<U64> at = find(body_str(f), needle);
+        return at ? *at : MAX_U64;
     }
 
     TArrayView<const U8> read_prepared_id(const Frame& f) {
@@ -434,6 +408,16 @@ namespace cql::test {
     // ============================================================================
     // typed bind-value helpers
     // ============================================================================
+    DynamicArray<U8> int_value(S32 v) {
+        DynamicArray<U8> out;
+        append_cql_bind_s32(out, v);
+        return out;
+    }
+    DynamicArray<U8> text_value(String8 s) {
+        DynamicArray<U8> out;
+        append_cql_bind_str(out, s);
+        return out;
+    }
     void append_cql_bind_s32(DynamicArray<U8>& buf, S32 v) {
         U8 b[4] = {U8(U32(v) >> 24), U8(U32(v) >> 16), U8(U32(v) >> 8), U8(U32(v))};
         append_cql_bytes(buf, b, 4);

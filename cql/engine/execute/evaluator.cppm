@@ -40,6 +40,9 @@ export namespace cql {
         U8 parentheses = 0;
     };
 
+    bool is_null(const Evaluated& value);
+    bool is_unset(const Evaluated& value);
+
     Evaluated evaluate(const Term& term, const EvalContext& ctx);
     Evaluated evaluate(const Term& term);
     Evaluated evaluate(const TermWithIdentifiers& twi, const EvalContext& ctx);

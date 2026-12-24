@@ -15,13 +15,21 @@ Statements and value types come from `cql.language`, shared with the parser and 
 A request reaches the engine through `cql.prepared` (parse, type and bind the values) and is answered by
 `cql.native` (decodes requests, encodes results and maps failures to protocol error codes).
 
-| Folder      | Contents                                                                   |
-|-------------|----------------------------------------------------------------------------|
-| `.`         | `execute`, `Database`, results, the row sink, tracing                            |
+| Folder      | Contents                                                                        |
+|-------------|---------------------------------------------------------------------------------|
+| `.`         | `execute`, `Database`, results, the row sink, tracing                           |
 | `auth/`     | roles, permissions on resources, authorization, the statements that manage them |
-| `execute/`  | one executor per statement kind, name resolution, the planner, expression evaluation and generated tables |
+| `plan/`     | what a WHERE clause may say, the keys and indexes that find its rows, the plans of SELECT, UPDATE and DELETE |
+| `mutation/` | writes: INSERT, UPDATE, DELETE, conditional statements and batches              |
+| `execute/`  | SELECT and DDL, name resolution, expression evaluation and generated tables     |
 | `schema/`   | the in-memory schema, its store in the system_schema tables, the built-in tables |
-| `storage/`  | key encoding, row records, B-tree iteration, indexes, whole-row access       |
+| `storage/`  | key encoding, row records, B-tree iteration, indexes, whole-row access          |
+| `tests/`    | statements run against a whole engine; a unit's own tests are beside it         |
+
+A statement is planned before anything is written. Planning resolves every value to its column's
+type and every WHERE clause to exact keys and key ranges, or fails; `plan/` and
+`mutation/write` do not read rows. A batch plans all of its statements before it applies the first,
+and a conditional statement reads the rows it checks between the two steps.
 
 ## Publishing schema versions
 

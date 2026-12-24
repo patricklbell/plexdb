@@ -183,6 +183,38 @@ namespace cql::type {
             }
         });
     }
+
+    bool is_counter(const Type& t) {
+        return type_matches_tag<Basic>(t.value) && get<Basic>(t.value) == Basic::counter;
+    }
+
+    bool is_collection(const Type& t) {
+        return type_matches_tag<List>(t.value) || type_matches_tag<Set>(t.value) || type_matches_tag<Map>(t.value);
+    }
+
+    bool is_multi_cell(const Type& t) {
+        return visit(t.value, [](const auto& v) -> bool {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, List> || SameAs<T, Set> || SameAs<T, Map> || SameAs<T, UdtRef>) {
+                return !v.frozen;
+            } else {
+                return false;
+            }
+        });
+    }
+
+    const Type* contained_type(const Type& t, bool keys) {
+        if (type_matches_tag<Map>(t.value)) {
+            return keys ? &get<Map>(t.value).key : &get<Map>(t.value).value;
+        }
+        if (keys) {
+            return nullptr;
+        }
+        return type_matches_tag<List>(t.value)   ? &get<List>(t.value).element
+             : type_matches_tag<Vector>(t.value) ? &get<Vector>(t.value).element
+             : type_matches_tag<Set>(t.value)    ? &get<Set>(t.value).key
+                                                 : nullptr;
+    }
 }
 
 namespace cql {

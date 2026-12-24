@@ -3,12 +3,6 @@ module cql.engine.row_sink;
 import xxhash;
 
 namespace cql::engine {
-    void warn(RowSink sink, String8 message) {
-        if (sink.warn != nullptr) {
-            sink.warn(sink.context, message);
-        }
-    }
-
     U64 result_metadata_id(const ResultSpec& spec) {
         XXHash64 h(0xCA550DA7_u64);
         U8       sep = 0;

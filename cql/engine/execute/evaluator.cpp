@@ -134,21 +134,24 @@ namespace cql {
     static Evaluated evaluate_function_call(const FunctionCall& call, const EvalContext& ctx);
     static bool      as_s64(const Evaluated& e, S64& out);
     static bool      as_f64(const Evaluated& e, F64& out);
-    static bool      eval_is_null(const Evaluated& e);
 
     static bool eval_is_float_like(const Evaluated& e) {
         return as_value<F64>(e) != nullptr || as_value<F32>(e) != nullptr;
     }
 
-    static bool eval_is_unset(const Evaluated& e) {
-        return as_value<Unset>(e) != nullptr;
+    bool is_unset(const Evaluated& value) {
+        return as_value<Unset>(value) != nullptr;
+    }
+
+    bool is_null(const Evaluated& value) {
+        return as_value<Null>(value) != nullptr;
     }
 
     static Evaluated evaluate_binary_arithmetic(const Evaluated& lhs, ArithmeticOperator op, const Evaluated& rhs) {
-        if (eval_is_unset(lhs) || eval_is_unset(rhs)) {
+        if (is_unset(lhs) || is_unset(rhs)) {
             return Evaluated{Literal{Unset{}}};
         }
-        if (eval_is_null(lhs) || eval_is_null(rhs)) {
+        if (is_null(lhs) || is_null(rhs)) {
             return Evaluated{Literal{Null{}}};
         }
 
@@ -207,10 +210,10 @@ namespace cql {
     }
 
     static Evaluated evaluate_unary_minus(const Evaluated& value) {
-        if (eval_is_unset(value)) {
+        if (is_unset(value)) {
             return Evaluated{Literal{Unset{}}};
         }
-        if (eval_is_null(value)) {
+        if (is_null(value)) {
             return Evaluated{Literal{Null{}}};
         }
         if (eval_is_float_like(value)) {
@@ -484,13 +487,9 @@ namespace cql {
         return found;
     }
 
-    static bool eval_is_null(const Evaluated& e) {
-        return as_value<Null>(e) != nullptr;
-    }
-
     static S64 compare_evaluated(const Evaluated& lhs, const Evaluated& rhs, bool& comparable) {
         comparable = true;
-        if (eval_is_null(lhs) || eval_is_null(rhs)) {
+        if (is_null(lhs) || is_null(rhs)) {
             comparable = false;
             return 0;
         }
@@ -532,7 +531,7 @@ namespace cql {
         return 0;
     }
 
-    // @todo `contains` / `contains_key` residual evaluation: return false today so unindexed
+    // @note IN and the operators on elements compare no single pair of values
     static bool apply_operator(S64 cmp, Operator op) {
         switch (op) {
             case Operator::eq:
@@ -548,82 +547,18 @@ namespace cql {
             case Operator::ge:
                 return cmp >= 0;
             case Operator::in:
-                assert_not_implemented("apply_operator reached with IN; should be dispatched earlier");
-                return false;
             case Operator::contains:
             case Operator::contains_key:
             case Operator::is_not:
             case Operator::like:
-                return false;
+                break;
         }
-        assert_true(false, "unhandled Operator in apply_operator");
+        assert_true(false, "operator does not compare two values");
         return false;
     }
 
-    // @note CONTAINS scans element values; CONTAINS KEY scans only the key half of a map.
-    static bool evaluate_contains(const Evaluated& lhs, const Evaluated& rhs, bool match_keys) {
-        if (!type_matches_tag<ColumnValue>(lhs.value)) {
-            return false;
-        }
-        const ColumnValue& cv = get<ColumnValue>(lhs.value);
-        return visit(cv, [&](const auto& col) -> bool {
-            using T = RemoveCVRef<decltype(col)>;
-            if constexpr (SameAs<T, DynamicArray<NestedColumnValue>>) {
-                if (match_keys) {
-                    return false; // CONTAINS KEY is invalid on list/vector
-                }
-                for (const auto& e : col) {
-                    bool comparable = false;
-                    S64  cmp        = compare_evaluated(Evaluated{e.value}, rhs, comparable);
-                    if (comparable && cmp == 0) {
-                        return true;
-                    }
-                }
-                return false;
-            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
-                if (match_keys) {
-                    return false;
-                }
-                for (auto it = col.begin(); it != col.end(); ++it) {
-                    bool comparable = false;
-                    S64  cmp        = compare_evaluated(Evaluated{(*it).value}, rhs, comparable);
-                    if (comparable && cmp == 0) {
-                        return true;
-                    }
-                }
-                return false;
-            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
-                for (auto it = col.begin(); it != col.end(); ++it) {
-                    const NestedColumnValue& side       = match_keys ? (*it).first : (*it).second;
-                    bool                     comparable = false;
-                    S64                      cmp        = compare_evaluated(Evaluated{side.value}, rhs, comparable);
-                    if (comparable && cmp == 0) {
-                        return true;
-                    }
-                }
-                return false;
-            } else {
-                return false; // CONTAINS on non-collection column type — caller already rejected at plan time.
-            }
-        });
-    }
-
-    // The type CONTAINS (or CONTAINS KEY) searches a collection of type `t` for, or null when `t` is not one.
-    static const type::Type* contained_type(const type::Type& t, bool match_keys) {
-        if (type_matches_tag<type::List>(t.value) && !match_keys) {
-            return &get<type::List>(t.value).element;
-        }
-        if (type_matches_tag<type::Set>(t.value) && !match_keys) {
-            return &get<type::Set>(t.value).key;
-        }
-        if (type_matches_tag<type::Map>(t.value)) {
-            return match_keys ? &get<type::Map>(t.value).key : &get<type::Map>(t.value).value;
-        }
-        return nullptr;
-    }
-
     // CONTAINS with the searched value resolved to the collection's element (or key) type.
-    static bool evaluate_typed_contains(const ColumnValue& collection, const Evaluated& rhs, const type::Type& searched, bool match_keys, const EvalContext& ctx) {
+    static bool evaluate_contains(const ColumnValue& collection, const Evaluated& rhs, const type::Type& searched, bool match_keys, const EvalContext& ctx) {
         Optional<ColumnValue> wanted = io::resolve_evaluated(rhs, searched, ctx);
         if (!wanted || type_matches_tag<Null>(*wanted)) {
             return false;
@@ -666,7 +601,7 @@ namespace cql {
     // Compares a non-null row value with the right-hand side by the column's type, when the
     // right-hand side resolves to it; otherwise callers fall back to the untyped comparison, which
     // misorders uuid, timeuuid, varint and decimal and cannot compare blobs.
-    // @note duration is unordered, so its result is only equal or not; the planner rejects slices on it
+    // @note duration is unordered, so its result is only equal or not
     static Optional<S32> compare_basic_relation(const ColumnValue& lhs, const Evaluated& rhs, type::Basic dtype) {
         if (type_matches_tag<Null>(lhs)) {
             return {};
@@ -691,18 +626,17 @@ namespace cql {
         Evaluated     lhs    = (col_ci && ctx.row_values) ? Evaluated{ctx.row_values[*col_ci]} : Evaluated{Literal{Null{}}};
 
         if (cer.operator_ == Operator::contains || cer.operator_ == Operator::contains_key) {
-            if (eval_is_null(lhs)) {
+            if (is_null(lhs)) {
                 return false;
             }
             Evaluated rhs = evaluate_term(cer.value, ctx);
-            if (eval_is_null(rhs)) {
+            if (is_null(rhs)) {
                 return false;
             }
-            bool match_keys = cer.operator_ == Operator::contains_key;
-            if (const type::Type* searched = col_ci ? contained_type(ctx.table->cols[*col_ci].type, match_keys) : nullptr) {
-                return evaluate_typed_contains(get<ColumnValue>(lhs.value), rhs, *searched, match_keys, ctx);
-            }
-            return evaluate_contains(lhs, rhs, match_keys);
+            bool              match_keys = cer.operator_ == Operator::contains_key;
+            const type::Type* searched   = type::contained_type(ctx.table->cols[*col_ci].type, match_keys);
+            assert_true(searched != nullptr, "CONTAINS on a column that holds no elements");
+            return evaluate_contains(get<ColumnValue>(lhs.value), rhs, *searched, match_keys, ctx);
         }
 
         const bool composite_col = col_ci && !type_matches_tag<type::Basic>(ctx.table->cols[*col_ci].type.value);
@@ -788,10 +722,6 @@ namespace cql {
         return compare_evaluated(lookup_column_value(col_name, ctx), rhs, comparable);
     }
 
-    static bool is_unset_eval(const Evaluated& e) {
-        return type_matches_tag<Literal>(e.value) && type_matches_tag<Unset>(get<Literal>(e.value).value);
-    }
-
     Optional<AutoString8> nested_literal_error(const Evaluated& value, const type::Type& type, const EvalContext& ctx) {
         const char* kind   = type_matches_tag<type::Vector>(type.value) ? "vector" : type_matches_tag<type::Set>(type.value) ? "set"
                                                                                : type_matches_tag<type::Map>(type.value)     ? "map"
@@ -802,10 +732,10 @@ namespace cql {
                 return AutoString8("Invalid ") + kind + " literal: value of type " + to_str(*hint) + " is not of type " + to_str(get<type::Basic>(sub->value));
             }
             Evaluated e = evaluate_term(t, ctx);
-            if (is_unset_eval(e)) {
+            if (is_unset(e)) {
                 return AutoString8("Unset values are not allowed inside collections, tuples or user types");
             }
-            if (eval_is_null(e)) {
+            if (is_null(e)) {
                 return AutoString8("null is not supported inside collections");
             }
             return sub ? nested_literal_error(e, *sub, ctx) : Optional<AutoString8>{};
@@ -814,7 +744,7 @@ namespace cql {
             const type::Tuple* tt = type_matches_tag<type::Tuple>(type.value) ? &get<type::Tuple>(type.value) : nullptr;
             for (U64 i = 0; i < tl->elements.length; i++) {
                 Evaluated e = evaluate_term(tl->elements[i], ctx);
-                if (is_unset_eval(e)) {
+                if (is_unset(e)) {
                     return fmt("Invalid unset value for tuple field number %llu", (unsigned long long)i);
                 }
                 if (tt && i < tt->elements.length) {
@@ -829,7 +759,7 @@ namespace cql {
             const type::UDT* udt = type_matches_tag<type::UdtRef>(type.value) ? get<type::UdtRef>(type.value).udt : nullptr;
             for (const auto& field : ul->identifier_values) {
                 Evaluated e = evaluate_term(field.second, ctx);
-                if (is_unset_eval(e)) {
+                if (is_unset(e)) {
                     return AutoString8("Invalid unset value for field '") + field.first + "' of user defined type " + (udt ? String8(udt->name) : String8(""));
                 }
                 bool known = udt == nullptr;

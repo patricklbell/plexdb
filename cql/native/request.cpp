@@ -11,123 +11,16 @@ import plexdb.tagged_union;
 import plexdb.coroutine;
 import plexdb.dynamic.tagged_union;
 
-import cql.column_types;
-import cql.column_types.uuid;
 import cql.engine;
 import cql.language;
 import cql.log;
 import cql.native.encode;
 import cql.native.framing;
 import cql.native.protocol;
+import cql.native.tracing;
 import cql.prepared;
 
 namespace cql::native {
-    using column_types::Blob;
-    using column_types::Hex;
-    using column_types::Null;
-    using column_types::Unset;
-    using column_types::UUID;
-
-    // A request the client asked to trace.
-    struct Tracing {
-        engine::TraceSession session;
-        S64                  started_us = 0;
-    };
-
-    // @note longer bound values are cut, as Cassandra does
-    constexpr U64 TRACED_VALUE_MAX_LENGTH = 1000;
-
-    static void append_traced_term(AutoString8& out, const Term& term);
-
-    static void append_traced_terms(AutoString8& out, const char* open, const DynamicArray<Term>& terms, const char* close) {
-        out += String8(open);
-        for (U64 i = 0; i < terms.length; i++) {
-            out += String8(i > 0 ? ", " : "");
-            append_traced_term(out, terms[i]);
-        }
-        out += String8(close);
-    }
-
-    static void append_traced_term(AutoString8& out, const Term& term) {
-        visit(term.value, [&out]<typename T>(const T& v) {
-            if constexpr (SameAs<T, Literal>) {
-                visit(v.value, [&out]<typename L>(const L& l) {
-                    if constexpr (SameAs<L, AutoString8>) {
-                        out += String8("'") + l + String8("'");
-                    } else if constexpr (SameAs<L, S64>) {
-                        out += plexdb::to_str(l);
-                    } else if constexpr (SameAs<L, F64>) {
-                        out += String8(fmt("%g", l));
-                    } else if constexpr (SameAs<L, bool>) {
-                        out += String8(l ? "true" : "false");
-                    } else if constexpr (SameAs<L, Null>) {
-                        out += String8("null");
-                    } else if constexpr (SameAs<L, Unset>) {
-                        out += String8("<unset>");
-                    } else if constexpr (SameAs<L, UUID>) {
-                        const U8* b = &l.value[0];
-                        out += String8(fmt("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]));
-                    } else if constexpr (SameAs<L, Hex> || SameAs<L, Blob>) {
-                        out += String8("0x");
-                        for (U8 byte : l.value) {
-                            out += String8(fmt("%02x", byte));
-                        }
-                    } else {
-                        out += String8("...");
-                    }
-                });
-            } else if constexpr (SameAs<T, ListOrVectorLiteral>) {
-                append_traced_terms(out, "[", v.elements, "]");
-            } else if constexpr (SameAs<T, SetLiteral>) {
-                append_traced_terms(out, "{", v.keys, "}");
-            } else if constexpr (SameAs<T, TupleLiteral>) {
-                append_traced_terms(out, "(", v.elements, ")");
-            } else if constexpr (SameAs<T, MapLiteral>) {
-                out += String8("{");
-                for (U64 i = 0; i < v.key_values.length; i++) {
-                    out += String8(i > 0 ? ", " : "");
-                    append_traced_term(out, v.key_values[i].first);
-                    out += String8(": ");
-                    append_traced_term(out, v.key_values[i].second);
-                }
-                out += String8("}");
-            } else if constexpr (SameAs<T, UdtLiteral>) {
-                out += String8("{");
-                for (U64 i = 0; i < v.identifier_values.length; i++) {
-                    out += String8(i > 0 ? ", " : "") + v.identifier_values[i].first + String8(": ");
-                    append_traced_term(out, v.identifier_values[i].second);
-                }
-                out += String8("}");
-            } else {
-                out += String8("...");
-            }
-        });
-    }
-
-    static AutoString8 traced_value(const Term& term) {
-        AutoString8 out;
-        append_traced_term(out, term);
-        if (out.length > TRACED_VALUE_MAX_LENGTH) {
-            out = AutoString8(String8(out.c_str, TRACED_VALUE_MAX_LENGTH)) + String8("...");
-        }
-        return out;
-    }
-
-    static Tracing begin_tracing(String8 request) {
-        return Tracing{
-            .session    = {.id = column_types::now_timeuuid(), .request = AutoString8(request), .started_at_ms = S64(os::unix_ms_now()), .duration_us = 0, .parameters = {}, .events = {}},
-            .started_us = os::monotonic_us()
-        };
-    }
-
-    static S32 trace_elapsed_us(const Tracing& trace) {
-        return S32(min(os::monotonic_us() - trace.started_us, S64(MAX_S32)));
-    }
-
-    static void trace_event(Tracing& trace, String8 activity) {
-        push_back(trace.session.events, engine::TraceEvent{.id = column_types::now_timeuuid(), .activity = AutoString8(activity), .elapsed_us = trace_elapsed_us(trace)});
-    }
-
     // A SELECT has already written its rows into `rows` while it executed.
     static coroutine::Task<> send_execution_result(Connection& c, S16 stream, const engine::ExecutionResult& result, RowsFrame& rows) {
         if (type_matches_tag<engine::Failure>(result)) {
@@ -179,7 +72,7 @@ namespace cql::native {
         engine::ExecutionResult result = co_await engine::execute(database, stmt, keyspace, rows_sink(rows), engine::RequestOptions{.timestamp_us = timestamp_us, .user = user, .page = page});
         if (trace != nullptr) {
             trace_event(*trace, "Request complete");
-            trace->session.duration_us = trace_elapsed_us(*trace);
+            end_tracing(*trace);
             // @note recorded before the response, so a client that reads the trace once it has
             // the response finds it complete
             co_await engine::record_trace(database, trace->session);
@@ -205,9 +98,7 @@ namespace cql::native {
             co_return false;
         }
         if (trace != nullptr) {
-            for (U64 i = 0; i < values.length; i++) {
-                push_back(trace->session.parameters, Pair<AutoString8, AutoString8>{AutoString8(fmt("param[%llu]", (unsigned long long)i)), traced_value(values[i])});
-            }
+            trace_bound_values(*trace, values);
         }
         if (auto failure = prepared::bind(parsed.statement, values)) {
             co_await send_failure(c, stream, *failure);
@@ -243,7 +134,7 @@ namespace cql::native {
         }
         auto& statement = get<prepared::ParsedStatement>(parsed);
         if (trace != nullptr) {
-            push_back(trace->session.parameters, Pair<AutoString8, AutoString8>{AutoString8("query"), AutoString8(query)});
+            trace_query(*trace, query);
         }
         if (!co_await decode_and_bind(c, stream, r, raw, statement, trace)) {
             co_return {};
@@ -306,7 +197,7 @@ namespace cql::native {
         }
         auto& bound = get<prepared::ParsedStatement>(parsed);
         if (trace != nullptr) {
-            push_back(trace->session.parameters, Pair<AutoString8, AutoString8>{AutoString8("query"), AutoString8(statement->query)});
+            trace_query(*trace, statement->query);
         }
         if (!co_await decode_and_bind(c, stream, r, raw, bound, trace)) {
             co_return {};
@@ -418,12 +309,12 @@ namespace cql::native {
     }
 
     coroutine::Task<RequestOutcome> handle_request(Connection& c, engine::Database& database, prepared::PreparedCache& cache, RequestSession session, S16 stream, U8 op, Reader& r, bool traced) {
-        S64            t0      = os::monotonic_us();
-        RequestOutcome outcome = {};
-        const char*    request = op == op_codes::QUERY ? "Execute CQL3 query" : op == op_codes::EXECUTE ? "Execute CQL3 prepared query"
-                                                                                                        : "Execute batch of CQL3 queries";
-        Tracing        tracing = traced ? begin_tracing(request) : Tracing{};
-        Tracing* const trace   = traced ? &tracing : nullptr;
+        S64               t0      = os::monotonic_us();
+        RequestOutcome    outcome = {};
+        const char*       request = op == op_codes::QUERY ? "Execute CQL3 query" : op == op_codes::EXECUTE ? "Execute CQL3 prepared query"
+                                                                                                           : "Execute batch of CQL3 queries";
+        Optional<Tracing> tracing = traced ? Optional<Tracing>{begin_tracing(request)} : Optional<Tracing>{};
+        Tracing* const    trace   = traced ? &*tracing : nullptr;
         switch (op) {
             case op_codes::QUERY:
                 outcome = co_await handle_query(c, database, session, stream, r, trace);

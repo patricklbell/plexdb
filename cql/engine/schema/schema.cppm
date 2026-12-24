@@ -231,6 +231,7 @@ export namespace cql::schema {
     DeletionsBTree<H> deletions_btree(const Table& tbl, H tx);
 
     bool                has_clustering_keys(const Table& tbl);
+    bool                has_counters(const Table& tbl);
     ClusteringKeyPolicy make_clustering_key_policy(const Table& tbl);
     // The components of an index key: the indexed value (map key then value for
     // IndexKind::Entries), then the partition key (token first), then the clustering key.
@@ -286,7 +287,6 @@ export namespace cql::schema {
     // ========================================================================
     Result<Keyspace*>  read_keyspace(const Schema& schema, String8 name);
     Result<Table*>     read_table(const Keyspace& ks, String8 name);
-    Result<Column*>    read_column(Table& tbl, String8 name);
     Optional<U64>      find_column(const Table& tbl, String8 name);
     Result<Index*>     read_index(Table& tbl, String8 name);
     Result<type::UDT*> read_udt(const Keyspace& ks, String8 name);

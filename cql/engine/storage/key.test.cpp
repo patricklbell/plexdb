@@ -60,7 +60,7 @@ namespace {
     }
 
     DynamicArray<U8> ser_ck_single(const schema::Table& tbl, Evaluated v) {
-        return key::encode_clustering_single(tbl, v);
+        return key::encode_clustering_prefix(tbl, {&v, 1});
     }
 
     DynamicArray<U8> ser_ck_pair(const schema::Table& tbl, Evaluated v1, Evaluated v2) {

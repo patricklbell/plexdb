@@ -21,73 +21,41 @@ namespace plexdb {
         }
         return visit(value, [&cdtype](auto& v) -> AutoString8 {
             using T = Decay<decltype(v)>;
-            if constexpr (SameAs<T, DynamicArray<cql::column_types::NestedColumnValue>>) {
+            DynamicArray<AutoString8> parts;
+            if constexpr (SameAs<T, DynamicArray<NestedColumnValue>>) {
                 if (type_matches_tag<cql::type::Tuple>(cdtype.value)) {
-                    const auto& t      = get<cql::type::Tuple>(cdtype.value);
-                    AutoString8 result = "("_as;
-                    for (U64 i = 0; i < v.length; i++) {
-                        if (i > 0) {
-                            result = result + ", ";
-                        }
-                        if (i < t.elements.length) {
-                            result = result + to_str(v[i].value, t.elements[i]);
-                        }
+                    const auto& types = get<cql::type::Tuple>(cdtype.value).elements;
+                    for (U64 i = 0; i < min(v.length, types.length); i++) {
+                        push_back(parts, to_str(v[i].value, types[i]));
                     }
-                    return result + ")";
+                    return AutoString8("(") + join(parts, ", ") + ")";
                 }
                 if (type_matches_tag<cql::type::UdtRef>(cdtype.value)) {
-                    cql::type::UDT* u      = get<cql::type::UdtRef>(cdtype.value).udt;
-                    AutoString8     result = "{"_as;
-                    for (U64 i = 0; i < v.length; i++) {
-                        if (i > 0) {
-                            result = result + ", ";
-                        }
-                        if (i < u->field_names.length) {
-                            result = result + AutoString8(u->field_names[i]) + ": ";
-                            result = result + to_str(v[i].value, u->field_types[i]);
-                        }
+                    const cql::type::UDT& udt = *get<cql::type::UdtRef>(cdtype.value).udt;
+                    for (U64 i = 0; i < min(v.length, udt.field_names.length); i++) {
+                        push_back(parts, udt.field_names[i] + ": " + to_str(v[i].value, udt.field_types[i]));
                     }
-                    return result + "}";
+                    return AutoString8("{") + join(parts, ", ") + "}";
                 }
-                bool        is_vec = type_matches_tag<cql::type::Vector>(cdtype.value);
-                const auto& elem   = is_vec ? get<cql::type::Vector>(cdtype.value).element : get<cql::type::List>(cdtype.value).element;
-                AutoString8 result = "["_as;
-                bool        first  = true;
-                for (const auto& el : v) {
-                    if (!first) {
-                        result = result + ", ";
-                    }
-                    result = result + to_str(el.value, elem);
-                    first  = false;
+                const cql::type::Type& element_type = *cql::type::contained_type(cdtype, false);
+                for (const auto& element : v) {
+                    push_back(parts, to_str(element.value, element_type));
                 }
-                return result + "]";
-            } else if constexpr (SameAs<T, DynamicSet<cql::column_types::NestedColumnValue>>) {
-                AutoString8 result = "{"_as;
-                bool        first  = true;
-                for (auto it = v.begin(); it != v.end(); ++it) {
-                    if (!first) {
-                        result = result + ", ";
-                    }
-                    result = result + to_str((*it).value, get<cql::type::Set>(cdtype.value).key);
-                    first  = false;
+                return AutoString8("[") + join(parts, ", ") + "]";
+            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
+                const cql::type::Type& element_type = *cql::type::contained_type(cdtype, false);
+                for (const auto* element : cql::sorted_set_elements(v, element_type)) {
+                    push_back(parts, to_str(element->value, element_type));
                 }
-                return result + "}";
-            } else if constexpr (SameAs<T, DynamicMap<cql::column_types::NestedColumnValue, cql::column_types::NestedColumnValue>>) {
-                const auto& m      = get<cql::type::Map>(cdtype.value);
-                AutoString8 result = "{"_as;
-                bool        first  = true;
-                for (auto it = v.begin(); it != v.end(); ++it) {
-                    if (!first) {
-                        result = result + ", ";
-                    }
-                    result = result + to_str((*it).first.value, m.key);
-                    result = result + ": ";
-                    result = result + to_str((*it).second.value, m.value);
-                    first  = false;
+                return AutoString8("{") + join(parts, ", ") + "}";
+            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+                const auto& map = get<cql::type::Map>(cdtype.value);
+                for (const auto* entry : cql::sorted_map_entries(v, map.key)) {
+                    push_back(parts, to_str(entry->first.value, map.key) + ": " + to_str(entry->second.value, map.value));
                 }
-                return result + "}";
+                return AutoString8("{") + join(parts, ", ") + "}";
             } else {
-                return to_str(cql::column_types::ColumnValue{v}, get<cql::type::Basic>(cdtype.value));
+                return to_str(ColumnValue{v}, get<cql::type::Basic>(cdtype.value));
             }
         });
     }
@@ -97,50 +65,27 @@ namespace cql {
     // ========================================================================
     // typed comparison
     // ========================================================================
-    // @note a non-template swap resolves the std::swap / plexdb::swap ambiguity cpp-sort hits
-    template<typename T>
-    struct SortRef {
-        const T* ptr;
-
-        friend void swap(SortRef& a, SortRef& b) noexcept {
-            const T* t = a.ptr;
-            a.ptr      = b.ptr;
-            b.ptr      = t;
-        }
-    };
-
-    template<typename T, typename Less>
-    static DynamicArray<const T*> sorted_refs(DynamicArray<SortRef<T>>& refs, Less less) {
-        sort::sort<SortRef<T>, U64>(TArrayView<SortRef<T>, U64>(refs.ptr, refs.length), [&](const SortRef<T>& a, const SortRef<T>& b) {
-            return less(*a.ptr, *b.ptr);
-        });
-        DynamicArray<const T*> out;
-        reserve(out, refs.length);
-        for (const auto& r : refs) {
-            push_back(out, r.ptr);
-        }
-        return out;
-    }
-
     DynamicArray<const NestedColumnValue*> sorted_set_elements(const DynamicSet<NestedColumnValue>& set, const type::Type& element_type) {
-        DynamicArray<SortRef<NestedColumnValue>> refs;
-        for (const auto& e : set) {
-            push_back(refs, SortRef<NestedColumnValue>{&e});
+        DynamicArray<const NestedColumnValue*> elements;
+        for (const auto& element : set) {
+            push_back(elements, &element);
         }
-        return sorted_refs(refs, [&](const NestedColumnValue& a, const NestedColumnValue& b) {
-            return compare_typed_values(a.value, b.value, element_type) < 0;
+        sort::sort<const NestedColumnValue*, U64>(elements, [&](const NestedColumnValue* a, const NestedColumnValue* b) {
+            return compare_typed_values(a->value, b->value, element_type) < 0;
         });
+        return elements;
     }
 
     DynamicArray<const Pair<NestedColumnValue, NestedColumnValue>*> sorted_map_entries(const DynamicMap<NestedColumnValue, NestedColumnValue>& map, const type::Type& key_type) {
         using Entry = Pair<NestedColumnValue, NestedColumnValue>;
-        DynamicArray<SortRef<Entry>> refs;
-        for (const auto& kv : map) {
-            push_back(refs, SortRef<Entry>{&kv});
+        DynamicArray<const Entry*> entries;
+        for (const auto& entry : map) {
+            push_back(entries, &entry);
         }
-        return sorted_refs(refs, [&](const Entry& a, const Entry& b) {
-            return compare_typed_values(a.first.value, b.first.value, key_type) < 0;
+        sort::sort<const Entry*, U64>(entries, [&](const Entry* a, const Entry* b) {
+            return compare_typed_values(a->first.value, b->first.value, key_type) < 0;
         });
+        return entries;
     }
 
     static S32 compare_sequences(const DynamicArray<NestedColumnValue>& a, const DynamicArray<NestedColumnValue>& b, auto&& type_at) {
@@ -194,6 +139,30 @@ namespace cql {
                 return ea.length < eb.length ? -1 : (ea.length > eb.length ? 1 : 0);
             } else {
                 static_assert(!SameAs<T, T>, "missing typed comparison case");
+            }
+        });
+    }
+
+    bool is_stored_as_null(const ColumnValue& value, const type::Type& type) {
+        if (type_matches_tag<Null>(value)) {
+            return true;
+        }
+        if (!type::is_multi_cell(type)) {
+            return false;
+        }
+        return visit(value, [](const auto& v) -> bool {
+            using T = RemoveCVRef<decltype(v)>;
+            if constexpr (SameAs<T, DynamicArray<NestedColumnValue>>) {
+                for (const NestedColumnValue& field : v) {
+                    if (!type_matches_tag<Null>(field.value)) {
+                        return false;
+                    }
+                }
+                return true;
+            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>> || SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+                return length(v) == 0;
+            } else {
+                return false;
             }
         });
     }

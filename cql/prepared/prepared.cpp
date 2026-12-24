@@ -13,9 +13,10 @@ import plexdb.dynamic.tagged_union;
 import cql.column_types;
 import cql.engine.execute.name_resolution;
 import cql.engine.schema;
-import cql.engine.execute.planner;
+import cql.engine.plan.mutation_plan;
+import cql.language.term_text;
 import cql.engine.execute.select;
-import cql.engine.execute.mutation;
+import cql.engine.mutation.write;
 import cql.engine.execute.functions;
 import cql.engine.schema.types;
 import cql.language;
@@ -190,41 +191,10 @@ namespace cql::prepared {
             return type_matches_tag<TupleLiteral>(e.value) && type_matches_tag<type::Tuple>(et.value) && get<TupleLiteral>(e.value).elements.length > get<type::Tuple>(et.value).elements.length;
         }
 
-        // A constant or tuple of constants as a statement spells it, for messages.
-        static AutoString8 literal_text(const Term& term) {
-            if (type_matches_tag<TupleLiteral>(term.value)) {
-                AutoString8 out{"("};
-                String8     separator = "";
-                for (const Term& e : get<TupleLiteral>(term.value).elements) {
-                    out       = out + separator + literal_text(e);
-                    separator = ", ";
-                }
-                return out + ")";
-            }
-            if (!type_matches_tag<Literal>(term.value)) {
-                return AutoString8("?");
-            }
-            const auto& value = get<Literal>(term.value).value;
-            if (type_matches_tag<AutoString8>(value)) {
-                return AutoString8("'") + get<AutoString8>(value) + "'";
-            }
-            if (type_matches_tag<S64>(value)) {
-                return plexdb::to_str(get<S64>(value));
-            }
-            if (type_matches_tag<F64>(value)) {
-                F64 f = get<F64>(value);
-                return AutoString8(f == F64(S64(f)) ? fmt("%.1f", f) : fmt("%g", f));
-            }
-            if (type_matches_tag<bool>(value)) {
-                return AutoString8(get<bool>(value) ? "true" : "false");
-            }
-            return AutoString8("?");
-        }
-
         // A collection element that is a tuple literal longer than the element's tuple type.
         void check_element(const Term& e, const type::Type& et, const char* kind, const char* role, String8 name) {
             if (resolving() && too_long(e, et)) {
-                fail(AutoString8("Invalid ") + kind + " literal for " + name + ": " + role + " " + literal_text(e) + " is not of type " + frozen_tuple_text(et));
+                fail(AutoString8("Invalid ") + kind + " literal for " + name + ": " + role + " " + term_text(e) + " is not of type " + frozen_tuple_text(et));
             }
         }
 
@@ -405,19 +375,14 @@ namespace cql::prepared {
             }
         }
 
+        // The type of a list index or map key, or of an element or value; `col` itself when it has
+        // none.
         static type::Type element_type(const type::Type& col, bool want_key) {
-            return visit(col.value, [&](const auto& v) -> type::Type {
-                using V = RemoveCVRef<decltype(v)>;
-                if constexpr (SameAs<V, type::List> || SameAs<V, type::Vector>) {
-                    return want_key ? type::create_basic(type::Basic::int_) : v.element;
-                } else if constexpr (SameAs<V, type::Set>) {
-                    return v.key;
-                } else if constexpr (SameAs<V, type::Map>) {
-                    return want_key ? v.key : v.value;
-                } else {
-                    return col;
-                }
-            });
+            if (want_key && (type_matches_tag<type::List>(col.value) || type_matches_tag<type::Vector>(col.value))) {
+                return type::create_basic(type::Basic::int_);
+            }
+            const type::Type* contained = type::contained_type(col, want_key && type_matches_tag<type::Map>(col.value));
+            return contained != nullptr ? *contained : col;
         }
 
         // col[sub] or col.field target of an assignment, condition or deletion.
@@ -548,15 +513,8 @@ namespace cql::prepared {
             for (auto& cond : get<IfConditions>(*if_).conditions) {
                 type::Type t    = walk_selection(cond.selection);
                 String8    name = String8(cond.selection.column.identifier);
-                if (cond.op == Operator::contains_key && type_matches_tag<type::Map>(t.value)) {
-                    type::Type key = get<type::Map>(t.value).key;
-                    t              = move(key);
-                } else if (cond.op == Operator::contains) {
-                    type::Type element = type_matches_tag<type::List>(t.value) ? get<type::List>(t.value).element
-                                       : type_matches_tag<type::Set>(t.value)  ? get<type::Set>(t.value).key
-                                       : type_matches_tag<type::Map>(t.value)  ? get<type::Map>(t.value).value
-                                                                               : t;
-                    t                  = move(element);
+                if (cond.op == Operator::contains || cond.op == Operator::contains_key) {
+                    t = element_type(t, cond.op == Operator::contains_key);
                 }
                 if (cond.op != Operator::in) {
                     walk_term(cond.value, t, name);
@@ -713,7 +671,7 @@ namespace cql::prepared {
         U64            marker_count = 0;
         auto           emit         = [&](BindSlot, const type::Type& t, String8 name) {
             marker_count++;
-            emplace_back(out.variables, BindVariable{.name = AutoString8(name), .type = t, .in_list = name.length > 3 && String8(name.data, 3) == String8("in(")});
+            emplace_back(out.variables, BindVariable{.name = AutoString8(name), .type = t, .in_list = starts_with(name, "in(")});
         };
         // @note the walker only reads the statement when collecting
         BindWalker<decltype(emit)> walker{.schema = &schema, .keyspace = current_keyspace, .emit = emit};
@@ -967,18 +925,6 @@ namespace cql::prepared {
         return {};
     }
 
-    static bool same_bind_variables(const DynamicArray<BindVariable>& a, const DynamicArray<BindVariable>& b) {
-        if (a.length != b.length) {
-            return false;
-        }
-        for (U64 i = 0; i < a.length; i++) {
-            if (a[i].name != b[i].name || !(a[i].type == b[i].type) || a[i].in_list != b[i].in_list) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     PrepareResult prepare(PreparedCache& cache, engine::Database& database, String8 query, String8 keyspace) {
         ZoneScopedN("prepared::prepare");
         U64             id     = prepared_id_for(query, keyspace);
@@ -1026,7 +972,7 @@ namespace cql::prepared {
         // prepared; one that changes its bind or result metadata makes the client prepare again,
         // which is how drivers learn of the new metadata.
         PreparedStatement derived{.query = AutoString8(statement->query), .keyspace = AutoString8(statement->keyspace)};
-        if (derive(derived, schema) || !same_bind_variables(derived.bind_variables, statement->bind_variables) || derived.result_metadata_id != statement->result_metadata_id) {
+        if (derive(derived, schema) || derived.bind_variables != statement->bind_variables || derived.result_metadata_id != statement->result_metadata_id) {
             return nullptr;
         }
         *statement = move(derived);

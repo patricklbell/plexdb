@@ -14,13 +14,13 @@ import cql.engine.auth.resource;
 import cql.engine.auth.role_statements;
 import cql.engine.auth.roles;
 import cql.engine.execute.ddl;
-import cql.engine.schema;
-import cql.language;
 import cql.engine.execute.evaluator;
 import cql.engine.execute.name_resolution;
-import cql.engine.execute.mutation;
 import cql.engine.execute.select;
+import cql.engine.mutation;
+import cql.engine.schema;
 import cql.engine.schema.store;
+import cql.language;
 import cql.password;
 
 namespace cql::engine {
@@ -70,11 +70,22 @@ namespace cql::engine {
         return KeyspaceSet{.keyspace = AutoString8(stmt.keyspace)};
     }
 
-    static coroutine::Task<ExecutionResult> execute_read(Database& database, const Select& stmt, String8 keyspace, RowSink sink, PageRequest page) {
+    // A read transaction and the schema its snapshot sees.
+    struct ReadSnapshot {
+        pager::ReadTx tx;
+        SchemaPin     schema;
+    };
+
+    static coroutine::Task<ReadSnapshot> begin_read(Database& database) {
         pager::ReadTx tx = co_await pager::begin_read(*database.pager);
         prune(database.schemas, pager::oldest_snapshot(*database.pager));
         SchemaPin schema = pin_at(database.schemas, pager::read_snapshot(tx));
-        co_return co_await execute_select(database.node, schema.version->schema, tx.handle, stmt, EvalContext{}, keyspace, sink, page);
+        co_return ReadSnapshot{.tx = move(tx), .schema = move(schema)};
+    }
+
+    static coroutine::Task<ExecutionResult> execute_read(Database& database, const Select& stmt, String8 keyspace, RowSink sink, PageRequest page) {
+        ReadSnapshot snapshot = co_await begin_read(database);
+        co_return co_await execute_select(database.node, snapshot.schema.version->schema, snapshot.tx.handle, stmt, EvalContext{}, keyspace, sink, page);
     }
 
     template<typename T>
@@ -172,28 +183,24 @@ namespace cql::engine {
     }
 
     static coroutine::Task<ExecutionResult> execute_role_read(Database& database, const auto& stmt, String8 keyspace, RowSink sink, String8 user) {
-        pager::ReadTx tx = co_await pager::begin_read(*database.pager);
-        prune(database.schemas, pager::oldest_snapshot(*database.pager));
-        SchemaPin       pinned = pin_at(database.schemas, pager::read_snapshot(tx));
-        const auto&     schema = pinned.version->schema;
-        auth::Principal actor  = co_await auth::load_principal(schema, tx.handle, user);
+        ReadSnapshot    snapshot = co_await begin_read(database);
+        const auto&     schema   = snapshot.schema.version->schema;
+        auth::Principal actor    = co_await auth::load_principal(schema, snapshot.tx.handle, user);
 
         using T = RemoveCVRef<decltype(stmt)>;
         if constexpr (SameAs<T, ListRoles>) {
-            co_return co_await auth::list_roles(schema, tx.handle, actor, sink, stmt);
+            co_return co_await auth::list_roles(schema, snapshot.tx.handle, actor, sink, stmt);
         } else {
             static_assert(SameAs<T, ListPermissions>, "unhandled role statement");
-            co_return co_await auth::list_permissions(schema, tx.handle, actor, keyspace, sink, stmt);
+            co_return co_await auth::list_permissions(schema, snapshot.tx.handle, actor, keyspace, sink, stmt);
         }
     }
 
     // @note checked in a transaction of its own: a permission revoked while the statement runs may
     // still let it through, as Cassandra's permission cache does
     static coroutine::Task<Optional<Failure>> authorize(Database& database, const Statement& statement, String8 keyspace, String8 user) {
-        pager::ReadTx tx = co_await pager::begin_read(*database.pager);
-        prune(database.schemas, pager::oldest_snapshot(*database.pager));
-        SchemaPin schema = pin_at(database.schemas, pager::read_snapshot(tx));
-        co_return co_await auth::authorize(schema.version->schema, tx.handle, user, keyspace, statement);
+        ReadSnapshot snapshot = co_await begin_read(database);
+        co_return co_await auth::authorize(snapshot.schema.version->schema, snapshot.tx.handle, user, keyspace, statement);
     }
 
     coroutine::Task<ExecutionResult> execute(Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options) {
@@ -227,10 +234,8 @@ namespace cql::engine {
     }
 
     coroutine::Task<bool> authenticate(Database& database, String8 role, String8 password) {
-        pager::ReadTx tx = co_await pager::begin_read(*database.pager);
-        prune(database.schemas, pager::oldest_snapshot(*database.pager));
-        SchemaPin schema = pin_at(database.schemas, pager::read_snapshot(tx));
-        co_return co_await auth::authenticate(schema.version->schema, tx.handle, role, password);
+        ReadSnapshot snapshot = co_await begin_read(database);
+        co_return co_await auth::authenticate(snapshot.schema.version->schema, snapshot.tx.handle, role, password);
     }
 
     coroutine::Task<void> create_superuser_if_missing(Database& database, String8 role, String8 password) {
