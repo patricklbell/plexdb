@@ -86,5 +86,7 @@ Each item is a property a client might assume that the code does not provide.
 - On `CQL` with `--auth-file`, that a login takes effect in the order of G1 with an `ALTER` or
   `DROP ROLE` in flight at the same time: the password is checked against the state when the login
   arrived. A role's permissions, unlike its password, are read for every request.
+- On `CQL` without `--tls-cert`, that passwords and data are hidden or safe from change on the
+  network. With it every client must use TLS 1.2 or later; client certificates are not checked.
 - Any data surviving a `KV` process exit.
 - Replication, or anything across more than one process.

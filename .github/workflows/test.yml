@@ -38,7 +38,7 @@ jobs:
         run: |
           sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
           sudo apt-get update
-          sudo apt-get install -y ninja-build liburing-dev libsodium-dev clang-19 clang-tools-19 \
+          sudo apt-get install -y ninja-build liburing-dev libsodium-dev libssl-dev clang-19 clang-tools-19 \
             libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
 
       - name: Configure
@@ -46,6 +46,7 @@ jobs:
           cmake -B build -G Ninja \
             -DPLEXDB_ENABLE_TESTS=ON \
             -DPLEXDB_ENABLE_PLUGINS=ON \
+            -DPLEXDB_ENABLE_TLS=ON \
             -DPLEXDB_DEBUG=ON \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_COMPILER=clang++-19 \
@@ -93,13 +94,14 @@ jobs:
         run: |
           sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
           sudo apt-get update
-          sudo apt-get install -y ninja-build liburing-dev libsodium-dev clang-19 clang-tools-19
+          sudo apt-get install -y ninja-build liburing-dev libsodium-dev libssl-dev clang-19 clang-tools-19
 
       - name: Configure
         run: |
           cmake -B build-asan -G Ninja \
             -DPLEXDB_ENABLE_TESTS=ON \
             -DPLEXDB_ENABLE_PLUGINS=ON \
+            -DPLEXDB_ENABLE_TLS=ON \
             -DPLEXDB_DEBUG=ON \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_COMPILER=clang++-19 \
@@ -139,13 +141,14 @@ jobs:
         run: |
           sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
           sudo apt-get update
-          sudo apt-get install -y ninja-build liburing-dev libsodium-dev clang-19 clang-tools-19
+          sudo apt-get install -y ninja-build liburing-dev libsodium-dev libssl-dev clang-19 clang-tools-19
 
       - name: Configure
         run: |
           cmake -B build-tsan -G Ninja \
             -DPLEXDB_ENABLE_TESTS=ON \
             -DPLEXDB_ENABLE_PLUGINS=ON \
+            -DPLEXDB_ENABLE_TLS=ON \
             -DPLEXDB_DEBUG=ON \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_COMPILER=clang++-19 \

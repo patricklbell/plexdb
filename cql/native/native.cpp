@@ -20,6 +20,7 @@ import cql.native.encode;
 import cql.native.framing;
 import cql.native.protocol;
 import cql.native.request;
+import cql.native.secure_transport;
 import cql.native.session;
 import cql.prepared;
 
@@ -31,8 +32,9 @@ namespace cql::native {
     // coroutine, which tcp cancels when the socket closes. The state is freed once the coroutine
     // has ended and neither is running.
     struct ConnectionState {
-        Connection transport;
-        Session    session;
+        Connection                transport;
+        Session                   session;
+        Optional<SecureTransport> secure; // when the client uses TLS
 
         U64                  requests = 0; // statement requests running
         U64                  events   = 0; // event sends running
@@ -374,8 +376,11 @@ namespace cql::native {
         ~ConnectionClose() {
             unsubscribe(*subscribers, c);
             c->transport.write_failed = true;
-            c->closing                = true;
-            c->closed                 = true;
+            if (c->secure) {
+                c->secure->closed = true;
+            }
+            c->closing = true;
+            c->closed  = true;
             free_if_unused(c);
         }
     };
@@ -389,6 +394,10 @@ namespace cql::native {
     coroutine::Task<void> handle_connection(engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& tasks, const tcp::Request& req) {
         auto* c          = new (os::allocate_zero(sizeof(ConnectionState))) ConnectionState{};
         c->transport.req = &req;
+        if (config.tls != nullptr) {
+            c->secure.emplace(req, *config.tls);
+            c->transport.req = &c->secure->secured;
+        }
         ConnectionClose close{c, &subscribers};
 
         co_await connection_loop(*c, database, cache, config, subscribers, tasks);

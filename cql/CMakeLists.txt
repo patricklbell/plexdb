@@ -8,6 +8,7 @@ project(cql)
 if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../core core)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/lexy lexy)
+  add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/openssl openssl)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/sodium sodium)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/tracy tracy)
 endif()
@@ -123,6 +124,7 @@ target_sources(plexdb_cql
             native/native.cppm
             native/request.cppm
             native/tracing.cppm
+            native/secure_transport.cppm
             native/session.cppm
             native/protocol.cppm
             native/auth.cppm
@@ -202,6 +204,7 @@ target_sources(plexdb_cql
         native/native.cpp
         native/request.cpp
         native/tracing.cpp
+        native/secure_transport.cpp
         native/session.cpp
         native/auth.cpp
         native/decode.cpp
@@ -221,6 +224,7 @@ set_source_files_properties(third_party/murmur3/murmur3.c PROPERTIES
 target_link_libraries(plexdb_cql
     PUBLIC
         plexdb::core
+        plexdb::support::openssl
     PRIVATE
         plexdb::compiler_config
         plexdb::core::macros
@@ -300,4 +304,9 @@ if(PLEXDB_ENABLE_TESTS)
           plexdb::cql
           Catch2::Catch2WithMain
   )
+
+  if(PLEXDB_ENABLE_TLS)
+    target_compile_definitions(cql_tests PRIVATE PLEXDB_ENABLE_TLS=1)
+    target_link_libraries(cql_tests PRIVATE OpenSSL::SSL)
+  endif()
 endif()

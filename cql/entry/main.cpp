@@ -11,6 +11,7 @@ import plexdb.os;
 import plexdb.os.uring;
 import plexdb.tagged_union;
 import plexdb.pager;
+import plexdb.support.openssl.tls;
 import plexdb.argparse;
 import plexdb.threads;
 import plexdb.arena;
@@ -78,6 +79,11 @@ int main(int argc, char* argv[]) {
         ""
     );
 
+    U64 tls_cert_arg = argparse::add_option(
+        arg_parser, "--tls-cert", "", "PEM file with the server's certificate chain; clients must then use TLS", ""
+    );
+    U64 tls_key_arg = argparse::add_option(arg_parser, "--tls-key", "", "PEM file with the certificate's private key", "");
+
     U64 net_buffer_size_arg   = argparse::add_option(arg_parser, "--net-buffer-size", "", "Override io_uring network ring buffer size in bytes");
     U64 net_buffer_count_arg  = argparse::add_option(arg_parser, "--net-buffer-count", "", "Override io_uring network ring buffer count");
     U64 net_queue_depth_arg   = argparse::add_option(arg_parser, "--net-queue-depth", "", "Override io_uring network ring queue depth");
@@ -142,6 +148,24 @@ int main(int argc, char* argv[]) {
         }
         server_config.credentials = move(*credentials);
         println("authentication enabled for ", to_str(server_config.credentials.length), " user(s)");
+    }
+
+    Optional<support::tls::ServerContext> tls;
+    String8                               tls_cert_path = argparse::get_option(args, tls_cert_arg);
+    String8                               tls_key_path  = argparse::get_option(args, tls_key_arg);
+    if ((tls_cert_path.length > 0) != (tls_key_path.length > 0)) {
+        println("--tls-cert and --tls-key must be given together");
+        return 1;
+    }
+    if (tls_cert_path.length > 0) {
+        auto context = support::tls::create_server_context(tls_cert_path, tls_key_path);
+        if (!context) {
+            println(context.error());
+            return 1;
+        }
+        tls.emplace(move(*context));
+        server_config.tls = &*tls;
+        println("TLS enabled");
     }
 
     String8 pid_file_path = "plexdb_cql_server.pid";

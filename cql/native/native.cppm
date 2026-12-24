@@ -12,6 +12,7 @@ import plexdb.aio;
 import plexdb.aio.worker;
 import plexdb.dynamic.containers;
 import plexdb.coroutine;
+import plexdb.support.openssl.tls;
 import plexdb.tcp;
 
 import cql.engine;
@@ -28,6 +29,8 @@ export namespace cql::native {
         DynamicArray<AuthCredential> credentials;
         // requests of one connection running at once; reading stops while the limit is reached
         U64 max_in_flight_per_connection = 128;
+        // clients must then use TLS
+        const support::tls::ServerContext* tls = nullptr;
     };
 }
 
