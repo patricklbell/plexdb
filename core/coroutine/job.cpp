@@ -12,18 +12,18 @@ import plexdb.coroutine.fiber;
 import plexdb.coroutine.sync;
 
 namespace plexdb::coroutine {
-    using JobPromise = JobFrame::promise_type;
+    using JobPromise = detail::JobFrame::promise_type;
     using JobHandle  = std::coroutine_handle<JobPromise>;
 
-    static JobFrame job_frame(Task<> task) {
+    static detail::JobFrame job_frame(Task<> task) {
         co_await task;
     }
 
-    JobFrame JobPromise::get_return_object() noexcept {
+    detail::JobFrame JobPromise::get_return_object() noexcept {
         auto h = JobHandle::from_promise(*this);
         fiber::created(fiber_state, h.address(), true);
         start.handle = h;
-        return JobFrame{h};
+        return detail::JobFrame{h};
     }
 
     void JobPromise::unhandled_exception() noexcept {
@@ -111,7 +111,7 @@ namespace plexdb::coroutine {
         free_frame(job);
         job.frame               = job_frame(move(task)).handle;
         job.frame.promise().job = &job;
-        schedule(job.frame.promise().start);
+        detail::schedule(job.frame.promise().start);
     }
 
     bool running(const Job& job) {
@@ -141,7 +141,7 @@ namespace plexdb::coroutine {
         free_frame(job);
     }
 
-    void finish_root(Job& root) {
+    void detail::finish_root(Job& root) {
         finish(root);
     }
 
@@ -162,7 +162,7 @@ namespace plexdb::coroutine {
         }
         set.head = &p;
         set.count++;
-        schedule(p.start);
+        detail::schedule(p.start);
     }
 
     Task<> join_all(JobSet& set) {

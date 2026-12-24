@@ -27,34 +27,34 @@ namespace plexdb::coroutine {
         }
     }
 
-    void WaitAwaiter::await_suspend(std::coroutine_handle<> h) {
+    void detail::WaitAwaiter::await_suspend(std::coroutine_handle<> h) {
         suspend(suspension, h);
         link_back(queue->waiters, suspension.waiter);
     }
 
-    void WaitAwaiter::await_resume() {
+    void detail::WaitAwaiter::await_resume() {
         resumed(suspension);
     }
 
-    WaitAwaiter::~WaitAwaiter() {
+    detail::WaitAwaiter::~WaitAwaiter() {
         if (suspension.waiter.pass_on && !suspension.resumed) {
             wake_one(*queue);
         }
     }
 
-    WaitAwaiter wait(WaitQueue& q) {
-        return WaitAwaiter{.queue = &q, .suspension = {}};
+    detail::WaitAwaiter wait(WaitQueue& q) {
+        return detail::WaitAwaiter{.queue = &q, .suspension = {}};
     }
 
     void wake_one(WaitQueue& q) {
-        if (Waiter* w = unlink_front(q.waiters)) {
+        if (detail::Waiter* w = unlink_front(q.waiters)) {
             w->pass_on = true;
             schedule(*w);
         }
     }
 
     void wake_all(WaitQueue& q) {
-        while (Waiter* w = unlink_front(q.waiters)) {
+        while (detail::Waiter* w = unlink_front(q.waiters)) {
             schedule(*w);
         }
     }
@@ -84,28 +84,28 @@ namespace plexdb::coroutine {
     // ========================================================================
     // Mutex
     // ========================================================================
-    bool LockAwaiter::await_ready() {
+    bool detail::LockAwaiter::await_ready() {
         return try_lock(*mutex);
     }
 
-    void LockAwaiter::await_suspend(std::coroutine_handle<> h) {
+    void detail::LockAwaiter::await_suspend(std::coroutine_handle<> h) {
         suspend(suspension, h);
         link_back(mutex->waiters.waiters, suspension.waiter);
     }
 
-    void LockAwaiter::await_resume() {
+    void detail::LockAwaiter::await_resume() {
         resumed(suspension);
     }
 
     // @note woken means unlock() handed it the lock
-    LockAwaiter::~LockAwaiter() {
+    detail::LockAwaiter::~LockAwaiter() {
         if (suspension.waiter.woken && !suspension.resumed) {
             unlock(*mutex);
         }
     }
 
-    LockAwaiter lock(Mutex& m) {
-        return LockAwaiter{.mutex = &m, .suspension = {}};
+    detail::LockAwaiter lock(Mutex& m) {
+        return detail::LockAwaiter{.mutex = &m, .suspension = {}};
     }
 
     bool try_lock(Mutex& m) {

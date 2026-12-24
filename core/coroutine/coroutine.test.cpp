@@ -10,6 +10,7 @@
 
 import plexdb.base;
 import plexdb.coroutine;
+import plexdb.coroutine.fiber;
 import plexdb.debug;
 import plexdb.threads;
 
@@ -612,6 +613,25 @@ TEST_CASE("when_all rethrows once every item has finished", "[coroutine][combina
     };
     REQUIRE_THROWS_AS(run(when_all(TArrayView<int>{items, 2}, item_fn)), std::runtime_error);
     REQUIRE(completed == 1);
+}
+
+TEST_CASE("when_all runs the tasks it is given at once", "[coroutine][combinators]") {
+    Waker waker;
+    int   order   = 0;
+    int   blocked = 0;
+    int   waking  = 0;
+    auto  blocks  = [&]() -> Task<> {
+        co_await park(waker);
+        blocked = ++order;
+    };
+    auto wakes = [&]() -> Task<> {
+        waking = ++order;
+        wake(waker);
+        co_return;
+    };
+    run(when_all(blocks(), wakes()));
+    CHECK(waking == 1);
+    CHECK(blocked == 2);
 }
 
 // ============================================================================

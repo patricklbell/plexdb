@@ -12,7 +12,7 @@ import plexdb.coroutine.debug;
 import plexdb.coroutine.fiber;
 import plexdb.debug;
 
-export namespace plexdb::coroutine {
+export namespace plexdb::coroutine::detail {
     // ========================================================================
     // Waiter
     //   One suspended coroutine's place in a WaiterList: a WaitQueue, or the ready queue once
@@ -54,8 +54,8 @@ export namespace plexdb::coroutine {
     //   never on the stack of whatever woke it. So a waker always finishes its own step first,
     //   and a woken coroutine may free whatever woke it.
     //
-    //   One per thread. run() (plexdb.coroutine.job) drives it; a wake while no run() is
-    //   active stays queued for the next one, and a frame destroyed meanwhile leaves the queue.
+    //   One per thread. run() drives it; a wake while no run() is active stays queued for the
+    //   next one, and a frame destroyed meanwhile leaves the queue.
     // ========================================================================
     struct Scheduler {
         WaiterList ready;
@@ -81,9 +81,6 @@ export namespace plexdb::coroutine {
     // any ran.
     bool run_ready(Scheduler& s);
 
-    // Whether the thread's scheduler has a coroutine queued.
-    bool has_ready();
-
     // ========================================================================
     // Suspension
     //   Bookkeeping every suspension point shares: its waiter, plus the async stack and Tracy
@@ -103,25 +100,6 @@ export namespace plexdb::coroutine {
     void suspend(Suspension& s, std::coroutine_handle<> h);
     void resumed(Suspension& s);
 
-    // ========================================================================
-    // Waker
-    //   What an event source keeps for one suspended coroutine. wake() queues the coroutine and
-    //   empties the waker; waking an empty one does nothing.
-    // ========================================================================
-    struct Waker {
-        Waiter* waiter = nullptr;
-
-        explicit operator bool() const noexcept {
-            return waiter != nullptr;
-        }
-    };
-
-    void wake(Waker& w);
-
-    // ========================================================================
-    // yield
-    //   co_await yield(): lets every other queued coroutine run first.
-    // ========================================================================
     struct [[nodiscard]] YieldAwaiter {
         Suspension suspension;
 
@@ -136,18 +114,35 @@ export namespace plexdb::coroutine {
             resumed(suspension);
         }
     };
+}
 
-    YieldAwaiter yield();
+export namespace plexdb::coroutine {
+    // ========================================================================
+    // Waker
+    //   What an event source keeps for one suspended coroutine. wake() queues the coroutine and
+    //   empties the waker; waking an empty one does nothing.
+    // ========================================================================
+    struct Waker {
+        detail::Waiter* waiter = nullptr;
 
-    // ========================================================================
-    // Task<T>
-    //   Return type of a coroutine producing T. Calling the coroutine creates its frame and
-    //   returns a Task owning it; destroying the Task destroys the frame, even mid-body.
-    //
-    //   Lazy: the body runs only once the Task is co_awaited, as part of the caller, which
-    //   continues with its result when the body finishes. To run one on its own, hand it to a
-    //   Job or JobSet (plexdb.coroutine.job), or to run() at the top of the program.
-    // ========================================================================
+        explicit operator bool() const noexcept {
+            return waiter != nullptr;
+        }
+    };
+
+    void wake(Waker& w);
+
+    // co_await yield(): lets every other queued coroutine run first.
+    detail::YieldAwaiter yield();
+
+    // Whether a woken coroutine is still waiting to run on this thread.
+    bool has_ready();
+
+    template<typename T = void>
+    struct [[nodiscard]] Task;
+}
+
+export namespace plexdb::coroutine::detail {
     // @note the frame stays suspended at its end, so ~Task frees it
     struct TaskFinalAwaiter {
         bool await_ready() noexcept {
@@ -214,9 +209,6 @@ export namespace plexdb::coroutine {
         }
     };
 
-    template<typename T = void>
-    struct [[nodiscard]] Task;
-
     template<typename T>
     struct TaskPromise : TaskPromiseBase<T> {
         Optional<T> result;
@@ -234,9 +226,25 @@ export namespace plexdb::coroutine {
         }
     };
 
+    struct NoOp {
+        void operator()() const noexcept {
+        }
+    };
+}
+
+export namespace plexdb::coroutine {
+    // ========================================================================
+    // Task<T>
+    //   Return type of a coroutine producing T. Calling the coroutine creates its frame and
+    //   returns a Task owning it; destroying the Task destroys the frame, even mid-body.
+    //
+    //   Lazy: the body runs only once the Task is co_awaited, as part of the caller, which
+    //   continues with its result when the body finishes. To run one on its own, hand it to a
+    //   Job, JobSet or when_all(), or to run() at the top of the program.
+    // ========================================================================
     template<typename T>
     struct [[nodiscard]] Task {
-        using promise_type = TaskPromise<T>;
+        using promise_type = detail::TaskPromise<T>;
 
         bool await_ready() const noexcept {
             return handle.done();
@@ -278,7 +286,7 @@ export namespace plexdb::coroutine {
         }
 
     private:
-        friend struct TaskPromise<T>;
+        friend promise_type;
 
         std::coroutine_handle<promise_type> handle;
         explicit Task(std::coroutine_handle<promise_type> h) noexcept
@@ -293,9 +301,9 @@ export namespace plexdb::coroutine {
     };
 
     template<typename T>
-    Task<T> TaskPromise<T>::get_return_object() noexcept {
+    Task<T> detail::TaskPromise<T>::get_return_object() noexcept {
         debug::capture_frame_from_stacktrace(this->debug_frame);
-        auto h = std::coroutine_handle<TaskPromise<T>>::from_promise(*this);
+        auto h = std::coroutine_handle<detail::TaskPromise<T>>::from_promise(*this);
         fiber::created(this->fiber_state, h.address(), false);
         return Task<T>{h};
     }
@@ -318,18 +326,13 @@ export namespace plexdb::coroutine {
     //     forget the waker on_suspend handed out. Capture pointers, not references — the
     //     TriviallyCopyable constraint enforces this at compile time.
     // ========================================================================
-    struct NoOp {
-        void operator()() const noexcept {
-        }
-    };
-
-    template<typename OnSuspend, typename OnResume, typename OnDelete = NoOp>
+    template<typename OnSuspend, typename OnResume, typename OnDelete = detail::NoOp>
         requires TriviallyCopyable<OnDelete>
     struct [[nodiscard]] Awaitable {
-        OnSuspend  on_suspend;
-        OnResume   on_resume;
-        OnDelete   on_delete;
-        Suspension suspension;
+        OnSuspend          on_suspend;
+        OnResume           on_resume;
+        OnDelete           on_delete;
+        detail::Suspension suspension;
 
         Awaitable(OnSuspend s, OnResume r)
             : on_suspend(move(s))
@@ -365,7 +368,7 @@ export namespace plexdb::coroutine {
     };
 
     template<typename OnSuspend, typename OnResume>
-    Awaitable(OnSuspend, OnResume) -> Awaitable<OnSuspend, OnResume, NoOp>;
+    Awaitable(OnSuspend, OnResume) -> Awaitable<OnSuspend, OnResume, detail::NoOp>;
 
     template<typename OnSuspend, typename OnResume, typename OnDelete>
     Awaitable(OnSuspend, OnResume, OnDelete) -> Awaitable<OnSuspend, OnResume, OnDelete>;
@@ -425,10 +428,6 @@ export namespace plexdb::coroutine {
 
             bool operator==(const Iterator& other) const noexcept {
                 return handle == other.handle;
-            }
-
-            bool operator!=(const Iterator& other) const noexcept {
-                return handle != other.handle;
             }
         };
 
