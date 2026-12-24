@@ -3,17 +3,17 @@ module;
 
 #include <plexdb/macros/macros.h>
 
-export module plexdb.coroutine.sync;
+export module plexdb.coroutine:sync;
 
 import plexdb.base;
-import plexdb.coroutine.base;
+import :base;
 
 export namespace plexdb::coroutine {
     struct WaitQueue;
     struct Mutex;
 }
 
-export namespace plexdb::coroutine::detail {
+namespace plexdb::coroutine::detail {
     struct [[nodiscard]] WaitAwaiter {
         WaitQueue* queue;
         Suspension suspension;

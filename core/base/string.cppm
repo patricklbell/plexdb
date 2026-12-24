@@ -80,6 +80,8 @@ export namespace plexdb {
     Optional<U64> find(String8 haystack, String8 needle);
     bool          contains(String8 haystack, String8 needle);
     bool          starts_with(String8 str, String8 prefix);
+    bool          ends_with(String8 str, String8 suffix);
+    bool          is_ascii(String8 str);
     // the bytes [from, to) of `str`, which the result points into
     String8 slice(String8 str, U64 from, U64 to);
 
@@ -146,6 +148,7 @@ export namespace plexdb {
     void append(AutoString8& str, const char* first, const char* last);
     void append(AutoString8& str, String8 s);
     void to_lowercase_inplace(AutoString8& str);
+    void to_uppercase_inplace(AutoString8& str);
 
     U64 hash(const AutoString8& s);
     U64 hash(String8 s);

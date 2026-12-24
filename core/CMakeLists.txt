@@ -89,6 +89,7 @@ target_sources(plexdb_core
             dynamic/shared_list.cppm
             dynamic/tagged_union.cppm
             net/ipv4.cppm
+            expected/expected.cppm
             os/aio.cppm
             os/core.cppm
             os/os.cppm
@@ -109,7 +110,6 @@ target_sources(plexdb_core
             shard/token.cppm
             sort/sort.cppm
             tagged_union/tagged_union.cppm
-            tagged_union/expected.cppm
             tcp/tcp.types.cppm
             tcp/tcp.detail.cppm
             tcp/tcp.cppm

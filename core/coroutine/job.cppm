@@ -4,19 +4,19 @@ module;
 
 #include <plexdb/macros/macros.h>
 
-export module plexdb.coroutine.job;
+export module plexdb.coroutine:job;
 
 import plexdb.base;
-import plexdb.coroutine.base;
+import :base;
 import plexdb.coroutine.fiber;
-import plexdb.coroutine.sync;
+import :sync;
 
 export namespace plexdb::coroutine {
     struct Job;
     struct JobSet;
 }
 
-export namespace plexdb::coroutine::detail {
+namespace plexdb::coroutine::detail {
     // ========================================================================
     // JobFrame
     //   Runs a started task as its own root: scheduled when started, then reports to its
@@ -154,7 +154,7 @@ export namespace plexdb::coroutine {
     }
 }
 
-export namespace plexdb::coroutine::detail {
+namespace plexdb::coroutine::detail {
     template<typename T>
     Task<> store_result(Task<T> task, Optional<T>* out) {
         out->emplace(co_await task);

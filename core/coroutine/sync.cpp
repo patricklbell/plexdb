@@ -3,10 +3,9 @@ module;
 
 #include <plexdb/macros/macros.h>
 
-module plexdb.coroutine.sync;
+module plexdb.coroutine;
 
 import plexdb.base;
-import plexdb.coroutine.base;
 
 namespace plexdb::coroutine {
     // ========================================================================

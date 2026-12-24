@@ -116,6 +116,19 @@ namespace plexdb {
         return {};
     }
 
+    bool ends_with(String8 str, String8 suffix) {
+        return str.length >= suffix.length && slice(str, str.length - suffix.length, str.length) == suffix;
+    }
+
+    bool is_ascii(String8 str) {
+        for (U64 i = 0; i < str.length; i++) {
+            if (U8(str[i]) >= 0x80) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool contains(String8 haystack, String8 needle) {
         return bool(find(haystack, needle));
     }
@@ -263,6 +276,13 @@ namespace plexdb {
 
     void append(AutoString8& str, String8 s) {
         append(str, s.data, s.data + s.length);
+    }
+
+    void to_uppercase_inplace(AutoString8& str) {
+        for (U64 i = 0; i < str.length; i++) {
+            char c       = str.c_str[i];
+            str.c_str[i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c;
+        }
     }
 
     void to_lowercase_inplace(AutoString8& str) {

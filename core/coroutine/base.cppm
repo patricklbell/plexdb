@@ -5,14 +5,14 @@ module;
 #include <plexdb/macros/macros.h>
 #include <plexdb/support/tracy/tracy.hpp>
 
-export module plexdb.coroutine.base;
+export module plexdb.coroutine:base;
 
 import plexdb.base;
 import plexdb.coroutine.debug;
 import plexdb.coroutine.fiber;
 import plexdb.debug;
 
-export namespace plexdb::coroutine::detail {
+namespace plexdb::coroutine::detail {
     // ========================================================================
     // Waiter
     //   One suspended coroutine's place in a WaiterList: a WaitQueue, or the ready queue once
@@ -141,7 +141,7 @@ export namespace plexdb::coroutine {
     struct [[nodiscard]] Task;
 }
 
-export namespace plexdb::coroutine::detail {
+namespace plexdb::coroutine::detail {
     // @note the frame stays suspended at its end, so ~Task frees it
     struct TaskFinalAwaiter {
         bool await_ready() noexcept {

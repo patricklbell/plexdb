@@ -3,7 +3,7 @@ module;
 
 #include <plexdb/macros/macros.h>
 
-module plexdb.coroutine.base;
+module plexdb.coroutine;
 
 import plexdb.base;
 import plexdb.coroutine.debug;

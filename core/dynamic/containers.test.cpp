@@ -40,3 +40,17 @@ TEST_CASE("join puts the separator between the parts only", "[containers][string
     CHECK(join(DynamicArray<String8>{"a"}, ", ") == "a");
     CHECK(join(DynamicArray<AutoString8>{AutoString8("a"), AutoString8(""), AutoString8("c")}, ", ") == "a, , c");
 }
+
+TEST_CASE("a const DynamicDeque iterates in order", "[core.dynamic.deque]") {
+    DynamicDeque<S32> deque;
+    push_back(deque, 2);
+    push_back(deque, 3);
+    push_front(deque, 1);
+
+    const DynamicDeque<S32>& view = deque;
+    DynamicArray<S32>        seen;
+    for (const S32& value : view) {
+        push_back(seen, value);
+    }
+    CHECK(seen == DynamicArray<S32>{1, 2, 3});
+}

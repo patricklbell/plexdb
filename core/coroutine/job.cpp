@@ -4,12 +4,10 @@ module;
 
 #include <plexdb/macros/macros.h>
 
-module plexdb.coroutine.job;
+module plexdb.coroutine;
 
 import plexdb.base;
-import plexdb.coroutine.base;
 import plexdb.coroutine.fiber;
-import plexdb.coroutine.sync;
 
 namespace plexdb::coroutine {
     using JobPromise = detail::JobFrame::promise_type;

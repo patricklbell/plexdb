@@ -482,40 +482,44 @@ export namespace plexdb {
         Node* tail   = nullptr;
         U64   length = 0;
 
-        struct Iterator {
-            Node* curr;
+        template<typename V, typename N>
+        struct BasicIterator {
+            N* curr;
 
-            Iterator(Node* curr)
+            BasicIterator(N* curr)
                 : curr(curr) {
             }
 
-            Iterator& operator++() {
+            BasicIterator& operator++() {
                 curr = curr->next;
                 return *this;
             }
-            Iterator operator++(int) {
-                Iterator tmp = *this;
+            BasicIterator operator++(int) {
+                BasicIterator tmp = *this;
                 ++(*this);
                 return tmp;
             }
-            Iterator& operator--() {
+            BasicIterator& operator--() {
                 curr = curr->prev;
                 return *this;
             }
-            Iterator operator--(int) {
-                Iterator tmp = *this;
+            BasicIterator operator--(int) {
+                BasicIterator tmp = *this;
                 --(*this);
                 return tmp;
             }
 
-            T& operator*() const {
+            V& operator*() const {
                 return curr->value;
             }
 
-            bool operator==(const Iterator& other) const {
+            bool operator==(const BasicIterator& other) const {
                 return curr == other.curr;
             }
         };
+
+        using Iterator      = BasicIterator<T, Node>;
+        using ConstIterator = BasicIterator<const T, const Node>;
 
         Iterator begin() noexcept {
             return Iterator{head};
@@ -523,8 +527,12 @@ export namespace plexdb {
         Iterator end() noexcept {
             return Iterator{nullptr};
         }
-
-        // @todo const iterator
+        ConstIterator begin() const noexcept {
+            return ConstIterator{head};
+        }
+        ConstIterator end() const noexcept {
+            return ConstIterator{nullptr};
+        }
     };
 
     template<typename T>
