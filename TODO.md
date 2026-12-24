@@ -48,13 +48,12 @@
 - CQL native protocol: v3/v4 responses are never LZ4-compressed (requests are decompressed).
 - CQL: server-side request timeouts (`read_request_timeout`, `write_request_timeout`). No request
   ever times out, so clients never see ReadTimeout or WriteTimeout.
-- Write timestamps: per-cell timestamp reconciliation and timestamped (range) tombstones, so
-  `USING TIMESTAMP` and client default timestamps can be honoured instead of rejected / treated
-  as arrival time.
 - Avoid storing pager pointer per btree/blob
 - avoid allocation in iterator
 - immutability check for cql frozen type
 - COMPACT STORAGE: deprecated Cassandra 2.x wire format; currently accepted and ignored
+- Per-element timestamps: a non-frozen collection or user type is stored as one cell, while Cassandra
+  and ScyllaDB store and reconcile a cell per element. Needs a row format with element cells.
 - @perf Patch-supplied diff for collection-index maintenance. `update_indexes` diffs
   old/new column values element-by-element (O(n+m) on the nested loop in
   `engine.cpp`).
@@ -64,12 +63,6 @@
   the built-in B-tree index plus the collection indexes already in place, while adding
   large surface area for a single test category. Return `Invalid` with a clear error
   message and refuse the statement.
-- Conditional BATCH and standalone LWT (`IF` on UPDATE / DELETE). Compare-and-swap
-  semantics modeled on Paxos consensus. The unconditional Phase 9 path covers every
-  unblocked BATCH test; LWT only unblocks a small number of conformance tests that all
-  depend on multi-replica semantics plexdb is not designed for. Returning
-  `assert_not_implemented` is the agreed behavior; standalone LWT applies the same
-  rationale to single-statement `UPDATE … IF` / `DELETE … IF`.
 
 
 # Dev notes

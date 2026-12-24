@@ -248,10 +248,7 @@ namespace cql::engine {
         String8 session_keyspace, const UsingParameters& params, const Insert& stmt
     ) {
         ZoneScopedN("engine::plan_insert");
-        if (auto error = ttl_error(params)) {
-            return fail(move(*error));
-        }
-        ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::WriteRows);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::Write);
         if (resolved.failure) {
             return Unexpected<Failure>{move(*resolved.failure)};
         }
@@ -281,7 +278,7 @@ namespace cql::engine {
         if (auto error = missing_key_error(tbl, columns->names)) {
             return fail(move(*error));
         }
-        if (auto error = timestamp_error(tbl, params)) {
+        if (auto error = parameters_error(tbl, params)) {
             return fail(move(*error));
         }
 
@@ -326,14 +323,11 @@ namespace cql::engine {
         String8 session_keyspace, const UsingParameters& params, const Update& stmt
     ) {
         ZoneScopedN("engine::plan_update");
-        if (auto error = ttl_error(params)) {
-            return fail(move(*error));
-        }
-        ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::WriteRows);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::Write);
         if (resolved.failure) {
             return Unexpected<Failure>{move(*resolved.failure)};
         }
-        if (auto error = timestamp_error(*resolved.table, params)) {
+        if (auto error = parameters_error(*resolved.table, params)) {
             return fail(move(*error));
         }
         return planned_mutation(
@@ -349,14 +343,16 @@ namespace cql::engine {
         ZoneScopedN("engine::plan_delete");
         for (const UpdateParameter& parameter : params) {
             if (parameter.kind == UpdateParameter::Kind::TTL) {
-                return fail("DELETE USING TTL is not implemented"_as);
+                return Unexpected<Failure>{
+                    Failure{.kind = FailureKind::SyntaxError, .message = "DELETE takes USING TIMESTAMP, not TTL"_as}
+                };
             }
         }
-        ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::WriteRows);
+        ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::Write);
         if (resolved.failure) {
             return Unexpected<Failure>{move(*resolved.failure)};
         }
-        if (auto error = timestamp_error(*resolved.table, params)) {
+        if (auto error = parameters_error(*resolved.table, params)) {
             return fail(move(*error));
         }
         return planned_mutation(resolved, tx, planner::plan_delete(stmt, *resolved.table, ctx), cell_stamp(params, 0, time));

@@ -88,7 +88,7 @@ namespace cql::engine {
     ) {
         ReadSnapshot snapshot = co_await begin_read(database);
         co_return co_await execute_select(
-            database.node, snapshot.schema.version->schema, snapshot.tx.handle, stmt, EvalContext{}, keyspace, sink,
+            database.node, database.traces, snapshot.schema.version->schema, snapshot.tx.handle, stmt, EvalContext{}, keyspace, sink,
             page
         );
     }

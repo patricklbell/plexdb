@@ -880,7 +880,7 @@ namespace cql::engine {
             return {};
         }
         ResultMetadata metadata{.keyspace = AutoString8(resolved.keyspace_name), .table = AutoString8(stmt.from.table_name), .columns = {}};
-        if (stmt.transform && *stmt.transform == Select::Transform::JSON) {
+        if (stmt.json) {
             push_back(metadata.columns, JsonRows{}.json_column);
         } else {
             metadata.columns = result_columns(stmt, *projection);
@@ -889,8 +889,8 @@ namespace cql::engine {
     }
 
     coroutine::Task<ExecutionResult> execute_select(
-        const LocalNode& node, const schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx,
-        String8 current_keyspace, RowSink sink, PageRequest page
+        const LocalNode& node, const RecentTraces& traces, const schema::Schema& schema, pager::ReadHandle tx,
+        const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink, PageRequest page
     ) {
         ZoneScopedN("engine::select");
         ResolvedTable resolved = resolve_table(schema, stmt.from, current_keyspace, Access::Read);
@@ -901,7 +901,7 @@ namespace cql::engine {
         schema::Table* tbl     = resolved.table;
 
         JsonRows json_rows{.inner = sink};
-        if (stmt.transform && *stmt.transform == Select::Transform::JSON) {
+        if (stmt.json) {
             sink = RowSink{.context = &json_rows, .begin = json_begin, .row = json_row, .warn = json_warn};
         }
         U64 limit = MAX_U64;
@@ -924,7 +924,7 @@ namespace cql::engine {
             co_return invalid(move(planned.error()));
         }
         const planner::SelectPlan& plan = *planned;
-        if (per_partition_limit != MAX_U64 && stmt.transform && *stmt.transform == Select::Transform::UNIQUE) {
+        if (per_partition_limit != MAX_U64 && stmt.distinct) {
             co_return Failure{.kind = FailureKind::Invalid, .message = "PER PARTITION LIMIT is not allowed with SELECT DISTINCT queries"_as};
         }
         if (per_partition_limit != MAX_U64 && plan.projection.is_aggregate && plan.group_by.length == 0) {
@@ -1000,10 +1000,10 @@ namespace cql::engine {
         }
         // sorted output reads every row on each page, and resumes when it sends them
         const PageCursor* cursor   = state && source != PageCursor::Source::Sorted ? &state->cursor : nullptr;
-        bool              distinct = stmt.transform && *stmt.transform == Select::Transform::UNIQUE;
+        bool              distinct = stmt.distinct;
         StoredRow         row;
         if (tbl->generated) {
-            scan_generated(generate_rows(node, schema, *tbl), plan.locator, distinct, cursor, p, row);
+            scan_generated(generate_rows(node, traces, schema, *tbl), plan.locator, distinct, cursor, p, row);
         } else if (index != nullptr) {
             co_await scan_index(tx, tbl, *index, plan.locator, cursor, p, row);
         } else if (by_partition) {

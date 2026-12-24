@@ -57,8 +57,8 @@ TEST_CASE("A rejected ALTER KEYSPACE changes nothing", "[cql.engine][keyspace]")
 
     CHECK(failure_of(d, "ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 0};").kind == engine::FailureKind::ConfigError);
     CHECK(failure_of(d, "ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy'};").kind == engine::FailureKind::ConfigError);
-    CHECK(failure_of(d, "ALTER KEYSPACE ks WITH durable_writes = false AND speed = 'fast';").kind == engine::FailureKind::ConfigError);
-    CHECK(failure_of(d, "ALTER KEYSPACE system WITH durable_writes = false;").kind == engine::FailureKind::Invalid);
+    CHECK(failure_of(d, "ALTER KEYSPACE ks WITH durable_writes = false AND speed = 'fast';").kind == engine::FailureKind::SyntaxError);
+    CHECK(failure_of(d, "ALTER KEYSPACE system WITH durable_writes = false;").kind == engine::FailureKind::Unauthorized);
     CHECK(failure_of(d, "ALTER KEYSPACE missing WITH durable_writes = false;").kind == engine::FailureKind::Invalid);
     CHECK(keyspace_options(d) == before);
 

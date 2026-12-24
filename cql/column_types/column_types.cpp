@@ -53,7 +53,13 @@ namespace cql::column_types {
         if (ta != tb) {
             return compare_scalar(ta, tb);
         }
-        return compare_bytes(&a.value[8], 8, &b.value[8], 8);
+        // @note Cassandra compares the clock and node as signed bytes, here but not in the uuid type
+        for (U64 i = 8; i < UUID::length; i++) {
+            if (a.value[i] != b.value[i]) {
+                return compare_scalar(S8(a.value[i]), S8(b.value[i]));
+            }
+        }
+        return 0;
     }
     // Cassandra's UUIDType.compareCustom: compare by version nibble first; version-1
     // (time-based) UUIDs then compare by embedded timestamp; everything else compares
@@ -65,7 +71,9 @@ namespace cql::column_types {
             return compare_scalar(va, vb);
         }
         if (va == 1) {
-            return compare_timeuuid(a, b);
+            U64 ta = timeuuid_timestamp(a);
+            U64 tb = timeuuid_timestamp(b);
+            return ta != tb ? compare_scalar(ta, tb) : compare_bytes(&a.value[8], 8, &b.value[8], 8);
         }
         return compare_bytes(&a.value[0], UUID::length, &b.value[0], UUID::length);
     }
@@ -142,18 +150,39 @@ namespace cql::column_types {
         }
         return cur;
     }
-    // Aligns scale (Decimal value = unscaled * 10^-scale) by growing the
-    // coarser-scale side's magnitude, then delegates to compare_varint.
+    struct DecimalExponentBounds {
+        S64 low;
+        S64 high;
+    };
+    // 10^low <= |d| < 10^high, for a nonzero `d`
+    static DecimalExponentBounds exponent_bounds(const Decimal& d) {
+        U64 start, len;
+        magnitude_bounds(d.unscaled.magnitude, start, len);
+        // @note 256^n lies between 10^(2n) and 10^(3n)
+        return {.low = S64(2 * (len - 1)) - d.scale, .high = S64(3 * len) - d.scale};
+    }
+    // a decimal's value is unscaled * 10^-scale
     static S32 compare_decimal(const Decimal& a, const Decimal& b) {
-        if (a.scale == b.scale) {
+        bool either_zero = magnitude_is_zero(a.unscaled.magnitude) || magnitude_is_zero(b.unscaled.magnitude);
+        if (a.scale == b.scale || either_zero || a.unscaled.negative != b.unscaled.negative) {
             return compare_varint(a.unscaled, b.unscaled);
+        }
+        // @note aligning scales takes time and memory in proportion to their difference, which can
+        // be billions, so values of clearly different size are told apart first
+        DecimalExponentBounds a_bounds = exponent_bounds(a);
+        DecimalExponentBounds b_bounds = exponent_bounds(b);
+        if (a_bounds.low >= b_bounds.high) {
+            return a.unscaled.negative ? -1 : 1;
+        }
+        if (b_bounds.low >= a_bounds.high) {
+            return a.unscaled.negative ? 1 : -1;
         }
         VarInt av = a.unscaled;
         VarInt bv = b.unscaled;
         if (a.scale > b.scale) {
-            bv.magnitude = magnitude_mul_pow10(bv.magnitude, U32(a.scale - b.scale));
+            bv.magnitude = magnitude_mul_pow10(bv.magnitude, U32(S64(a.scale) - b.scale));
         } else {
-            av.magnitude = magnitude_mul_pow10(av.magnitude, U32(b.scale - a.scale));
+            av.magnitude = magnitude_mul_pow10(av.magnitude, U32(S64(b.scale) - a.scale));
         }
         return compare_varint(av, bv);
     }

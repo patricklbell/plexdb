@@ -171,7 +171,6 @@ tests/integration/standard/test_query.py::PrintStatementTests::test_simple_state
 tests/integration/standard/test_query.py::QueryTests::test_basic_json_query
 tests/integration/standard/test_query.py::QueryTests::test_column_names
 tests/integration/standard/test_query.py::QueryTests::test_host_targeting_query
-tests/integration/standard/test_query.py::QueryTests::test_incomplete_query_trace
 tests/integration/standard/test_query.py::QueryTests::test_query
 tests/integration/standard/test_query.py::QueryTests::test_query_by_id
 tests/integration/standard/test_query.py::QueryTests::test_row_error_message

@@ -179,7 +179,8 @@ int main(int argc, char* argv[]) {
         engine::Database database{
             .pager = &pager, .schemas = {},
                  .node = {.address = *listen_address, .native_port = port},
-                 .timestamp_clock = {}
+                 .timestamp_clock = {},
+                 .traces = {}
         };
         prepared::PreparedCache prepared_statements;
 

@@ -1,9 +1,8 @@
 ## User-defined functions and aggregates
 
 Plan for `CREATE/DROP FUNCTION`, `CREATE/DROP AGGREGATE`, their `system_schema` tables, and the
-runtime that executes their bodies. The gap and its test counts are listed in
-[`cql-conformance-status.md`](cql-conformance-status.md#user-defined-functions-and-aggregates)
-(62 conformance tests, ~15 driver metadata tests).
+runtime that executes their bodies. The tests it unblocks are in the
+deferred sections of the conformance and driver skiplists.
 
 ---
 
@@ -244,8 +243,7 @@ should move from fail to pass; confirm against the run before updating `mustpass
    `udf_language()`. Closes the execution tests in `uf_test.py` and `uf_java_test.py`.
 5. **UDAs.** Aggregate DDL, `system_schema.aggregates`, `INITCOND` canonicalisation, user
    aggregates in the aggregation stage. Closes the UDA half of `aggregation_test`.
-6. **Permissions** (`EXECUTE`, `uf_auth_test.py`) wait for
-   [roles and permissions](cql-conformance-status.md#roles-and-permissions).
+6. **Permissions** (`EXECUTE`, `uf_auth_test.py`), on the existing roles and grants.
 
 `docs/guarantees.md` gets an entry when phase 4 lands (UDFs are off by default; a body is
 bounded in time and memory and cannot reach the filesystem or network).

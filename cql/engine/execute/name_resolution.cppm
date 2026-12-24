@@ -17,8 +17,7 @@ export namespace cql::engine {
     // or generated.
     enum class Access : U8 {
         Read,
-        Write,     // schema changes, and rows of user tables
-        WriteRows, // rows of user tables and of system_traces
+        Write,
     };
 
     // The statement's own keyspace qualifier, else the session keyspace.

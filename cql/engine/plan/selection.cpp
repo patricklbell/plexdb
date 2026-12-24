@@ -4,6 +4,7 @@ import plexdb.dynamic.tagged_union;
 
 import cql.engine.storage.io;
 import cql.language.column_value;
+import cql.language.term_text;
 
 namespace cql::planner {
     struct SelectionLowering {
@@ -40,19 +41,14 @@ namespace cql::planner {
         if (!value) {
             return fail("Invalid term in selection clause for type "_as + to_str(type));
         }
-        AutoString8 label = to_str(*value, type);
+        AutoString8 label = type_matches_tag<TypeHint>(term.value) ? term_text(term) : to_str(*value, type);
         return push_node(l, SelectNode{.value = SelectNode::Constant{move(*value)}, .type = type}, move(label));
     }
 
-    // a term's type is its type hint's or its constant's
     static LowerResult lower_term(SelectionLowering& l, const Term& term) {
-        Optional<type::Basic> type  = outer_type_hint_basic(term);
-        Evaluated             value = evaluate(term, l.ctx);
-        if (!type && type_matches_tag<Literal>(value.value)) {
-            type = functions::preferred_type(get<Literal>(value.value));
-        }
+        Optional<type::Basic> type = outer_type_hint_basic(term);
         if (!type) {
-            return fail("Cannot infer type for term in selection clause (try using a cast to force a type)"_as);
+            return fail("Cannot infer type for term "_as + term_text(term) + " in selection clause (try using a cast to force a type)");
         }
         return lower_typed_term(l, term, type::create_basic(*type));
     }
@@ -102,7 +98,7 @@ namespace cql::planner {
                          AutoString8(name) + "(" + col.name + ")");
     }
 
-    // token(...) takes the partition key columns, in order
+    // token(...) takes a column of the type of each partition key column
     static LowerResult lower_token(SelectionLowering& l, const Select::Function& fn) {
         const DynamicArray<U64>& key = l.tbl.partition_key_col_indices;
         if (fn.arguments.length != key.length) {
@@ -121,7 +117,7 @@ namespace cql::planner {
             if (!ci) {
                 return fail("Invalid arguments to function 'token': name "_as + name.identifier + " doesn't exist");
             }
-            if (*ci != key[i]) {
+            if (l.tbl.cols[*ci].type != type) {
                 return fail("Type error: "_as + name.identifier + " cannot be passed as argument " + to_str(i) + " of function system.token of type " + to_str(type));
             }
             LowerResult arg = lower_column(l, name);
@@ -223,7 +219,7 @@ namespace cql::planner {
         if (!functions::is_known(name)) {
             return fail(starts_with(name, "similarity_") ? AutoString8(UNSUPPORTED_VECTOR_SEARCH) : "Unknown function "_as + fn.function_name);
         }
-        if (name == "fromjson" || name == "system.fromjson") {
+        if (functions::is_from_json(name)) {
             return fail("fromJson() cannot be used in the selection clause of a SELECT statement"_as);
         }
         return lower_call(l, fn, name, in_aggregate || aggregate);
@@ -298,7 +294,7 @@ namespace cql::planner {
                 return from;
             }
             node.from = from->node;
-            label += from->label;
+            label += element.slice ? term_text(*element.from) : from->label;
         }
         if (element.slice) {
             label += "..";
@@ -309,7 +305,7 @@ namespace cql::planner {
                 return to;
             }
             node.to = to->node;
-            label += to->label;
+            label += term_text(*element.to);
         }
         return push_node(l, SelectNode{.value = move(node), .type = element.slice ? collection : value}, label + "]");
     }

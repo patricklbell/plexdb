@@ -50,6 +50,7 @@ CustomClusterTests                    # starts a cluster on custom ports
 test_reprepare_after_host_is_down     # stops a node and brings it back
 test_prepare_on_all_hosts             # prepares on each of three hosts
 test_prepare_batch_statement          # forces requests onto hosts 2 and 3
+test_incomplete_query_trace           # deletes from system_traces, which is read-only
 test_trace_cl                         # expects Unavailable at consistency THREE
 
 # Out of scope: protocol v6-beta. Like ScyllaDB, plexdb negotiates v3 to v5

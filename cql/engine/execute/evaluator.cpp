@@ -221,7 +221,12 @@ namespace cql {
             if (!as_f64(value, v)) {
                 return Evaluated{Literal{Null{}}};
             }
-            return Evaluated{Literal{-v}};
+            Literal negated{.value = -v};
+            if (const Literal& operand = get<Literal>(value.value); operand.digits.length > 0) {
+                bool negative  = operand.digits.c_str[0] == '-';
+                negated.digits = negative ? AutoString8(slice(operand.digits, 1, operand.digits.length)) : "-"_as + operand.digits;
+            }
+            return Evaluated{move(negated)};
         }
         // A VarInt operand happens whenever the unsigned literal overflowed S64 by exactly one
         // magnitude bit (e.g. `-9223372036854775808` parses as unary-minus of the positive
@@ -367,7 +372,7 @@ namespace cql {
     static Evaluated evaluate_function_call(const FunctionCall& call, const EvalContext& ctx) {
         AutoString8 name = AutoString8(call.identifier);
         to_lowercase_inplace(name);
-        if ((name == String8("fromjson") || name == String8("system.fromjson")) && call.arguments.length == 1) {
+        if (functions::is_from_json(name) && call.arguments.length == 1) {
             Optional<ColumnValue> text = io::resolve_evaluated(
                 evaluate_term(call.arguments[0], ctx), type::create_basic(type::Basic::text), ctx
             );

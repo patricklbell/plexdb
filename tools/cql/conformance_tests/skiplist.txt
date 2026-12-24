@@ -13,8 +13,7 @@
 #     statement work. Do not list tests of genuinely ambiguous or unsafe parsing here.
 #
 # (2) Deliberate divergence. plexdb behaves differently by design, and matching Cassandra would
-#     need a storage feature that is not planned yet. Each entry names the limit it hits, which
-#     docs/cql-conformance-status.md lists under "Deliberate divergences".
+#     need a storage feature that is not planned yet. Each entry names the limit it hits.
 #
 # (3) Deferred subsystem. Materialized views, vector search (ANN indexes, `ORDER BY ... ANN OF`,
 #     `similarity_*`) and user-defined functions and aggregates are not implemented. Their

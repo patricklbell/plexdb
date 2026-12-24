@@ -128,7 +128,12 @@ namespace cql::io {
             }
             if constexpr (SameAs<T, F64>) {
                 if (b == type::Basic::decimal) {
-                    return ColumnValue{decimal_from_f64(c)};
+                    Optional<Decimal> decimal = lit.digits.length > 0 ? decimal_from_string(lit.digits) : decimal_from_f64(c);
+                    return decimal ? Optional<ColumnValue>{ColumnValue{move(*decimal)}} : Optional<ColumnValue>{};
+                }
+                // @note a number too large for a double is not infinity, which has its own constant
+                if (lit.digits.length > 0 && __builtin_isinf(c)) {
+                    return {};
                 }
             }
             if constexpr (SameAs<T, S64>) {
@@ -145,6 +150,9 @@ namespace cql::io {
                 }
             }
             if constexpr (SameAs<T, AutoString8>) {
+                if (b == type::Basic::ascii && !is_ascii(c)) {
+                    return {};
+                }
                 if (b == type::Basic::date) {
                     Optional<S32> d = date_from_string(String8(c));
                     return d ? Optional<ColumnValue>{ColumnValue{*d}} : Optional<ColumnValue>{};

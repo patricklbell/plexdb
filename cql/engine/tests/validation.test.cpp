@@ -312,3 +312,40 @@ TEST_CASE("parentheses around one term make a tuple where a tuple is expected an
     exec(d, "INSERT INTO ks.t (k, v) VALUES (3, (int) 4);");
     CHECK(select_text(d, "SELECT v FROM ks.t WHERE k = 3;") == "4");
 }
+
+TEST_CASE("a number keeps its digits in a decimal and must fit a float", "[cql.engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, d decimal, f double);");
+    exec(d, "INSERT INTO ks.t (k, d) VALUES (0, -123456789012345678901234567890.10);");
+    CHECK(select_text(d, "SELECT CAST(d AS text) FROM ks.t WHERE k = 0;") == "-123456789012345678901234567890.10");
+    exec(d, "INSERT INTO ks.t (k, d) VALUES (1, -0.0);");
+    CHECK(select_text(d, "SELECT CAST(d AS text) FROM ks.t WHERE k = 1;") == "0.0");
+
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, d) VALUES (2, NaN);").kind == engine::FailureKind::Invalid);
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, f) VALUES (2, 1e400);").kind == engine::FailureKind::Invalid);
+    exec(d, "INSERT INTO ks.t (k, f) VALUES (2, Infinity);");
+}
+
+TEST_CASE("a duration gives each unit once, from the largest to the smallest", "[cql.engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, d duration);");
+    exec(d, "INSERT INTO ks.t (k, d) VALUES (0, 1y2mo3w4d5h6m7s8ms9us10ns);");
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, d) VALUES (0, 1d1y);").kind == engine::FailureKind::Invalid);
+    CHECK(failure_of(d, "INSERT INTO ks.t (k, d) VALUES (0, 1h1h);").kind == engine::FailureKind::Invalid);
+}
+
+TEST_CASE("timeuuids of one instant order by signed bytes", "[cql.engine][validation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int, c timeuuid, v int, PRIMARY KEY (k, c));");
+    exec(d, "INSERT INTO ks.t (k, c, v) VALUES (0, e23f1e00-53a6-11e2-8000-000000000000, 3);");
+    exec(d, "INSERT INTO ks.t (k, c, v) VALUES (0, e23f1e00-53a6-11e2-8080-808080808080, 1);");
+    exec(d, "INSERT INTO ks.t (k, c, v) VALUES (0, e23f1e00-53a6-11e2-80ff-ffffffffffff, 2);");
+    auto rows = select(d, "SELECT v FROM ks.t WHERE k = 0 AND c >= minTimeuuid('2013-01-01 00:05+0000');");
+    REQUIRE(rows.rows.length == 3);
+    CHECK(rows.rows[0] == "1");
+    CHECK(rows.rows[1] == "2");
+    CHECK(rows.rows[2] == "3");
+}

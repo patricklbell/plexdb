@@ -83,7 +83,7 @@ namespace cql::engine {
         if constexpr (SameAs<Statement, Insert>) {
             check = conditional ? Optional<RowCheck>{IfRowNotExists{}} : Optional<RowCheck>{};
         } else if (conditional) {
-            ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::WriteRows);
+            ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::Write);
             if (resolved.failure) {
                 return Unexpected<Failure>{move(*resolved.failure)};
             }

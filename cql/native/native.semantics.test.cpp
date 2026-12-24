@@ -112,7 +112,7 @@ CQL_NATIVE_TEST_CASE("Dropping a keyspace drops its user types and the schema st
     });
 }
 
-CQL_NATIVE_TEST_CASE("a traced query is recorded in system_traces.sessions under the id its response carries", "[cql.native][semantics]") {
+CQL_NATIVE_TEST_CASE("a traced query can be read from system_traces under the id its response carries", "[cql.native][semantics]") {
     run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
         CHECK(send_query(s, "CREATE KEYSPACE tr;").opcode == op::RESULT);
         CHECK(send_query(s, "CREATE TABLE tr.t (k int PRIMARY KEY, v text);").opcode == op::RESULT);
@@ -144,7 +144,7 @@ CQL_NATIVE_TEST_CASE("a traced query is recorded in system_traces.sessions under
         CHECK(body_contains(steps, "Executing statement"));
         CHECK(body_contains(steps, "Request complete"));
 
-        CHECK(send_query(s, AutoString8("DELETE FROM system_traces.events") + where).opcode == op::RESULT);
+        CHECK(send_query(s, AutoString8("DELETE FROM system_traces.events") + where).opcode == op::ERROR);
         CHECK(send_query(s, "CREATE TABLE system_traces.mine (k int PRIMARY KEY);").opcode == op::ERROR);
         CHECK(send_query(s, "INSERT INTO system_schema.keyspaces (keyspace_name) VALUES ('x');").opcode == op::ERROR);
         signal_notify_safe(interrupt);

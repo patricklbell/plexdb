@@ -42,6 +42,9 @@ export namespace cql {
         // why a constant that parsed is out of range for its type; reported when the statement is
         // prepared or run
         const char* invalid = nullptr;
+        // a constant with a fraction or an exponent as written, which its F64 may not hold exactly;
+        // empty for any other
+        AutoString8 digits = {};
     };
 
     struct BindMarker {
@@ -486,11 +489,6 @@ export namespace cql {
     // Queries
     // ========================================================================
     struct Select {
-        enum class Transform {
-            UNIQUE,
-            JSON,
-        };
-
         struct Cast;
         struct Selector; // forward-declare for Function (DynamicArray<Selector> needs only a pointer)
         struct Function {
@@ -548,7 +546,8 @@ export namespace cql {
             TaggedUnion<S64, BindMarker> value; // @note optional
         };
 
-        Optional<Transform>     transform;
+        bool                    json     = false;
+        bool                    distinct = false;
         SelectClause            select;
         TableName               from;
         Optional<WhereClause>   where;
@@ -669,6 +668,8 @@ export namespace cql {
         "Materialized views are not supported (materialized_views_enabled is false)";
     inline constexpr const char* UNSUPPORTED_CUSTOM_INDEXES =
         "Custom and storage-attached indexes, including vector indexes, are not supported";
+    inline constexpr const char* UNSUPPORTED_TYPE_CHANGES =
+        "Altering the type of a column or field is not supported";
     inline constexpr const char* UNSUPPORTED_CUSTOM_TYPES =
         "Custom types (a column type given as a quoted class name) are not supported";
     inline constexpr const char* UNSUPPORTED_VECTOR_SEARCH =

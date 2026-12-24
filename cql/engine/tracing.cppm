@@ -1,26 +1,21 @@
-module;
-#include <coroutine>
-
 export module cql.engine.tracing;
 
 import plexdb.base;
-import plexdb.coroutine;
 import plexdb.dynamic.containers;
 
 import cql.column_types;
-import cql.engine.database;
 
 using namespace plexdb;
 
 export namespace cql::engine {
-    // a step of a traced request, as recorded in system_traces.events
+    // a step of a traced request, a row of system_traces.events
     struct TraceEvent {
         column_types::UUID id{}; // a timeuuid of when it happened
         AutoString8        activity;
         S32                elapsed_us = 0; // since the request began
     };
 
-    // a request a client asked to trace, as recorded in system_traces.sessions
+    // a request a client asked to trace, a row of system_traces.sessions
     struct TraceSession {
         column_types::UUID                           id{};
         AutoString8                                  request; // what ran, such as "Execute CQL3 query"
@@ -30,6 +25,11 @@ export namespace cql::engine {
         DynamicArray<TraceEvent>                     events;
     };
 
-    // writes the session and event rows of a finished trace in its own transaction
-    coroutine::Task<void> record_trace(Database& database, const TraceSession& trace);
+    // the last traced requests to finish, oldest first
+    struct RecentTraces {
+        DynamicDeque<TraceSession> sessions;
+    };
+
+    // drops the oldest session once there are too many
+    void keep_trace(RecentTraces& traces, const TraceSession& session);
 }

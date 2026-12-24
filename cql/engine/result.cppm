@@ -90,7 +90,7 @@ export namespace cql::engine {
     Failure invalid(AutoString8 msg);
     Failure invalid(String8 msg);
 
-    Failure system_keyspace_invalid();
+    Failure system_keyspace_unauthorized(String8 keyspace_name);
 
     Failure keyspace_already_exists(String8 keyspace_name);
 

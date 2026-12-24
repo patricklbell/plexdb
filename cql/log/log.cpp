@@ -19,6 +19,10 @@ namespace cql::log {
         plexdb::plugin::message(cql_native, plexdb::plugin::Level::Error, error);
     }
 
+    void request_step(const plexdb::String8& activity) {
+        plexdb::plugin::message(cql_native, plexdb::plugin::Level::Trace, activity);
+    }
+
     plexdb::plugin::Producer cql_schema{"cql::schema"};
 
     void schema_info(const plexdb::String8& info) {

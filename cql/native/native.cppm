@@ -17,13 +17,6 @@ import cql.engine;
 import cql.prepared;
 
 export import cql.native.auth;
-export import cql.native.connection;
-export import cql.native.decode;
-export import cql.native.encode;
-export import cql.native.framing;
-export import cql.native.protocol;
-export import cql.native.request;
-export import cql.native.session;
 
 using namespace plexdb;
 using namespace cql;
@@ -35,7 +28,9 @@ export namespace cql::native {
         // requests of one connection running at once; reading stops while the limit is reached
         U64 max_in_flight_per_connection = 128;
     };
+}
 
+namespace cql::native {
     struct ConnectionState;
     // connections that REGISTERed for SCHEMA_CHANGE events
     using SchemaChangeSubscribers = DynamicArray<ConnectionState*>;

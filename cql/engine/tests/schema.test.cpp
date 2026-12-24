@@ -123,10 +123,10 @@ TEST_CASE("Generated tables are computed on read and filtered by key", "[cql.eng
 
 TEST_CASE("Built-in keyspaces cannot be changed", "[cql.engine][schema]") {
     Database d;
-    CHECK(failure_of(d, "CREATE TABLE system_schema.mine (k int PRIMARY KEY);").message == "system keyspaces cannot be modified");
-    CHECK(failure_of(d, "INSERT INTO system_schema.keyspaces (keyspace_name, durable_writes) VALUES ('x', true);").message == "system keyspaces cannot be modified");
-    CHECK(failure_of(d, "DROP KEYSPACE system;").message == "system keyspaces cannot be modified");
-    CHECK(failure_of(d, "CREATE KEYSPACE system_auth;").message == "Keyspace already exists");
+    CHECK(failure_of(d, "CREATE TABLE system_schema.mine (k int PRIMARY KEY);").message == "system_schema keyspace is not user-modifiable.");
+    CHECK(failure_of(d, "INSERT INTO system_schema.keyspaces (keyspace_name, durable_writes) VALUES ('x', true);").message == "system_schema keyspace is not user-modifiable.");
+    CHECK(failure_of(d, "DROP KEYSPACE system;").message == "system keyspace is not user-modifiable.");
+    CHECK(failure_of(d, "CREATE KEYSPACE system_auth;").message == "System keyspace 'system_auth' is not user-modifiable");
     exec(d, "USE system_views;");
 }
 
@@ -158,7 +158,7 @@ TEST_CASE("A dropped column's cells are gone, static ones included", "[cql.engin
     CHECK(contains(dropped.rows, String8("v, regular, int")));
 
     // @note a column may come back with its old type, and holds none of its old cells
-    CHECK(failure_of(d, "ALTER TABLE ks.t ADD v text;").message == "Cannot re-add previously dropped column");
+    CHECK(failure_of(d, "ALTER TABLE ks.t ADD v text;").message == "Cannot add a column 'v' of type text, incompatible with previously dropped column 'v' of type int");
     exec(d, "ALTER TABLE ks.t ADD s text static;");
     exec(d, "ALTER TABLE ks.t ADD v int;");
     reopen(d);
@@ -281,4 +281,50 @@ TEST_CASE("Changing one table leaves the rest of its keyspace intact", "[cql.eng
     auto a = select(d, "SELECT k, v, w FROM ks.a;");
     REQUIRE(a.rows.length == 1);
     CHECK(a.rows[0] == "1, 1, null");
+}
+
+TEST_CASE("Table options are checked as Cassandra checks them", "[cql.engine][schema]") {
+    Database d;
+    create_keyspace(d);
+    const char* const invalid[] = {
+        "caching = {'nope': 'ALL'}",
+        "caching = {'keys': 'x'}",
+        "caching = {'keys': '10'}",
+        "compaction = {'min_threshold': 4}",
+        "compaction = {'class': 'NopeStrategy'}",
+        "compaction = {'class': 'SizeTieredCompactionStrategy', 'bad': 1}",
+        "compression = {'class': 'NopeCompressor'}",
+    };
+    for (const char* option : invalid) {
+        INFO(option);
+        CHECK(failure_of(d, "CREATE TABLE ks.t (k int PRIMARY KEY) WITH "_as + option + ";").kind == engine::FailureKind::ConfigError);
+    }
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY) WITH caching = {'keys': 'none'} AND compaction = {'class': 'LeveledCompactionStrategy', 'sstable_size_in_mb': 160};");
+    CHECK(contains(select_text(d, "SELECT caching FROM system_schema.tables WHERE keyspace_name = 'ks' AND table_name = 't';"), "keys: NONE"));
+}
+
+TEST_CASE("PRIMARY KEY names each of its columns once", "[cql.engine][schema]") {
+    Database d;
+    create_keyspace(d);
+    CHECK(failure_of(d, "CREATE TABLE ks.t (a int, PRIMARY KEY (a, z));").message == "Unknown column 'z' referenced in PRIMARY KEY clause for table 't'");
+    CHECK(failure_of(d, "CREATE TABLE ks.t (a int, PRIMARY KEY (a, a));").message == "Duplicate column 'a' in PRIMARY KEY clause for table 't'");
+}
+
+TEST_CASE("ALTER TABLE ADD takes a list of columns", "[cql.engine][schema]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY);");
+    exec(d, "ALTER TABLE ks.t ADD (a int, b text);");
+    exec(d, "INSERT INTO ks.t (k, a, b) VALUES (0, 1, 'x');");
+    CHECK(select_text(d, "SELECT a, b FROM ks.t;") == "1, x");
+    CHECK(failure_of(d, "ALTER TABLE ks.t ADD (c int, c int);").kind == engine::FailureKind::Invalid);
+    CHECK(failure_of(d, "ALTER TABLE ks.t ADD a int;").message == "Column with name 'a' already exists");
+}
+
+TEST_CASE("User type names are checked as Cassandra checks them", "[cql.engine][schema]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TYPE ks.u (a int);");
+    CHECK(failure_of(d, "CREATE TYPE ks.u (a int);").message == "A user type with name 'u' already exists");
+    CHECK(failure_of(d, "CREATE TYPE ks.byte (a int);").kind == engine::FailureKind::SyntaxError);
 }

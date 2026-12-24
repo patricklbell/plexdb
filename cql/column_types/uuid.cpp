@@ -17,7 +17,7 @@ namespace cql::column_types {
         return U64(unix_ms * TICKS_PER_MS + UUID_EPOCH_OFFSET_TICKS);
     }
 
-    static UUID timeuuid_at(U64 ticks, U16 clock_seq, const Array<U8, 6>& node) {
+    static UUID timeuuid_at(U64 ticks, const Array<U8, 8>& clock_and_node) {
         UUID uuid{};
         uuid.value[0] = U8(ticks >> 24);
         uuid.value[1] = U8(ticks >> 16);
@@ -27,10 +27,8 @@ namespace cql::column_types {
         uuid.value[5] = U8(ticks >> 32);
         uuid.value[6] = U8(0x10 | ((ticks >> 56) & 0x0f));
         uuid.value[7] = U8(ticks >> 48);
-        uuid.value[8] = U8(0x80 | ((clock_seq >> 8) & 0x3f));
-        uuid.value[9] = U8(clock_seq);
-        for (U64 i = 0; i < 6; i++) {
-            uuid.value[10 + i] = node.values[i];
+        for (U64 i = 0; i < 8; i++) {
+            uuid.value[8 + i] = clock_and_node.values[i];
         }
         return uuid;
     }
@@ -50,17 +48,21 @@ namespace cql::column_types {
         U64                     previous = last.load(std::memory_order_relaxed);
         while (!last.compare_exchange_weak(previous, max(now, previous + 1), std::memory_order_relaxed)) {
         }
-        Array<U8, 2> entropy{};
-        os::random_bytes(entropy.values, 2);
-        return timeuuid_at(max(now, previous + 1), U16(entropy.values[0] | entropy.values[1] << 8), os::get_node_id());
+        Array<U8, 8> clock_and_node{};
+        os::random_bytes(clock_and_node.values, 2);
+        clock_and_node.values[0] = U8(0x80 | (clock_and_node.values[0] & 0x3f));
+        Array<U8, 6> node        = os::get_node_id();
+        os::memory_copy(clock_and_node.values + 2, node.values, 6);
+        return timeuuid_at(max(now, previous + 1), clock_and_node);
     }
 
+    // @note the least and greatest clock and node, as signed bytes
     UUID min_timeuuid(S64 unix_ms) {
-        return timeuuid_at(ticks_from_unix_ms(unix_ms), 0, Array<U8, 6>{});
+        return timeuuid_at(ticks_from_unix_ms(unix_ms), Array<U8, 8>{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80});
     }
 
     UUID max_timeuuid(S64 unix_ms) {
-        return timeuuid_at(ticks_from_unix_ms(unix_ms) + TICKS_PER_MS - 1, 0x3fff, Array<U8, 6>{0xff, 0xff, 0xff, 0xff, 0xff, 0xff});
+        return timeuuid_at(ticks_from_unix_ms(unix_ms) + TICKS_PER_MS - 1, Array<U8, 8>{0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f});
     }
 
     S64 timeuuid_unix_ms(const UUID& uuid) {

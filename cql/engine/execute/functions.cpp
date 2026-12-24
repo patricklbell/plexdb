@@ -65,8 +65,11 @@ namespace cql::functions {
     // casts
     // ========================================================================
     bool can_cast(type::Basic from, type::Basic to) {
-        if (from == to || type::is_text(to)) {
+        if (from == to) {
             return true;
+        }
+        if (type::is_text(to)) {
+            return from != type::Basic::blob && from != type::Basic::duration;
         }
         if (type::is_numeric(from) && type::is_numeric(to)) {
             return to != type::Basic::counter;
@@ -412,14 +415,18 @@ namespace cql::functions {
             natives,
             Native{.name = "count"_as, .aggregate = Aggregate::Count, .arity = 1, .params = {}, .return_type = type::Basic::bigint}
         );
-        push_back(natives, Native{.name = "tojson"_as, .arity = 1, .params = {}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue> args, const CallContext& ctx) -> CallResult {
-                                      return ColumnValue{json::to_json(args[0], ctx.parameters[0])};
-                                  },
-                                  .called_on_null = true});
+        for (String8 name : {String8("tojson"), String8("to_json")}) {
+            push_back(natives, Native{.name = AutoString8(name), .arity = 1, .params = {}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue> args, const CallContext& ctx) -> CallResult {
+                                          return ColumnValue{json::to_json(args[0], ctx.parameters[0])};
+                                      },
+                                      .called_on_null = true});
+        }
         // @note fromJson() takes its receiver's type, so the evaluator converts it where that is known
-        push_back(natives, Native{.name = "fromjson"_as, .arity = 1, .params = {type::Basic::text}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue>, const CallContext&) -> CallResult {
-                                      return Unexpected{"fromJson() cannot be used in the selection clause of a SELECT statement"_as};
-                                  }});
+        for (String8 name : {String8("fromjson"), String8("from_json")}) {
+            push_back(natives, Native{.name = AutoString8(name), .arity = 1, .params = {type::Basic::text}, .return_type = type::Basic::text, .impl = [](const Native&, TArrayView<const ColumnValue>, const CallContext&) -> CallResult {
+                                          return Unexpected{"fromJson() cannot be used in the selection clause of a SELECT statement"_as};
+                                      }});
+        }
         push_back(
             natives,
             Native{.name = "max"_as, .aggregate = Aggregate::Max, .arity = 1, .params = {}, .returns = Returns::FirstArgument}
@@ -455,6 +462,11 @@ namespace cql::functions {
         return starts_with(lowered, prefix) ? AutoString8(slice(lowered, prefix.length, lowered.length)) : lowered;
     }
 
+    bool is_from_json(String8 name) {
+        AutoString8 n = normalized(name);
+        return n == "fromjson" || n == "from_json";
+    }
+
     bool is_known(String8 name) {
         AutoString8 n = normalized(name);
         for (const Native& fn : natives()) {
@@ -485,7 +497,8 @@ namespace cql::functions {
     };
 
     // Cassandra's preferred type for a constant, which matches a parameter of that type exactly
-    Optional<type::Basic> preferred_type(const Literal& lit) {
+    // the type Cassandra gives a constant where nothing else types it; empty for null
+    static Optional<type::Basic> preferred_type(const Literal& lit) {
         return visit(lit.value, [](const auto& v) -> Optional<type::Basic> {
             using T = Decay<decltype(v)>;
             if constexpr (SameAs<T, S64>) {

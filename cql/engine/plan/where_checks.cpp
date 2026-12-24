@@ -190,8 +190,15 @@ namespace cql::planner {
         return {};
     }
 
+    static AutoString8 inequality_unsupported(AutoString8 left, const Term& right) {
+        return "Unsupported \"!=\" relation: "_as + left + " != " + term_text(right);
+    }
+
     static Optional<AutoString8> relation_error(const ColumnRelation& r, const schema::Table& tbl, const EvalContext& ctx) {
         const schema::Column& col = tbl.cols[*schema::find_column(tbl, r.column.identifier)];
+        if (r.operator_ == Operator::ne) {
+            return inequality_unsupported(col.name, r.value);
+        }
         if (Optional<AutoString8> error = operator_error(r.operator_, col)) {
             return error;
         }
@@ -269,8 +276,29 @@ namespace cql::planner {
         return {};
     }
 
+    // the right side of a token relation: a bigint, or token(...) of a value for each partition
+    // key column
+    static Optional<AutoString8> token_value_error(const Term& value, const schema::Table& tbl, const EvalContext& ctx) {
+        const DynamicArray<U64>& key = tbl.partition_key_col_indices;
+        if (!type_matches_tag<FunctionCall>(value.value) || get<FunctionCall>(value.value).identifier != "token") {
+            auto resolved = resolve_value(evaluate(value, ctx), "partition key token", type::create_basic(type::Basic::bigint), ctx);
+            return resolved ? Optional<AutoString8>{} : move(resolved.error());
+        }
+        const DynamicArray<Term>& arguments = get<FunctionCall>(value.value).arguments;
+        if (arguments.length != key.length) {
+            return "Invalid number of arguments in call to function system.token: "_as + to_str(key.length) + " required but " + to_str(arguments.length) + " provided";
+        }
+        for (U64 i = 0; i < key.length; i++) {
+            const type::Type& type = tbl.cols[key[i]].type;
+            if (!resolve_value(evaluate(arguments[i], ctx), "token", type, ctx)) {
+                return "Type error: "_as + term_text(arguments[i]) + " cannot be passed as argument " + to_str(i) + " of function system.token of type " + to_str(type);
+            }
+        }
+        return {};
+    }
+
     // token(...) names every partition key column, in order
-    static Optional<AutoString8> relation_error(const TokenRelation& r, const schema::Table& tbl, const EvalContext&) {
+    static Optional<AutoString8> relation_error(const TokenRelation& r, const schema::Table& tbl, const EvalContext& ctx) {
         const DynamicArray<U64>& key      = tbl.partition_key_col_indices;
         bool                     in_order = r.columns.length == key.length;
         for (U64 i = 0; i < r.columns.length; i++) {
@@ -281,7 +309,7 @@ namespace cql::planner {
             in_order = in_order && *position == i;
         }
         if (in_order) {
-            return {};
+            return r.operator_ == Operator::ne ? Optional<AutoString8>{inequality_unsupported("token()"_as, r.value)} : token_value_error(r.value, tbl, ctx);
         }
         if (r.columns.length != key.length) {
             return "The token() function must be applied to all partition key components or none of them"_as;
@@ -295,8 +323,14 @@ namespace cql::planner {
 
     static Optional<AutoString8> relation_error(const SubscriptRelation& r, const schema::Table& tbl, const EvalContext& ctx) {
         const schema::Column& col = tbl.cols[*schema::find_column(tbl, r.column.identifier)];
+        if (type_matches_tag<type::List>(col.type.value)) {
+            return "Indexes on list entries (l[index] = value) are not currently supported."_as;
+        }
         if (!type_matches_tag<type::Map>(col.type.value)) {
-            return {};
+            return "Column "_as + col.name + " cannot be used as a map";
+        }
+        if (r.operator_ == Operator::ne) {
+            return inequality_unsupported(AutoString8(col.name) + "[" + term_text(r.subscript) + "]", r.value);
         }
         const auto& map = get<type::Map>(col.type.value);
         if (map.frozen) {
@@ -397,7 +431,7 @@ namespace cql::planner {
                 return "Slice restrictions are not supported on duration columns"_as;
             }
         }
-        if (stmt.transform && *stmt.transform == Select::Transform::UNIQUE && !restricts_whole_partitions(*stmt.where, tbl)) {
+        if (stmt.distinct && !restricts_whole_partitions(*stmt.where, tbl)) {
             return "SELECT DISTINCT with WHERE clause only supports restriction by partition key and/or static columns."_as;
         }
         return {};
@@ -425,9 +459,6 @@ namespace cql::planner {
                 case schema::KeyKind::ClusteringKey:
                     if (r.operator_ == Operator::contains || r.operator_ == Operator::contains_key) {
                         return "Cannot restrict clustering column "_as + r.column.identifier + " by a " + operator_text(r.operator_) + " relation in a modification statement";
-                    }
-                    if (r.operator_ == Operator::ne) {
-                        return "Unsupported \"!=\" relation: "_as + r.column.identifier + " != " + term_text(r.value);
                     }
                     break;
                 case schema::KeyKind::PartitionKey:

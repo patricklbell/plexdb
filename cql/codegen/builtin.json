@@ -333,7 +333,7 @@
     {
       "keyspace": "system_traces",
       "name": "sessions",
-      "source": "stored",
+      "source": "generated",
       "partition_key": ["session_id"],
       "columns": [
         ["session_id", "uuid"],
@@ -350,7 +350,7 @@
     {
       "keyspace": "system_traces",
       "name": "events",
-      "source": "stored",
+      "source": "generated",
       "partition_key": ["session_id"],
       "clustering": ["event_id"],
       "columns": [

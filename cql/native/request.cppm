@@ -28,8 +28,8 @@ export namespace cql::native {
     };
 
     // QUERY, PREPARE, EXECUTE or BATCH, or an unknown opcode: decodes the request, runs it and
-    // sends its response. A `traced` statement is recorded in system_traces and its response
-    // carries the session id
+    // sends its response. a `traced` statement can be read back from system_traces by the
+    // session id its response carries
     coroutine::Task<RequestOutcome> handle_request(
         Connection& c, engine::Database& database, prepared::PreparedCache& cache, RequestSession session, S16 stream,
         U8 op, Reader& r, bool traced

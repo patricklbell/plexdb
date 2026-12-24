@@ -64,12 +64,21 @@ namespace cql::engine {
     // ========================================================================
     // batches
     // ========================================================================
-    // the batch's own USING clause applies to a statement without one
-    static const UsingParameters& effective_parameters(const Batch& batch, const auto& stmt) {
-        return stmt.using_parameters.length > 0 ? stmt.using_parameters : batch.using_parameters;
+    // the batch's timestamp applies to each of its statements, besides their own TTL
+    static UsingParameters effective_parameters(const Batch& batch, const auto& stmt) {
+        UsingParameters parameters = stmt.using_parameters;
+        for (const UpdateParameter& parameter : batch.using_parameters) {
+            push_back(parameters, parameter);
+        }
+        return parameters;
     }
 
-    static Optional<Failure> batch_timestamp_failure(const Batch& batch, bool conditional) {
+    static Optional<Failure> batch_parameters_failure(const Batch& batch, bool conditional) {
+        for (const UpdateParameter& parameter : batch.using_parameters) {
+            if (parameter.kind == UpdateParameter::Kind::TTL) {
+                return invalid("Global TTL on the BATCH statement is not supported."_as);
+            }
+        }
         if (!has_timestamp(batch.using_parameters)) {
             return {};
         }
@@ -132,7 +141,7 @@ namespace cql::engine {
                               return is_conditional(s);
                           });
         }
-        if (Optional<Failure> failure = batch_timestamp_failure(stmt, conditional)) {
+        if (Optional<Failure> failure = batch_parameters_failure(stmt, conditional)) {
             co_return move(*failure);
         }
         if (conditional && stmt.kind == Batch::Kind::COUNTER) {

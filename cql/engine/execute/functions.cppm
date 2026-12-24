@@ -43,11 +43,10 @@ export namespace cql::functions {
         AutoString8              name; // as Cassandra labels a result column: `system.<name>`
     };
 
-    // the type Cassandra gives a constant where nothing else types it; empty for null
-    Optional<type::Basic> preferred_type(const Literal& lit);
-
     bool is_known(String8 name);
     bool is_aggregate(String8 name);
+    // fromJson(), which takes the type it is assigned to
+    bool is_from_json(String8 name);
     // `name` is matched case-insensitively and may carry a `system.` keyspace
     Expected<Resolution, AutoString8> resolve(String8 name, TArrayView<const Argument> args, const schema::Table* table);
 

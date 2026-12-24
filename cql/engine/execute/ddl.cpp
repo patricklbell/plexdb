@@ -11,6 +11,7 @@ import plexdb.os;
 import plexdb.os.time;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
+import plexdb.expected;
 import plexdb.dynamic.containers;
 
 import cql.column_types;
@@ -131,12 +132,173 @@ namespace cql::engine {
         return {};
     }
 
+    using OptionMap = DynamicMap<NestedColumnValue, NestedColumnValue>;
+
+    static Optional<String8> sub_option(const OptionMap& options, String8 name) {
+        const NestedColumnValue* value = find(options, NestedColumnValue{ColumnValue{AutoString8(name)}});
+        return value != nullptr ? Optional<String8>{get<AutoString8>(value->value)} : Optional<String8>{};
+    }
+
+    static void insert_default(OptionMap& options, String8 name, String8 value) {
+        if (!sub_option(options, name)) {
+            insert(options, NestedColumnValue{ColumnValue{AutoString8(name)}}, NestedColumnValue{ColumnValue{AutoString8(value)}});
+        }
+    }
+
+    // the first sub-option `known` does not name
+    static Optional<String8> unknown_sub_option(const OptionMap& options, const DynamicArray<String8>& known) {
+        for (const auto& [key, value] : options) {
+            if (!contains(known, String8(get<AutoString8>(key.value)))) {
+                return String8(get<AutoString8>(key.value));
+            }
+        }
+        return {};
+    }
+
+    static Optional<Failure> check_caching(const OptionMap& options) {
+        if (Optional<String8> name = unknown_sub_option(options, {"keys", "rows_per_partition"})) {
+            return config_error("Invalid caching sub-options ["_as + *name + "]: only 'keys' and 'rows_per_partition' are allowed");
+        }
+        for (const auto& [key, value] : options) {
+            String8     name = get<AutoString8>(key.value);
+            AutoString8 text = get<AutoString8>(value.value);
+            to_lowercase_inplace(text);
+            bool number = name == "rows_per_partition" && text.length > 0;
+            for (U64 i = 0; i < text.length; i++) {
+                number = number && text.c_str[i] >= '0' && text.c_str[i] <= '9';
+            }
+            if (text != "all" && text != "none" && !number) {
+                String8 allowed = name == "keys" ? "only 'ALL' and 'NONE' are allowed" : "only 'ALL', 'NONE', and integer values are allowed";
+                return config_error("Invalid value '"_as + get<AutoString8>(value.value) + "' for caching sub-option '" + name + "': " + allowed);
+            }
+        }
+        return {};
+    }
+
+    // the sub-options of a compaction strategy besides those every strategy has; empty if there is no such strategy
+    static Optional<DynamicArray<String8>> strategy_sub_options(String8 strategy) {
+        if (strategy == "SizeTieredCompactionStrategy") {
+            return DynamicArray<String8>{
+                "min_sstable_size",
+                "bucket_low",
+                "bucket_high",
+            };
+        }
+        if (strategy == "LeveledCompactionStrategy") {
+            return DynamicArray<String8>{
+                "sstable_size_in_mb",
+                "fanout_size",
+                "single_sstable_uplevel",
+            };
+        }
+        if (strategy == "TimeWindowCompactionStrategy") {
+            return DynamicArray<String8>{
+                "compaction_window_unit",
+                "compaction_window_size",
+                "timestamp_resolution",
+                "expired_sstable_check_frequency_seconds",
+                "unsafe_aggressive_sstable_expiration",
+                "min_sstable_size",
+                "bucket_low",
+                "bucket_high",
+            };
+        }
+        if (strategy == "UnifiedCompactionStrategy") {
+            return DynamicArray<String8>{
+                "scaling_parameters",
+                "target_sstable_size",
+                "min_sstable_size",
+                "sstable_growth",
+                "base_shard_count",
+                "overlap_inclusion_method",
+                "flush_size_override",
+                "max_sstables_to_compact",
+                "parallelize_output_shards",
+                "expired_sstable_check_frequency_seconds",
+                "unsafe_aggressive_sstable_expiration",
+            };
+        }
+        return {};
+    }
+
+    static Optional<Failure> check_compaction(const OptionMap& options) {
+        Optional<String8> name = sub_option(options, "class");
+        if (!name) {
+            return config_error("Missing sub-option 'class' for the 'compaction' option.");
+        }
+        const String8 package  = "org.apache.cassandra.db.compaction.";
+        String8       strategy = starts_with(*name, package) ? slice(*name, package.length, name->length) : *name;
+
+        Optional<DynamicArray<String8>> known = strategy_sub_options(strategy);
+        if (!known) {
+            return config_error("Unable to find compaction strategy class '"_as + *name + "'");
+        }
+        for (String8 option : {
+                 String8("class"),
+                 String8("enabled"),
+                 String8("log_all"),
+                 String8("min_threshold"),
+                 String8("max_threshold"),
+                 String8("tombstone_threshold"),
+                 String8("tombstone_compaction_interval"),
+                 String8("unchecked_tombstone_compaction"),
+                 String8("only_purge_repaired_tombstones"),
+                 String8("provide_overlapping_tombstones"),
+             }) {
+            push_back(*known, option);
+        }
+        if (Optional<String8> unknown = unknown_sub_option(options, *known)) {
+            return config_error("Properties specified ["_as + *unknown + "] are not understood by " + strategy);
+        }
+        return {};
+    }
+
+    static Optional<Failure> check_compression(const OptionMap& options) {
+        // @note the sub-options of every compressor Cassandra ships, and the legacy spellings Scylla accepts
+        const DynamicArray<String8> known = {
+            "class",
+            "chunk_length_in_kb",
+            "chunk_length_kb",
+            "enabled",
+            "min_compress_ratio",
+            "crc_check_chance",
+            "lz4_compressor_type",
+            "lz4_high_compressor_level",
+            "compression_level",
+            "sstable_compression",
+        };
+        if (Optional<String8> name = unknown_sub_option(options, known)) {
+            return config_error("Unknown compression options ("_as + *name + ")");
+        }
+        Optional<String8> name = sub_option(options, "class");
+        if (!name) {
+            return {};
+        }
+        const String8 compressors[] = {"LZ4Compressor", "SnappyCompressor", "DeflateCompressor", "ZstdCompressor", "NoopCompressor"};
+        for (String8 compressor : compressors) {
+            if (ends_with(*name, "."_as + compressor)) {
+                return {};
+            }
+        }
+        return config_error("Could not create Compression for type "_as + *name);
+    }
+
+    // @note the options have no effect here; they are checked to report a mistake as Cassandra does
+    static Optional<Failure> check_map_option(String8 option, const OptionMap& options) {
+        if (option == "caching") {
+            return check_caching(options);
+        }
+        if (option == "compaction") {
+            return check_compaction(options);
+        }
+        return option == "compression" ? check_compression(options) : Optional<Failure>{};
+    }
+
     static Optional<Failure> set_map_option(const schema::builtin::TableOptionSpec& o, ColumnValue& out, const OptionValue& v) {
         if (!type_matches_tag<MapLiteral>(v)) {
             return syntax_error(AutoString8("Invalid value for property '") + cstr(o.name) + "'. It should be a map.");
         }
-        DynamicMap<NestedColumnValue, NestedColumnValue> m;
-        bool                                             has_class = false;
+        OptionMap m;
         for (const auto& [key_term, value_term] : get<MapLiteral>(v).key_values) {
             Optional<AutoString8> key   = option_text(key_term);
             Optional<AutoString8> value = option_text(value_term);
@@ -144,29 +306,21 @@ namespace cql::engine {
                 return syntax_error(AutoString8("Invalid value for property '") + cstr(o.name) + "'");
             }
             if (*key == "class") {
-                has_class = true;
                 if (cstr(o.class_package).length > 0 && !find(String8(*value), '.')) {
                     *value = AutoString8(cstr(o.class_package)) + String8(*value);
                 }
             }
             insert(m, NestedColumnValue{ColumnValue{move(*key)}}, NestedColumnValue{ColumnValue{move(*value)}});
         }
-        if (cstr(o.name) == "compaction" && !has_class) {
-            return config_error("Missing sub-option 'class' for the 'compaction' option.");
+        if (auto bad = check_map_option(cstr(o.name), m)) {
+            return bad;
         }
-        if (cstr(o.name) == "compression") {
-            // @note the sub-options of every compressor Cassandra ships, and the legacy spellings Scylla accepts
-            const char* known[] = {"class", "chunk_length_in_kb", "chunk_length_kb", "enabled", "min_compress_ratio", "crc_check_chance", "lz4_compressor_type", "lz4_high_compressor_level", "compression_level", "sstable_compression"};
-            for (const auto& [key, value] : m) {
-                String8 name     = get<AutoString8>(key.value);
-                bool    is_known = false;
-                for (const char* k : known) {
-                    is_known = is_known || cstr(k) == name;
-                }
-                if (!is_known) {
-                    return config_error("Unknown compression options ("_as + name + ")");
-                }
+        if (cstr(o.name) == "caching") {
+            for (auto& [key, value] : m) {
+                to_uppercase_inplace(get<AutoString8>(value.value));
             }
+            insert_default(m, "keys", "ALL");
+            insert_default(m, "rows_per_partition", "NONE");
         }
         // @note Cassandra stores an empty compression map as compression disabled
         if (cstr(o.name) == "compression" && length(m) == 0) {
@@ -253,6 +407,9 @@ namespace cql::engine {
             if (stmt.if_not_exists) {
                 co_return Done{};
             }
+            if (schema::is_reserved_keyspace(stmt.name)) {
+                co_return invalid("System keyspace '"_as + stmt.name + "' is not user-modifiable");
+            }
             co_return keyspace_already_exists(stmt.name);
         }
         // @note Cassandra/Scylla allow keyspace names up to 192 chars.
@@ -270,7 +427,7 @@ namespace cql::engine {
 
     coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8, store::Changes& changes, const AlterKeyspace& stmt) {
         if (schema::is_reserved_keyspace(stmt.keyspace)) {
-            co_return system_keyspace_invalid();
+            co_return system_keyspace_unauthorized(stmt.keyspace);
         }
         schema::Keyspace* ks = schema::read_keyspace(schema, stmt.keyspace).value;
         if (ks == nullptr) {
@@ -311,7 +468,7 @@ namespace cql::engine {
 
     coroutine::Task<ExecutionResult> execute_ddl(const schema::Schema& schema, pager::WriteHandle tx, WriteTime, String8, store::Changes& changes, const DropKeyspace& stmt) {
         if (schema::is_reserved_keyspace(stmt.keyspace)) {
-            co_return system_keyspace_invalid();
+            co_return system_keyspace_unauthorized(stmt.keyspace);
         }
         if (schema::read_keyspace(schema, stmt.keyspace).value == nullptr) {
             if (stmt.if_exists) {
@@ -356,52 +513,21 @@ namespace cql::engine {
         });
     }
 
+    static Optional<Failure> duplicate_name_failure(const DynamicArray<ColumnDefinition>& definitions) {
+        for (U64 i = 0; i < definitions.length; i++) {
+            for (U64 j = i + 1; j < definitions.length; j++) {
+                if (definitions[i].name.identifier == definitions[j].name.identifier) {
+                    return invalid("Multiple definition of identifier "_as + definitions[i].name.identifier);
+                }
+            }
+        }
+        return {};
+    }
+
     struct PrimaryKeyDefs {
         DynamicArray<U64> partition; // indices into column_definitions, in key order
         DynamicArray<U64> clustering;
     };
-
-    static Optional<PrimaryKeyDefs> primary_key_defs(const CreateTable& create) {
-        PrimaryKeyDefs keys{};
-        for (U64 i = 0; i < create.column_definitions.length; i++) {
-            if (create.column_definitions[i].primary_key) {
-                push_back(keys.partition, i);
-                return keys;
-            }
-        }
-        if (!create.primary_key) {
-            return {};
-        }
-        auto def_of = [&](String8 name) -> Optional<U64> {
-            for (U64 i = 0; i < create.column_definitions.length; i++) {
-                if (create.column_definitions[i].name.identifier == name) {
-                    return i;
-                }
-            }
-            return {};
-        };
-        const auto& pk = *create.primary_key;
-        if (type_matches_tag<ColumnName>(pk.partition_key.column_or_columns)) {
-            if (auto i = def_of(get<ColumnName>(pk.partition_key.column_or_columns).identifier)) {
-                push_back(keys.partition, *i);
-            }
-        } else {
-            for (const auto& name : get<DynamicArray<ColumnName>>(pk.partition_key.column_or_columns)) {
-                if (auto i = def_of(name.identifier)) {
-                    push_back(keys.partition, *i);
-                }
-            }
-        }
-        for (const auto& name : pk.clustering_columns) {
-            if (auto i = def_of(name.identifier)) {
-                push_back(keys.clustering, *i);
-            }
-        }
-        if (keys.partition.length == 0) {
-            return {};
-        }
-        return keys;
-    }
 
     static Optional<U64> position_in(const DynamicArray<U64>& defs, U64 def) {
         for (U64 i = 0; i < defs.length; i++) {
@@ -410,6 +536,57 @@ namespace cql::engine {
             }
         }
         return {};
+    }
+
+    static Expected<PrimaryKeyDefs, Failure> primary_key_defs(const CreateTable& create) {
+        PrimaryKeyDefs keys{};
+        for (U64 i = 0; i < create.column_definitions.length; i++) {
+            if (create.column_definitions[i].primary_key) {
+                push_back(keys.partition, i);
+            }
+        }
+        if (keys.partition.length > 1 || (keys.partition.length == 1 && create.primary_key)) {
+            return Unexpected{invalid("Multiple PRIMARY KEYs specified")};
+        }
+        if (keys.partition.length == 1) {
+            return keys;
+        }
+        if (!create.primary_key) {
+            return Unexpected{invalid("No PRIMARY KEY specified (exactly one required)")};
+        }
+
+        Optional<Failure> failure;
+        auto              add = [&](DynamicArray<U64>& columns, String8 name) {
+            Optional<U64> def;
+            for (U64 i = 0; i < create.column_definitions.length; i++) {
+                if (create.column_definitions[i].name.identifier == name) {
+                    def = i;
+                }
+            }
+            AutoString8 where = "PRIMARY KEY clause for table '"_as + create.name.table_name + "'";
+            if (!def) {
+                failure = invalid("Unknown column '"_as + name + "' referenced in " + where);
+            } else if (position_in(keys.partition, *def) || position_in(keys.clustering, *def)) {
+                failure = invalid("Duplicate column '"_as + name + "' in " + where);
+            } else {
+                push_back(columns, *def);
+            }
+        };
+        const auto& partition_key = create.primary_key->partition_key.column_or_columns;
+        if (type_matches_tag<ColumnName>(partition_key)) {
+            add(keys.partition, get<ColumnName>(partition_key).identifier);
+        } else {
+            for (const ColumnName& name : get<DynamicArray<ColumnName>>(partition_key)) {
+                add(keys.partition, name.identifier);
+            }
+        }
+        for (const ColumnName& name : create.primary_key->clustering_columns) {
+            add(keys.clustering, name.identifier);
+        }
+        if (failure) {
+            return Unexpected{move(*failure)};
+        }
+        return keys;
     }
 
     static bool ast_is_non_frozen_collection(const type::ast::Type& t) {
@@ -502,23 +679,12 @@ namespace cql::engine {
             co_return table_already_exists(ks_name, stmt.name.table_name);
         }
 
-        for (U64 i = 0; i < stmt.column_definitions.length; i++) {
-            for (U64 j = i + 1; j < stmt.column_definitions.length; j++) {
-                if (stmt.column_definitions[i].name.identifier == stmt.column_definitions[j].name.identifier) {
-                    co_return invalid(AutoString8("Multiple definition of identifier ") + AutoString8(stmt.column_definitions[i].name.identifier));
-                }
-            }
+        if (auto bad = duplicate_name_failure(stmt.column_definitions)) {
+            co_return move(*bad);
         }
-        U64 inline_keys = 0;
-        for (const ColumnDefinition& def : stmt.column_definitions) {
-            inline_keys += def.primary_key ? 1 : 0;
-        }
-        if (inline_keys > 1 || (inline_keys == 1 && stmt.primary_key)) {
-            co_return invalid("Multiple PRIMARY KEYs specified");
-        }
-        Optional<PrimaryKeyDefs> keys = primary_key_defs(stmt);
+        auto keys = primary_key_defs(stmt);
         if (!keys) {
-            co_return invalid("No PRIMARY KEY specified (exactly one required)");
+            co_return move(keys.error());
         }
         if (auto bad = check_columns(stmt, ks_name, *keys)) {
             co_return move(*bad);
@@ -628,6 +794,9 @@ namespace cql::engine {
     }
 
     static coroutine::Task<ExecutionResult> add_columns(const schema::Schema& schema, pager::WriteHandle tx, String8 ks_name, const schema::Table& tbl, const AlterTable::AddColumnInstruction& instr, store::Changes& changes) {
+        if (auto bad = duplicate_name_failure(instr.column_definitions)) {
+            co_return move(*bad);
+        }
         U64 slot = tbl.cols.length;
         for (const ColumnDefinition& def : instr.column_definitions) {
             auto type = schema::resolve_type_ast(&*tbl.types, ks_name, def.type);
@@ -641,7 +810,7 @@ namespace cql::engine {
                 if (instr.if_not_exists) {
                     continue;
                 }
-                co_return invalid("Column already exists");
+                co_return invalid("Column with name '"_as + def.name.identifier + "' already exists");
             }
             if (def._static && !schema::has_clustering_keys(tbl)) {
                 co_return invalid("Static columns are only useful (and thus allowed) if the table has at least one clustering column");
@@ -667,7 +836,8 @@ namespace cql::engine {
                 if (instr.if_not_exists) {
                     continue;
                 }
-                co_return invalid("Cannot re-add previously dropped column");
+                AutoString8 column = "'"_as + def.name.identifier + "' of type ";
+                co_return invalid("Cannot add a column "_as + column + plexdb::to_str(type.value) + ", incompatible with previously dropped column " + column + plexdb::to_str(tbl.cols[*dropped].type));
             }
             co_await store::add_column(tx, schema, ks_name, tbl.name, schema::Column{.is_static = def._static, .name = AutoString8(def.name.identifier), .type = move(type.value)}, dropped ? *dropped : slot++);
         }
@@ -693,10 +863,10 @@ namespace cql::engine {
                 if (instr.if_exists) {
                     continue;
                 }
-                co_return invalid("Column does not exist");
+                co_return invalid("Column "_as + name.identifier + " was not found in table '" + ks_name + "." + tbl.name + "'");
             }
             if (tbl.cols[*col].key_kind != schema::KeyKind::None) {
-                co_return invalid(AutoString8("Cannot drop PRIMARY KEY part ") + String8(name.identifier));
+                co_return invalid(AutoString8("Cannot drop PRIMARY KEY column ") + String8(name.identifier));
             }
             if (auto bad = index_on_column(tbl, name.identifier)) {
                 co_return move(*bad);
@@ -1009,6 +1179,17 @@ namespace cql::engine {
         return type;
     }
 
+    // names Cassandra keeps for types it may add
+    static bool is_reserved_type_name(String8 name) {
+        const String8 reserved[] = {"byte", "complex", "enum", "date", "interval", "macaddr", "bitstring"};
+        for (String8 r : reserved) {
+            if (r == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static AutoString8 type_name(String8 ks_name, String8 name) {
         return AutoString8("Type ") + ks_name + "." + name;
     }
@@ -1024,7 +1205,10 @@ namespace cql::engine {
             if (stmt.if_not_exists) {
                 co_return Done{};
             }
-            co_return Failure{.kind = FailureKind::AlreadyExists, .message = type_name(ks_name, stmt.name.table_name) + " already exists", .keyspace = AutoString8(ks_name)};
+            co_return type_failure(ks_name, "A user type with name '"_as + stmt.name.table_name + "' already exists");
+        }
+        if (is_reserved_type_name(stmt.name.table_name)) {
+            co_return syntax_error("Invalid (reserved) user type name "_as + stmt.name.table_name);
         }
         if (stmt.fields.length == 0) {
             co_return type_failure(ks_name, "user-defined type must have at least one field");

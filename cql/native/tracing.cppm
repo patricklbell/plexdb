@@ -9,16 +9,18 @@ import cql.language.statements;
 using namespace plexdb;
 
 export namespace cql::native {
-    // a request the client asked to trace
-    struct Tracing {
-        engine::TraceSession session;
-        S64                  started_us; // on the monotonic clock
+    // the progress of a request, always logged and also kept as a session if the client asked for a
+    // trace
+    struct RequestTrace {
+        S64                            started_us; // on the monotonic clock
+        Optional<engine::TraceSession> session;
     };
 
-    Tracing begin_tracing(String8 request);
-    void    trace_event(Tracing& trace, String8 activity);
-    void    trace_query(Tracing& trace, String8 query);
-    void    trace_bound_values(Tracing& trace, const DynamicArray<Term>& values);
-    // fixes the session's duration
-    void end_tracing(Tracing& trace);
+    RequestTrace begin_trace(String8 request, bool keep_session);
+    S64          elapsed_us(const RequestTrace& trace);
+    void         trace_step(RequestTrace& trace, String8 activity);
+    void         trace_query(RequestTrace& trace, String8 query);
+    void         trace_bound_values(RequestTrace& trace, const DynamicArray<Term>& values);
+    // fixes the session's duration and makes it readable by clients
+    void finish_trace(RequestTrace& trace, engine::RecentTraces& traces);
 }

@@ -24,7 +24,7 @@ namespace cql::engine {
         return false;
     }
 
-    Optional<AutoString8> ttl_error(const UsingParameters& params) {
+    Optional<AutoString8> parameters_error(const schema::Table& tbl, const UsingParameters& params) {
         Optional<S64> seconds = parameter(params, UpdateParameter::Kind::TTL);
         if (seconds && *seconds < 0) {
             return "A TTL must be greater or equal to 0"_as;
@@ -32,10 +32,9 @@ namespace cql::engine {
         if (seconds && *seconds > MAX_TTL_SECONDS) {
             return "ttl is too large."_as;
         }
-        return {};
-    }
-
-    Optional<AutoString8> timestamp_error(const schema::Table& tbl, const UsingParameters& params) {
+        if (seconds && schema::has_counters(tbl)) {
+            return "Cannot provide custom TTL for counter updates"_as;
+        }
         if (schema::has_counters(tbl) && has_timestamp(params)) {
             return "Cannot provide custom timestamp for counter updates"_as;
         }

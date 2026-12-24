@@ -91,3 +91,24 @@ TEST_CASE("a function in a value takes and gives typed values", "[cql.engine][se
     // refuses a value it cannot write
     CHECK(failure_of(d, "INSERT INTO ks.t (k, n) VALUES (2, currentDate());").message.length > 0);
 }
+
+TEST_CASE("SELECT JSON DISTINCT returns each partition once", "[cql.engine][selection]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int, c int, PRIMARY KEY (k, c));");
+    exec(d, "INSERT INTO ks.t (k, c) VALUES (0, 1);");
+    exec(d, "INSERT INTO ks.t (k, c) VALUES (0, 2);");
+    auto rows = select(d, "SELECT JSON DISTINCT k FROM ks.t;");
+    REQUIRE(rows.rows.length == 1);
+    CHECK(rows.rows[0] == "{\"k\": 0}");
+}
+
+TEST_CASE("a constant is selected only with a type", "[cql.engine][selection]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY);");
+    exec(d, "INSERT INTO ks.t (k) VALUES (0);");
+    CHECK(failure_of(d, "SELECT 5 FROM ks.t;").message == "Cannot infer type for term 5 in selection clause (try using a cast to force a type)");
+    CHECK(column_names(select(d, "SELECT (int)5 FROM ks.t;")) == "(int)5");
+    CHECK(select_text(d, "SELECT count(5) FROM ks.t;") == "1");
+}

@@ -302,11 +302,9 @@ namespace cql::native {
             case type::Basic::duration:
                 return validate_duration(r, data, len);
             case type::Basic::ascii:
-                for (S32 i = 0; i < len; i++) {
-                    if (data[i] >= 0x80) {
-                        reader_fail_invalid(r, "Invalid byte for ascii");
-                        return false;
-                    }
+                if (!is_ascii(String8(data, U64(len)))) {
+                    reader_fail_invalid(r, "Invalid byte for ascii");
+                    return false;
                 }
                 return true;
             case type::Basic::text:

@@ -4,44 +4,70 @@ import plexdb.os;
 
 import cql.column_types.uuid;
 import cql.language.term_text;
+import cql.log;
 
 namespace cql::native {
-    // @note longer bound values are cut, as Cassandra does
-    constexpr U64 TRACED_VALUE_MAX_LENGTH = 1000;
+    // bounds the memory recent traces take
+    constexpr U64 MAX_TRACED_QUERY_LENGTH = 10'000;
+    constexpr U64 MAX_TRACED_VALUE_LENGTH = 1000;
+    constexpr U64 MAX_TRACED_VALUES       = 100;
 
-    static S32 elapsed_us(const Tracing& trace) {
-        return S32(min(os::monotonic_us() - trace.started_us, S64(MAX_S32)));
+    static AutoString8 shortened(String8 text, U64 max_length) {
+        return text.length > max_length ? AutoString8(String8(text.data, max_length)) + "..." : AutoString8(text);
     }
 
-    Tracing begin_tracing(String8 request) {
-        return Tracing{
-            .session    = {.id = column_types::now_timeuuid(), .request = AutoString8(request), .started_at_ms = S64(os::unix_ms_now()), .duration_us = 0, .parameters = {}, .events = {}},
-            .started_us = os::monotonic_us(),
-        };
+    static S32 session_us(const RequestTrace& trace) {
+        return S32(min(elapsed_us(trace), S64(MAX_S32)));
     }
 
-    void trace_event(Tracing& trace, String8 activity) {
-        push_back(
-            trace.session.events,
-            engine::TraceEvent{.id = column_types::now_timeuuid(), .activity = AutoString8(activity), .elapsed_us = elapsed_us(trace)}
-        );
+    RequestTrace begin_trace(String8 request, bool keep_session) {
+        RequestTrace trace{.started_us = os::monotonic_us(), .session = {}};
+        if (keep_session) {
+            trace.session = engine::TraceSession{
+                .id            = column_types::now_timeuuid(),
+                .request       = AutoString8(request),
+                .started_at_ms = S64(os::unix_ms_now()),
+                .parameters    = {},
+                .events        = {},
+            };
+        }
+        return trace;
     }
 
-    void trace_query(Tracing& trace, String8 query) {
-        push_back(trace.session.parameters, Pair<AutoString8, AutoString8>{"query"_as, AutoString8(query)});
+    S64 elapsed_us(const RequestTrace& trace) {
+        return os::monotonic_us() - trace.started_us;
     }
 
-    void trace_bound_values(Tracing& trace, const DynamicArray<Term>& values) {
-        for (U64 i = 0; i < values.length; i++) {
-            AutoString8 text = term_text(values[i]);
-            if (text.length > TRACED_VALUE_MAX_LENGTH) {
-                text = AutoString8(String8(text.c_str, TRACED_VALUE_MAX_LENGTH)) + "...";
-            }
-            push_back(trace.session.parameters, Pair<AutoString8, AutoString8>{"param["_as + plexdb::to_str(i) + "]", move(text)});
+    void trace_step(RequestTrace& trace, String8 activity) {
+        log::request_step(activity);
+        if (trace.session) {
+            push_back(
+                trace.session->events,
+                engine::TraceEvent{.id = column_types::now_timeuuid(), .activity = AutoString8(activity), .elapsed_us = session_us(trace)}
+            );
         }
     }
 
-    void end_tracing(Tracing& trace) {
-        trace.session.duration_us = elapsed_us(trace);
+    void trace_query(RequestTrace& trace, String8 query) {
+        if (trace.session) {
+            push_back(trace.session->parameters, Pair<AutoString8, AutoString8>{"query"_as, shortened(query, MAX_TRACED_QUERY_LENGTH)});
+        }
+    }
+
+    void trace_bound_values(RequestTrace& trace, const DynamicArray<Term>& values) {
+        if (!trace.session) {
+            return;
+        }
+        for (U64 i = 0; i < min(values.length, MAX_TRACED_VALUES); i++) {
+            AutoString8 text = term_text(values[i]);
+            push_back(trace.session->parameters, Pair<AutoString8, AutoString8>{"param["_as + plexdb::to_str(i) + "]", shortened(text, MAX_TRACED_VALUE_LENGTH)});
+        }
+    }
+
+    void finish_trace(RequestTrace& trace, engine::RecentTraces& traces) {
+        if (trace.session) {
+            trace.session->duration_us = session_us(trace);
+            engine::keep_trace(traces, *trace.session);
+        }
     }
 }

@@ -96,7 +96,7 @@ namespace cql::planner {
         if (next < tbl.partition_key_col_indices.length) {
             return Unexpected<AutoString8>{"Group by is not supported on only a part of the partition key"_as};
         }
-        if (stmt.transform && *stmt.transform == Select::Transform::UNIQUE && next > tbl.partition_key_col_indices.length) {
+        if (stmt.distinct && next > tbl.partition_key_col_indices.length) {
             return Unexpected<AutoString8>{"Grouping on clustering columns is not allowed for SELECT DISTINCT queries"_as};
         }
         resize(key, next);
@@ -196,7 +196,7 @@ namespace cql::planner {
                 return fail(move(*error));
             }
         }
-        if (stmt.transform && *stmt.transform == Select::Transform::UNIQUE) {
+        if (stmt.distinct) {
             bool key_range = !rows.locator.pk.is_equality && !rows.locator.pk.has_in;
             if (Optional<AutoString8> error = distinct_selection_error(stmt.select, tbl, key_range)) {
                 return fail(move(*error));

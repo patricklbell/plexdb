@@ -696,7 +696,7 @@ TEST_CASE("CQL Invalid syntax handling", "[cql.parser]") {
         auto result = parse("SELECT JSON * FROM tbl;").statement;
         REQUIRE(result.has_value());
         auto& stmt = get<Select>(result->value);
-        REQUIRE(stmt.transform.has_value());
+        REQUIRE(stmt.json);
     }
 }
 
@@ -1347,31 +1347,29 @@ TEST_CASE("Conformance: SELECT with distinct/json as column names", "[cql.confor
         auto r = parse("SELECT distinct, json FROM tbl;").statement;
         REQUIRE(r.has_value());
         auto& s = get<Select>(r->value);
-        REQUIRE(!s.transform.has_value());
+        REQUIRE_FALSE(s.json);
+        REQUIRE_FALSE(s.distinct);
         REQUIRE(s.select.clauses.length == 2);
     }
-    // "SELECT distinct distinct" = SELECT DISTINCT <col named distinct>; first keyword is the transform.
+    // "SELECT distinct distinct" = SELECT DISTINCT <col named distinct>; the first is the keyword.
     SECTION("SELECT DISTINCT with column named distinct") {
         auto r = parse("SELECT distinct distinct FROM tbl;").statement;
         REQUIRE(r.has_value());
         auto& s = get<Select>(r->value);
-        REQUIRE(s.transform.has_value());
-        REQUIRE(*s.transform == Select::Transform::UNIQUE);
+        REQUIRE(s.distinct);
         REQUIRE(s.select.clauses.length == 1);
     }
     SECTION("SELECT JSON transform still works") {
         auto r = parse("SELECT JSON * FROM tbl;").statement;
         REQUIRE(r.has_value());
         auto& s = get<Select>(r->value);
-        REQUIRE(s.transform.has_value());
-        REQUIRE(*s.transform == Select::Transform::JSON);
+        REQUIRE(s.json);
     }
     SECTION("SELECT DISTINCT transform still works") {
         auto r = parse("SELECT DISTINCT * FROM tbl;").statement;
         REQUIRE(r.has_value());
         auto& s = get<Select>(r->value);
-        REQUIRE(s.transform.has_value());
-        REQUIRE(*s.transform == Select::Transform::UNIQUE);
+        REQUIRE(s.distinct);
     }
 }
 
@@ -2602,4 +2600,32 @@ TEST_CASE("a misspelt keyword is a syntax error, not an unsupported feature", "[
         CHECK_FALSE(r.statement.has_value());
         CHECK_FALSE(r.unsupported);
     }
+}
+
+TEST_CASE("a statement ends at a semicolon and nothing may follow it", "[cql.cql]") {
+    CHECK(parse("SELECT * FROM t").statement.has_value());
+    CHECK(parse("SELECT * FROM t ; ; ").statement.has_value());
+    CHECK_FALSE(parse("SELECT * FROM t; DROP TABLE t;").statement.has_value());
+    CHECK_FALSE(parse("SELECT * FROM t; x").statement.has_value());
+}
+
+TEST_CASE("comments are whitespace", "[cql.cql]") {
+    CHECK(parse("SELECT * /* c; */ FROM t -- end").statement.has_value());
+    CHECK(parse("// first\nSELECT * -- second\nFROM t;").statement.has_value());
+    CHECK(parse("UPDATE t SET v = v /* old */ + 1 WHERE k = 1;").statement.has_value());
+    CHECK_FALSE(parse("SELECT * /* FROM t;").statement.has_value());
+
+    auto quoted = parse("SELECT * FROM t WHERE k = '-- text';").statement;
+    REQUIRE(quoted.has_value());
+}
+
+TEST_CASE("CREATE TYPE cannot take the name of a native type unless quoted", "[cql.cql]") {
+    CHECK_FALSE(parse("CREATE TYPE int (a int);").statement.has_value());
+    CHECK(parse("CREATE TYPE \"int\" (a int);").statement.has_value());
+    CHECK(parse("CREATE TYPE integer (a int);").statement.has_value());
+}
+
+TEST_CASE("changing a type is recognised as unsupported", "[cql.cql]") {
+    CHECK(parse("ALTER TABLE ks.t ALTER a TYPE text;").unsupported);
+    CHECK(parse("ALTER TYPE ks.u ALTER a TYPE text;").unsupported);
 }

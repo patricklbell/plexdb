@@ -9,10 +9,8 @@ namespace cql::engine {
         if (name.length == 0) {
             return {.keyspace = nullptr, .failure = no_keyspace_specified(), .not_found = false};
         }
-        // @note as in Cassandra, clients may write and delete trace rows
-        const bool rows_writable = access == Access::WriteRows && name == String8("system_traces");
-        if (access != Access::Read && !rows_writable && schema::is_reserved_keyspace(name)) {
-            return {.keyspace = nullptr, .failure = system_keyspace_invalid(), .not_found = false};
+        if (access == Access::Write && schema::is_reserved_keyspace(name)) {
+            return {.keyspace = nullptr, .failure = system_keyspace_unauthorized(name), .not_found = false};
         }
         schema::Keyspace* keyspace = schema::read_keyspace(schema, name).value;
         if (keyspace == nullptr) {

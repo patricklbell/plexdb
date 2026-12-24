@@ -2,8 +2,7 @@
 
 Nothing here changes a conformance test result. This is a pure
 allocation-reduction proposal: cut the malloc/free traffic a query generates
-for scratch strings and coroutine promise frames. It is independent of the
-redesigns in [`cql-conformance-plan.md`](cql-conformance-plan.md).
+for scratch strings and coroutine promise frames.
 
 **Gate — do not build any of this until a benchmark justifies it.** The
 premise is that per-query malloc traffic is a measurable cost. That is an

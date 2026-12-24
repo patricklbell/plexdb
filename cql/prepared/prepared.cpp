@@ -277,7 +277,7 @@ namespace cql::prepared {
             } else if constexpr (SameAs<T, FunctionCall>) {
                 DynamicArray<type::Type> parameters;
                 AutoString8              lowered = normalized_function_name(v.identifier);
-                if ((lowered == String8("fromjson") || lowered == String8("system.fromjson")) && v.arguments.length == 1) {
+                if (functions::is_from_json(lowered) && v.arguments.length == 1) {
                     walk_term(v.arguments[0], type::create_basic(type::Basic::text), "fromjson(arg0)");
                     return;
                 }

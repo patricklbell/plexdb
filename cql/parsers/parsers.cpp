@@ -161,8 +161,14 @@ namespace cql::parsers {
         constexpr auto kw_ann          = LEXY_LIT_CI("ann");
         constexpr auto kw_of           = LEXY_LIT_CI("of");
 
+        constexpr auto space_or_comment = [] {
+            auto line  = (LEXY_LIT("--") | LEXY_LIT("//")) >> dsl::until(dsl::newline).or_eof();
+            auto block = LEXY_LIT("/*") >> dsl::until(LEXY_LIT("*/"));
+            return dsl::ascii::space | dsl::ascii::newline | line | block;
+        }();
+
         struct ws {
-            static constexpr auto rule  = dsl::whitespace(dsl::ascii::space / dsl::ascii::newline);
+            static constexpr auto rule  = dsl::whitespace(space_or_comment);
             static constexpr auto value = lexy::noop;
         };
 
@@ -397,13 +403,10 @@ namespace cql::parsers {
                 auto exp_opt        = dsl::opt(dsl::peek(dsl::lit_c<'e'> / dsl::lit_c<'E'>) >> exponent);
                 return has_dot_or_exp >> dsl::capture(dsl::token(sign + dsl::digits<> + dsl::opt(fraction) + exp_opt));
             }();
-            static constexpr auto value = lexy::callback<F64>(
-                [](auto lex) -> F64 {
-                    char buf[128];
-                    U64  n = min(U64(lex.size()), U64(sizeof(buf) - 1));
-                    os::memory_copy(buf, lex.begin(), n);
-                    buf[n] = '\0';
-                    return strtod(buf, nullptr);
+            static constexpr auto value = lexy::callback<Literal>(
+                [](auto lex) -> Literal {
+                    String8 digits(lex.begin(), U64(lex.size()));
+                    return {.value = f64_from_str(digits), .digits = AutoString8(digits)};
                 }
             );
         };
@@ -522,61 +525,76 @@ namespace cql::parsers {
         };
 
         // a duration's parts before they are checked against the ranges of its fields
+        // from the largest to the smallest, the order a duration gives them in
+        enum class DurationUnit : U8 {
+            Year,
+            Month,
+            Week,
+            Day,
+            Hour,
+            Minute,
+            Second,
+            Millisecond,
+            Microsecond,
+            Nanosecond,
+        };
+
         struct DurationDelta {
-            __int128 months      = 0;
-            __int128 days        = 0;
-            __int128 nanoseconds = 0;
+            DurationUnit unit        = DurationUnit::Year;
+            __int128     months      = 0;
+            __int128     days        = 0;
+            __int128     nanoseconds = 0;
         };
 
         struct duration_literal {
             struct unit_mo : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT_CI("mo");
-                static constexpr auto value = lexy::constant(1);
+                static constexpr auto value = lexy::constant(DurationUnit::Month);
             };
             struct unit_ms : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT_CI("ms");
-                static constexpr auto value = lexy::constant(5);
+                static constexpr auto value = lexy::constant(DurationUnit::Millisecond);
             };
             struct unit_us : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT_CI("us");
-                static constexpr auto value = lexy::constant(8);
+                static constexpr auto value = lexy::constant(DurationUnit::Microsecond);
             };
             // `µs`, spelled with the micro sign or the Greek mu
             struct unit_micro : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT("\xC2\xB5s") | LEXY_LIT("\xCE\xBCs");
-                static constexpr auto value = lexy::constant(8);
+                static constexpr auto value = lexy::constant(DurationUnit::Microsecond);
             };
             struct unit_ns : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT_CI("ns");
-                static constexpr auto value = lexy::constant(9);
+                static constexpr auto value = lexy::constant(DurationUnit::Nanosecond);
             };
             struct unit_y : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT_CI("y");
-                static constexpr auto value = lexy::constant(0);
+                static constexpr auto value = lexy::constant(DurationUnit::Year);
             };
             struct unit_w : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT_CI("w");
-                static constexpr auto value = lexy::constant(2);
+                static constexpr auto value = lexy::constant(DurationUnit::Week);
             };
             struct unit_d : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT_CI("d");
-                static constexpr auto value = lexy::constant(3);
+                static constexpr auto value = lexy::constant(DurationUnit::Day);
             };
             struct unit_h : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT_CI("h");
-                static constexpr auto value = lexy::constant(4);
+                static constexpr auto value = lexy::constant(DurationUnit::Hour);
             };
             struct unit_m : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT_CI("m");
-                static constexpr auto value = lexy::constant(6);
+                static constexpr auto value = lexy::constant(DurationUnit::Minute);
             };
             struct unit_s : lexy::transparent_production {
                 static constexpr auto rule  = LEXY_LIT_CI("s");
-                static constexpr auto value = lexy::constant(7);
+                static constexpr auto value = lexy::constant(DurationUnit::Second);
             };
             struct dur_unit {
                 static constexpr auto rule  = dsl::p<unit_mo> | dsl::p<unit_ms> | dsl::p<unit_us> | dsl::p<unit_micro> | dsl::p<unit_ns> | dsl::p<unit_y> | dsl::p<unit_w> | dsl::p<unit_d> | dsl::p<unit_h> | dsl::p<unit_m> | dsl::p<unit_s>;
-                static constexpr auto value = lexy::forward<int>;
+                static constexpr auto value = lexy::forward<DurationUnit>;
             };
             struct dur_amount : lexy::transparent_production {
                 static constexpr auto rule  = dsl::integer<S64>;
@@ -585,13 +603,16 @@ namespace cql::parsers {
             struct component {
                 static constexpr auto rule  = dsl::p<dur_amount> + dsl::p<dur_unit>;
                 static constexpr auto value = lexy::callback<DurationDelta>(
-                    [](S64 n, int u) -> DurationDelta {
-                        constexpr __int128 factors[] = {12, 1, 7, 1, 3'600'000'000'000LL, 1'000'000LL, 60'000'000'000LL, 1'000'000'000LL, 1'000LL, 1};
-                        __int128           amount    = __int128(n) * factors[u];
-                        if (u <= 1) {
-                            return DurationDelta{.months = amount};
+                    [](S64 n, DurationUnit unit) -> DurationDelta {
+                        constexpr __int128 factors[] = {12, 1, 7, 1, 3'600'000'000'000LL, 60'000'000'000LL, 1'000'000'000LL, 1'000'000LL, 1'000LL, 1};
+                        __int128           amount    = __int128(n) * factors[U8(unit)];
+                        if (unit <= DurationUnit::Month) {
+                            return DurationDelta{.unit = unit, .months = amount};
                         }
-                        return u <= 3 ? DurationDelta{.days = amount} : DurationDelta{.nanoseconds = amount};
+                        if (unit <= DurationUnit::Day) {
+                            return DurationDelta{.unit = unit, .days = amount};
+                        }
+                        return DurationDelta{.unit = unit, .nanoseconds = amount};
                     }
                 );
             };
@@ -601,18 +622,18 @@ namespace cql::parsers {
             };
 
             // ISO 8601 `PnYnMnWnDTnHnMnS`: `M` is months before the `T` and minutes after it
-            template<char C, int U>
+            template<char C, DurationUnit U>
             struct iso_unit : lexy::transparent_production {
                 static constexpr auto rule  = dsl::lit_c<C> | dsl::lit_c<C - 'a' + 'A'>;
                 static constexpr auto value = lexy::constant(U);
             };
             struct iso_date_unit {
-                static constexpr auto rule  = dsl::p<iso_unit<'y', 0>> | dsl::p<iso_unit<'m', 1>> | dsl::p<iso_unit<'w', 2>> | dsl::p<iso_unit<'d', 3>>;
-                static constexpr auto value = lexy::forward<int>;
+                static constexpr auto rule  = dsl::p<iso_unit<'y', DurationUnit::Year>> | dsl::p<iso_unit<'m', DurationUnit::Month>> | dsl::p<iso_unit<'w', DurationUnit::Week>> | dsl::p<iso_unit<'d', DurationUnit::Day>>;
+                static constexpr auto value = lexy::forward<DurationUnit>;
             };
             struct iso_time_unit {
-                static constexpr auto rule  = dsl::p<iso_unit<'h', 4>> | dsl::p<iso_unit<'m', 6>> | dsl::p<iso_unit<'s', 7>>;
-                static constexpr auto value = lexy::forward<int>;
+                static constexpr auto rule  = dsl::p<iso_unit<'h', DurationUnit::Hour>> | dsl::p<iso_unit<'m', DurationUnit::Minute>> | dsl::p<iso_unit<'s', DurationUnit::Second>>;
+                static constexpr auto value = lexy::forward<DurationUnit>;
             };
             struct iso_date_component {
                 static constexpr auto rule  = dsl::p<dur_amount> + dsl::p<iso_date_unit>;
@@ -685,6 +706,9 @@ namespace cql::parsers {
                 [](DynamicArray<DurationDelta>&& deltas) -> Literal {
                     DurationDelta total{};
                     for (U64 i = 0; i < deltas.length; i++) {
+                        if (i > 0 && deltas[i].unit <= deltas[i - 1].unit) {
+                            return Literal{.value = Duration{}, .invalid = "Invalid duration. Each unit may be given once, from the largest to the smallest"};
+                        }
                         total.months += deltas[i].months;
                         total.days += deltas[i].days;
                         total.nanoseconds += deltas[i].nanoseconds;
@@ -1138,7 +1162,7 @@ namespace cql::parsers {
         constexpr auto op_neg   = dsl::op(LEXY_LIT("-"));
 
         struct term_expr : lexy::expression_production {
-            static constexpr auto whitespace = dsl::ascii::space | dsl::ascii::newline;
+            static constexpr auto whitespace = space_or_comment;
             static constexpr auto atom       = dsl::p<primary_term>;
 
             struct negate : dsl::prefix_op {
@@ -1207,7 +1231,7 @@ namespace cql::parsers {
         };
 
         struct term_with_identifiers_expr : lexy::expression_production {
-            static constexpr auto whitespace = dsl::ascii::space | dsl::ascii::newline;
+            static constexpr auto whitespace = space_or_comment;
             static constexpr auto atom       = dsl::p<primary_term_with_identifiers>;
 
             struct negate : dsl::prefix_op {
@@ -1825,8 +1849,13 @@ namespace cql::parsers {
             );
             static constexpr auto value = as_dyn_arr<ColumnDefinition>;
         };
+        struct added_columns {
+            static constexpr auto rule =
+                dsl::parenthesized(dsl::p<ws> + dsl::p<column_definition_list> + dsl::p<ws>) | dsl::else_ >> dsl::p<column_definition_list>;
+            static constexpr auto value = lexy::forward<DynamicArray<ColumnDefinition>>;
+        };
         struct alter_table_add {
-            static constexpr auto rule  = kw_add >> dsl::p<ws> + dsl::p<if_not_exists> + dsl::p<ws> + dsl::p<column_definition_list>;
+            static constexpr auto rule  = kw_add >> dsl::p<ws> + dsl::p<if_not_exists> + dsl::p<ws> + dsl::p<added_columns>;
             static constexpr auto value = lexy::callback<AlterTable>(
                 [](bool if_not_exists, DynamicArray<ColumnDefinition>&& cols) -> AlterTable {
                     return {
@@ -1999,10 +2028,14 @@ namespace cql::parsers {
             static constexpr auto value = lexy::construct<DropIndex>;
         };
 
+        struct err_native_type_name {
+            static constexpr auto name = "a user type cannot have the name of a native type";
+        };
         struct create_type_stmt {
             static constexpr auto rule = [] {
-                auto key = kw_create + dsl::p<ws> + kw_type;
-                return dsl::peek(key) >> key + dsl::p<ws> + dsl::p<if_not_exists> + dsl::p<ws> + dsl::p<table_name> + dsl::p<ws> + dsl::parenthesized(dsl::p<ws> + dsl::p<type_field_list> + dsl::p<ws>);
+                auto key         = kw_create + dsl::p<ws> + kw_type;
+                auto native_name = dsl::peek(dsl::p<basic_type> + dsl::p<ws> + dsl::lit_c<'('>) >> dsl::error<err_native_type_name>;
+                return dsl::peek(key) >> key + dsl::p<ws> + dsl::p<if_not_exists> + dsl::p<ws> + (native_name | dsl::else_ >> dsl::p<table_name>)+dsl::p<ws> + dsl::parenthesized(dsl::p<ws> + dsl::p<type_field_list> + dsl::p<ws>);
             }();
             static constexpr auto value = lexy::callback<CreateType>(
                 [](bool if_not_exists, TableName&& name, DynamicArray<ColumnDefinition>&& fields) -> CreateType {
@@ -2124,11 +2157,33 @@ namespace cql::parsers {
             static constexpr auto value = lexy::construct<Insert>;
         };
 
+        // `c += x` is `c = c + x`
+        struct compound_operator {
+            struct add : lexy::transparent_production {
+                static constexpr auto rule  = LEXY_LIT("+=");
+                static constexpr auto value = lexy::constant(ArithmeticOperator::plus);
+            };
+            struct subtract : lexy::transparent_production {
+                static constexpr auto rule  = LEXY_LIT("-=");
+                static constexpr auto value = lexy::constant(ArithmeticOperator::minus);
+            };
+            static constexpr auto rule  = dsl::p<add> | dsl::p<subtract>;
+            static constexpr auto value = lexy::forward<ArithmeticOperator>;
+        };
         struct assignment_rule {
             static constexpr auto rule = [] {
-                return dsl::p<simple_selection_rule> + dsl::p<ws> + dsl::lit_c<'='> + dsl::p<ws> + dsl::p<term_with_identifiers_expr>;
+                auto assigns = dsl::lit_c<'='> >> dsl::p<ws> + dsl::p<term_with_identifiers_expr>;
+                return dsl::p<simple_selection_rule> + dsl::p<ws> + (assigns | dsl::p<compound_operator> >> dsl::p<ws> + dsl::p<term_with_identifiers_expr>);
             }();
-            static constexpr auto value = lexy::construct<Update::Assignment>;
+            static constexpr auto value = lexy::callback<Update::Assignment>(
+                [](SimpleSelection&& target, TermWithIdentifiers&& value) -> Update::Assignment {
+                    return {.target = move(target), .value = move(value)};
+                },
+                [](SimpleSelection&& target, ArithmeticOperator op, TermWithIdentifiers&& value) -> Update::Assignment {
+                    TOIBinaryArithmetic sum{TermWithIdentifiers{AutoString8(target.column.identifier)}, op, move(value)};
+                    return {.target = move(target), .value = TermWithIdentifiers{TOIArithmeticOperation{.value = move(sum)}}};
+                }
+            );
         };
         struct assignment_list {
             static constexpr auto rule  = dsl::list(dsl::p<assignment_rule> + dsl::p<ws>, dsl::sep(dsl::lit_c<','> >> dsl::p<ws>));
@@ -2418,36 +2473,31 @@ namespace cql::parsers {
                 []() { return true; }
             );
         };
-        struct select_transform {
-            struct json : lexy::transparent_production {
-                static constexpr auto rule  = kw_json;
-                static constexpr auto value = lexy::constant(Select::Transform::JSON);
-            };
-            struct distinct : lexy::transparent_production {
-                static constexpr auto rule  = kw_distinct;
-                static constexpr auto value = lexy::constant(Select::Transform::UNIQUE);
-            };
-            // @note json/distinct are column names, not transforms, when immediately followed by ','
-            static constexpr auto rule = dsl::opt(
-                dsl::peek(kw_json + dsl::peek_not(dsl::lit_c<','>)) >> dsl::p<json> | dsl::peek(kw_distinct + dsl::peek_not(dsl::lit_c<','>)) >> dsl::p<distinct>
+        // @note json/distinct are column names, not modifiers, when immediately followed by ','
+        struct select_json {
+            static constexpr auto rule  = dsl::opt(dsl::peek(kw_json + dsl::peek_not(dsl::lit_c<','>)) >> kw_json);
+            static constexpr auto value = lexy::callback<bool>(
+                [](lexy::nullopt) { return false; },
+                []() { return true; }
             );
-            static constexpr auto value = lexy::callback<Optional<Select::Transform>>(
-                [](lexy::nullopt) -> Optional<Select::Transform> { return {}; },
-                [](Select::Transform t) -> Optional<Select::Transform> { return t; }
-            );
+        };
+        struct select_distinct {
+            static constexpr auto rule  = dsl::opt(dsl::peek(kw_distinct + dsl::peek_not(dsl::lit_c<','>)) >> kw_distinct);
+            static constexpr auto value = select_json::value;
         };
         struct select_stmt {
             static constexpr auto rule = [] {
                 auto key = kw_select;
-                return dsl::peek(key) >> key + dsl::p<ws> + dsl::p<select_transform> + dsl::p<ws> + dsl::p<select_clause> + dsl::p<ws> + kw_from + dsl::p<ws> + dsl::p<table_name> + dsl::p<ws> + dsl::opt(dsl::p<where_clause>) + dsl::p<ws> + dsl::opt(dsl::p<group_by_clause>) + dsl::p<ws> + dsl::opt(dsl::p<order_by_clause>) + dsl::p<ws> + dsl::opt(kw_per >> dsl::p<ws> + kw_partition + dsl::p<ws> + kw_limit + dsl::p<ws> + dsl::p<per_partition_limit_value>) + dsl::p<ws> + dsl::opt(kw_limit >> dsl::p<ws> + dsl::p<limit_value>) + dsl::p<ws> + dsl::p<allow_filtering_clause>;
+                return dsl::peek(key) >> key + dsl::p<ws> + dsl::p<select_json> + dsl::p<ws> + dsl::p<select_distinct> + dsl::p<ws> + dsl::p<select_clause> + dsl::p<ws> + kw_from + dsl::p<ws> + dsl::p<table_name> + dsl::p<ws> + dsl::opt(dsl::p<where_clause>) + dsl::p<ws> + dsl::opt(dsl::p<group_by_clause>) + dsl::p<ws> + dsl::opt(dsl::p<order_by_clause>) + dsl::p<ws> + dsl::opt(kw_per >> dsl::p<ws> + kw_partition + dsl::p<ws> + kw_limit + dsl::p<ws> + dsl::p<per_partition_limit_value>) + dsl::p<ws> + dsl::opt(kw_limit >> dsl::p<ws> + dsl::p<limit_value>) + dsl::p<ws> + dsl::p<allow_filtering_clause>;
             }();
             static constexpr auto value = lexy::callback<Select>(
-                [](Optional<Select::Transform>&& transform, Select::SelectClause&& sel, TableName&& from,
+                [](bool json, bool distinct, Select::SelectClause&& sel, TableName&& from,
                    auto&&... rest) -> Select {
                     Select s;
-                    s.transform = move(transform);
-                    s.select    = move(sel);
-                    s.from      = move(from);
+                    s.json     = json;
+                    s.distinct = distinct;
+                    s.select   = move(sel);
+                    s.from     = move(from);
 
                     auto process = [&](auto&& arg) {
                         using T = Decay<decltype(arg)>;
@@ -2888,7 +2938,7 @@ namespace cql::parsers {
         struct statement {
             static constexpr auto rule = [] {
                 auto stmt = dsl::p<use_stmt> | dsl::p<create_keyspace_stmt> | dsl::p<alter_keyspace_stmt> | dsl::p<drop_keyspace_stmt> | dsl::p<create_table_stmt> | dsl::p<create_index_stmt> | dsl::p<drop_index_stmt> | dsl::p<create_type_stmt> | dsl::p<alter_type_stmt> | dsl::p<drop_type_stmt> | dsl::p<alter_table_stmt> | dsl::p<drop_table_stmt> | dsl::p<truncate_stmt> | dsl::p<batch_stmt> | dsl::p<insert_stmt> | dsl::p<update_stmt> | dsl::p<delete_stmt> | dsl::p<select_stmt> | dsl::p<create_role_stmt> | dsl::p<create_user_stmt> | dsl::p<alter_role_stmt> | dsl::p<alter_user_stmt> | dsl::p<drop_role_stmt> | dsl::p<drop_user_stmt> | dsl::p<permission_grant_stmt> | dsl::p<role_grant_stmt> | dsl::p<list_roles_stmt> | dsl::p<list_permissions_stmt>;
-                return dsl::p<ws> + stmt + dsl::p<ws> + (dsl::lit_c<';'> | dsl::eof);
+                return dsl::p<ws> + stmt + dsl::p<ws> + dsl::while_(dsl::lit_c<';'> >> dsl::p<ws>) + dsl::eof;
             }();
 
             static constexpr auto value = lexy::callback<Statement>(
@@ -2967,6 +3017,15 @@ namespace cql::parsers {
             static constexpr auto value = lexy::noop;
         };
 
+        // `ALTER TABLE ... ALTER c TYPE t`, or `ALTER TYPE ... ALTER f TYPE t`
+        struct type_change_stmt {
+            static constexpr auto rule = [] {
+                auto change = dsl::ascii::space + kw_alter + dsl::p<ws> + dsl::p<identifier> + dsl::p<ws> + kw_type + word_end;
+                return dsl::p<ws> + kw_alter + dsl::p<ws> + (kw_table | kw_type) + skip_to(change);
+            }();
+            static constexpr auto value = lexy::noop;
+        };
+
         // `ORDER BY ... ANN OF`
         struct vector_search_stmt {
             static constexpr auto rule = [] {
@@ -2995,6 +3054,9 @@ namespace cql::parsers {
         }
         if (lexy::match<grammar::vector_search_stmt>(input)) {
             return UNSUPPORTED_VECTOR_SEARCH;
+        }
+        if (lexy::match<grammar::type_change_stmt>(input)) {
+            return UNSUPPORTED_TYPE_CHANGES;
         }
         if (lexy::match<grammar::custom_type_stmt>(input)) {
             return UNSUPPORTED_CUSTOM_TYPES;

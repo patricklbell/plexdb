@@ -14,6 +14,7 @@ import cql.engine.execute.evaluator;
 import cql.engine.execute.paging;
 import cql.engine.result;
 import cql.engine.schema;
+import cql.engine.tracing;
 import cql.language.statements;
 
 using namespace plexdb;
@@ -32,7 +33,7 @@ export namespace cql::engine {
 
     // runs a SELECT, delivering one page of its rows to `sink` within the read transaction `tx`
     coroutine::Task<ExecutionResult> execute_select(
-        const LocalNode& node, const schema::Schema& schema, pager::ReadHandle tx, const Select& stmt, EvalContext ctx,
-        String8 current_keyspace, RowSink sink, PageRequest page = {}
+        const LocalNode& node, const RecentTraces& traces, const schema::Schema& schema, pager::ReadHandle tx,
+        const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink, PageRequest page = {}
     );
 }

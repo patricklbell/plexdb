@@ -113,3 +113,25 @@ TEST_CASE("a negated duration keeps its value", "[cql.engine][restrictions]") {
     exec(d, "INSERT INTO ks.t (k, d) VALUES (0, -P1DT1H);");
     CHECK(select_text(d, "SELECT d FROM ks.t;") == "0mo-1d-3600000000000ns");
 }
+
+TEST_CASE("relations no clause supports are rejected", "[cql.engine][restrictions]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int, c int, l list<int>, m map<text, int>, PRIMARY KEY (k, c));");
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE k = 1 AND c != 5;").message == "Unsupported \"!=\" relation: c != 5");
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(k) != 5;").kind == engine::FailureKind::Invalid);
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE m['a'] != 5 ALLOW FILTERING;").message == "Unsupported \"!=\" relation: m['a'] != 5");
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE l[0] = 1 ALLOW FILTERING;").message == "Indexes on list entries (l[index] = value) are not currently supported.");
+}
+
+TEST_CASE("a token relation compares with a token", "[cql.engine][restrictions]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (a int, b int, PRIMARY KEY ((a, b)));");
+    exec(d, "INSERT INTO ks.t (a, b) VALUES (1, 2);");
+    CHECK(select_text(d, "SELECT a FROM ks.t WHERE token(a, b) = token(1, 2);") == "1");
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(a, b) > token(1);").message == "Invalid number of arguments in call to function system.token: 2 required but 1 provided");
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(a, b) > token(1, 'a');").message == "Type error: 'a' cannot be passed as argument 1 of function system.token of type int");
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(a, b) > 'a';").kind == engine::FailureKind::Invalid);
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(a, b) > 99999999999999999999;").kind == engine::FailureKind::Invalid);
+}

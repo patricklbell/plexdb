@@ -10,6 +10,7 @@ import plexdb.coroutine;
 import plexdb.pager;
 
 import cql.engine.schema;
+import cql.engine.tracing;
 
 using namespace plexdb;
 
@@ -79,6 +80,7 @@ export namespace cql::engine {
         SchemaVersions          schemas;
         LocalNode               node;
         MonotonicTimestampClock timestamp_clock;
+        RecentTraces            traces;
     };
 
     // The version a read transaction begun now sees. Unlike `pin`, it never includes a schema

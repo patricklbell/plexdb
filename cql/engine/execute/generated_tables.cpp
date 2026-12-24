@@ -103,7 +103,45 @@ namespace cql::engine {
         }
     }
 
-    DynamicArray<Row> generate_rows(const LocalNode& node, const schema::Schema& schema, const schema::Table& tbl) {
+    static void trace_session_rows(const LocalNode& node, const RecentTraces& traces, const schema::Table& tbl, DynamicArray<Row>& out) {
+        using S = spec::system_traces::sessions;
+        for (const TraceSession& session : traces.sessions) {
+            DynamicMap<NestedColumnValue, NestedColumnValue> parameters;
+            for (const auto& [name, value] : session.parameters) {
+                insert(parameters, NestedColumnValue{text(name)}, NestedColumnValue{text(value)});
+            }
+            Row row                  = row_store::empty_row(tbl);
+            row[S::session_id]       = ColumnValue{session.id};
+            row[S::client]           = address_of(node);
+            row[S::command]          = text("QUERY");
+            row[S::coordinator]      = address_of(node);
+            row[S::coordinator_port] = ColumnValue{S32(node.native_port)};
+            row[S::duration]         = ColumnValue{session.duration_us};
+            row[S::parameters]       = ColumnValue{move(parameters)};
+            row[S::request]          = text(session.request);
+            row[S::started_at]       = ColumnValue{session.started_at_ms};
+            push_back(out, move(row));
+        }
+    }
+
+    static void trace_event_rows(const LocalNode& node, const RecentTraces& traces, const schema::Table& tbl, DynamicArray<Row>& out) {
+        using E = spec::system_traces::events;
+        for (const TraceSession& session : traces.sessions) {
+            for (const TraceEvent& event : session.events) {
+                Row row                = row_store::empty_row(tbl);
+                row[E::session_id]     = ColumnValue{session.id};
+                row[E::event_id]       = ColumnValue{event.id};
+                row[E::activity]       = text(event.activity);
+                row[E::source]         = address_of(node);
+                row[E::source_elapsed] = ColumnValue{event.elapsed_us};
+                row[E::source_port]    = ColumnValue{S32(node.native_port)};
+                row[E::thread]         = text("native");
+                push_back(out, move(row));
+            }
+        }
+    }
+
+    DynamicArray<Row> generate_rows(const LocalNode& node, const RecentTraces& traces, const schema::Schema& schema, const schema::Table& tbl) {
         DynamicArray<Row> rows;
         switch (tbl.builtin) {
             case spec::system::local::TABLE:
@@ -116,6 +154,12 @@ namespace cql::engine {
             case spec::system_virtual_schema::tables::TABLE:
             case spec::system_virtual_schema::columns::TABLE:
                 virtual_schema_rows(schema, tbl, rows);
+                break;
+            case spec::system_traces::sessions::TABLE:
+                trace_session_rows(node, traces, tbl, rows);
+                break;
+            case spec::system_traces::events::TABLE:
+                trace_event_rows(node, traces, tbl, rows);
                 break;
             default:
                 assert_true(false, "a generated table has no generator");

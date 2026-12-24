@@ -14,6 +14,13 @@ import plexdb.tcp;
 import cql.engine;
 import cql.log;
 import cql.lz4;
+import cql.native.connection;
+import cql.native.decode;
+import cql.native.encode;
+import cql.native.framing;
+import cql.native.protocol;
+import cql.native.request;
+import cql.native.session;
 import cql.prepared;
 
 namespace cql::native {

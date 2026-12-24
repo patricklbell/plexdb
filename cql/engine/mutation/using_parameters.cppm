@@ -16,8 +16,8 @@ export namespace cql::engine {
 
     bool has_timestamp(const UsingParameters& params);
 
-    Optional<AutoString8> ttl_error(const UsingParameters& params);
-    Optional<AutoString8> timestamp_error(const schema::Table& tbl, const UsingParameters& params);
+    // why `params` cannot apply to a write to `tbl`
+    Optional<AutoString8> parameters_error(const schema::Table& tbl, const UsingParameters& params);
 
     // what a statement writes into the header of each cell
     struct CellStamp {

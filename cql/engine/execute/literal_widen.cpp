@@ -74,15 +74,16 @@ namespace cql {
 
     // Accumulates decimal digit characters into a big-endian magnitude via repeated
     // multiply-by-10-add-digit, tracking scale from digits seen after '.' and any exponent.
-    static Decimal decimal_from_chars(const char* s, const char* end) {
-        const char* p   = s;
+    Optional<Decimal> decimal_from_string(String8 s) {
+        const char* p   = s.data;
+        const char* end = s.data + s.length;
         bool        neg = false;
         if (p < end && (*p == '-' || *p == '+')) {
             neg = (*p == '-');
             p++;
         }
         DynamicArray<U8> digits;
-        S32              scale    = 0;
+        S64              scale    = 0;
         bool             seen_dot = false;
         for (; p < end; p++) {
             char c = *p;
@@ -117,20 +118,20 @@ namespace cql {
                 scale++;
             }
         }
-        S32 exp = 0;
         if (p < end) {
-            bool exp_neg = false;
-            if (p < end && (*p == '-' || *p == '+')) {
-                exp_neg = (*p == '-');
+            bool exponent_negative = *p == '-';
+            if (*p == '-' || *p == '+') {
                 p++;
             }
-            S32 e = 0;
+            S64 exponent = 0;
             for (; p < end; p++) {
-                e = e * 10 + (*p - '0');
+                exponent = min(exponent * 10 + (*p - '0'), S64(MAX_U32));
             }
-            exp = exp_neg ? -e : e;
+            scale -= exponent_negative ? -exponent : exponent;
         }
-        scale -= exp;
+        if (scale < S64(MIN_S32) || scale > S64(MAX_S32)) {
+            return {};
+        }
         U64 start = 0;
         while (start < digits.length && digits.ptr[start] == 0) {
             start++;
@@ -141,17 +142,19 @@ namespace cql {
         if (digits.length - start > 0) {
             os::memory_copy(unscaled.magnitude.ptr, digits.ptr + start, digits.length - start);
         }
-        return Decimal{scale, move(unscaled)};
+        return Decimal{.scale = S32(scale), .unscaled = move(unscaled)};
     }
 
-    Decimal decimal_from_f64(F64 v) {
+    Optional<Decimal> decimal_from_f64(F64 v) {
+        if (!__builtin_isfinite(v)) {
+            return {};
+        }
         char buf[64];
         auto res = std::to_chars(buf, buf + sizeof(buf), v);
-        return decimal_from_chars(buf, res.ptr);
+        return decimal_from_string(String8(buf, U64(res.ptr - buf)));
     }
 
-    // Standard colon-hex form with at most one "::" compression run. Does not support the
-    // embedded-IPv4 suffix form (e.g. "::ffff:192.168.1.1").
+    // colon-hex form with at most one "::" compression run
     static bool parse_ipv6(String8 s, U8 out[16]) {
         U16 groups[8]   = {};
         U32 n_groups    = 0;
@@ -166,6 +169,16 @@ namespace cql {
         while (i < s.length) {
             if (n_groups >= 8) {
                 return false;
+            }
+            String8 rest(s.data + i, s.length - i);
+            if (find(rest, '.') && !find(rest, ':')) {
+                Optional<os::IPv4Address> tail = net::parse_ipv4(rest);
+                if (!tail || n_groups > 6) {
+                    return false;
+                }
+                groups[n_groups++] = U16((tail->octets[0] << 8) | tail->octets[1]);
+                groups[n_groups++] = U16((tail->octets[2] << 8) | tail->octets[3]);
+                break;
             }
             U32 val     = 0;
             U32 ndigits = 0;
@@ -265,7 +278,7 @@ namespace cql {
     }
 
     // howard Hinnant's days_from_civil, proleptic Gregorian
-    S64 days_from_civil(S64 y, U32 m, U32 d) {
+    static S64 days_from_civil(S64 y, U32 m, U32 d) {
         y -= m <= 2 ? 1 : 0;
         S64 era = (y >= 0 ? y : y - 399) / 400;
         U64 yoe = U64(y - era * 400);
@@ -335,9 +348,15 @@ namespace cql {
         return neg ? -S64(*v) : S64(*v);
     }
 
-    static Optional<S64> parse_civil_date(Cursor& c) {
+    static U32 days_in_month(U64 year, U64 month) {
+        constexpr U8 DAYS[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        bool         leap   = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        return DAYS[month - 1] + (month == 2 && leap ? 1 : 0);
+    }
+
+    static Optional<S64> parse_civil_date(Cursor& c, U64 max_year_digits) {
         bool          neg  = take(c, '-');
-        Optional<U64> year = take_digits(c, 1, 9);
+        Optional<U64> year = take_digits(c, 1, max_year_digits);
         if (!year || !take(c, '-')) {
             return {};
         }
@@ -346,7 +365,7 @@ namespace cql {
             return {};
         }
         Optional<U64> day = take_digits(c, 1, 2);
-        if (!day || *day < 1 || *day > 31) {
+        if (!day || *day < 1 || *day > days_in_month(*year, *month)) {
             return {};
         }
         return days_from_civil(neg ? -S64(*year) : S64(*year), U32(*month), U32(*day));
@@ -360,7 +379,7 @@ namespace cql {
             return S32(U32(*raw));
         }
         Cursor        c{s.data, s.data + s.length};
-        Optional<S64> days = parse_civil_date(c);
+        Optional<S64> days = parse_civil_date(c, 9);
         if (!days || !at_end(c) || *days < -DATE_EPOCH_OFFSET_DAYS || *days >= DATE_EPOCH_OFFSET_DAYS) {
             return {};
         }
@@ -422,7 +441,7 @@ namespace cql {
             return raw;
         }
         Cursor        c{s.data, s.data + s.length};
-        Optional<S64> days = parse_civil_date(c);
+        Optional<S64> days = parse_civil_date(c, 4);
         if (!days) {
             return {};
         }
@@ -434,9 +453,11 @@ namespace cql {
             }
             ms += *ns / 1'000'000;
         }
-        // zone: Z, or +hh[:]mm / -hh[:]mm, optionally after a space
+        // zone: Z, UTC, GMT, or +hh[[:]mm] / -hh[[:]mm], optionally after a space
         take(c, ' ');
-        if (take(c, 'Z') || take(c, 'z')) {
+        String8 zone(c.p, U64(c.end - c.p));
+        if (zone == "Z" || zone == "z" || zone == "UTC" || zone == "GMT") {
+            c.p = c.end;
         } else if (c.p != c.end && (*c.p == '+' || *c.p == '-')) {
             bool neg = *c.p == '-';
             c.p++;

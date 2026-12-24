@@ -5,17 +5,21 @@ import plexdb.dynamic.tagged_union;
 import plexdb.tagged_union;
 
 import cql.column_types;
+import cql.language.types;
 
 using namespace cql::column_types;
 
 namespace cql {
     static AutoString8 constant_text(const Literal& constant) {
-        return visit(constant.value, []<typename T>(const T& v) -> AutoString8 {
+        return visit(constant.value, [&]<typename T>(const T& v) -> AutoString8 {
             if constexpr (SameAs<T, AutoString8>) {
                 return "'"_as + v + "'";
             } else if constexpr (SameAs<T, S64>) {
                 return plexdb::to_str(v);
             } else if constexpr (SameAs<T, F64>) {
+                if (constant.digits.length > 0) {
+                    return constant.digits;
+                }
                 AutoString8 text  = fmt("%g", v);
                 bool        whole = v > -1e6 && v < 1e6 && v == F64(S64(v));
                 return whole ? text + ".0" : move(text);
@@ -65,6 +69,8 @@ namespace cql {
                     push_back(fields, field.first + ": " + term_text(field.second));
                 }
                 return "{"_as + join(fields, ", ") + "}";
+            } else if constexpr (SameAs<T, TypeHint>) {
+                return "("_as + to_str(v.type) + ")" + term_text(v.operand);
             } else {
                 return "?"_as;
             }

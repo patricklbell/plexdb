@@ -480,7 +480,7 @@ namespace cql::schema {
                 }
                 out.do_durable_writes = get<bool>(vc.value);
             } else {
-                return {{}, Error::InvalidOptions, "Unknown option in keyspace WITH"};
+                return {{}, Error::SyntaxOptions, "Unknown property in keyspace WITH"};
             }
         }
         return {out};

@@ -130,3 +130,44 @@ TEST_CASE("an invalid value or condition is reported before a missing key column
     CHECK(contains(String8(failure_of(d, "UPDATE ks.t SET v = 'B' WHERE k = 0 IF v CONTAINS 'A';").message), "Cannot use CONTAINS"));
     CHECK(contains(String8(failure_of(d, "INSERT INTO ks.t (k, t) VALUES (1, '1:2');").message), "PRIMARY KEY part c"));
 }
+
+TEST_CASE("+= and -= add to and subtract from a column", "[cql.engine][mutations]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, l list<int>, s set<int>);");
+    exec(d, "UPDATE ks.t SET l += [1, 2], s += {3, 4} WHERE k = 0;");
+    exec(d, "UPDATE ks.t SET l += [1, 5], s -= {3} WHERE k = 0;");
+    exec(d, "UPDATE ks.t SET l -= [1] WHERE k = 0;");
+    CHECK(select_text(d, "SELECT l, s FROM ks.t;") == "[2, 5], {4}");
+    exec(d, "CREATE TABLE ks.c (k int PRIMARY KEY, n counter);");
+    exec(d, "UPDATE ks.c SET n += 5 WHERE k = 0;");
+    exec(d, "UPDATE ks.c SET n -= 2 WHERE k = 0;");
+    CHECK(select_text(d, "SELECT n FROM ks.c;") == "3");
+}
+
+TEST_CASE("only a list takes elements at its front", "[cql.engine][mutations]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, l list<int>, s set<int>, m map<int, int>);");
+    exec(d, "UPDATE ks.t SET l = [1] + l WHERE k = 0;");
+    CHECK(failure_of(d, "UPDATE ks.t SET s = {1} + s WHERE k = 0;").kind == engine::FailureKind::Invalid);
+    CHECK(failure_of(d, "UPDATE ks.t SET m = {1: 1} + m WHERE k = 0;").kind == engine::FailureKind::Invalid);
+}
+
+TEST_CASE("a TTL is rejected where it has no meaning", "[cql.engine][mutations]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
+    exec(d, "CREATE TABLE ks.c (k int PRIMARY KEY, n counter);");
+    CHECK(failure_of(d, "BEGIN BATCH USING TTL 5 INSERT INTO ks.t (k, v) VALUES (0, 1); APPLY BATCH;").message == "Global TTL on the BATCH statement is not supported.");
+    CHECK(failure_of(d, "UPDATE ks.c USING TTL 5 SET n = n + 1 WHERE k = 0;").message == "Cannot provide custom TTL for counter updates");
+    CHECK(failure_of(d, "DELETE FROM ks.t USING TTL 5 WHERE k = 0;").kind == engine::FailureKind::SyntaxError);
+}
+
+TEST_CASE("a batch's timestamp reaches a statement that sets its own TTL", "[cql.engine][mutations]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
+    exec(d, "BEGIN BATCH USING TIMESTAMP 7 INSERT INTO ks.t (k, v) VALUES (0, 1) USING TTL 1000; APPLY BATCH;");
+    CHECK(select_text(d, "SELECT writetime(v) FROM ks.t;") == "7");
+}

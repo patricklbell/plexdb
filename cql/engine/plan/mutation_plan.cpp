@@ -209,6 +209,10 @@ namespace cql::planner {
         if (removes && !form.col_on_left) {
             return fail("Subtraction with a collection on the right is not supported: "_as + col.name);
         }
+        // @note only a list has a front to add to
+        if (adds && !form.col_on_left && !type_matches_tag<type::List>(col.type.value)) {
+            return fail("Invalid operation ("_as + col.name + " = " + assigned_text(*form.other) + " + " + col.name + ") for non list column " + col.name);
+        }
         Evaluated evaluated = evaluate(*form.other, ctx);
         if (is_unset(evaluated) || is_null(evaluated)) {
             return unchanged();
@@ -222,8 +226,7 @@ namespace cql::planner {
         if (removes) {
             return change_to(Remove{.elements = move(*elements)});
         }
-        // @note only a list has a front to add to
-        if (!form.col_on_left && type_matches_tag<type::List>(col.type.value)) {
+        if (!form.col_on_left) {
             return change_to(Prepend{.elements = move(*elements)});
         }
         return change_to(Append{.elements = move(*elements)});
