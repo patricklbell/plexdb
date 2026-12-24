@@ -78,6 +78,7 @@ export namespace plexdb {
 
     // The first index at or after `from` holding `c`.
     Optional<U64> find(const String8& str, char c, U64 from = 0);
+    Optional<U64> find(String8 haystack, String8 needle);
     bool          contains(String8 haystack, String8 needle);
     bool          starts_with(String8 str, String8 prefix);
     // The bytes [from, to) of `str`, which the result points into.

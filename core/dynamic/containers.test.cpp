@@ -14,3 +14,29 @@ TEST_CASE("remove_value keeps the order of the other elements", "[plexdb.dynamic
     remove_value(names, String8("missing"));
     CHECK(names.length == 2);
 }
+
+TEST_CASE("DynamicSet holds each key once until it is removed", "[containers][dynamicset]") {
+    DynamicSet<U64> set;
+    CHECK_FALSE(contains(set, 0_u64));
+    CHECK_FALSE(remove(set, 0_u64));
+
+    for (U64 i = 0; i < 100; i++) {
+        CHECK(insert(set, i));
+    }
+    CHECK_FALSE(insert(set, 7_u64));
+    CHECK(length(set) == 100);
+
+    for (U64 i = 0; i < 100; i += 2) {
+        CHECK(remove(set, i));
+    }
+    CHECK(length(set) == 50);
+    for (U64 i = 0; i < 100; i++) {
+        CHECK(contains(set, i) == (i % 2 == 1));
+    }
+}
+
+TEST_CASE("join puts the separator between the parts only", "[containers][string]") {
+    CHECK(join(DynamicArray<AutoString8>{}, ", ") == "");
+    CHECK(join(DynamicArray<String8>{"a"}, ", ") == "a");
+    CHECK(join(DynamicArray<AutoString8>{AutoString8("a"), AutoString8(""), AutoString8("c")}, ", ") == "a, , c");
+}

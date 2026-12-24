@@ -313,6 +313,19 @@ export namespace plexdb {
         return *(arr.ptr + idx);
     }
 
+    template<typename T, typename Size>
+        requires requires(const T& part) { String8(part); }
+    AutoString8 join(const DynamicArray<T, Size>& parts, String8 separator) {
+        AutoString8 out;
+        for (Size i = 0; i < parts.length; i++) {
+            if (i > 0) {
+                out += separator;
+            }
+            out += String8(parts[i]);
+        }
+        return out;
+    }
+
     // ========================================================================
     // map
     // ========================================================================
@@ -650,6 +663,8 @@ export namespace plexdb {
         using Key = K;
         DynamicArray<DynamicArray<K>> slots;
 
+        DynamicSet() = default;
+
         struct Iterator {
             DynamicSet<K>* set      = nullptr;
             U64            slot_idx = 0;
@@ -833,6 +848,18 @@ export namespace plexdb {
     bool contains(const DynamicSet<K>& set, const K& key) {
         U64 slot_idx, key_idx;
         return find_slot(set, key, slot_idx, key_idx);
+    }
+
+    template<typename K>
+    bool remove(DynamicSet<K>& set, const K& key) {
+        U64 slot_idx, key_idx;
+        if (!find_slot(set, key, slot_idx, key_idx)) {
+            return false;
+        }
+        DynamicArray<K>& bucket = set.slots[slot_idx];
+        bucket[key_idx]         = move(bucket[bucket.length - 1]);
+        pop_back(bucket);
+        return true;
     }
 
     template<typename K>

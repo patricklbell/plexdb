@@ -94,23 +94,17 @@ namespace plexdb {
         return String8{str.data + from, to - from};
     }
 
+    Optional<U64> find(String8 haystack, String8 needle) {
+        for (U64 i = 0; i + needle.length <= haystack.length; i++) {
+            if (slice(haystack, i, i + needle.length) == needle) {
+                return i;
+            }
+        }
+        return {};
+    }
+
     bool contains(String8 haystack, String8 needle) {
-        if (needle.length > haystack.length) {
-            return false;
-        }
-        for (U64 i = 0; i <= haystack.length - needle.length; i++) {
-            bool match = true;
-            for (U64 j = 0; j < needle.length; j++) {
-                if (haystack.data[i + j] != needle.data[j]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                return true;
-            }
-        }
-        return false;
+        return bool(find(haystack, needle));
     }
 
     AutoString8::AutoString8()

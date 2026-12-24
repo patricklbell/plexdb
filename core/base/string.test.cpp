@@ -221,3 +221,12 @@ TEST_CASE("find, slice and starts_with stay within the string", "[plexdb.string]
     CHECK(starts_with(key, ""));
     CHECK_FALSE(starts_with(String8("data"), "data/"));
 }
+
+TEST_CASE("find gives the first position of a substring", "[plexdb.string]") {
+    CHECK(*find(String8("abcabc"), String8("bc")) == 1);
+    CHECK(*find(String8("abc"), String8("abc")) == 0);
+    CHECK(*find(String8("abc"), String8("")) == 0);
+    CHECK_FALSE(find(String8("abc"), String8("abd")));
+    CHECK_FALSE(find(String8("a"), String8("ab")));
+    CHECK(contains(String8("abc"), String8("c")));
+}
