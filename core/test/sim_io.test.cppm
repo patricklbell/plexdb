@@ -33,6 +33,12 @@ export {
         Optional<U64>    resize; // the new size
     };
 
+    // an op the disk was given: a write or resize, or a sync of the file
+    struct SimOp {
+        bool     is_sync = false;
+        SimWrite write;
+    };
+
     // thrown by the op a disk stops at
     struct SimStopped {};
 
@@ -45,6 +51,8 @@ export {
     struct SimDisk {
         DynamicArray<SimFile>  files;
         DynamicArray<SimWrite> pending;
+        DynamicArray<SimOp>    history; // every op, when `records`
+        bool                   records  = false;
         U64                    ops      = 0;
         U64                    crash_at = MAX_U64;
         U64                    stop_at  = MAX_U64;
@@ -60,6 +68,27 @@ export {
 
     // a crash after every op so far, if none was captured
     void finish(SimDisk & disk);
+
+    // ========================================================================
+    // every failure at one op
+    //   Replay a history op by op with `apply_op`; before each, the functions below give what a new
+    //   process could find had the old one ended there. They are numbered, so a loop covers them all.
+    // ========================================================================
+    // also what the process finds if the old one simply ended, with power on
+    SimDisk copy_files(const SimDisk& disk);
+    void    apply_op(SimDisk & disk, const SimOp& op);
+
+    // Power was lost: none or all of the pending writes reached the disk, or, for each write, it
+    // alone did, all others did, or they did with it torn or replaced by garbage.
+    U64     power_loss_count(const SimDisk& disk);
+    SimDisk after_power_loss(const SimDisk& disk, U64 outcome);
+
+    // `op` failed, which ends the process, and power stayed on.
+    // - a write was applied up to its middle, or not at all
+    // - a sync left some or all of what it should have written only in the cache, where reads find
+    //   it, and later syncs report success without writing it
+    U64     failed_op_count(const SimDisk& before, const SimOp& op);
+    SimDisk after_failed_op(const SimDisk& before, const SimOp& op, U64 outcome);
 
     // @note the disk must outlive the context
     aio::FileIOContext sim_io_context(SimDisk * disk);

@@ -22,6 +22,8 @@ extra conditions, only the simpler, weaker statement is given.
 - A2. A completed `fsync` or `fdatasync` means the file's contents and size survive power loss, and
   synced data is never altered afterwards except as covered by G6. Nothing is assumed of a write
   or resize before that: a crash may keep it, drop it, reorder it or leave garbage in its place.
+  Nor is anything assumed after a failed sync: the file may read as if it had succeeded, and later
+  syncs report success, without the data being durable.
 - A3. The directory containing `<db>` already exists durably. The server syncs it after creating
   its files and before using them, but not its ancestors.
 

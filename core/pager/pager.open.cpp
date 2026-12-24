@@ -77,25 +77,6 @@ namespace plexdb::pager {
         co_await aio::file_sync(io, storage.db);
     }
 
-    // Whether a format() stopped before its header was whole. Nothing is committed before then, so
-    // the WAL files are exactly as it created them.
-    static coroutine::Task<bool> creation_interrupted(Storage& storage, U64 page_size) {
-        if (aio::file_size(*storage.io, storage.db) > FIRST_BITSET_PAGE * page_size) {
-            co_return false;
-        }
-        for (U64 i = 0; i < storage.wals.cap; i++) {
-            Wal& wal = storage.wals[i];
-            if (co_await wal::load(wal, *storage.io, page_size) != wal::LoadResult::Loaded) {
-                co_return false;
-            }
-            bool as_created = wal.header.generation == i + 1 && wal.next_seq == 0;
-            if (!as_created || wal.header.database_id != storage.wals[0].header.database_id) {
-                co_return false;
-            }
-        }
-        co_return true;
-    }
-
     // @note zeroed past the end of a shorter file
     static coroutine::Task<Header> read_header(Storage& storage) {
         Header header{};
@@ -106,6 +87,30 @@ namespace plexdb::pager {
 
     static bool header_valid(const Header& header) {
         return header.magic == HEADER_MAGIC && header.version == HEADER_CURRENT_VERSION && header.checksum == header_checksum(header);
+    }
+
+    // Whether a format() may have stopped before its last sync. Nothing was committed since then, so
+    // the WAL files are exactly as it created them, and formatting again loses nothing.
+    // @note `header` may be valid: a failed sync can leave it readable but not durable
+    static coroutine::Task<bool> creation_interrupted(Storage& storage, const Header& header, U64 page_size) {
+        if (aio::file_size(*storage.io, storage.db) > FIRST_BITSET_PAGE * page_size) {
+            co_return false;
+        }
+        if (header_valid(header) && header.wal_count != storage.wals.cap) {
+            co_return false;
+        }
+        for (U64 i = 0; i < storage.wals.cap; i++) {
+            Wal& wal = storage.wals[i];
+            if (co_await wal::load(wal, *storage.io, page_size) != wal::LoadResult::Loaded) {
+                co_return false;
+            }
+            U64  database_id = header_valid(header) ? header.database_id : storage.wals[0].header.database_id;
+            bool as_created  = wal.header.generation == i + 1 && wal.next_seq == 0;
+            if (!as_created || wal.header.database_id != database_id) {
+                co_return false;
+            }
+        }
+        co_return true;
     }
 
     static void require_header(const Header& header, U64 wal_count) {
@@ -121,6 +126,28 @@ namespace plexdb::pager {
             co_await wal::read_frame(wal, *storage.io, pair.first, pair.second, buf.ptr);
             U64 db_start = storage.page_size * pair.first;
             co_await aio::file_write(*storage.io, storage.db, Rng1U64{.start = db_start, .end = db_start + storage.page_size}, buf.ptr);
+        }
+    }
+
+    // Commits everything in `from` to `to` again.
+    static coroutine::Task<> copy_commits(Storage& storage, Wal& from, Wal& to) {
+        constexpr U64                COPY_PAGES = 64;
+        U64                          page_size  = storage.page_size;
+        UniquePtr<U8>                data{os::allocate(COPY_PAGES * page_size)};
+        DynamicArray<wal::PageWrite> writes;
+        U64                          copied = 0;
+        for (auto& pair : from.wal_index) {
+            U8* page = data.ptr + writes.length * page_size;
+            co_await wal::read_frame(from, *storage.io, pair.first, pair.second, page);
+            push_back(writes, wal::PageWrite{.page_idx = pair.first, .data = page});
+            copied++;
+            TArrayView<const wal::PageWrite> batch{writes.ptr, writes.length};
+            if (copied == length(from.wal_index)) {
+                co_await wal::commit(to, *storage.io, batch);
+            } else if (writes.length == COPY_PAGES) {
+                co_await wal::append_frames(to, *storage.io, batch);
+                clear(writes);
+            }
         }
     }
 
@@ -145,20 +172,40 @@ namespace plexdb::pager {
             return storage.wals[a].header.generation < storage.wals[b].header.generation;
         });
 
-        bool needs_sync = false;
+        U32 written = 0; // how many of them, up to the last one holding commits
         for (U32 i = 0; i < order.cap; i++) {
-            Wal& wal = storage.wals[order[i]];
             // @note each reset moves a file past every file's generation, so two never share one
             assert_true_always(
-                i == 0 || storage.wals[order[i - 1]].header.generation != wal.header.generation,
+                i == 0 || storage.wals[order[i - 1]].header.generation != storage.wals[order[i]].header.generation,
                 "WAL is corrupt: two WAL files have the same generation"
             );
-            if (length(wal.wal_index) > 0) {
-                co_await replay(storage, wal);
-                needs_sync = true;
+            if (length(storage.wals[order[i]].wal_index) > 0) {
+                written = i + 1;
             }
         }
-        if (needs_sync) {
+        for (U32 i = 0; i + 1 < written; i++) {
+            co_await replay(storage, storage.wals[order[i]]);
+        }
+        if (written > 1) {
+            co_await aio::file_sync(io, storage.db);
+        }
+
+        // @note if an earlier process stopped because a sync failed, the last commits may be readable
+        // but not durable, and syncing again would not tell. They need a durable copy before the db
+        // file holds any of them. A lone WAL has nowhere to copy them
+        if (written > 0) {
+            Wal& last = storage.wals[order[written - 1]];
+            if (order.cap > 1) {
+                U32 spare_at = written > 1 ? 0 : 1; // empty, or replayed above
+                U32 spare    = order[spare_at];
+                co_await wal::reset(storage.wals[spare], io, next_generation(storage));
+                co_await copy_commits(storage, last, storage.wals[spare]);
+                for (U32 i = spare_at; i + 1 < order.cap; i++) {
+                    order[i] = order[i + 1];
+                }
+                order[order.cap - 1] = spare; // the newest now
+            }
+            co_await replay(storage, last);
             co_await aio::file_sync(io, storage.db);
         }
 
@@ -185,8 +232,9 @@ namespace plexdb::pager {
         bool   created = aio::file_size(io, options.db) == 0;
         Header header{};
         if (!created) {
-            header  = co_await read_header(p.storage);
-            created = !header_valid(header) && co_await creation_interrupted(p.storage, config.page_size);
+            header        = co_await read_header(p.storage);
+            U64 page_size = header_valid(header) ? header.page_size : config.page_size;
+            created       = co_await creation_interrupted(p.storage, header, page_size);
         }
         if (created) {
             co_await format(p.storage, config.page_size);
