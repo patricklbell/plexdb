@@ -7,11 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "existing tag to build and attach packages to"
-        required: true
+        description: "existing tag to build and attach packages to (empty = build this ref without publishing)"
+        required: false
+        default: ""
 
 env:
-  TAG: ${{ inputs.tag || github.ref_name }}
+  TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || 'v0.0.0-test' }}
 
 jobs:
   build:
@@ -28,14 +29,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install dependencies
         run: |
           sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
           sudo apt-get update
-          sudo apt-get install -y ninja-build liburing-dev clang-19 clang-tools-19 \
-            libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+          sudo apt-get install -y ninja-build liburing-dev clang-19 clang-tools-19
 
       - name: Configure
         run: |
@@ -45,15 +45,31 @@ jobs:
             -DCMAKE_C_COMPILER=clang-19 \
             -DCMAKE_CXX_SCAN_FOR_MODULES=ON \
             -DBUILD_SHARED_LIBS=OFF \
+            -DPLEXDB_ENABLE_PLUGINS=ON \
             -DPLEXDB_BUILD_SODIUM=ON
 
       - name: Build
         run: ninja -C build
 
+      - name: Restore static gRPC
+        id: grpc
+        uses: actions/cache@v4
+        with:
+          path: grpc-static
+          key: grpc-static-${{ matrix.arch }}-${{ hashFiles('plugins/otel/build_grpc.sh') }}
+
+      - name: Build static gRPC
+        if: steps.grpc.outputs.cache-hit != 'true'
+        env:
+          CC: clang-19
+          CXX: clang++-19
+        run: plugins/otel/build_grpc.sh grpc-static
+
       - name: Build OTLP plugin
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=clang++-19 -DCMAKE_C_COMPILER=clang-19
+            -DCMAKE_CXX_COMPILER=clang++-19 -DCMAKE_C_COMPILER=clang-19 \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/grpc-static"
           ninja -C build
         working-directory: plugins/otel
 
@@ -105,6 +121,7 @@ jobs:
           mkdir -p "$topdir/SOURCES" "$topdir/BUILD" "$topdir/RPMS" "$topdir/SPECS" "$topdir/BUILDROOT"
           cp plexdb-cql-linux-${{ matrix.arch }}               "$topdir/SOURCES/plexdb_cql_server"
           cp plexdb-keyvalue-linux-${{ matrix.arch }}          "$topdir/SOURCES/plexdb_keyvalue_server"
+          cp libplexdb_otel_plugin-linux-${{ matrix.arch }}.so "$topdir/SOURCES/libplexdb_otel_plugin.so"
           rpmbuild -bb packaging/rpm/plexdb.spec \
             --define "_topdir $topdir" \
             --define "plexdb_version $version" \
@@ -158,6 +175,7 @@ jobs:
 
   release:
     needs: [build, package-rpm, package-deb]
+    if: github.event_name == 'push' || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -10,6 +10,9 @@ import plexdb.os.core;
 import plexdb.os.thread;
 
 namespace plexdb::plugin {
+    // constinit: a preloaded plugin registers before this binary's static initialisers run
+    constinit std::atomic<bool> has_consumers = false;
+
 #ifdef PLEXDB_ENABLE_PLUGINS
     constexpr unsigned MAX_CONSUMERS = 16;
     constexpr unsigned MAX_PRODUCERS = 32;
@@ -139,6 +142,7 @@ namespace plexdb::plugin {
             return;
         }
         consumers[consumer_count++] = {fn, ctx};
+        has_consumers.store(true, std::memory_order_release);
 
         for (unsigned i = 0; i < producer_count; ++i) {
             PlexdbLogEvent e{};
@@ -160,6 +164,7 @@ namespace plexdb::plugin {
         for (unsigned i = 0; i < consumer_count; ++i) {
             if (consumers[i].fn == fn && consumers[i].ctx == ctx) {
                 consumers[i] = consumers[--consumer_count];
+                has_consumers.store(consumer_count != 0, std::memory_order_release);
                 return;
             }
         }

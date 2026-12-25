@@ -190,29 +190,6 @@ namespace {
     }
 
     // ============================================================================
-    // consumer callback
-    // ============================================================================
-    void on_event(const PlexdbLogEvent* event, void* ctx) {
-        auto* s = static_cast<OtelState*>(ctx);
-        switch (event->type) {
-            case PLEXDB_LOG_PRODUCER_REGISTERED:
-                handle_producer_registered(s, event->producer_registered.producer_id, event->producer_registered.name);
-                break;
-            case PLEXDB_LOG_STAT_META:
-                handle_stat_meta(s, event->stat_meta.producer_id, event->stat_meta.stat_id, event->stat_meta.stat_type, event->stat_meta.name);
-                break;
-            case PLEXDB_LOG_STAT:
-                handle_stat(s, event->stat.producer_id, event->stat.stat_id, event->stat.value);
-                break;
-            case PLEXDB_LOG_MESSAGE:
-                handle_message(s, event->message.producer_id, event->message.level, event->message.text, event->message.text_len, event->message.message_id);
-                break;
-            default:
-                break;
-        }
-    }
-
-    // ============================================================================
     // lifecycle
     // ============================================================================
     OtelState* otel_init() {
@@ -285,20 +262,45 @@ namespace {
         delete s;
     }
 
+    // ============================================================================
+    // consumer callback
+    // ============================================================================
+    void stop();
+
+    // @note called one event at a time. The exporter starts on the first event rather than in the
+    // library constructor, which can run before gRPC's own static initialisers.
+    void on_event(const PlexdbLogEvent* event, void*) {
+        if (!g_state) {
+            g_state = otel_init();
+            std::atexit(stop);
+        }
+        auto* s = g_state;
+        switch (event->type) {
+            case PLEXDB_LOG_PRODUCER_REGISTERED:
+                handle_producer_registered(s, event->producer_registered.producer_id, event->producer_registered.name);
+                break;
+            case PLEXDB_LOG_STAT_META:
+                handle_stat_meta(s, event->stat_meta.producer_id, event->stat_meta.stat_id, event->stat_meta.stat_type, event->stat_meta.name);
+                break;
+            case PLEXDB_LOG_STAT:
+                handle_stat(s, event->stat.producer_id, event->stat.stat_id, event->stat.value);
+                break;
+            case PLEXDB_LOG_MESSAGE:
+                handle_message(s, event->message.producer_id, event->message.level, event->message.text, event->message.text_len, event->message.message_id);
+                break;
+            default:
+                break;
+        }
+    }
+
+    void stop() {
+        plexdb_plugin_unregister_consumer(on_event, nullptr);
+        otel_fini(g_state);
+        g_state = nullptr;
+    }
+
 }
 
 __attribute__((constructor)) static void init() {
-    g_state = otel_init();
-    if (g_state) {
-        plexdb_plugin_register_consumer(on_event, g_state);
-    }
-}
-
-__attribute__((destructor)) static void fini() {
-    if (!g_state) {
-        return;
-    }
-    plexdb_plugin_unregister_consumer(on_event, g_state);
-    otel_fini(g_state);
-    g_state = nullptr;
+    plexdb_plugin_register_consumer(on_event, nullptr);
 }

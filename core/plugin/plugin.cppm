@@ -14,6 +14,8 @@ namespace plexdb::plugin {
     void internal_unregister_stat(uint32_t producer_id, uint32_t stat_id);
     // Safe from any thread: consumers are called one event at a time.
     void dispatch(const PlexdbLogEvent& event);
+    // False until a consumer registers, so that events take no lock when nothing listens.
+    extern std::atomic<bool> has_consumers;
 }
 
 export namespace plexdb::plugin {
@@ -142,6 +144,9 @@ export namespace plexdb::plugin {
     inline void message(const Producer& producer, Level level, const String8& text) {
         if constexpr (enabled) {
             ensure_registered(producer);
+            if (!has_consumers.load(std::memory_order_acquire)) {
+                return;
+            }
             PlexdbLogEvent e{};
             e.type    = PLEXDB_LOG_MESSAGE;
             e.message = {producer.id.load(std::memory_order_acquire), static_cast<uint32_t>(level), text.data, text.length, nullptr, 0};
@@ -152,6 +157,9 @@ export namespace plexdb::plugin {
     inline void message(const Producer& producer, Level level, const String8& text, const String8& message_id) {
         if constexpr (enabled) {
             ensure_registered(producer);
+            if (!has_consumers.load(std::memory_order_acquire)) {
+                return;
+            }
             PlexdbLogEvent e{};
             e.type    = PLEXDB_LOG_MESSAGE;
             e.message = {producer.id.load(std::memory_order_acquire), static_cast<uint32_t>(level), text.data, text.length, message_id.data, message_id.length};
@@ -170,6 +178,9 @@ export namespace plexdb::plugin {
     inline void stat(const Stat& s, int64_t value) {
         if constexpr (enabled) {
             ensure_registered(s);
+            if (!has_consumers.load(std::memory_order_acquire)) {
+                return;
+            }
             PlexdbLogEvent e{};
             e.type = PLEXDB_LOG_STAT;
             e.stat = {s.producer->id.load(std::memory_order_acquire), s.id.load(std::memory_order_acquire), value};

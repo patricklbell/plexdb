@@ -17,6 +17,10 @@ set(WITH_FUNC_TESTS       OFF CACHE BOOL "" FORCE)
 set(OPENTELEMETRY_INSTALL OFF CACHE BOOL "" FORCE)
 set(WITH_ABI_VERSION_1    OFF CACHE BOOL "" FORCE)
 set(WITH_ABI_VERSION_2    ON  CACHE BOOL "" FORCE)
+# otherwise the OTLP message libraries are shared, and would have to ship beside the plugin
+set(BUILD_SHARED_LIBS     OFF CACHE BOOL "" FORCE)
+# FindProtobuf does not link the Abseil libraries a static Protobuf needs
+set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ON)
 
 # @todo let parent define targets or use installed version
 include(FetchContent)
@@ -49,3 +53,13 @@ target_link_libraries(plexdb_otel_plugin
         opentelemetry_exporter_otlp_grpc_log
         opentelemetry_resources
 )
+
+# The plugin is preloaded, so an exported symbol of a library linked into it would replace the
+# server's own (BoringSSL over OpenSSL).
+target_link_options(plexdb_otel_plugin
+    PRIVATE
+        -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map
+        -Wl,--gc-sections
+        $<$<CONFIG:Release>:-s>
+)
+set_target_properties(plexdb_otel_plugin PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/exports.map)
