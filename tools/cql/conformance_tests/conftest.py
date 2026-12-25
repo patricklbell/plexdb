@@ -237,7 +237,7 @@ class ServerManager:
         # The server keeps its WAL beside the database as <db>.wal1 and <db>.wal2.
         if not self._db:
             return
-        for path in (self._db, self._db + ".wal1", self._db + ".wal2", self._db + ".auth"):
+        for path in (self._db, self._db + ".wal1", self._db + ".wal2", self._db + ".pid", self._db + ".auth"):
             if os.path.exists(path):
                 os.remove(path)
 

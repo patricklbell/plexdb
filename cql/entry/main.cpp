@@ -168,13 +168,6 @@ int main(int argc, char* argv[]) {
         println("TLS enabled");
     }
 
-    String8 pid_file_path = "plexdb_cql_server.pid";
-    {
-        os::File    pid_file{os::file_open(pid_file_path, os::AccessFlags(os::READ | os::WRITE | os::TRUNCATE))};
-        AutoString8 pid_str = to_str(os::get_process_info()->pid);
-        os::file_write(pid_file, {.start = 0, .end = pid_str.length}, pid_str.c_str);
-    }
-
     os::Poll io_poll{};
     {
         threads::Scope                           scratch = threads::scratch();
@@ -182,6 +175,10 @@ int main(int argc, char* argv[]) {
         auto [file_io_ctx, file_io_consumer] = create_file_io_context(file_io_resource, *scratch.arena, io_poll, file_budget_override);
 
         os::File db_file{os::file_open(db_path)};
+        if (!db_file) {
+            println("error: cannot open \"", db_path, "\"");
+            return 1;
+        }
         if (!os::file_try_lock(db_file)) {
             println("error: database \"", db_path, "\" is in use by another process");
             return 1;
@@ -189,6 +186,17 @@ int main(int argc, char* argv[]) {
 
         os::File wal1{os::file_open(db_path + ".wal1"_as)};
         os::File wal2{os::file_open(db_path + ".wal2"_as)};
+        if (!wal1 || !wal2) {
+            println("error: cannot open the WAL files of \"", db_path, "\"");
+            return 1;
+        }
+        AutoString8 pid_file_path = db_path + ".pid"_as;
+        {
+            os::File    pid_file{os::file_open(pid_file_path, os::AccessFlags(os::READ | os::WRITE | os::TRUNCATE))};
+            AutoString8 pid_str = to_str(os::get_process_info()->pid);
+            os::file_write(pid_file, {.start = 0, .end = pid_str.length}, pid_str.c_str);
+        }
+
         os::file_try_disable_cow(wal1);
         os::file_try_disable_cow(wal2);
         // @note before opening: a durable database header must never name a WAL file whose directory
@@ -235,11 +243,11 @@ int main(int argc, char* argv[]) {
         }
 
         aio::run(io_poll, pager::close(pager), file_io_consumer);
+        os::file_delete(pid_file_path);
     }
 
     println("shutting down");
 
-    os::file_delete(pid_file_path);
     return 0;
 }
 
