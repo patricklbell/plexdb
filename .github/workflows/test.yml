@@ -168,7 +168,6 @@ jobs:
 
   cql-conformance:
     needs: test
-    if: github.event_name == 'push'
     uses: ./.github/workflows/cql-conformance.yml
 
   # The README badge reads badge.json from the cql-status branch and links to its matrix.
@@ -202,10 +201,8 @@ jobs:
 
   cql-driver-tests:
     needs: test
-    if: github.event_name == 'push'
     uses: ./.github/workflows/cql-driver-tests.yml
 
   keyvalue-conformance:
     needs: test
-    if: github.event_name == 'push'
     uses: ./.github/workflows/keyvalue-conformance.yml
