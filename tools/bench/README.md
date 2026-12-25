@@ -114,6 +114,10 @@ Results are **not** auto-committed. `run.sh` always writes to
 only); `--update-baseline` writes/overwrites `baseline/<slug>.json`, which
 you commit by hand when you want it tracked.
 
+`report.py` draws the committed baseline as the graph on the `cql-status` branch. CI only draws it;
+benchmarks never run there. The bench dir must be on a real disk: with the default under `/tmp`,
+often a tmpfs, syncs cost nothing.
+
 ## Remote / multi-machine use
 
 No daemon, no registration step. `remote_run.sh <user@host>` just needs the

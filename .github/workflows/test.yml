@@ -191,7 +191,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 tools/cql/conformance_tests/status_matrix.py cql-conformance.xml "$RUNNER_TEMP/out"
-          cat "$RUNNER_TEMP/out/README.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/bench/report.py tools/bench/baseline/amd-ryzen-5-9600x-6-core-12t.json "$RUNNER_TEMP/out"
           cd "$RUNNER_TEMP/out"
           git init -q -b cql-status
           git add .

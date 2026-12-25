@@ -21,6 +21,7 @@
 #     that one message. Tests of the `vector` type itself still run. Cassandra 6 features are
 #     deferred too, but conftest.py skips them by their new_to_cassandra_6 fixture instead.
 #     @todo re-enable each subsystem's entries when it lands.
+#     The reason starts with the subsystem's name, which status_matrix.py groups by.
 
 # (1) permissive parser
 alter_test.py::testDoubleWith    # permissive parser: accepts `ALTER KEYSPACE WITH WITH ...`
@@ -30,55 +31,55 @@ create_test.py::testDoubleWith   # permissive parser: accepts `CREATE KEYSPACE W
 insert_invalidate_sized_records_test.py::testsingleValueClustering    # stored keys are capped at 386 bytes, below Cassandra's 64 KiB, until keys can overflow onto their own pages
 
 # (3) deferred subsystem: materialized views
-cassandra_tests/view_    # materialized views not implemented
-user_types_test.py::testAlteringUserTypeNestedWithinSetWithView    # creates a materialized view
-keywords_test.py::test$    # creates a materialized view of every unreserved keyword
+cassandra_tests/view_    # materialized views: not implemented
+user_types_test.py::testAlteringUserTypeNestedWithinSetWithView    # materialized views: creates a materialized view
+keywords_test.py::test$    # materialized views: creates a materialized view of every unreserved keyword
 
 # (3) deferred subsystem: vector search
-functions/vector_fcts_test.py        # similarity_* functions
-cassandra_tests/vector_local_test.py # ANN queries
-cassandra_tests/vector_type_test.py  # ANN queries
-vector_update_delete_test.py         # ANN queries
-vector_invalid_query_test.py::test_cannot_query_empty_vector_column    # ANN query validation
-vector_invalid_query_test.py::test_cannot_query_wrong_number_of_dimensions    # ANN query validation
-vector_invalid_query_test.py::test_multi_vector_orderings_not_allowed    # ANN query validation
-vector_invalid_query_test.py::test_descending_vector_ordering_is_not_allowed    # ANN query validation
-vector_invalid_query_test.py::test_vector_ordering_is_not_allowed_with_clustering_ordering    # ANN query validation
-vector_invalid_query_test.py::test_vector_ordering_is_not_allowed_without_index    # ANN query validation
-vector_invalid_query_test.py::test_invalid_column_name_with_ann    # ANN query validation
-vector_invalid_query_test.py::test_cannot_perform_non_ann_query_on_vector_index    # ANN query validation
-vector_invalid_query_test.py::test_cannot_order_with_ann_on_non_vector_column    # ANN query validation
-vector_invalid_query_test.py::test_must_have_limit_specified_and_within_max_allowed    # ANN query validation
-vector_invalid_query_test.py::test_cannot_have_aggregation_on_ann_query    # ANN query validation
-vector_invalid_query_test.py::test_multiple_vector_columns_in_query_fail_correctly    # ANN query validation
-vector_invalid_query_test.py::test_ann_ordering_not_allowed_without_index_where_indexed_column_exists_in_query    # ANN query validation
-vector_invalid_query_test.py::test_cannot_post_filter_on_non_indexed_column_with_ann_ordering    # ANN query validation
-vector_invalid_query_test.py::test_cannot_have_per_partition_limit_with_ann_ordering    # ANN query validation
-vector_invalid_query_test.py::test_cannot_create_index_on_non_float_vector    # ANN query validation
+functions/vector_fcts_test.py        # vector search: similarity_* functions
+cassandra_tests/vector_local_test.py # vector search: ANN queries
+cassandra_tests/vector_type_test.py  # vector search: ANN queries
+vector_update_delete_test.py         # vector search: ANN queries
+vector_invalid_query_test.py::test_cannot_query_empty_vector_column    # vector search: ANN query validation
+vector_invalid_query_test.py::test_cannot_query_wrong_number_of_dimensions    # vector search: ANN query validation
+vector_invalid_query_test.py::test_multi_vector_orderings_not_allowed    # vector search: ANN query validation
+vector_invalid_query_test.py::test_descending_vector_ordering_is_not_allowed    # vector search: ANN query validation
+vector_invalid_query_test.py::test_vector_ordering_is_not_allowed_with_clustering_ordering    # vector search: ANN query validation
+vector_invalid_query_test.py::test_vector_ordering_is_not_allowed_without_index    # vector search: ANN query validation
+vector_invalid_query_test.py::test_invalid_column_name_with_ann    # vector search: ANN query validation
+vector_invalid_query_test.py::test_cannot_perform_non_ann_query_on_vector_index    # vector search: ANN query validation
+vector_invalid_query_test.py::test_cannot_order_with_ann_on_non_vector_column    # vector search: ANN query validation
+vector_invalid_query_test.py::test_must_have_limit_specified_and_within_max_allowed    # vector search: ANN query validation
+vector_invalid_query_test.py::test_cannot_have_aggregation_on_ann_query    # vector search: ANN query validation
+vector_invalid_query_test.py::test_multiple_vector_columns_in_query_fail_correctly    # vector search: ANN query validation
+vector_invalid_query_test.py::test_ann_ordering_not_allowed_without_index_where_indexed_column_exists_in_query    # vector search: ANN query validation
+vector_invalid_query_test.py::test_cannot_post_filter_on_non_indexed_column_with_ann_ordering    # vector search: ANN query validation
+vector_invalid_query_test.py::test_cannot_have_per_partition_limit_with_ann_ordering    # vector search: ANN query validation
+vector_invalid_query_test.py::test_cannot_create_index_on_non_float_vector    # vector search: ANN query validation
 
 # (3) deferred subsystem: user-defined functions and aggregates
-validation/entities/uf_                                        # uf_test, uf_java_test, uf_types_test, uf_auth_test
-operations/aggregation_test.py::testAggregateWithFunctions     # creates functions
-operations/aggregation_test.py::testNonExistingOnes            # drops aggregates
-operations/aggregation_test.py::testNestedFunctions            # creates functions
-operations/aggregation_test.py::testSchemaChange               # creates functions and aggregates
-operations/aggregation_test.py::testDropStatements             # creates functions and aggregates
-operations/aggregation_test.py::testDropReferenced             # creates functions and aggregates
-operations/aggregation_test.py::testJavaAggregate              # all testJavaAggregate*
-operations/aggregation_test.py::testAggregatesReferencedInAggregates  # creates aggregates
-operations/aggregation_test.py::testCalledOnNullInput          # creates functions and aggregates
-operations/aggregation_test.py::testWrongStateType             # creates functions and aggregates
-operations/aggregation_test.py::testWrongKeyspace              # creates functions and aggregates
-operations/aggregation_test.py::testFunctionWithFrozen         # all testFunctionWithFrozen*Type
-operations/aggregation_test.py::testEmptyValues                # creates functions and aggregates
-operations/aggregation_test.py::testEmptyListAndNullInitcond   # creates functions and aggregates
-operations/aggregation_test.py::testOrReplaceOptionals         # creates functions and aggregates
-operations/aggregation_test.py::testRejectInvalidAggregateNamesOnCreation  # creates aggregates
-operations/select_test.py::testCreatingUDFWithSameNameAsBuiltin  # all four variants
-entities/collections_test.py::testMapOperation$                # creates functions
-entities/collections_test.py::testMapOperationWithIntKey       # creates functions
-selection/term_selection_test.py::testConstantFunctionArgs     # also covers ...Timeuuid
-selection/term_selection_test.py::testPreparedFunctionArgs     # creates functions
-selection/term_selection_test.py::testInsertUpdateDelete       # creates functions
-miscellaneous/pg_string_test.py::testPgStyleFunction           # creates a function
-miscellaneous/pg_string_test.py::testMarkerPgFail              # parses a function body
+validation/entities/uf_                                        # user-defined functions: uf_test, uf_java_test, uf_types_test, uf_auth_test
+operations/aggregation_test.py::testAggregateWithFunctions     # user-defined functions: creates functions
+operations/aggregation_test.py::testNonExistingOnes            # user-defined functions: drops aggregates
+operations/aggregation_test.py::testNestedFunctions            # user-defined functions: creates functions
+operations/aggregation_test.py::testSchemaChange               # user-defined functions: creates functions and aggregates
+operations/aggregation_test.py::testDropStatements             # user-defined functions: creates functions and aggregates
+operations/aggregation_test.py::testDropReferenced             # user-defined functions: creates functions and aggregates
+operations/aggregation_test.py::testJavaAggregate              # user-defined functions: all testJavaAggregate*
+operations/aggregation_test.py::testAggregatesReferencedInAggregates  # user-defined functions: creates aggregates
+operations/aggregation_test.py::testCalledOnNullInput          # user-defined functions: creates functions and aggregates
+operations/aggregation_test.py::testWrongStateType             # user-defined functions: creates functions and aggregates
+operations/aggregation_test.py::testWrongKeyspace              # user-defined functions: creates functions and aggregates
+operations/aggregation_test.py::testFunctionWithFrozen         # user-defined functions: all testFunctionWithFrozen*Type
+operations/aggregation_test.py::testEmptyValues                # user-defined functions: creates functions and aggregates
+operations/aggregation_test.py::testEmptyListAndNullInitcond   # user-defined functions: creates functions and aggregates
+operations/aggregation_test.py::testOrReplaceOptionals         # user-defined functions: creates functions and aggregates
+operations/aggregation_test.py::testRejectInvalidAggregateNamesOnCreation  # user-defined functions: creates aggregates
+operations/select_test.py::testCreatingUDFWithSameNameAsBuiltin  # user-defined functions: all four variants
+entities/collections_test.py::testMapOperation$                # user-defined functions: creates functions
+entities/collections_test.py::testMapOperationWithIntKey       # user-defined functions: creates functions
+selection/term_selection_test.py::testConstantFunctionArgs     # user-defined functions: also covers ...Timeuuid
+selection/term_selection_test.py::testPreparedFunctionArgs     # user-defined functions: creates functions
+selection/term_selection_test.py::testInsertUpdateDelete       # user-defined functions: creates functions
+miscellaneous/pg_string_test.py::testPgStyleFunction           # user-defined functions: creates a function
+miscellaneous/pg_string_test.py::testMarkerPgFail              # user-defined functions: parses a function body
