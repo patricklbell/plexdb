@@ -236,11 +236,22 @@ baseline = {
     "hostname": result["host"]["hostname"],
     "mode": result["mode"],
     "generated": result["timestamp"],
+    "setup": {
+        "commit": result["host"]["software"]["git_sha"],
+        "cassandra_image": "cassandra:5.0",
+        "ops": int(sys.argv[4]),
+        "threads": int(sys.argv[5]),
+        "reps": int(sys.argv[6]),
+        "cpus": sys.argv[7],
+        "cpu": result["host"]["cpu"]["model"],
+        "disk": result["host"]["storage"]["disk_model"],
+        "filesystem": result["host"]["storage"]["fs_type"],
+    },
     "targets": result["targets"],
 }
 json.dump(baseline, open(sys.argv[2], "w"), indent=2)
 print()
-' "$RESULT_FILE" "$BASELINE_FILE" "$SLUG"
+' "$RESULT_FILE" "$BASELINE_FILE" "$SLUG" "$OPS" "$THREADS" "$REPS" "$CPULIST"
     echo "Updated $BASELINE_FILE"
 fi
 
