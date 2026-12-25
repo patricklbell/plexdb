@@ -18,7 +18,6 @@ export namespace plexdb::uring {
         U32  available_ring_count;
     };
 
-    // @todo thread safe
     // a snapshot of the ring budget
     RingSettings get_ring_settings();
 

@@ -3,8 +3,6 @@ export module plexdb.os.sysinfo;
 import plexdb.base;
 
 export namespace plexdb::os {
-    // @todo thread safe
-
     // ========================================================================
     // system info
     // ========================================================================

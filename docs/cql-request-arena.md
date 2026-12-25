@@ -71,7 +71,9 @@ every coroutine. The whole mechanism reuses idioms already in the tree:
    (`post_startup_loop`, `native.cppm:486-646`, `co_await`s
    `frame_handler` to completion — `native.cppm:600,636` — before reading
    the next frame), so one arena per connection, reset between frames, is
-   enough (no multiplexing; tracked in `TODO.md`).
+   enough.
+   @note this no longer holds: a connection's requests now run concurrently, so each needs an
+   arena of its own.
 
 2. *Backing is the existing `plexdb.arena` module.* `RequestArena` wraps
    `Arena arena(cap)` (`arena.cppm:36`), one page sized to the cap up

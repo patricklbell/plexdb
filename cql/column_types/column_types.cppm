@@ -183,7 +183,7 @@ export namespace cql::column_types {
     // ========================================================================
     struct NestedColumnValue; // @note forward declare for recursive collection types
 
-    // @todo support UDTs
+    // @note a tuple or user type is an array of its fields
     using ColumnValueBasicTypes = TypeList<
         AutoString8, S64, S32, S16, U8, F64, F32,
         Blob, UUID, Inet, VarInt, Decimal, Duration>;

@@ -1,9 +1,28 @@
-- Pager algorithm insert/delete should be modified for varlen key case to use two passes which avoids pre-emptive splitting
+- Pack small rows and trees into shared pages. Every row, static row and tree takes whole pages, so
+  most of each is unused. The cost is in the page cache (it counts pages), the db file, the WAL
+  (whole-page frames) and checkpoints.
+    - Measured: `cassandra-stress` with 400k rows of a few hundred bytes at most fills a 1.7 GB db
+      file. The default cache of 65536 pages holds a sixth of the rows; a cache that holds them all
+      raises random reads from 11.7k to 20k/s and cuts server CPU per read from 95 to 53 us.
+    - Rows: each is a `blob::create_paged_dynamic` page of its own
+      (`cql/engine/storage/rows.cpp`). Either store small rows inline as B-tree leaf values, with
+      large ones overflowing to a blob, or put rows in slotted heap pages addressed by (page, slot).
+      Inline saves the extra page read per row, but puts fewer rows in a leaf and moves rows on
+      splits, which index entries that point at a row's page must follow.
+    - Partitions with clustering keys: each has a B-tree of its own with a header page and a root
+      page, so a partition of one row takes three pages. Keep the header beside the partition entry,
+      and small partitions inline.
+    - Varlen internal nodes: the child array is sized for 1-byte keys and wastes most of the page;
+      store children beside their keys.
+    - Changes the storage format. Benchmark cache hit rate, file and WAL size, and point reads,
+      updates and partition scans, with rows of about 100 B, 1 KB and over a page.
+- Default page cache size from the memory available, not a fixed 65536 pages (`--page-cache-pages`)
+- B-tree insert/delete should be modified for varlen key case to use two passes which avoids pre-emptive splitting
 - BTree prefix optimization: extend the BTree API to avoid serializing the full key
     - Keys use the same serialization as column values, compared by a type-aware comparator policy on
-      `VarlenKeyPolicy` (`core/btree/btree.policy.cppm:84,98`). This deliberately gives up the
+      `VarlenKeyPolicy` (`core/btree/btree.policy.cppm`). This deliberately gives up the
       byte-lexicographic prefix optimizations, which plexdb does not implement today anyway
-      (separators are full key copies, `core/btree/btree.types.cppm:24`).
+      (separators are full key copies, `Header` in `core/btree/btree.types.cppm`).
     - Prefix compression (front-code shared leading bytes of adjacent leaf keys) and separator
       suffix truncation (store only the shortest distinguishing prefix in internal-node
       separators) both shrink internal nodes → higher fanout → shallower tree → fewer page
@@ -31,7 +50,8 @@
   (fixed-width proxy compared first, full comparator on tie). Gated on the same benchmarks as
   the prefix-optimization item; only worth the two-path complexity if a workload shows one
   policy is not uniformly best.
-- Proper prepared (and non-prepared) query caching
+- Cache parsed statements: EXECUTE parses the prepared query again each time
+  (`prepared::reparse`), and unprepared queries are never cached
 - Thread-per-shard: see `docs/multithreading-prep-plan.md`.
 - Pager commit pipeline:
     - flush failure poisons the pager instead of asserting on an I/O error
@@ -50,20 +70,10 @@
   ever times out, so clients never see ReadTimeout or WriteTimeout.
 - Avoid storing pager pointer per btree/blob
 - avoid allocation in iterator
-- immutability check for cql frozen type
 - COMPACT STORAGE: deprecated Cassandra 2.x wire format; currently accepted and ignored
 - @perf Patch-supplied diff for collection-index maintenance. `update_indexes` diffs
   old/new column values element-by-element (O(n+m) on the nested loop in
-  `engine.cpp`).
-- `CUSTOM INDEX ... USING '...'` (SASI/SAI) and per-index `WITH OPTIONS`.** SASI and SAI
-  are Cassandra-internal index implementations whose on-disk format and query semantics
-  are tied to specific JVM-side data structures. Replicating them duplicates the role of
-  the built-in B-tree index plus the collection indexes already in place, while adding
-  large surface area for a single test category. Return `Invalid` with a clear error
-  message and refuse the statement.
-
+  `cql/engine/storage/indexes.cpp`).
 
 # Dev notes
-- aio proper separation between ownership, caller passes ring/ctx and arena
 - Signal cannot interrupt in-progress `aio::run` startup calls (pager init, engine init) — the signal notifier fd is not registered with `io_poll` until the `aio::Interrupt` is created, so a signal during e.g. a slow WAL recovery queues but does not abort the operation
-- correlation or guarantees of primary key -> node mapping could improve conflict avoidance

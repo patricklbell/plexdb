@@ -25,6 +25,5 @@ export namespace cql::io {
     // @todo cover non-basic targets and string/blob->wide-type coercions; caller falls back to the byte path.
     Optional<ColumnValue> resolve_literal_scalar(const Literal& lit, const type::Type& cdtype);
 
-    // @todo cover tuple/UDT literals; caller falls back to the byte path.
     Optional<ColumnValue> resolve_evaluated(const Evaluated& eval, const type::Type& cdtype, const EvalContext& ctx);
 }
