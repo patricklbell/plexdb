@@ -1,5 +1,7 @@
 # PlexDB
 
+[![CQL conformance](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/patricklbell/plexdb/cql-status/badge.json)](https://github.com/patricklbell/plexdb/tree/cql-status)
+
 **PlexDB** is an experimental high-performance persistent and in-memory database.
 
 A common storage layer is provided which supports:
