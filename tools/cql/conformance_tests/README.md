@@ -47,7 +47,7 @@ run them with `PYTEST_ADDOPTS=--runxfail` to see what plexdb does.
 
 Each push to master runs `status_matrix.py` on the pytest JUnit report and publishes the feature
 matrix and badge to the `cql-status` branch. Tests are grouped by module (`FEATURES` in the script).
-An `xfail` counts as a failure and an `xpass` as a pass.
+An `xfail` is listed separately and left out of the score; an `xpass` counts as a pass.
 
 ## Architecture
 

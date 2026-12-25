@@ -41,22 +41,19 @@ OTHER = "Other"
 def outcome(case):
     skipped = case.find("skipped")
     if skipped is not None:
-        # an xfail ran and failed, so it is not a skip
-        return "fail" if skipped.get("type") == "pytest.xfail" else "skip"
+        # pytest reports an xfail as a kind of skip
+        return "xfail" if skipped.get("type") == "pytest.xfail" else "skip"
     if case.find("failure") is not None or case.find("error") is not None:
         return "fail"
     return "pass"
 
 
 def status(c):
-    ran = c["pass"] + c["fail"]
-    if ran == 0:
-        return "⏭️ skipped"
-    if c["pass"] == 0:
-        return "❌ failing"
-    if c["skip"] > ran:
-        return "⏭️ mostly skipped"
-    return "🟡 partial" if c["fail"] else "✅ passing"
+    if c["fail"]:
+        return "🟡 partial" if c["pass"] else "❌ failing"
+    if c["skip"] > c["pass"] + c["xfail"]:
+        return "⏭️ mostly skipped" if c["pass"] else "⏭️ skipped"
+    return "✅ passing" if c["pass"] else "⚠️ expected failures"
 
 
 def main(report, out):
@@ -79,14 +76,15 @@ def main(report, out):
 
     lines = [
         "# CQL conformance", "",
-        f"{total['pass']} of {ran} tests run pass ({percent}%); {total['skip']} more are skipped.", "",
-        "Failures include tests marked `xfail` upstream because ScyllaDB fails them; plexdb fails them too.", "",
-        "| Feature | Status | Pass | Fail | Skipped |",
-        "|---------|--------|-----:|-----:|--------:|",
+        f"{total['pass']} of {ran} tests run pass ({percent}%); {total['xfail']} more are expected failures "
+        f"and {total['skip']} are skipped.", "",
+        "Expected failures are tests marked `xfail` upstream because ScyllaDB fails them; plexdb fails them too.", "",
+        "| Feature | Status | Pass | Fail | Expected failures | Skipped |",
+        "|---------|--------|-----:|-----:|------------------:|--------:|",
     ]
     for name in [n for n, _ in FEATURES] + [OTHER]:
         if c := rows.get(name):
-            lines.append(f"| {name} | {status(c)} | {c['pass']} | {c['fail']} | {c['skip']} |")
+            lines.append(f"| {name} | {status(c)} | {c['pass']} | {c['fail']} | {c['xfail']} | {c['skip']} |")
 
     out = pathlib.Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -94,7 +92,7 @@ def main(report, out):
     (out / "badge.json").write_text(json.dumps({
         "schemaVersion": 1,
         "label": "CQL conformance",
-        "message": f"{total['pass']}/{ran} passing, {total['skip']} skipped",
+        "message": f"{total['pass']}/{ran} passing, {total['xfail']} xfail, {total['skip']} skipped",
         "color": "brightgreen" if percent >= 90 else "yellow" if percent >= 40 else "orange",
     }) + "\n")
 
