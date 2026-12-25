@@ -119,6 +119,26 @@ namespace plexdb::os {
         return INVALID_AIO_SLOT;
     }
 
+    static bool aio_in_flight(const AIOContext& ctx) {
+        for (U32 i = 0; i < ctx.max_ops; i++) {
+            if (ctx.in_use_ptr[i]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static const char* operation_name(const iocb& cb) {
+        switch (cb.aio_lio_opcode) {
+            case IOCB_CMD_PREAD:
+                return "file read";
+            case IOCB_CMD_PWRITE:
+                return "file write";
+            default:
+                return "file sync";
+        }
+    }
+
     static bool aio_submit_iocb(AIOContext& ctx, U32 slot) {
         iocb* cbp      = slot_ptr(ctx, slot);
         cbp->aio_flags = IOCB_FLAG_RESFD;
@@ -126,8 +146,12 @@ namespace plexdb::os {
         cbp->aio_data  = static_cast<U64>(slot);
 
         if (_io_submit(reinterpret_cast<aio_context_t>(ctx.ctx_ptr), 1, &cbp) != 1) {
-            assert_true_always(errno == EAGAIN, "file operation refused");
+            S64 error            = errno;
             ctx.in_use_ptr[slot] = false;
+            // @note only a completion makes the caller try again
+            if (error != EAGAIN || !aio_in_flight(ctx)) {
+                check_io(operation_name(*cbp), -error, 0);
+            }
             return false;
         }
         return true;
@@ -185,7 +209,7 @@ namespace plexdb::os {
         return aio_submit_iocb(ctx, U32(slot)) ? slot : INVALID_AIO_SLOT;
     }
 
-    U32 aio_collect_completions(AIOContext& ctx, AIOCompletion* out, U32 max_count) {
+    U32 aio_collect_completions(AIOContext& ctx, U64* out, U32 max_count) {
         // @todo loops rather than a single bounded _io_getevents call because
         // waiters were not getting wakeup and would hang forever.
         struct io_event events[64];
@@ -201,9 +225,11 @@ namespace plexdb::os {
                 break;
             }
             for (long i = 0; i < n; i++) {
-                U32 slot                = static_cast<U32>(events[i].data);
+                U32         slot = static_cast<U32>(events[i].data);
+                const iocb& cb   = *slot_ptr(ctx, slot);
+                check_io(operation_name(cb), events[i].res, S64(cb.aio_nbytes));
                 ctx.in_use_ptr[slot]    = false;
-                out[collected + U32(i)] = AIOCompletion{.token = U64(slot), .result = events[i].res};
+                out[collected + U32(i)] = slot;
             }
             collected += U32(n);
             if (U32(n) < to_collect) {
@@ -244,7 +270,7 @@ namespace plexdb::os {
         static_assert(false);
         return INVALID_AIO_SLOT;
     }
-    U32 aio_collect_completions([[maybe_unused]] AIOContext&, [[maybe_unused]] AIOCompletion*, [[maybe_unused]] U32) {
+    U32 aio_collect_completions([[maybe_unused]] AIOContext&, [[maybe_unused]] U64*, [[maybe_unused]] U32) {
         static_assert(false);
         return 0;
     }

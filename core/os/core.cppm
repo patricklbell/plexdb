@@ -1,3 +1,6 @@
+module;
+#include <source_location>
+
 export module plexdb.os.core;
 
 import plexdb.base;
@@ -136,6 +139,12 @@ export namespace plexdb::os {
         U64 byte_count;
     };
 
+    // Stops the process unless an operation did all it was asked. `result` is what it returned, or
+    // a negated errno.
+    // @note after a failed sync the kernel may have dropped the dirty pages, so neither trying again
+    // nor reporting the data durable is safe
+    void check_io(const char* operation, S64 result, S64 expected, std::source_location loc = std::source_location::current());
+
     Handle file_open(String8 path, AccessFlags flags = AccessFlags(READ | WRITE));
     Handle file_tmp(bool delete_on_close = true);
     void   file_close(Handle file);
@@ -176,31 +185,6 @@ export namespace plexdb::os {
             return !os::is_zero_handle(this->handle);
         }
     };
-
-    // ========================================================================
-    // async file I/O (Linux AIO fallback)
-    // ========================================================================
-    enum class AsyncFileError {
-        None,
-        IO,
-        Invalid,
-        Cancelled
-    };
-    struct AsyncFileCtx;
-    AsyncFileCtx* async_file_ctx_create(U32 max_events);
-    void          async_file_ctx_destroy(AsyncFileCtx*);
-    bool          async_file_submit_read(AsyncFileCtx*, Handle file, U64 offset, U32 count, U8* buf, U64 token);
-    bool          async_file_submit_write(AsyncFileCtx*, Handle file, U64 offset, U32 count, const U8* buf, U64 token);
-    bool          async_file_submit_sync(AsyncFileCtx*, Handle file, U64 token);
-    bool          async_file_submit_flush(AsyncFileCtx*);
-    struct AsyncFileEvent {
-        AsyncFileError error;
-        U64            token;
-        U32            bytes;
-    };
-    U32    async_file_drain(AsyncFileCtx*, AsyncFileEvent* out, U32 max);
-    void   async_file_wait_one(AsyncFileCtx*);
-    Handle async_file_wake_fd(AsyncFileCtx*);
 
     // ========================================================================
     // entropy

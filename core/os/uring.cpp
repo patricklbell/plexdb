@@ -502,9 +502,8 @@ namespace plexdb::uring {
                 case TYPE_FILE_READ: {
                     return CQE{
                         FileReadEvent{
-                                      .error      = error,
+                                      .result     = result,
                                       .buffer_idx = static_cast<U32>(data & 0xFFFFFFFF),
-                                      .bytes_read = static_cast<U32>(max(result, 0_s32)),
                                       .token      = data >> 32,
                                       }
                     };
@@ -512,18 +511,17 @@ namespace plexdb::uring {
                 case TYPE_FILE_WRITE: {
                     return CQE{
                         FileWriteEvent{
-                                       .error         = error,
-                                       .buffer_idx    = static_cast<U32>(data & 0xFFFFFFFF),
-                                       .bytes_written = static_cast<U32>(max(result, 0_s32)),
-                                       .token         = data >> 32,
+                                       .result     = result,
+                                       .buffer_idx = static_cast<U32>(data & 0xFFFFFFFF),
+                                       .token      = data >> 32,
                                        }
                     };
                 } break;
                 case TYPE_FILE_SYNC: {
                     return CQE{
                         FileSyncEvent{
-                                      .error = error,
-                                      .token = data,
+                                      .result = result,
+                                      .token  = data,
                                       }
                     };
                 } break;
