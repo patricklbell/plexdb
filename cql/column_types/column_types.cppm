@@ -13,6 +13,9 @@ export namespace cql::column_types {
     // value types
     // ========================================================================
     struct Null {};
+    // a zero-length value of a type whose values are otherwise never empty (not text or blob).
+    // Unlike null it is a value: it is written, read and returned as zero bytes
+    struct Empty {};
     // @note CQL native protocol [bytes] length -2 = UNSET; distinct from NULL — UNSET means
     // "no change" for INSERT/UPDATE assignments; NULL means "remove the value".
     struct Unset {};
@@ -20,44 +23,17 @@ export namespace cql::column_types {
         static constexpr U64 length = 16_u64;
         Array<U8, length>    value;
 
-        bool operator==(const UUID& o) const {
-            for (U64 i = 0; i < length; i++) {
-                if (value[i] != o.value[i]) {
-                    return false;
-                }
-            }
-            return true;
-        }
+        bool operator==(const UUID&) const = default;
     };
     struct Hex {
         DynamicArray<U8> value;
 
-        bool operator==(const Hex& o) const {
-            if (value.length != o.value.length) {
-                return false;
-            }
-            for (U64 i = 0; i < value.length; i++) {
-                if (value[i] != o.value[i]) {
-                    return false;
-                }
-            }
-            return true;
-        }
+        bool operator==(const Hex&) const = default;
     };
     struct Blob {
         DynamicArray<U8> value;
 
-        bool operator==(const Blob& o) const {
-            if (value.length != o.value.length) {
-                return false;
-            }
-            for (U64 i = 0; i < value.length; i++) {
-                if (value[i] != o.value[i]) {
-                    return false;
-                }
-            }
-            return true;
-        }
+        bool operator==(const Blob&) const = default;
     };
 
     struct Inet {
@@ -106,57 +82,30 @@ export namespace cql::column_types {
             return *this;
         }
         bool operator==(const Inet& o) const {
-            if (is_v6 != o.is_v6) {
-                return false;
-            }
-            if (is_v6) {
-                for (int i = 0; i < 16; i++) {
-                    if (v6[i] != o.v6[i]) {
-                        return false;
-                    }
-                }
-            } else {
-                for (int i = 0; i < 4; i++) {
-                    if (v4[i] != o.v4[i]) {
-                        return false;
-                    }
-                }
-            }
-            return true;
+            return is_v6 == o.is_v6 && (is_v6 ? v6 == o.v6 : v4 == o.v4);
         }
     };
 
     struct VarInt {
         bool             negative = false;
         DynamicArray<U8> magnitude; // big-endian bytes
-        bool             operator==(const VarInt& o) const {
-            if (negative != o.negative || magnitude.length != o.magnitude.length) {
-                return false;
-            }
-            for (U64 i = 0; i < magnitude.length; i++) {
-                if (magnitude[i] != o.magnitude[i]) {
-                    return false;
-                }
-            }
-            return true;
-        }
+
+        bool operator==(const VarInt&) const = default;
     };
 
     struct Decimal {
         S32    scale = 0;
         VarInt unscaled;
-        bool   operator==(const Decimal& o) const {
-            return scale == o.scale && unscaled == o.unscaled;
-        }
+
+        bool operator==(const Decimal&) const = default;
     };
 
     struct Duration {
-        S32  months      = 0;
-        S32  days        = 0;
-        S64  nanoseconds = 0;
-        bool operator==(const Duration& o) const {
-            return months == o.months && days == o.days && nanoseconds == o.nanoseconds;
-        }
+        S32 months      = 0;
+        S32 days        = 0;
+        S64 nanoseconds = 0;
+
+        bool operator==(const Duration&) const = default;
     };
 
     inline U64 hash(const UUID& uuid) {
@@ -234,7 +183,7 @@ export namespace cql::column_types {
     // ========================================================================
     struct NestedColumnValue; // @note forward declare for recursive collection types
 
-    // @todo support UDTs
+    // @note a tuple or user type is an array of its fields
     using ColumnValueBasicTypes = TypeList<
         AutoString8, S64, S32, S16, U8, F64, F32,
         Blob, UUID, Inet, VarInt, Decimal, Duration>;
@@ -244,7 +193,7 @@ export namespace cql::column_types {
             DynamicArray<NestedColumnValue>,
             DynamicSet<NestedColumnValue>,
             DynamicMap<NestedColumnValue, NestedColumnValue>>,
-        TypeList<Null>>;
+        TypeList<Null, Empty>>;
     using ColumnValue = ExpandTaggedUnion<ColumnValueTypes>;
 
     struct NestedColumnValue {
@@ -261,4 +210,6 @@ export namespace plexdb {
 
     String8     to_str(cql::column_types::Basic dtype);
     AutoString8 to_str(const cql::column_types::ColumnValue& value, cql::column_types::Basic dtype);
+    // as CQL writes it, e.g. `1mo2d3h`
+    AutoString8 to_str(const cql::column_types::Duration& d);
 }

@@ -38,25 +38,10 @@ cat /tmp/cql_logs/server.log
 | `-l` | List tests only | off |
 | `-L <dir>` | Write server stdout/stderr to `<dir>/server.log` | off |
 
-## Error categories
+## Skips and expected failures
 
-Tests fail when the server crashes on an `assert_not_implemented` or
-`assert_true_not_implemented` call. The conftest.py detects the crash, restarts
-the server, and the next test continues. The server log (`-L <dir>`) shows the
-assert message for each crash.
-
-Common assert messages (check `server.log`):
-
-| Assert message | Meaning | Fix area |
-|----------------|---------|----------|
-| `"clustering columns in standalone PRIMARY KEY"` | Clustering columns not yet supported | `schema.cpp` table creation |
-| `"PREPARE not implemented"` | Prepared statements not supported | `native.cppm` PREPARE handler |
-| `"frozen types"` | Frozen collection types not supported | `parsers.cpp` type grammar |
-| `"not implemented" at create_table` | Table options not supported | `schema.cpp` create_table |
-| `"only constant terms are supported"` | Non-constant terms (e.g. function calls) | `statements.cppm` |
-| `"composite partition key"` | Multi-column partition keys not supported | `schema.cpp` get_primary_key_col_idx |
-| `"not implemented" at Update/Delete/...` | Statement type not implemented | `engine.cpp` execute |
-| `"Failed to parse CQL"` | CQL syntax not handled by parser (non-crash) | `parsers/parsers.cpp` lexy grammar |
+`skiplist.txt` gives the reason for every skipped test. Tests upstream marks `xfail` fail on ScyllaDB;
+run them with `PYTEST_ADDOPTS=--runxfail` to see what plexdb does.
 
 ## Architecture
 
@@ -74,58 +59,3 @@ tools/cql/conformance_tests/
 Tests are fetched from `scylladb/scylladb` and placed in `scylla_cql_tests/`.
 The `conftest.py`, `util.py`, `nodetool.py` and `test_materialized_view.py` shims are copied
 into the test directory to provide the fixtures and helpers the upstream tests expect.
-
-## Automated agent workflow
-
-For agents working on improving CQL conformance pass rate:
-
-### 1. Identify the failure category
-
-```bash
-# Run a specific failing test with verbose output
-bash tools/cql/conformance_tests/run.sh -x -t "testInsert" -L /tmp/cql_logs
-cat /tmp/cql_logs/server.log
-```
-
-### 2. Focus on high-impact fixes
-
-Priority order:
-1. **Parser fixes** (`parsers.cpp`): Many tests fail because the CQL parser doesn't
-   handle certain syntax. Adding grammar rules unblocks whole categories of tests.
-2. **Engine features** (`engine.cpp`): Implement UPDATE, DELETE, ALTER TABLE, BATCH
-   to unblock data manipulation tests.
-3. **PREPARE support** (`native.cppm`): Many tests use prepared statements via the
-   cassandra-driver. Implementing PREPARE/EXECUTE enables parameterized queries.
-4. **WHERE clause** (`engine.cpp`): SELECT currently returns all rows. Adding WHERE
-   clause filtering enables most SELECT tests.
-
-### 3. Build and test cycle
-
-```bash
-# Build only the server (fast)
-ninja -C build plexdb_cql_server
-
-# Run the specific test you're fixing
-bash tools/cql/conformance_tests/run.sh -x -t "testName" -L /tmp/cql_logs
-
-# Check server logs for crash details
-cat /tmp/cql_logs/server.log
-
-# Run all tests to measure progress
-bash tools/cql/conformance_tests/run.sh
-
-# Run C++ unit tests to check for regressions
-./build/cql/cql_tests --skip-benchmarks "[cql.parser],[cql.tcp]"
-```
-
-### 4. Rules
-
-- **Never remove existing passing tests.** Run the C++ test suite after every change.
-- **Keep `assert_not_implemented` calls.** The server should crash with a meaningful
-  message when it encounters input it cannot handle. The conftest.py detects crashes
-  and restarts the server for each test. To fix a test, implement the feature so the
-  assert is no longer reached — do not convert asserts to error responses.
-- **Check `server.log` for crash reasons.** Use `-L /tmp/cql_logs` and read
-  `server.log` to see which assert fired for each failing test.
-- **Test with `--no-uring`.** There is a known io_uring async write issue; all
-  conformance tests run with `--no-uring` (set in `conftest.py`).

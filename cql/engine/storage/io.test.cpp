@@ -349,7 +349,7 @@ TEST_CASE("io to_str - inet ipv4", "[cql.engine.storage.io]") {
 
 TEST_CASE("io to_str - duration", "[cql.engine.storage.io]") {
     Duration d{.months = 2, .days = 3, .nanoseconds = 1000000LL};
-    REQUIRE(to_str(ColumnValue{d}, type::Basic::duration) == "2mo3d1000000ns");
+    REQUIRE(to_str(ColumnValue{d}, type::Basic::duration) == "2mo3d1ms");
 }
 
 TEST_CASE("Type equality", "[cql.types]") {
@@ -365,14 +365,14 @@ TEST_CASE("Type equality", "[cql.types]") {
     REQUIRE_FALSE(type::create_list(type::Basic::int_) == type::create_set(type::Basic::int_));
 }
 
-TEST_CASE("resolve_literal_scalar matches cast_write storage bytes", "[cql.engine.storage.io]") {
+TEST_CASE("resolve_literal_scalar and resolve_evaluated store the same bytes", "[cql.engine.storage.io]") {
     auto same_bytes = [](Literal lit, type::Type t) {
         Optional<ColumnValue> rv = resolve_literal_scalar(lit, t);
         REQUIRE(rv.has_value());
         Buffer b1;
         write_column_value(b1.data, *rv, t);
         Buffer b2;
-        write_evaluated_as_column_value(b2.data, Evaluated{lit}, t, EvalContext{});
+        write_column_value(b2.data, *resolve_evaluated(Evaluated{lit}, t, EvalContext{}), t);
         REQUIRE(b1.data.length == b2.data.length);
         for (U64 i = 0; i < b1.data.length; i++) {
             CHECK(b1.data[i] == b2.data[i]);
@@ -400,7 +400,9 @@ TEST_CASE("resolve_literal_scalar matches cast_write storage bytes", "[cql.engin
         u.value[i] = static_cast<U8>(i);
     }
     same_bytes(Literal{u}, type::create_basic(B::uuid));
-    same_bytes(Literal{u}, type::create_basic(B::timeuuid));
+    UUID tu     = u;
+    tu.value[6] = U8(0x10 | (tu.value[6] & 0x0f)); // a timeuuid is version 1
+    same_bytes(Literal{tu}, type::create_basic(B::timeuuid));
     Blob bl{};
     push_back(bl.value, static_cast<U8>(0xde));
     push_back(bl.value, static_cast<U8>(0xad));
@@ -416,8 +418,7 @@ TEST_CASE("resolve_literal_scalar matches cast_write storage bytes", "[cql.engin
                type::create_basic(B::duration));
 }
 
-// @note element types must be checked recursively, not just the outer container tag.
-TEST_CASE("can_write_evaluated_as_column_value validates collection literal elements", "[cql.engine.storage.io]") {
+TEST_CASE("resolve_evaluated rejects a collection literal with a mistyped element", "[cql.engine.storage.io]") {
     EvalContext ctx{};
 
     SECTION("list<int> literal with a mismatched element is rejected") {
@@ -426,7 +427,7 @@ TEST_CASE("can_write_evaluated_as_column_value validates collection literal elem
         push_back(lit.elements, Term{Literal{AutoString8("two")}});
         push_back(lit.elements, Term{Literal{S64(3)}});
         Evaluated eval = evaluate(Term{move(lit)}, ctx);
-        REQUIRE_FALSE(can_write_evaluated_as_column_value(eval, type::create_list(type::Basic::int_), ctx));
+        REQUIRE_FALSE(resolve_evaluated(eval, type::create_list(type::Basic::int_), ctx).has_value());
     }
 
     SECTION("well-typed list<int> literal is accepted") {
@@ -434,7 +435,7 @@ TEST_CASE("can_write_evaluated_as_column_value validates collection literal elem
         push_back(lit.elements, Term{Literal{S64(1)}});
         push_back(lit.elements, Term{Literal{S64(2)}});
         Evaluated eval = evaluate(Term{move(lit)}, ctx);
-        REQUIRE(can_write_evaluated_as_column_value(eval, type::create_list(type::Basic::int_), ctx));
+        REQUIRE(resolve_evaluated(eval, type::create_list(type::Basic::int_), ctx).has_value());
     }
 
     SECTION("set<int> literal with a mismatched key is rejected") {
@@ -442,26 +443,26 @@ TEST_CASE("can_write_evaluated_as_column_value validates collection literal elem
         push_back(lit.keys, Term{Literal{S64(1)}});
         push_back(lit.keys, Term{Literal{true}});
         Evaluated eval = evaluate(Term{move(lit)}, ctx);
-        REQUIRE_FALSE(can_write_evaluated_as_column_value(eval, type::create_set(type::Basic::int_), ctx));
+        REQUIRE_FALSE(resolve_evaluated(eval, type::create_set(type::Basic::int_), ctx).has_value());
     }
 
     SECTION("map<text,int> literal with a mismatched value is rejected") {
         MapLiteral lit{};
         push_back(lit.key_values, Pair<Term, Term>{Term{Literal{AutoString8("k")}}, Term{Literal{AutoString8("not an int")}}});
         Evaluated eval = evaluate(Term{move(lit)}, ctx);
-        REQUIRE_FALSE(can_write_evaluated_as_column_value(eval, type::create_map(type::Basic::text, type::Basic::int_), ctx));
+        REQUIRE_FALSE(resolve_evaluated(eval, type::create_map(type::Basic::text, type::Basic::int_), ctx).has_value());
     }
 
     SECTION("well-typed map<text,int> literal is accepted") {
         MapLiteral lit{};
         push_back(lit.key_values, Pair<Term, Term>{Term{Literal{AutoString8("k")}}, Term{Literal{S64(42)}}});
         Evaluated eval = evaluate(Term{move(lit)}, ctx);
-        REQUIRE(can_write_evaluated_as_column_value(eval, type::create_map(type::Basic::text, type::Basic::int_), ctx));
+        REQUIRE(resolve_evaluated(eval, type::create_map(type::Basic::text, type::Basic::int_), ctx).has_value());
     }
 }
 
-TEST_CASE("can_write_evaluated_as_column_value accepts float literal narrowing to a float column", "[cql.engine.storage.io]") {
+TEST_CASE("resolve_evaluated accepts float literal narrowing to a float column", "[cql.engine.storage.io]") {
     EvalContext ctx{};
     Evaluated   eval = evaluate(Term{Literal{F64(1.5)}}, ctx);
-    REQUIRE(can_write_evaluated_as_column_value(eval, type::create_basic(type::Basic::float_), ctx));
+    REQUIRE(resolve_evaluated(eval, type::create_basic(type::Basic::float_), ctx).has_value());
 }

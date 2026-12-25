@@ -53,8 +53,5 @@ export namespace plexdb::btree {
         bool operator==(const IteratorImpl& o) const noexcept {
             return ref == o.ref && idx == o.idx;
         }
-        bool operator!=(const IteratorImpl& o) const noexcept {
-            return !(*this == o);
-        }
     };
 }

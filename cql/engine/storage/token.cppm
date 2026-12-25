@@ -43,5 +43,5 @@ export namespace cql::token {
 
     // Writes one partition-key component as Cassandra's partitioner hashes it: the value's native
     // body, framed by a big-endian U16 length and a 0x00 terminator when the key is composite.
-    void write_component(io::Writer w, const ColumnValue& cv, type::Basic dtype, bool is_composite);
+    void write_component(io::Writer w, const ColumnValue& cv, const type::Type& type, bool is_composite);
 }

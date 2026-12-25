@@ -1,4 +1,5 @@
 module;
+#include <compare>
 #include <cstddef>
 #include <limits>
 #include <cstdint>
@@ -11,6 +12,13 @@ module;
 #include <plexdb/macros/macros.h>
 
 export module plexdb.base.types;
+
+// `<=>` on builtin types, and defaulting it, need the comparison categories to be visible
+export namespace std {
+    using std::partial_ordering;
+    using std::strong_ordering;
+    using std::weak_ordering;
+}
 
 namespace plexdb {
     // ========================================================================
@@ -276,6 +284,10 @@ export namespace plexdb {
         Greater = 1
     };
 
+    constexpr Ordering opposite(Ordering ord) {
+        return static_cast<Ordering>(-static_cast<S8>(ord));
+    }
+
     // ========================================================================
     // branch prediction
     // ========================================================================
@@ -428,6 +440,17 @@ export namespace plexdb {
     };
 
     template<typename T>
+    concept MoveConstructible = __is_constructible(T, T&&);
+
+    template<typename T>
+    concept MoveAssignable = __is_assignable(T&, T&&);
+
+    template<typename T>
+    concept ThreeWayComparable = requires(const T& a, const T& b) {
+        a <=> b;
+    };
+
+    template<typename T>
     concept NoThrowMoveConstructible = __is_nothrow_constructible(T, T&&);
 
     template<typename T>
@@ -487,7 +510,9 @@ export namespace plexdb {
         return old_value;
     }
 
+    // @note constrained so it is chosen over std::swap where both are visible, as in STL-style algorithms
     template<typename T>
+        requires MoveConstructible<T> && MoveAssignable<T>
     constexpr void swap(T& a, T& b) noexcept(
         noexcept(T(move(a))) && noexcept(a = move(b)) && noexcept(b = move(a))
     ) {
@@ -725,9 +750,6 @@ export namespace plexdb {
             bool operator==(const Iterator& other) const {
                 return current == other.current;
             }
-            bool operator!=(const Iterator& other) const {
-                return !(*this == other);
-            }
         };
 
         struct ConstIterator {
@@ -755,9 +777,6 @@ export namespace plexdb {
 
             bool operator==(const ConstIterator& other) const {
                 return current == other.current;
-            }
-            bool operator!=(const ConstIterator& other) const {
-                return !(*this == other);
             }
         };
 
@@ -1070,6 +1089,18 @@ export namespace plexdb {
         }
         constexpr const T* operator->() const noexcept {
             return ptr();
+        }
+
+        constexpr bool operator==(const Optional& other) const noexcept {
+            return engaged == other.engaged && (!engaged || **this == *other);
+        }
+
+        // @note an empty optional orders before every value
+        constexpr auto operator<=>(const Optional& other) const noexcept
+            requires ThreeWayComparable<T>
+        {
+            using Category = decltype(**this <=> *other);
+            return engaged && other.engaged ? **this <=> *other : Category{engaged <=> other.engaged};
         }
     };
 

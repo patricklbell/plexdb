@@ -18,6 +18,12 @@ endif()
 if(NOT DEFINED PLEXDB_ENABLE_TRACY_PROFILER)
   option(PLEXDB_ENABLE_TRACY_PROFILER "Enable collection of tracy profiling data (only enable if you know what this means)" OFF)
 endif()
+if(NOT DEFINED PLEXDB_ENABLE_TLS)
+  option(PLEXDB_ENABLE_TLS "Enable TLS for client connections (requires OpenSSL)" OFF)
+endif()
+if(NOT DEFINED PLEXDB_BUILD_SODIUM)
+  option(PLEXDB_BUILD_SODIUM "Build libsodium from source even if it is installed" OFF)
+endif()
 # @todo detect debugger
 # @todo investigate how gdb interferes with these
 if(NOT DEFINED PLEXDB_ENABLE_USER_KILL_SIGNAL)

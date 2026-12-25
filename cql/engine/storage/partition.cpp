@@ -135,7 +135,7 @@ namespace cql::engine {
         return b;
     }
 
-    static coroutine::Task<cells::Row> take_row(Cursor& c, const schema::Table* tbl) {
+    static coroutine::Task<cells::Row> take_row(Cursor& c, const schema::Table* tbl, S64 now_ms) {
         auto r_fn = [&c](U8* dst, U64 size) -> coroutine::Task<void> {
             os::memory_copy(dst, c.buf.ptr + c.off, size);
             c.off += size;
@@ -154,8 +154,16 @@ namespace cql::engine {
             if ((word & (1_u64 << (ci % io::MASK_BIT_COUNT))) == 0) {
                 continue;
             }
+            if (type::is_multi_cell(tbl->cols[ci].type)) {
+                cells::set_elements(row, ci, cells::decode_elements(c.buf.ptr + c.off, tbl->cols[ci].type), tbl->cols[ci].type, now_ms);
+                c.off += cells::stored_elements_size(c.buf.ptr + c.off);
+                continue;
+            }
             cells::CellHeader cell = co_await io::read_cell_header(io::to_reader(r_fn));
-            if (!cells::is_tombstone(cell)) {
+            if (!cells::is_tombstone(cell) && !cells::has_stored_value(cell) && ci < row.values.length) {
+                row.values[ci] = ColumnValue{Empty{}};
+            }
+            if (cells::has_stored_value(cell)) {
                 U64 size = codec::stored_size(c.buf.ptr + c.off, tbl->cols[ci].type);
                 if (ci < row.values.length) {
                     row.values[ci] = codec::decode_stored(c.buf.ptr + c.off, size, tbl->cols[ci].type);
@@ -169,7 +177,7 @@ namespace cql::engine {
         co_return row;
     }
 
-    static coroutine::Task<StoredDeletions> decode_deletions_record(const schema::Table* tbl, const DynamicArray<U8>& buf) {
+    static coroutine::Task<StoredDeletions> decode_deletions_record(const schema::Table* tbl, const DynamicArray<U8>& buf, S64 now_ms) {
         StoredDeletions d;
         Cursor          c{.buf = buf};
         U8              flags = take<U8>(c);
@@ -187,14 +195,14 @@ namespace cql::engine {
             push_back(d.deletions.ranges, move(rt));
         }
         if ((flags & RECORD_HAS_STATIC) != 0) {
-            d.static_row = co_await take_row(c, tbl);
+            d.static_row = co_await take_row(c, tbl, now_ms);
         }
         U32 row_count = take<U32>(c);
         for (U32 i = 0; i < row_count; i++) {
             DeadRow r;
             r.ck = take_key(c);
             c.off += r.ck.length;
-            r.row = co_await take_row(c, tbl);
+            r.row = co_await take_row(c, tbl, now_ms);
             push_back(d.rows, move(r));
         }
         co_return d;
@@ -219,8 +227,8 @@ namespace cql::engine {
         bool                             row_removed   = false;
     };
 
-    static TArrayView<const type::Type* const, U64> slot_types(const PartitionState& p) {
-        return TArrayView<const type::Type* const, U64>(p.types.ptr, p.types.length);
+    static cells::SlotTypes slot_types(const PartitionState& p) {
+        return cells::SlotTypes(p.types.ptr, p.types.length);
     }
 
     static Ordering compare_ck(const schema::Table* tbl, KeyView a, KeyView b) {
@@ -261,20 +269,21 @@ namespace cql::engine {
     // Removes what the table's dropped columns shadow and what `outer` shadows, expires cells past
     // their TTL, and purges tombstones past gc_grace_seconds.
     static void purge_row(const PartitionState& p, cells::Row& row, cells::Deletion outer) {
-        cells::drop_shadowed(row, outer);
+        cells::drop_shadowed(row, outer, slot_types(p));
         for (U64 ci = 0; ci < p.tbl->cols.length; ci++) {
             if (p.tbl->cols[ci].dropped_at_us != MIN_S64) {
                 cells::drop_cells_written_until(row, ci, p.tbl->cols[ci].dropped_at_us);
             }
         }
-        cells::expire_and_purge(row, p.now_ms, p.gc_before_ms);
+        cells::expire_and_purge(row, slot_types(p), p.now_ms, p.gc_before_ms);
     }
 
     static void keep_slots(const schema::Table* tbl, cells::Row& row, bool (*keep)(const schema::Table*, U64)) {
         for (U64 ci = 0; ci < row.cells.length; ci++) {
             if (!keep(tbl, ci)) {
-                row.cells[ci]  = {};
-                row.values[ci] = ColumnValue{Null{}};
+                row.cells[ci]    = {};
+                row.values[ci]   = ColumnValue{Null{}};
+                row.elements[ci] = {};
             }
         }
     }
@@ -326,7 +335,7 @@ namespace cql::engine {
         DynamicArray<U8> buf;
         resize(buf, b.size_bytes);
         co_await blob::get(b, buf.ptr, buf.length, 0);
-        p.deleted = co_await decode_deletions_record(p.tbl, buf);
+        p.deleted = co_await decode_deletions_record(p.tbl, buf, p.now_ms);
     }
 
     // Fills key_values from the stored partition key when the write did not supply them.
@@ -636,6 +645,65 @@ namespace cql::engine {
         };
     }
 
+    U64 max_stored_key_bytes(pager::ReadHandle tx) {
+        constexpr U16 value_bytes = U16(max(sizeof(schema::PartitionEntry), max(sizeof(schema::IndexEntry), sizeof(U64))));
+        return min(io::MAX_CQL_KEY_VALUE_BYTES, U64(btree::max_varlen_key_bytes(U32(pager::page_size(*tx.pager)), value_bytes)));
+    }
+
+    // @note names Cassandra's limit when the key exceeds it, and the storage's otherwise
+    static AutoString8 key_length_error(U64 length, U64 limit) {
+        U64 named = length > io::MAX_CQL_KEY_VALUE_BYTES ? io::MAX_CQL_KEY_VALUE_BYTES : limit;
+        return fmt("Key length of %llu is longer than maximum of %llu", (unsigned long long)length, (unsigned long long)named);
+    }
+
+    static Optional<AutoString8> oversized_index_key(
+        const schema::Table* tbl, const PartitionWrite& write, const cells::Row& row, TArrayView<const U8, U16> ck,
+        U64 limit
+    ) {
+        DynamicArray<ColumnValue> values = row.values;
+        for (U64 pk_ci : tbl->partition_key_col_indices) {
+            values[pk_ci] = write.key_values[pk_ci];
+        }
+        DynamicArray<ColumnValue> ck_values = key::decode_clustering(*tbl, ck);
+        for (U64 i = 0; i < ck_values.length; i++) {
+            values[tbl->clustering_key_col_indices[i]] = move(ck_values[i]);
+        }
+        IndexKeyLength longest = longest_index_key(tbl, values, write.pk.length, ck.length);
+        if (longest.length <= limit) {
+            return {};
+        }
+        U64 value_length = longest.length - write.pk.length - ck.length;
+        return fmt(
+            "Cannot index value of size %llu for index %s (maximum allowed size=%llu)",
+            (unsigned long long)value_length, longest.index->name.c_str,
+            (unsigned long long)(max(limit, write.pk.length + ck.length) - write.pk.length - ck.length)
+        );
+    }
+
+    Optional<AutoString8> oversized_key_error(pager::ReadHandle tx, const schema::Table* tbl, const PartitionWrite& write) {
+        U64 limit = max_stored_key_bytes(tx);
+        if (write.pk.length > limit) {
+            return key_length_error(write.pk.length, limit);
+        }
+        for (const RowWrite& rw : write.rows) {
+            if (rw.ck.length > limit) {
+                return key_length_error(rw.ck.length, limit);
+            }
+        }
+        if (tbl->indexes.length == 0) {
+            return {};
+        }
+        for (const RowWrite& rw : write.rows) {
+            if (Optional<AutoString8> error = oversized_index_key(tbl, write, rw.row, {rw.ck.ptr, U16(rw.ck.length)}, limit)) {
+                return error;
+            }
+        }
+        if (write.static_row) {
+            return oversized_index_key(tbl, write, *write.static_row, TArrayView<const U8, U16>(nullptr, 0), limit);
+        }
+        return {};
+    }
+
     coroutine::Task<void> apply_partition_write(pager::WriteHandle tx, schema::Table* tbl, const PartitionWrite& write, S64 now_ms) {
         PartitionState p = make_partition_state(tx, tbl, write.pk, write.key_values, now_ms);
         co_await reconcile_partition(p, write, false);
@@ -653,6 +721,26 @@ namespace cql::engine {
         schema::ClusteringBTree<pager::ReadHandle> tree{tx, entry->data_page, schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}};
         Optional<U64>                              page = ck.length > 0 ? co_await btree::tfind<U64>(tree, ck) : Optional<U64>{};
         co_return co_await read_row_cells(tx, tbl, page ? *page : 0, entry->static_page, ck);
+    }
+
+    coroutine::Task<Optional<LiveRow>> read_first_live_row(
+        pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, S64 now_ms
+    ) {
+        auto                             partitions = schema::partition_btree(*tbl, tx);
+        Optional<schema::PartitionEntry> entry      = co_await btree::tfind<schema::PartitionEntry>(partitions, pk);
+        if (!entry || !schema::has_clustering_keys(*tbl)) {
+            co_return Optional<LiveRow>{};
+        }
+        DynamicArray<U64>                          live_slots = liveness_slots(tbl);
+        schema::ClusteringBTree<pager::ReadHandle> tree{tx, entry->data_page, schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}};
+        for (auto it = co_await btree::begin<U64>(tree); it != btree::end<U64>(tree); co_await it.advance()) {
+            DynamicArray<U8> ck  = copy_key(it.key());
+            cells::Row       row = co_await read_row_cells(tx, tbl, *it, entry->static_page, key_view(ck));
+            if (cells::row_liveness(row, TArrayView<const U64, U64>(live_slots.ptr, live_slots.length), now_ms).live) {
+                co_return LiveRow{.ck = move(ck), .row = move(row)};
+            }
+        }
+        co_return Optional<LiveRow>{};
     }
 
     coroutine::Task<void> purge_dropped_cells(pager::WriteHandle tx, schema::Table* tbl, S64 now_ms) {

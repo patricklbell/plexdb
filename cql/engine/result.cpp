@@ -20,6 +20,10 @@ namespace cql::engine {
                 return "CONFIG_ERROR";
             case FailureKind::AlreadyExists:
                 return "ALREADY_EXISTS";
+            case FailureKind::Unauthorized:
+                return "UNAUTHORIZED";
+            case FailureKind::FunctionFailure:
+                return "FUNCTION_FAILURE";
         }
         return "UNKNOWN";
     }
@@ -64,8 +68,12 @@ namespace cql::engine {
         return {.kind = FailureKind::Invalid, .message = AutoString8(msg)};
     }
 
-    Failure system_keyspace_invalid() {
-        return {.kind = FailureKind::Invalid, .message = AutoString8("system keyspaces cannot be modified")};
+    Unexpected<Failure> fail(AutoString8 msg) {
+        return Unexpected<Failure>{invalid(move(msg))};
+    }
+
+    Failure system_keyspace_unauthorized(String8 keyspace_name) {
+        return {.kind = FailureKind::Unauthorized, .message = AutoString8(keyspace_name) + " keyspace is not user-modifiable."};
     }
 
     Failure keyspace_already_exists(String8 keyspace_name) {

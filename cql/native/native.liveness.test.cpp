@@ -205,15 +205,18 @@ CQL_NATIVE_TEST_CASE("Partition lookups, IN lists and token ranges find exactly 
         CHECK(count_rows(s, "SELECT pk, ck FROM p.c WHERE pk IN ('p3', 'p4', 'none');") == 6);
         CHECK(count_rows(s, "SELECT pk, ck FROM p.c;") == 60);
 
-        // a single-column partition key range is a token range
-        S32 lt = count_rows(s, "SELECT k FROM p.t WHERE k < 5;");
-        S32 le = count_rows(s, "SELECT k FROM p.t WHERE k <= 5;");
-        S32 gt = count_rows(s, "SELECT k FROM p.t WHERE k > 5;");
-        S32 ge = count_rows(s, "SELECT k FROM p.t WHERE k >= 5;");
-        CHECK(le == lt + 1);
-        CHECK(lt + ge == 20);
-        CHECK(le + gt == 20);
-        CHECK(le == count_rows(s, "SELECT k FROM p.t WHERE token(k) <= token(5) ALLOW FILTERING;"));
+        // a partition key range compares values, by filtering
+        CHECK(count_rows(s, "SELECT k FROM p.t WHERE k < 5;") == -1);
+        CHECK(count_rows(s, "SELECT k FROM p.t WHERE k < 5 ALLOW FILTERING;") == 5);
+        CHECK(count_rows(s, "SELECT k FROM p.t WHERE k <= 5 ALLOW FILTERING;") == 6);
+        CHECK(count_rows(s, "SELECT k FROM p.t WHERE k > 5 ALLOW FILTERING;") == 14);
+        CHECK(count_rows(s, "SELECT k FROM p.t WHERE k >= 5 ALLOW FILTERING;") == 15);
+
+        // a token range splits the partitions in token order
+        S32 tle = count_rows(s, "SELECT k FROM p.t WHERE token(k) <= token(5);");
+        S32 tgt = count_rows(s, "SELECT k FROM p.t WHERE token(k) > token(5);");
+        CHECK(tle >= 1);
+        CHECK(tle + tgt == 20);
 
         CHECK(send_query(s, "DELETE FROM p.t WHERE k = 7;").opcode == op::RESULT);
         CHECK(send_query(s, "DELETE FROM p.c WHERE pk = 'p3';").opcode == op::RESULT);

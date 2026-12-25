@@ -18,6 +18,8 @@ import plexdb.btree.constraint;
 import plexdb.btree.node;
 
 export namespace plexdb::btree {
+    using plexdb::btree::max_varlen_key_bytes;
+
     // ========================================================================
     // Iterator<BT, T> — T is the value type returned by operator*
     // ========================================================================
@@ -54,9 +56,6 @@ export namespace plexdb::btree {
 
         bool operator==(const Iterator& other) const {
             return impl == other.impl;
-        }
-        bool operator!=(const Iterator& other) const {
-            return !(*this == other);
         }
     };
 

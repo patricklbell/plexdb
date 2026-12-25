@@ -5,9 +5,9 @@ import plexdb.dynamic.containers;
 import plexdb.os;
 
 namespace cql::native {
-    Optional<String8> load_credentials(String8 path, DynamicArray<AuthCredential>& out) {
+    Expected<DynamicArray<AuthCredential>, String8> load_credentials(String8 path) {
         if (!os::file_exists(path)) {
-            return {"auth file does not exist"};
+            return Unexpected<String8>{"auth file does not exist"};
         }
         os::File         file{os::file_open(path, os::AccessFlags(os::READ))};
         U64              size = os::file_get_stats(file).byte_count;
@@ -17,8 +17,8 @@ namespace cql::native {
             os::file_read(file, {.start = 0, .end = size}, bytes.ptr);
         }
 
-        U64 found      = 0;
-        U64 line_start = 0;
+        DynamicArray<AuthCredential> credentials;
+        U64                          line_start = 0;
         for (U64 i = 0; i <= size; i++) {
             if (i < size && bytes[i] != '\n') {
                 continue;
@@ -34,18 +34,17 @@ namespace cql::native {
             }
             Optional<U64> colon = find(line, ':');
             if (!colon || *colon == 0) {
-                return {"auth file lines must be 'username:password'"};
+                return Unexpected<String8>{"auth file lines must be 'username:password'"};
             }
-            push_back(out, AuthCredential{
-                               .username = AutoString8(String8(line.data, *colon)),
-                               .password = AutoString8(String8(line.data + *colon + 1, line.length - *colon - 1)),
-                           });
-            found++;
+            push_back(credentials, AuthCredential{
+                                       .username = AutoString8(String8(line.data, *colon)),
+                                       .password = AutoString8(String8(line.data + *colon + 1, line.length - *colon - 1)),
+                                   });
         }
-        if (found == 0) {
-            return {"auth file contains no credentials"};
+        if (credentials.length == 0) {
+            return Unexpected<String8>{"auth file contains no credentials"};
         }
-        return {};
+        return credentials;
     }
 
     Optional<SaslPlain> parse_sasl_plain(TArrayView<const U8> token) {
@@ -66,25 +65,5 @@ namespace cql::native {
             return {};
         }
         return SaslPlain{.username = parts[1], .password = parts[2]};
-    }
-
-    static bool constant_time_equals(String8 a, String8 b) {
-        U8  diff = U8(a.length != b.length);
-        U64 n    = max(a.length, b.length);
-        for (U64 i = 0; i < n; i++) {
-            U8 x = i < a.length ? U8(a.data[i]) : 0;
-            U8 y = i < b.length ? U8(b.data[i]) : 0;
-            diff |= U8(x ^ y);
-        }
-        return diff == 0;
-    }
-
-    bool authenticate(TArrayView<const AuthCredential> credentials, String8 username, String8 password) {
-        for (U64 i = 0; i < credentials.length; i++) {
-            if (String8(credentials[i].username) == username) {
-                return constant_time_equals(String8(credentials[i].password), password);
-            }
-        }
-        return false;
     }
 }

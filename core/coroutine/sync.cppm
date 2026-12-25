@@ -3,10 +3,39 @@ module;
 
 #include <plexdb/macros/macros.h>
 
-export module plexdb.coroutine.sync;
+export module plexdb.coroutine:sync;
 
 import plexdb.base;
-import plexdb.coroutine.base;
+import :base;
+
+export namespace plexdb::coroutine {
+    struct WaitQueue;
+    struct Mutex;
+}
+
+namespace plexdb::coroutine::detail {
+    struct [[nodiscard]] WaitAwaiter {
+        WaitQueue* queue;
+        Suspension suspension;
+
+        bool await_ready() const noexcept {
+            return false;
+        }
+        void await_suspend(std::coroutine_handle<> h);
+        void await_resume();
+        ~WaitAwaiter();
+    };
+
+    struct [[nodiscard]] LockAwaiter {
+        Mutex*     mutex;
+        Suspension suspension;
+
+        bool await_ready();
+        void await_suspend(std::coroutine_handle<> h);
+        void await_resume();
+        ~LockAwaiter();
+    };
+}
 
 export namespace plexdb::coroutine {
     // ========================================================================
@@ -22,7 +51,7 @@ export namespace plexdb::coroutine {
     //   @note movable only while empty: waiters point back at it
     // ========================================================================
     struct WaitQueue {
-        WaiterList waiters;
+        detail::WaiterList waiters;
 
         WaitQueue() = default;
         WaitQueue(WaitQueue&& other);
@@ -32,30 +61,11 @@ export namespace plexdb::coroutine {
         ~WaitQueue();
     };
 
-    struct [[nodiscard]] WaitAwaiter {
-        WaitQueue* queue;
-        Suspension suspension;
-
-        bool await_ready() const noexcept {
-            return false;
-        }
-        void await_suspend(std::coroutine_handle<> h);
-        void await_resume();
-        ~WaitAwaiter();
-    };
-
-    WaitAwaiter wait(WaitQueue& q);
-    void        wake_one(WaitQueue& q);
-    void        wake_all(WaitQueue& q);
-    bool        empty(const WaitQueue& q);
-    U64         waiter_count(const WaitQueue& q);
-
-    template<typename Ready>
-    Task<> wait_until(WaitQueue& q, Ready ready) {
-        while (!ready()) {
-            co_await wait(q);
-        }
-    }
+    detail::WaitAwaiter wait(WaitQueue& q);
+    void                wake_one(WaitQueue& q);
+    void                wake_all(WaitQueue& q);
+    bool                empty(const WaitQueue& q);
+    U64                 waiter_count(const WaitQueue& q);
 
     // ========================================================================
     // Event
@@ -86,19 +96,9 @@ export namespace plexdb::coroutine {
         WaitQueue waiters;
     };
 
-    struct [[nodiscard]] LockAwaiter {
-        Mutex*     mutex;
-        Suspension suspension;
-
-        bool await_ready();
-        void await_suspend(std::coroutine_handle<> h);
-        void await_resume();
-        ~LockAwaiter();
-    };
-
-    LockAwaiter lock(Mutex& m);
-    bool        try_lock(Mutex& m);
-    void        unlock(Mutex& m);
+    detail::LockAwaiter lock(Mutex& m);
+    bool                try_lock(Mutex& m);
+    void                unlock(Mutex& m);
 
     struct [[nodiscard]] LockGuard {
         Mutex* mutex = nullptr;

@@ -39,6 +39,12 @@ export namespace cql {
     using LiteralTypes = TypeList<AutoString8, S64, bool, F64, Null, UUID, Hex, Blob, Duration, VarInt, Unset>;
     struct Literal {
         ExpandTaggedUnion<LiteralTypes> value;
+        // why a constant that parsed is out of range for its type; reported when the statement is
+        // prepared or run
+        const char* invalid = nullptr;
+        // a constant with a fraction or an exponent as written, which its F64 may not hold exactly;
+        // empty for any other
+        AutoString8 digits = {};
     };
 
     struct BindMarker {
@@ -55,6 +61,11 @@ export namespace cql {
                 MapLiteral, SetLiteral, ListOrVectorLiteral, UdtLiteral, TupleLiteral,
                 FunctionCall, ArithmeticOperation, TypeHint, ColumnValue>>
             value;
+        // how many pairs of parentheses enclose the term alone: `(x)` groups `x`, except where
+        // a tuple is expected, where it is the tuple of `x`
+        U8 parentheses = 0;
+        // a bound value, still named `?` in a column's name
+        bool bound = false;
     };
 
     struct TermWithIdentifiers {
@@ -68,7 +79,8 @@ export namespace cql {
 
         // this custom constructor unwraps a term -> twi, used to unify the parsing
         // @warn requires that type index needs to match term
-        explicit TermWithIdentifiers(Term&& t) noexcept {
+        explicit TermWithIdentifiers(Term&& t) noexcept
+            : parentheses(t.parentheses) {
             value.index = t.value.index;
             if (t.value.index < decltype(t.value)::static_count) {
                 visit(t.value, [&](auto& v) {
@@ -90,6 +102,7 @@ export namespace cql {
                 FunctionCall, ArithmeticOperation, TypeHint,
                 TOIArithmeticOperation, AutoString8>>
             value;
+        U8  parentheses = 0; // as in Term
     };
 
     // ========================================================================
@@ -210,8 +223,15 @@ export namespace cql {
         ne,
         in,
         contains,
-        contains_key
+        contains_key,
+        // `col IS NOT NULL`, whose value is null
+        is_not,
+        like
     };
+
+    // the operator as CQL spells it
+    String8 operator_text(Operator op);
+    String8 operator_text(ArithmeticOperator op);
 
     struct SimpleSelection {
         struct Subscript {
@@ -246,6 +266,8 @@ export namespace cql {
             DynamicArray<ColumnName> columns;
             Operator                 operator_;
             DynamicArray<Term>       values;
+            // `IN ?`: the values came from one bound list, so their number is not part of the query
+            bool values_bound_as_list = false;
         };
         struct TokenRelation {
             DynamicArray<ColumnName> columns;
@@ -419,8 +441,8 @@ export namespace cql {
                 NUL,
                 UNSET
             };
-            AutoString8 string;
-            Default     default_; // @note if not in query, defaults to UNSET
+            Term    value;    // a string constant or a bind marker
+            Default default_; // @note if not in query, defaults to NUL
         };
 
         TableName                            table;
@@ -470,11 +492,6 @@ export namespace cql {
     // Queries
     // ========================================================================
     struct Select {
-        enum class Transform {
-            UNIQUE,
-            JSON,
-        };
-
         struct Cast;
         struct Selector; // forward-declare for Function (DynamicArray<Selector> needs only a pointer)
         struct Function {
@@ -482,14 +499,49 @@ export namespace cql {
             DynamicArray<Selector> arguments;
         };
         struct Count {};
-        // Static types (ColumnName, Term, Function, Count) are stored inline.
-        // Cast is dynamic: it directly embeds Selector, so its size depends on Selector's size.
+        struct Field;
+        struct Element;
+        struct Negation;
+        struct Arithmetic;
+        struct Hint;
+        // Static types (ColumnName, Term, Function, Count, Tuple) are stored inline.
+        // The others embed Selector, so they are stored out of line
+        struct Tuple {
+            DynamicArray<Selector> elements;
+        };
         struct Selector {
-            HybridTaggedUnion<TypeList<ColumnName, Term, Function, Count>, TypeList<Cast>> value;
+            HybridTaggedUnion<TypeList<ColumnName, Term, Function, Count, Tuple>, TypeList<Cast, Field, Element, Negation, Arithmetic, Hint>> value;
+            // how many pairs of parentheses enclose the selector alone
+            U8 parentheses = 0;
+        };
+        struct Negation {
+            Selector operand;
+        };
+        struct Arithmetic {
+            Selector           lhs;
+            ArithmeticOperator op;
+            Selector           rhs;
+        };
+        // `(type)operand` of anything but a term, whose hint is part of the term
+        struct Hint {
+            type::ast::Type type;
+            Selector        operand;
         };
         struct Cast {
             Selector        column;
             type::ast::Type to;
+        };
+        // `base.field` of a UDT
+        struct Field {
+            Selector    base;
+            AutoString8 field;
+        };
+        // `base[from]` of a collection, or the slice `base[from..to]` with either bound optional
+        struct Element {
+            Selector       base;
+            Optional<Term> from;
+            Optional<Term> to;
+            bool           slice = false;
         };
         struct SelectColumn {
             Selector              column;
@@ -518,7 +570,8 @@ export namespace cql {
             TaggedUnion<S64, BindMarker> value; // @note optional
         };
 
-        Optional<Transform>     transform;
+        bool                    json     = false;
+        bool                    distinct = false;
         SelectClause            select;
         TableName               from;
         Optional<WhereClause>   where;
@@ -527,6 +580,106 @@ export namespace cql {
         PerPartitionLimit       per_partition_limit;
         Limit                   limit;
         bool                    allow_filtering;
+    };
+
+    // ========================================================================
+    // roles and permissions
+    // ========================================================================
+    struct RoleOption {
+        enum class Kind : U8 {
+            Password,
+            HashedPassword,
+            Login,
+            Superuser,
+            Options,
+            Access,
+        };
+        Kind        kind;
+        AutoString8 text; // the password or hash
+        bool        flag = false;
+    };
+
+    // the `USER` statements are the `ROLE` ones with fixed options
+    struct CreateRole {
+        bool                     user_syntax;
+        bool                     if_not_exists;
+        AutoString8              name;
+        DynamicArray<RoleOption> options;
+    };
+
+    struct AlterRole {
+        bool                     user_syntax;
+        bool                     if_exists;
+        AutoString8              name;
+        DynamicArray<RoleOption> options;
+    };
+
+    struct DropRole {
+        bool        user_syntax;
+        bool        if_exists;
+        AutoString8 name;
+    };
+
+    // Cassandra's permissions, as bits
+    namespace permission {
+        constexpr U16 CREATE        = 1 << 0;
+        constexpr U16 ALTER         = 1 << 1;
+        constexpr U16 DROP          = 1 << 2;
+        constexpr U16 SELECT        = 1 << 3;
+        constexpr U16 MODIFY        = 1 << 4;
+        constexpr U16 AUTHORIZE     = 1 << 5;
+        constexpr U16 DESCRIBE      = 1 << 6;
+        constexpr U16 EXECUTE       = 1 << 7;
+        constexpr U16 UNMASK        = 1 << 8;
+        constexpr U16 SELECT_MASKED = 1 << 9;
+        constexpr U16 COUNT         = 10;
+    }
+
+    // what a permission is held on. A table without a keyspace takes the session's
+    struct AuthResource {
+        enum class Kind : U8 {
+            AllKeyspaces,
+            Keyspace,
+            Table,
+            AllRoles,
+            Role,
+            AllFunctions,
+            KeyspaceFunctions,
+            Function,
+        };
+        Kind                          kind;
+        TableName                     name; // the keyspace, table, role or function
+        DynamicArray<type::ast::Type> arguments;
+    };
+
+    // GRANT or REVOKE of a role
+    struct RoleGrant {
+        bool        revoke;
+        AutoString8 role;
+        AutoString8 grantee;
+    };
+
+    // GRANT or REVOKE of permissions; `ALL` is every permission the resource takes
+    struct PermissionGrant {
+        bool         revoke;
+        U16          permissions;
+        bool         all;
+        AuthResource resource;
+        AutoString8  grantee;
+    };
+
+    struct ListRoles {
+        bool                  user_syntax;
+        Optional<AutoString8> of;
+        bool                  recursive;
+    };
+
+    struct ListPermissions {
+        U16                    permissions;
+        bool                   all;
+        Optional<AuthResource> resource;
+        Optional<AutoString8>  of;
+        bool                   recursive;
     };
 
     // ========================================================================
@@ -539,8 +692,41 @@ export namespace cql {
         "Materialized views are not supported (materialized_views_enabled is false)";
     inline constexpr const char* UNSUPPORTED_CUSTOM_INDEXES =
         "Custom and storage-attached indexes, including vector indexes, are not supported";
+    inline constexpr const char* UNSUPPORTED_TYPE_CHANGES =
+        "Altering the type of a column or field is not supported";
+    inline constexpr const char* UNSUPPORTED_CUSTOM_TYPES =
+        "Custom types (a column type given as a quoted class name) are not supported";
     inline constexpr const char* UNSUPPORTED_VECTOR_SEARCH =
         "Vector search (ORDER BY ... ANN OF and similarity_* functions) is not supported";
+
+    // ========================================================================
+    // description
+    // ========================================================================
+    struct Describe {
+        enum class Kind : U8 {
+            Cluster,
+            Schema,
+            Keyspaces,
+            Tables,
+            Types,
+            Functions,
+            Aggregates,
+            Keyspace,
+            Table,
+            Type,
+            Index,
+            Function,
+            Aggregate,
+            MaterializedView,
+            // a keyspace, or anything in one, named without saying which
+            Any,
+        };
+        Kind                kind;
+        Optional<TableName> name           = {};    // `table_name` is the element's; empty: the session's keyspace
+        bool                with_builtin   = false; // FULL SCHEMA
+        bool                only_keyspace  = false; // ONLY KEYSPACE: without what it holds
+        bool                with_internals = false; // adds table ids and dropped columns
+    };
 
     struct Statement {
         TaggedUnion<
@@ -561,7 +747,15 @@ export namespace cql {
             Insert,
             Update,
             Delete,
-            Batch>
+            Batch,
+            CreateRole,
+            AlterRole,
+            DropRole,
+            RoleGrant,
+            PermissionGrant,
+            ListRoles,
+            ListPermissions,
+            Describe>
             value;
     };
 }

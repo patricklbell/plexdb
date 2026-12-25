@@ -1,0 +1,81 @@
+export module cql.engine.execute.functions;
+
+import plexdb.base;
+import plexdb.dynamic.containers;
+import plexdb.expected;
+
+import cql.language.column_value;
+import cql.language.statements;
+import cql.language.types;
+import cql.engine.schema;
+
+using namespace plexdb;
+using namespace cql::column_types;
+
+// Cassandra's native functions, typed: a call resolves to one signature from its arguments' types,
+// then runs on values of those types
+export namespace cql::functions {
+    using FunctionId = U32;
+
+    enum class Aggregate : U8 {
+        None,
+        CountRows, // count(*) and count(1)
+        Count,
+        Max,
+        Min,
+        Sum,
+        Avg,
+    };
+
+    // what resolution knows of an argument: its type when it is a column, a call or a type-hinted
+    // term; otherwise the literal it is, whose type comes from the parameter it is passed to
+    struct Argument {
+        Optional<type::Type> type;
+        const Literal*       literal = nullptr; // null for a bind marker or a collection literal
+        String8              text    = {};      // how the query wrote it, for errors
+    };
+
+    struct Resolution {
+        FunctionId               id;
+        Aggregate                aggregate;
+        DynamicArray<type::Type> parameters;
+        type::Type               return_type;
+        AutoString8              name; // as Cassandra labels a result column: `system.<name>`
+    };
+
+    bool is_known(String8 name);
+    bool is_aggregate(String8 name);
+    // fromJson(), which takes the type it is assigned to
+    bool is_from_json(String8 name);
+    // `name` is matched case-insensitively and may carry a `system.` keyspace
+    Expected<Resolution, AutoString8> resolve(String8 name, TArrayView<const Argument> args, const schema::Table* table);
+
+    // the type Cassandra gives a constant where nothing else types it; empty for null
+    Optional<type::Basic> constant_type(const Literal& lit);
+
+    // same type or same serialization, e.g. ascii into text, timestamp into bigint, anything into blob
+    bool value_compatible(const type::Type& receiver, const type::Type& value);
+
+    struct CallContext {
+        TArrayView<const type::Type> parameters;
+        const schema::Table*         table = nullptr;
+    };
+
+    using CallResult = Expected<ColumnValue, AutoString8>;
+
+    // @note `args` are of the resolution's parameter types, or null
+    CallResult call(FunctionId id, TArrayView<const ColumnValue> args, const CallContext& ctx);
+
+    struct AggregateState {
+        ColumnValue value        = Null{};
+        U64         count        = 0;
+        F64         compensation = 0; // kahan summation of float and double
+    };
+
+    void        aggregate_add(Aggregate kind, const type::Type& arg_type, AggregateState& state, const ColumnValue& arg);
+    ColumnValue aggregate_result(Aggregate kind, const type::Type& return_type, const AggregateState& state);
+
+    // `CAST(v AS to)`, which Cassandra allows only between some types
+    bool        can_cast(type::Basic from, type::Basic to);
+    ColumnValue cast_value(const ColumnValue& v, type::Basic from, type::Basic to);
+}

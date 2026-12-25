@@ -696,7 +696,7 @@ TEST_CASE("CQL Invalid syntax handling", "[cql.parser]") {
         auto result = parse("SELECT JSON * FROM tbl;").statement;
         REQUIRE(result.has_value());
         auto& stmt = get<Select>(result->value);
-        REQUIRE(stmt.transform.has_value());
+        REQUIRE(stmt.json);
     }
 }
 
@@ -1347,31 +1347,29 @@ TEST_CASE("Conformance: SELECT with distinct/json as column names", "[cql.confor
         auto r = parse("SELECT distinct, json FROM tbl;").statement;
         REQUIRE(r.has_value());
         auto& s = get<Select>(r->value);
-        REQUIRE(!s.transform.has_value());
+        REQUIRE_FALSE(s.json);
+        REQUIRE_FALSE(s.distinct);
         REQUIRE(s.select.clauses.length == 2);
     }
-    // "SELECT distinct distinct" = SELECT DISTINCT <col named distinct>; first keyword is the transform.
+    // "SELECT distinct distinct" = SELECT DISTINCT <col named distinct>; the first is the keyword.
     SECTION("SELECT DISTINCT with column named distinct") {
         auto r = parse("SELECT distinct distinct FROM tbl;").statement;
         REQUIRE(r.has_value());
         auto& s = get<Select>(r->value);
-        REQUIRE(s.transform.has_value());
-        REQUIRE(*s.transform == Select::Transform::UNIQUE);
+        REQUIRE(s.distinct);
         REQUIRE(s.select.clauses.length == 1);
     }
     SECTION("SELECT JSON transform still works") {
         auto r = parse("SELECT JSON * FROM tbl;").statement;
         REQUIRE(r.has_value());
         auto& s = get<Select>(r->value);
-        REQUIRE(s.transform.has_value());
-        REQUIRE(*s.transform == Select::Transform::JSON);
+        REQUIRE(s.json);
     }
     SECTION("SELECT DISTINCT transform still works") {
         auto r = parse("SELECT DISTINCT * FROM tbl;").statement;
         REQUIRE(r.has_value());
         auto& s = get<Select>(r->value);
-        REQUIRE(s.transform.has_value());
-        REQUIRE(*s.transform == Select::Transform::UNIQUE);
+        REQUIRE(s.distinct);
     }
 }
 
@@ -1733,12 +1731,36 @@ TEST_CASE("Conformance: SELECT COUNT and aggregate functions", "[cql.conformance
         REQUIRE(type_matches_tag<Select::Count>(s.select.clauses[0].column.value));
         REQUIRE(s.where.has_value());
     }
-    SECTION("COUNT(1)") {
+    SECTION("COUNT(1) is a call of count with a constant") {
         auto r = parse("SELECT COUNT(1) FROM ks.t WHERE k IN ('ev1', 'ev2') AND time = 0;").statement;
         REQUIRE(r.has_value());
         auto& s = get<Select>(r->value);
-        REQUIRE(type_matches_tag<Select::Count>(s.select.clauses[0].column.value));
+        REQUIRE(type_matches_tag<Select::Function>(s.select.clauses[0].column.value));
+        const auto& fn = get<Select::Function>(s.select.clauses[0].column.value);
+        REQUIRE(fn.arguments.length == 1);
+        REQUIRE(type_matches_tag<Term>(fn.arguments[0].value));
         REQUIRE(s.where.has_value());
+    }
+    SECTION("count of a column") {
+        auto r = parse("SELECT count(v), max(v) FROM ks.t;").statement;
+        REQUIRE(r.has_value());
+        auto& s = get<Select>(r->value);
+        REQUIRE(type_matches_tag<Select::Function>(s.select.clauses[0].column.value));
+        REQUIRE(type_matches_tag<Select::Function>(s.select.clauses[1].column.value));
+    }
+    SECTION("field and element selectors") {
+        auto r = parse("SELECT u.x, m['a'], s[1..3], m[..'b'] FROM ks.t;").statement;
+        REQUIRE(r.has_value());
+        auto& s = get<Select>(r->value);
+        REQUIRE(s.select.clauses.length == 4);
+        REQUIRE(type_matches_tag<Select::Field>(s.select.clauses[0].column.value));
+        REQUIRE(get<Select::Field>(s.select.clauses[0].column.value).field == String8("x"));
+        const auto& element = get<Select::Element>(s.select.clauses[1].column.value);
+        REQUIRE((element.from.has_value() && !element.to.has_value() && !element.slice));
+        const auto& slice = get<Select::Element>(s.select.clauses[2].column.value);
+        REQUIRE((slice.from.has_value() && slice.to.has_value() && slice.slice));
+        const auto& upper = get<Select::Element>(s.select.clauses[3].column.value);
+        REQUIRE((!upper.from.has_value() && upper.to.has_value() && upper.slice));
     }
 }
 
@@ -1865,6 +1887,56 @@ TEST_CASE("Conformance: SELECT WHERE operators", "[cql.conformance.parser]") {
         REQUIRE(tok.columns.length == 1);
         REQUIRE(tok.columns[0].identifier == "k");
         REQUIRE(tok.operator_ == Operator::ge);
+    }
+    SECTION("IS NOT NULL and LIKE relations") {
+        auto r = parse("SELECT k FROM ks.t WHERE b IS NOT NULL AND c LIKE 'x%';").statement;
+        REQUIRE(r.has_value());
+        auto& s = get<Select>(r->value);
+        REQUIRE(s.where->relations.length == 2);
+        CHECK(get<WhereClause::ColumnExpressionRelation>(s.where->relations[0].value).operator_ == Operator::is_not);
+        CHECK(get<WhereClause::ColumnExpressionRelation>(s.where->relations[1].value).operator_ == Operator::like);
+    }
+    SECTION("a doubled quote in a quoted identifier is one quote") {
+        auto r = parse("SELECT \"a\"\"b\" FROM ks.t;").statement;
+        REQUIRE(r.has_value());
+        auto& s = get<Select>(r->value);
+        CHECK(get<ColumnName>(s.select.clauses[0].column.value).identifier == "a\"b");
+    }
+    SECTION("INSERT JSON takes a bind marker and defaults missing columns to null") {
+        auto r = parse("INSERT INTO ks.t JSON ?;").statement;
+        REQUIRE(r.has_value());
+        auto& jc = get<Insert::JsonClause>(get<Insert>(r->value).insert_clause);
+        CHECK(type_matches_tag<BindMarker>(jc.value.value));
+        CHECK(jc.default_ == Insert::JsonClause::Default::NUL);
+    }
+    SECTION("a hex constant, NaN or Infinity may be followed by a keyword") {
+        CHECK(parse("SELECT k FROM ks.t WHERE b = 0x01 AND k = 1;").statement.has_value());
+        CHECK(parse("SELECT k FROM ks.t WHERE d = NaN AND k = 1;").statement.has_value());
+        CHECK(parse("SELECT k FROM ks.t WHERE d > -Infinity AND k = 1;").statement.has_value());
+    }
+    SECTION("a function name may name its keyspace") {
+        auto r = parse("INSERT INTO ks.t (k, v) VALUES (0, system.fromjson('1'));").statement;
+        REQUIRE(r.has_value());
+        auto& nv = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
+        CHECK(get<FunctionCall>(nv.values[1].value).identifier == "system.fromjson");
+        CHECK(parse("SELECT system.now() FROM ks.t;").statement.has_value());
+    }
+    SECTION("a quoted identifier is not empty") {
+        CHECK(!parse("CREATE TYPE \"\" (a int, b int);").statement.has_value());
+        CHECK(!parse("CREATE TYPE ks.t (\"\" int, b int);").statement.has_value());
+        CHECK(parse("SELECT \"\"\"\" FROM ks.t;").statement.has_value());
+    }
+    SECTION("CREATE TYPE skips empty field entries") {
+        auto r = parse("CREATE TYPE ks.t (a int, , b text,);").statement;
+        REQUIRE(r.has_value());
+        CHECK(get<CreateType>(r->value).fields.length == 2);
+    }
+    SECTION("a duration may use the micro sign") {
+        CHECK(parse("INSERT INTO ks.t (k, d) VALUES (0, 12\xC2\xB5s);").statement.has_value());
+    }
+    SECTION("token() takes no IN or CONTAINS") {
+        CHECK(!parse("SELECT k FROM ks.t WHERE token(k) IN (token(1));").statement.has_value());
+        CHECK(!parse("SELECT k FROM ks.t WHERE token(k) CONTAINS 1;").statement.has_value());
     }
     SECTION("multi-column tuple IN") {
         auto r = parse("SELECT * FROM ks.t WHERE (c1, c2) IN ((1, 1), (2, 2));").statement;
@@ -2221,6 +2293,38 @@ TEST_CASE("Conformance: INSERT tuple literal", "[cql.conformance.parser]") {
     }
 }
 
+TEST_CASE("parentheses around one term are counted on the term, and a cast needs its operand", "[cql.conformance.parser]") {
+    auto r = parse("INSERT INTO ks.t (k, a, b, c, d, e) VALUES (1, (2), ((3)), (true), (text) 'x', (int)(4));").statement;
+    REQUIRE(r.has_value());
+    auto& nv = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
+    REQUIRE(nv.values.length == 6);
+    CHECK(nv.values[0].parentheses == 0);
+    CHECK(nv.values[1].parentheses == 1);
+    CHECK(type_matches_tag<Literal>(nv.values[1].value));
+    CHECK(nv.values[2].parentheses == 2);
+    // a parenthesized term is not a cast to a user type named true
+    CHECK(nv.values[3].parentheses == 1);
+    CHECK(type_matches_tag<Literal>(nv.values[3].value));
+    CHECK(type_matches_tag<TypeHint>(nv.values[4].value));
+    REQUIRE(type_matches_tag<TypeHint>(nv.values[5].value));
+    CHECK(get<TypeHint>(nv.values[5].value).operand.parentheses == 1);
+
+    auto many = parse("INSERT INTO ks.t (k, a) VALUES (1, (1, (2)));").statement;
+    REQUIRE(many.has_value());
+    auto& tuple = get<TupleLiteral>(get<Insert::NamesValues>(get<Insert>(many->value).insert_clause).values[1].value);
+    CHECK(tuple.elements[1].parentheses == 1);
+}
+
+TEST_CASE("a brace literal keyed by a boolean is a map, keyed by a name a user type", "[cql.conformance.parser]") {
+    auto r = parse("INSERT INTO ks.t (k, a, b, c, d) VALUES (1, {True: False}, {false : true}, {trueish: 1}, {\"true\": 1});").statement;
+    REQUIRE(r.has_value());
+    auto& nv = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
+    CHECK(type_matches_tag<MapLiteral>(nv.values[1].value));
+    CHECK(type_matches_tag<MapLiteral>(nv.values[2].value));
+    CHECK(type_matches_tag<UdtLiteral>(nv.values[3].value));
+    CHECK(type_matches_tag<UdtLiteral>(nv.values[4].value));
+}
+
 TEST_CASE("Conformance: UUID literals", "[cql.conformance.parser]") {
     SECTION("UUID in INSERT VALUES (digit-leading)") {
         auto r = parse("INSERT INTO ks.t (k, u) VALUES (1, 4d481800-4c5f-11e1-82e0-3f484de45426);").statement;
@@ -2263,6 +2367,33 @@ TEST_CASE("Conformance: Duration literals", "[cql.conformance.parser]") {
         auto& nv  = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
         auto& dur = get<Duration>(get<Literal>(nv.values[1].value).value);
         REQUIRE(dur.nanoseconds == 2 * 3'600'000'000'000LL + 30 * 60'000'000'000LL);
+    }
+    SECTION("a duration whose fields overflow parses, carrying why it is invalid") {
+        auto invalid_of = [](String8 literal) -> String8 {
+            auto r = parse(AutoString8("INSERT INTO ks.t (k, d) VALUES (1, ") + literal + ");").statement;
+            REQUIRE(r.has_value());
+            auto&       nv      = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
+            const char* invalid = get<Literal>(nv.values[1].value).invalid;
+            return invalid ? String8(invalid) : String8("");
+        };
+        CHECK(invalid_of("9223372036854775807d") == String8("Invalid duration. The total number of days must be less or equal to 2147483647"));
+        CHECK(invalid_of("2147483648mo") == String8("Invalid duration. The total number of months must be less or equal to 2147483647"));
+        CHECK(invalid_of("9223372036854775807h") == String8("Invalid duration. The total number of nanoseconds must be less or equal to 9223372036854775807"));
+        CHECK(invalid_of("2147483647d") == String8(""));
+    }
+    SECTION("ISO 8601 durations, where M is months before T and minutes after it") {
+        auto duration_of = [](String8 literal) {
+            auto r = parse(AutoString8("INSERT INTO ks.t (k, d) VALUES (1, ") + literal + ");").statement;
+            REQUIRE(r.has_value());
+            auto& nv = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause);
+            return get<Duration>(get<Literal>(nv.values[1].value).value);
+        };
+        CHECK(duration_of("P1Y1M2DT10H5M") == Duration{.months = 13, .days = 2, .nanoseconds = 10 * 3'600'000'000'000LL + 5 * 60'000'000'000LL});
+        CHECK(duration_of("PT20M") == Duration{.months = 0, .days = 0, .nanoseconds = 20 * 60'000'000'000LL});
+        CHECK(duration_of("P2W") == Duration{.months = 0, .days = 14, .nanoseconds = 0});
+        CHECK(duration_of("p1y3mt2h") == Duration{.months = 15, .days = 0, .nanoseconds = 2 * 3'600'000'000'000LL});
+        CHECK(duration_of("P0001-03-00T02:10:00") == Duration{.months = 15, .days = 0, .nanoseconds = (2 * 3600 + 10 * 60) * 1'000'000'000LL});
+        CHECK(duration_of("1Y2MO") == Duration{.months = 14, .days = 0, .nanoseconds = 0});
     }
     SECTION("compound duration (years, months, days)") {
         auto r = parse("INSERT INTO ks.t (k, d) VALUES (1, 1y2mo3d);").statement;
@@ -2364,33 +2495,99 @@ TEST_CASE("CQL standalone types", "[cql.cql]") {
     }
 }
 
-TEST_CASE("Statements of unsupported features are recognised and rejected", "[cql.cql]") {
-    struct Case {
-        const char* cql;
-        const char* err;
-    };
-    const Case cases[] = {
-        {                       "CREATE FUNCTION ks.f (a int) CALLED ON NULL INPUT RETURNS int LANGUAGE lua AS 'return a';",     UNSUPPORTED_USER_FUNCTIONS},
-        {"create or replace function ks.f (a int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java AS $$ return a; $$;",     UNSUPPORTED_USER_FUNCTIONS},
-        {                                                                  "CREATE AGGREGATE ks.a (int) SFUNC f STYPE int;",     UNSUPPORTED_USER_FUNCTIONS},
-        {                                                                                 "  DROP FUNCTION IF EXISTS ks.f;",     UNSUPPORTED_USER_FUNCTIONS},
-        {                                                                                      "DROP AGGREGATE ks.a (int);",     UNSUPPORTED_USER_FUNCTIONS},
-        {                       "CREATE MATERIALIZED VIEW ks.mv AS SELECT * FROM ks.t WHERE k IS NOT NULL PRIMARY KEY (k);", UNSUPPORTED_MATERIALIZED_VIEWS},
-        {                                                               "alter materialized view ks.mv WITH comment = 'x';", UNSUPPORTED_MATERIALIZED_VIEWS},
-        {                                                                         "DROP MATERIALIZED VIEW IF EXISTS ks.mv;", UNSUPPORTED_MATERIALIZED_VIEWS},
-        {                                                   "CREATE CUSTOM INDEX ON ks.t (v) USING 'StorageAttachedIndex';",     UNSUPPORTED_CUSTOM_INDEXES},
-        {                                                                       "CREATE INDEX idx ON ks.t (v) USING 'sai';",     UNSUPPORTED_CUSTOM_INDEXES},
-        {                                                        "SELECT * FROM ks.t ORDER BY v ANN OF [1.0, 2.0] LIMIT 3;",      UNSUPPORTED_VECTOR_SEARCH},
-        {                                                           "SELECT k, similarity_cosine(v, [1.0, 2.0]) FROM ks.t;",      UNSUPPORTED_VECTOR_SEARCH},
-    };
-    for (const Case& c : cases) {
-        INFO(c.cql);
-        auto r = parse(c.cql);
-        CHECK_FALSE(r.statement.has_value());
-        CHECK(r.unsupported);
-        CHECK(String8(r.err) == String8(c.err));
+namespace {
+    Term inserted_term(String8 value_text) {
+        AutoString8 query = AutoString8("INSERT INTO t (k, v) VALUES (0, ") + AutoString8(value_text) + AutoString8(");");
+        auto        r     = parse(query).statement;
+        REQUIRE(r.has_value());
+        return get<Insert::NamesValues>(get<Insert>(r->value).insert_clause).values[1];
     }
 
+    Literal inserted_literal(String8 value_text) {
+        AutoString8 query = AutoString8("INSERT INTO t (k, v) VALUES (0, ") + AutoString8(value_text) + AutoString8(");");
+        auto        r     = parse(query).statement;
+        REQUIRE(r.has_value());
+        auto& values = get<Insert::NamesValues>(get<Insert>(r->value).insert_clause).values;
+        REQUIRE(type_matches_tag<Literal>(values[1].value));
+        return get<Literal>(values[1].value);
+    }
+}
+
+TEST_CASE("CQL constants", "[cql.cql]") {
+    SECTION("blob constants") {
+        Literal lit = inserted_literal("0xCAfe");
+        REQUIRE(type_matches_tag<Blob>(lit.value));
+        REQUIRE(get<Blob>(lit.value).value.length == 2);
+        CHECK(get<Blob>(lit.value).value[0] == 0xca);
+        CHECK(get<Blob>(lit.value).value[1] == 0xfe);
+        CHECK(get<Blob>(inserted_literal("0x").value).value.length == 0);
+    }
+    SECTION("floats with an exponent or no fraction digits") {
+        CHECK(get<F64>(inserted_literal("3.E10").value) == 3e10);
+        CHECK(get<F64>(inserted_literal("1.5e-3").value) == 1.5e-3);
+        CHECK(get<F64>(inserted_literal("2e2").value) == 200.0);
+    }
+    SECTION("NaN and Infinity") {
+        F64 nan = get<F64>(inserted_literal("NaN").value);
+        CHECK(nan != nan);
+        CHECK(get<F64>(inserted_literal("Infinity").value) > 1e308);
+    }
+    SECTION("UTF-8 strings and quoted identifiers") {
+        CHECK(String8(get<AutoString8>(inserted_literal("'h\xc3\xa9llo \xe2\x82\xac'").value)) == String8("h\xc3\xa9llo \xe2\x82\xac"));
+        auto r = parse("SELECT \"\xc3\xa9t\xc3\xa9\" FROM t;").statement;
+        CHECK(r.has_value());
+    }
+}
+
+TEST_CASE("CQL reserved keywords are not identifiers unless quoted", "[cql.cql]") {
+    CHECK_FALSE(parse("CREATE TABLE ks.t (k int PRIMARY KEY, select int);").statement.has_value());
+    CHECK_FALSE(parse("CREATE TABLE ks.from (k int PRIMARY KEY);").statement.has_value());
+    CHECK(parse("CREATE TABLE ks.t (k int PRIMARY KEY, \"select\" int);").statement.has_value());
+    // unreserved keywords stay usable as names
+    CHECK(parse("CREATE TABLE ks.t (k int PRIMARY KEY, ttl int, key text, writetime int);").statement.has_value());
+    CHECK(parse("SELECT token(k) FROM ks.t WHERE token(k) > 0;").statement.has_value());
+}
+
+TEST_CASE("CQL IF conditions", "[cql.cql]") {
+    SECTION("IN takes a parenthesized list or a bind marker") {
+        auto r = parse("UPDATE t SET v = 1 WHERE k = 0 IF v IN ({a: 1});").statement;
+        REQUIRE(r.has_value());
+        const auto& cond = get<IfConditions>(*get<Update>(r->value).if_).conditions[0];
+        CHECK(cond.op == Operator::in);
+        REQUIRE(type_matches_tag<TupleLiteral>(cond.value.value));
+        CHECK(get<TupleLiteral>(cond.value.value).elements.length == 1);
+        CHECK(parse("UPDATE t SET v = 1 WHERE k = 0 IF v IN ?;").statement.has_value());
+        CHECK_FALSE(parse("UPDATE t SET v = 1 WHERE k = 0 IF v IN 367;").statement.has_value());
+        CHECK_FALSE(parse("UPDATE t SET v = 1 WHERE k = 0 IF v IN null;").statement.has_value());
+    }
+    SECTION("a map literal may have null keys and values") {
+        CHECK(parse("UPDATE t SET v = 1 WHERE k = 0 IF m = {null: null};").statement.has_value());
+    }
+}
+
+TEST_CASE("CQL nested collection literals", "[cql.cql]") {
+    SECTION("a map keyed by sets") {
+        Term t = inserted_term("{{1, 2} : 1, {}: 2}");
+        REQUIRE(type_matches_tag<MapLiteral>(t.value));
+        const auto& m = get<MapLiteral>(t.value);
+        REQUIRE(m.key_values.length == 2);
+        CHECK(type_matches_tag<SetLiteral>(m.key_values[0].first.value));
+    }
+    SECTION("a set of maps and of user-type values") {
+        Term t = inserted_term("{{1 : 1, 2 : 2}, {}}");
+        REQUIRE(type_matches_tag<SetLiteral>(t.value));
+        CHECK(get<SetLiteral>(t.value).keys.length == 2);
+        CHECK(type_matches_tag<MapLiteral>(get<SetLiteral>(t.value).keys[0].value));
+        Term u = inserted_term("{ { k: 1 } }");
+        REQUIRE(type_matches_tag<SetLiteral>(u.value));
+        CHECK(type_matches_tag<UdtLiteral>(get<SetLiteral>(u.value).keys[0].value));
+    }
+    SECTION("an empty tuple is not a term") {
+        CHECK_FALSE(parse("INSERT INTO t (k, v) VALUES (0, ());").statement.has_value());
+    }
+}
+
+TEST_CASE("a misspelt keyword is a syntax error, not an unsupported feature", "[cql.cql]") {
     const char* syntax_errors[] = {
         "CREATE FUNCTIONAL ks.f;",
         "CREATE TABLEX ks.t;",
@@ -2403,4 +2600,49 @@ TEST_CASE("Statements of unsupported features are recognised and rejected", "[cq
         CHECK_FALSE(r.statement.has_value());
         CHECK_FALSE(r.unsupported);
     }
+}
+
+TEST_CASE("a statement ends at a semicolon and nothing may follow it", "[cql.cql]") {
+    CHECK(parse("SELECT * FROM t").statement.has_value());
+    CHECK(parse("SELECT * FROM t ; ; ").statement.has_value());
+    CHECK_FALSE(parse("SELECT * FROM t; DROP TABLE t;").statement.has_value());
+    CHECK_FALSE(parse("SELECT * FROM t; x").statement.has_value());
+}
+
+TEST_CASE("comments are whitespace", "[cql.cql]") {
+    CHECK(parse("SELECT * /* c; */ FROM t -- end").statement.has_value());
+    CHECK(parse("// first\nSELECT * -- second\nFROM t;").statement.has_value());
+    CHECK(parse("UPDATE t SET v = v /* old */ + 1 WHERE k = 1;").statement.has_value());
+    CHECK_FALSE(parse("SELECT * /* FROM t;").statement.has_value());
+
+    auto quoted = parse("SELECT * FROM t WHERE k = '-- text';").statement;
+    REQUIRE(quoted.has_value());
+}
+
+TEST_CASE("CREATE TYPE cannot take the name of a native type unless quoted", "[cql.cql]") {
+    CHECK_FALSE(parse("CREATE TYPE int (a int);").statement.has_value());
+    CHECK(parse("CREATE TYPE \"int\" (a int);").statement.has_value());
+    CHECK(parse("CREATE TYPE integer (a int);").statement.has_value());
+}
+
+TEST_CASE("changing a type is recognised as unsupported", "[cql.cql]") {
+    CHECK(parse("ALTER TABLE ks.t ALTER a TYPE text;").unsupported);
+    CHECK(parse("ALTER TYPE ks.u ALTER a TYPE text;").unsupported);
+}
+
+TEST_CASE("nesting is limited", "[cql.cql]") {
+    auto nested = [](U64 depth) {
+        AutoString8 query("SELECT ");
+        for (U64 i = 0; i < depth; i++) {
+            query += "(";
+        }
+        query += "k";
+        for (U64 i = 0; i < depth; i++) {
+            query += ")";
+        }
+        return query + " + 1 FROM t";
+    };
+    CHECK(parse(nested(100)).statement.has_value());
+    CHECK_FALSE(parse(nested(1000)).statement.has_value());
+    CHECK_FALSE(parse(nested(100000)).statement.has_value());
 }

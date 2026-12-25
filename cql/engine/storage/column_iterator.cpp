@@ -15,6 +15,7 @@ import plexdb.dynamic.containers;
 
 import cql.engine.storage.io;
 import cql.language.codec;
+import cql.engine.storage.clustering_compare;
 import cql.engine.storage.key;
 import cql.engine.schema;
 import cql.language.types;
@@ -40,7 +41,8 @@ namespace cql {
             co_await blob::get(b, dst, size, off);
             off += size;
         };
-        out_header = co_await io::read_row_header(io::to_reader(r_fn));
+        out_header    = co_await io::read_row_header(io::to_reader(r_fn));
+        out_col_count = 0;
         co_await blob::get(b, reinterpret_cast<U8*>(&out_col_count), io::COLUMN_COUNT_BYTE_COUNT, off);
         off += io::COLUMN_COUNT_BYTE_COUNT;
         U64 mask_words = ceil_div(out_col_count, io::MASK_BIT_COUNT);
@@ -86,6 +88,26 @@ namespace cql {
         blob::skip(cursor, size);
     }
 
+    static coroutine::Task<U64> elements_size(blob::BlobCursor& cursor) {
+        U8 size[cells::ELEMENTS_SIZE_BYTES];
+        co_await blob::get(cursor.blob, size, sizeof(size), cursor.offset);
+        co_return cells::stored_elements_size(size);
+    }
+
+    static coroutine::Task<void> skip_cell(blob::BlobCursor& cursor, const type::Type& type) {
+        if (type::is_multi_cell(type)) {
+            blob::skip(cursor, co_await elements_size(cursor));
+            co_return;
+        }
+        auto r_fn = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
+            co_await blob::read(cursor, dst, size);
+        };
+        cells::CellHeader cell = co_await io::read_cell_header(io::to_reader(r_fn));
+        if (cells::has_stored_value(cell)) {
+            co_await skip_value(cursor, type);
+        }
+    }
+
     // The partition-key preamble: one stored value per partition-key column, in key_position
     // order, with no mask since partition-key values are never null.
     static coroutine::Task<void> read_pk_preamble(blob::BlobCursor& cursor, const schema::Table* table, DynamicArray<ColumnValue>& out) {
@@ -101,10 +123,11 @@ namespace cql {
         // Open cursors and read all mask words. Opens its own short transaction
         // if none is currently active; otherwise uses the caller's transaction.
 
-        it.row_column_count   = table->cols.length;
-        it.header             = {};
-        it.static_header      = {};
-        it.injected_pk_values = {};
+        it.row_column_count    = table->cols.length;
+        it.static_column_count = 0;
+        it.header              = {};
+        it.static_header       = {};
+        it.injected_pk_values  = {};
         // @note a table without a clustering key keeps its partition key at the start of its
         // single row blob, and has no static page
         bool ck_less = !schema::has_clustering_keys(*table);
@@ -131,9 +154,8 @@ namespace cql {
             // the blob's actual size rather than the table's schema, since a partition with
             // no static values ever set has a static page holding only the pk preamble.
             if (it.static_cursor.offset < it.static_cursor.blob.size_bytes) {
-                U64 static_col_count   = 0;
                 U64 static_data_offset = co_await read_blob_header(
-                    it.static_cursor.blob, it.static_header, static_col_count, it.static_masks, it.static_cursor.offset
+                    it.static_cursor.blob, it.static_header, it.static_column_count, it.static_masks, it.static_cursor.offset
                 );
                 it.static_cursor.offset = static_data_offset;
             }
@@ -151,18 +173,21 @@ namespace cql {
     }
 
     static bool current_is_null(const ColumnIterator& it) {
-        U64                      word  = it.current_column_idx / io::MASK_BIT_COUNT;
-        U64                      bit   = it.current_column_idx % io::MASK_BIT_COUNT;
-        const DynamicArray<U64>& masks = current_is_static(it) ? it.static_masks : it.masks;
-        return word >= masks.length || !(masks[word] & (1_u64 << bit));
+        bool                     is_static = current_is_static(it);
+        U64                      word      = it.current_column_idx / io::MASK_BIT_COUNT;
+        U64                      bit       = it.current_column_idx % io::MASK_BIT_COUNT;
+        const DynamicArray<U64>& masks     = is_static ? it.static_masks : it.masks;
+        U64                      stored    = is_static ? it.static_column_count : it.row_column_count;
+        return it.current_column_idx >= stored || word >= masks.length || !(masks[word] & (1_u64 << bit));
     }
 
     coroutine::Task<ColumnValue> ColumnIterator::deref() {
         ZoneScopedN("it::column_read");
         assert_true(this->table != nullptr, "cannot dereference an end iterator, this should never happen!");
         this->current_cell = {};
+        clear(this->current_elements);
 
-        if (this->current_column_idx >= this->row_column_count) {
+        if (this->current_column_idx >= this->table->cols.length) {
             co_return ColumnValue{Null{}};
         }
 
@@ -180,7 +205,16 @@ namespace cql {
         }
 
         blob::BlobCursor& cursor = current_is_static(*this) ? this->static_cursor : this->row_cursor;
-        auto              r_fn   = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
+        const type::Type& type   = this->table->cols[this->current_column_idx].type;
+        if (type::is_multi_cell(type)) {
+            resize(this->current_elements, co_await elements_size(cursor));
+            co_await blob::read(cursor, this->current_elements.ptr, this->current_elements.length);
+            cells::Assembled assembled   = cells::assemble_stored_elements(this->current_elements.ptr, type, S64(os::unix_ms_now()));
+            this->current_cell           = assembled.cell;
+            this->current_value_consumed = true;
+            co_return move(assembled.value);
+        }
+        auto r_fn = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
             co_await blob::read(cursor, dst, size);
         };
         this->current_cell           = co_await io::read_cell_header(io::to_reader(r_fn));
@@ -188,7 +222,7 @@ namespace cql {
         if (cells::is_tombstone(this->current_cell)) {
             co_return ColumnValue{Null{}};
         }
-        ColumnValue result = co_await read_value(cursor, this->table->cols[this->current_column_idx].type);
+        ColumnValue result = cells::has_stored_value(this->current_cell) ? co_await read_value(cursor, type) : ColumnValue{Empty{}};
         // @note an expired cell reads as absent
         if (!cells::is_live(this->current_cell, S64(os::unix_ms_now()))) {
             co_return ColumnValue{Null{}};
@@ -199,25 +233,18 @@ namespace cql {
     coroutine::Task<void> ColumnIterator::advance() {
         assert_true(this->table != nullptr, "cannot advance end iterator");
 
-        if (this->current_column_idx >= this->row_column_count) {
+        if (this->current_column_idx >= this->table->cols.length) {
             this->table = nullptr;
             co_return;
         }
 
         if (!current_is_null(*this) && !this->current_value_consumed) {
-            blob::BlobCursor& cursor = current_is_static(*this) ? this->static_cursor : this->row_cursor;
-            auto              r_fn   = [&cursor](U8* dst, U64 size) -> coroutine::Task<void> {
-                co_await blob::read(cursor, dst, size);
-            };
-            cells::CellHeader cell = co_await io::read_cell_header(io::to_reader(r_fn));
-            if (!cells::is_tombstone(cell)) {
-                co_await skip_value(cursor, this->table->cols[this->current_column_idx].type);
-            }
+            co_await skip_cell(current_is_static(*this) ? this->static_cursor : this->row_cursor, this->table->cols[this->current_column_idx].type);
         }
         this->current_value_consumed = false;
         this->current_column_idx++;
 
-        if (this->current_column_idx >= this->row_column_count) {
+        if (this->current_column_idx >= this->table->cols.length) {
             this->table = nullptr;
         }
     }
@@ -244,12 +271,14 @@ namespace cql {
         , table(other.table)
         , partition_btree(other.partition_btree)
         , partition_it(move(other.partition_it))
+        , single_partition(other.single_partition)
+        , ranges(other.ranges)
+        , ranges_done(other.ranges_done)
+        , reverse_clustering(other.reverse_clustering)
         , clustering_btree(other.clustering_btree)
         , clustering_it(move(other.clustering_it))
         , clustering_end_it(move(other.clustering_end_it))
-        , static_only_row(other.static_only_row)
-        , ck(move(other.ck))
-        , reverse_clustering(other.reverse_clustering) {
+        , static_only_row(other.static_only_row) {
         fix_btree_ptrs(*this, other);
     }
 
@@ -259,12 +288,14 @@ namespace cql {
             table              = other.table;
             partition_btree    = other.partition_btree;
             partition_it       = move(other.partition_it);
+            single_partition   = other.single_partition;
+            ranges             = other.ranges;
+            ranges_done        = other.ranges_done;
+            reverse_clustering = other.reverse_clustering;
             clustering_btree   = other.clustering_btree;
             clustering_it      = move(other.clustering_it);
             clustering_end_it  = move(other.clustering_end_it);
             static_only_row    = other.static_only_row;
-            ck                 = move(other.ck);
-            reverse_clustering = other.reverse_clustering;
             fix_btree_ptrs(*this, other);
         }
         return *this;
@@ -295,180 +326,127 @@ namespace cql {
         return it.clustering_it.key();
     }
 
-    static bool ck_key_has_prefix(TArrayView<const U8, U16> key, const DynamicArray<U8>& bound) {
-        if (key.length < static_cast<U16>(bound.length)) {
-            return false;
+    static coroutine::Task<void> leave_partition(RowIterator& it) {
+        if (it.single_partition) {
+            it.partition_it = btree::end<schema::PartitionEntry>(it.partition_btree);
+        } else {
+            co_await it.partition_it.advance();
         }
-        return bound.length == 0 || os::memory_compare(key.ptr, bound.ptr, bound.length) == 0;
     }
 
-    static coroutine::Task<void> setup_clustering_for_partition(RowIterator& it, pager::ReadHandle tx, const schema::PartitionEntry& entry) {
-        it.clustering_btree = ClusteringBTree{
-            tx, entry.data_page,
-            schema::make_clustering_key_policy(*it.table), btree::FixedValuePolicy<sizeof(U64)>{}
-        };
+    static const engine::KeyBounds& current_range(const RowIterator& it) {
+        return it.ranges[it.reverse_clustering ? it.ranges.length - 1 - it.ranges_done : it.ranges_done];
+    }
 
-        if (it.reverse_clustering) {
-            // Position the start at the highest key satisfying the upper bound. For
-            // partial upper bounds we start at rbegin and skip backward while the key
-            // is past the bound.
-            // @profile O(rows past upper bound). Acceptable while there is no
-            // first-greater-on-prefix BTree primitive.
-            if (it.ck.has_end && !it.ck.end_is_partial) {
-                auto ev = TArrayView<const U8, U16>(it.ck.end.ptr, static_cast<U16>(it.ck.end.length));
-                if (it.ck.end_inclusive) {
-                    it.clustering_it = co_await btree::find_it<U64, btree::SearchStrategy::LastLessEqual>(it.clustering_btree, ev);
-                } else {
-                    it.clustering_it = co_await btree::find_it<U64, btree::SearchStrategy::LastLess>(it.clustering_btree, ev);
-                }
-            } else {
-                it.clustering_it = co_await btree::rbegin<U64>(it.clustering_btree);
-            }
-            it.clustering_it.reverse = true;
-            it.clustering_end_it     = btree::rend<U64>(it.clustering_btree);
+    static void leave_range(RowIterator& it) {
+        it.clustering_it     = btree::end<U64>(it.clustering_btree);
+        it.clustering_end_it = btree::end<U64>(it.clustering_btree);
+    }
 
-            if (it.ck.has_end && it.ck.end_is_partial) {
-                auto end_view = TArrayView<const U8, U16>(it.ck.end.ptr, static_cast<U16>(it.ck.end.length));
-                while (it.clustering_it != it.clustering_end_it) {
-                    Ordering ord      = key::compare_clustering(*it.table, it.clustering_it.key(), end_view);
-                    bool     past_end = it.ck.end_inclusive ? (ord == Ordering::Greater) : (ord != Ordering::Less);
-                    if (!past_end) {
-                        break;
-                    }
-                    co_await it.clustering_it.advance();
-                }
-            }
-
-            // If the chosen start already violates the lower bound, mark exhausted.
-            if (it.clustering_it != it.clustering_end_it && it.ck.has_begin) {
-                auto     begin_view = TArrayView<const U8, U16>(it.ck.begin.ptr, static_cast<U16>(it.ck.begin.length));
-                Ordering ord        = key::compare_clustering(*it.table, it.clustering_it.key(), begin_view);
-                bool     past_begin = it.ck.begin_inclusive ? (ord == Ordering::Less) : (ord != Ordering::Greater);
-                if (past_begin) {
-                    it.clustering_it = btree::rend<U64>(it.clustering_btree);
-                }
-            }
-
-            it.static_only_row = (it.clustering_it == it.clustering_end_it && entry.static_page != 0);
+    static coroutine::Task<void> enter_range(RowIterator& it) {
+        using btree::SearchStrategy;
+        const engine::KeyBounds& range = current_range(it);
+        ClusteringBTree&         tree  = it.clustering_btree;
+        if (range.is_equality) {
+            it.clustering_it     = co_await btree::find_it<U64, SearchStrategy::RequireEquality>(tree, range.begin);
+            it.clustering_end_it = btree::end<U64>(tree);
             co_return;
         }
-
-        if (it.ck.has_begin) {
-            auto bv = TArrayView<const U8, U16>(it.ck.begin.ptr, static_cast<U16>(it.ck.begin.length));
-            if (it.ck.begin_inclusive) {
-                it.clustering_it = co_await btree::find_it<U64, btree::SearchStrategy::FirstGreaterEqual>(it.clustering_btree, bv);
+        if (it.reverse_clustering) {
+            if (!range.has_end) {
+                it.clustering_it = co_await btree::rbegin<U64>(tree);
+            } else if (range.end_inclusive) {
+                it.clustering_it = co_await btree::find_it<U64, SearchStrategy::LastLessEqual>(tree, range.end);
             } else {
-                it.clustering_it = co_await btree::find_it<U64, btree::SearchStrategy::FirstGreater>(it.clustering_btree, bv);
+                it.clustering_it = co_await btree::find_it<U64, SearchStrategy::LastLess>(tree, range.end);
             }
-            // @note composite keys byte-extending the prefix compare greater; loop to skip them
-            if (it.ck.begin_is_partial && !it.ck.begin_inclusive) {
-                auto end_it = btree::end<U64>(it.clustering_btree);
-                while (it.clustering_it != end_it && ck_key_has_prefix(it.clustering_it.key(), it.ck.begin)) {
-                    co_await it.clustering_it.advance();
-                }
-            }
-        } else {
-            it.clustering_it = co_await btree::begin<U64>(it.clustering_btree);
-        }
-
-        if (it.ck.has_end && !it.ck.end_is_partial) {
-            auto ev = TArrayView<const U8, U16>(it.ck.end.ptr, static_cast<U16>(it.ck.end.length));
-            if (it.ck.end_inclusive) {
-                it.clustering_end_it = co_await btree::find_it<U64, btree::SearchStrategy::FirstGreater>(it.clustering_btree, ev);
+            if (!range.has_begin) {
+                it.clustering_end_it = btree::rend<U64>(tree);
+            } else if (range.begin_inclusive) {
+                it.clustering_end_it = co_await btree::find_it<U64, SearchStrategy::LastLess>(tree, range.begin);
             } else {
-                it.clustering_end_it = co_await btree::find_it<U64, btree::SearchStrategy::FirstGreaterEqual>(it.clustering_btree, ev);
+                it.clustering_end_it = co_await btree::find_it<U64, SearchStrategy::LastLessEqual>(tree, range.begin);
             }
+            it.clustering_it.reverse     = true;
+            it.clustering_end_it.reverse = true;
         } else {
-            it.clustering_end_it = btree::end<U64>(it.clustering_btree);
+            if (!range.has_begin) {
+                it.clustering_it = co_await btree::begin<U64>(tree);
+            } else if (range.begin_inclusive) {
+                it.clustering_it = co_await btree::find_it<U64, SearchStrategy::FirstGreaterEqual>(tree, range.begin);
+            } else {
+                it.clustering_it = co_await btree::find_it<U64, SearchStrategy::FirstGreater>(tree, range.begin);
+            }
+            if (!range.has_end) {
+                it.clustering_end_it = btree::end<U64>(tree);
+            } else if (range.end_inclusive) {
+                it.clustering_end_it = co_await btree::find_it<U64, SearchStrategy::FirstGreater>(tree, range.end);
+            } else {
+                it.clustering_end_it = co_await btree::find_it<U64, SearchStrategy::FirstGreaterEqual>(tree, range.end);
+            }
         }
+        // bounds that cross select nothing, though the start then lies past the end
+        const clustering_compare::ClusteringKeyComparator compare = schema::make_clustering_key_policy(*it.table).comparator;
+        if (it.clustering_it == btree::end<U64>(tree) || !engine::within(range, it.clustering_it.key(), compare)) {
+            leave_range(it);
+        }
+    }
 
-        it.static_only_row = (it.clustering_it == it.clustering_end_it && entry.static_page != 0);
+    // enters the first of the partition's remaining ranges that has a row
+    static coroutine::Task<void> enter_next_range(RowIterator& it) {
+        leave_range(it);
+        while (it.ranges_done < it.ranges.length && it.clustering_it == it.clustering_end_it) {
+            co_await enter_range(it);
+            it.ranges_done += U64(it.clustering_it == it.clustering_end_it);
+        }
+    }
+
+    coroutine::Task<void> find_first_row(RowIterator& it, const RowIterator& stop) {
+        if (!schema::has_clustering_keys(*it.table)) {
+            co_return;
+        }
+        while (it != stop) {
+            const schema::PartitionEntry entry = *it.partition_it;
+            it.clustering_btree                = ClusteringBTree{
+                it.tx, entry.data_page, schema::make_clustering_key_policy(*it.table), btree::FixedValuePolicy<sizeof(U64)>{}
+            };
+            it.ranges_done     = 0;
+            it.static_only_row = false;
+            co_await enter_next_range(it);
+            if (it.clustering_it != it.clustering_end_it) {
+                co_return;
+            }
+            // @note a static row has no clustering key, so no restriction of the key selects it
+            if (it.ranges.length == 1 && !engine::is_bounded(it.ranges[0]) && entry.static_page != 0) {
+                it.static_only_row = true;
+                co_return;
+            }
+            co_await leave_partition(it);
+        }
     }
 
     coroutine::Task<void> RowIterator::advance(const RowIterator& stop) {
-        if (!schema::has_clustering_keys(*table)) {
-            co_await this->partition_it.advance();
-        } else if (this->static_only_row) {
-            this->static_only_row = false;
-            co_await this->partition_it.advance();
-            auto end_it = btree::end<schema::PartitionEntry>(this->partition_btree);
-            if (partition_it != end_it) {
-                auto entry = *partition_it;
-                co_await setup_clustering_for_partition(*this, this->tx, entry);
-            }
-        } else {
-            co_await this->clustering_it.advance();
-            if (this->reverse_clustering) {
-                // For reverse iteration, clustering_end_it is rend; we instead check the
-                // lower bound on each step.
-                if (this->ck.has_begin && clustering_it != clustering_end_it) {
-                    auto     begin_view = TArrayView<const U8, U16>(this->ck.begin.ptr, static_cast<U16>(this->ck.begin.length));
-                    Ordering ord        = key::compare_clustering(*table, clustering_it.key(), begin_view);
-                    bool     past_begin = this->ck.begin_inclusive ? (ord == Ordering::Less) : (ord != Ordering::Greater);
-                    if (past_begin) {
-                        clustering_it = btree::rend<U64>(clustering_btree);
-                    }
-                }
+        if (schema::has_clustering_keys(*table) && !static_only_row) {
+            if (current_range(*this).is_equality) {
+                leave_range(*this);
             } else {
-                // @note ck_end_is_partial: clustering_end_it is btree::end; check the bound
-                // on each step since it can't be found by position alone.
-                if (this->ck.has_end && this->ck.end_is_partial && clustering_it != clustering_end_it) {
-                    auto     end_view = TArrayView<const U8, U16>(this->ck.end.ptr, static_cast<U16>(this->ck.end.length));
-                    Ordering ord      = key::compare_clustering(*table, clustering_it.key(), end_view);
-                    bool     past_end = this->ck.end_inclusive ? (ord == Ordering::Greater) : (ord != Ordering::Less);
-                    if (past_end) {
-                        clustering_it = btree::end<U64>(clustering_btree);
-                    }
-                }
+                co_await clustering_it.advance();
             }
-            if (clustering_it == clustering_end_it) {
-                auto end_it = btree::end<schema::PartitionEntry>(this->partition_btree);
-                do {
-                    co_await this->partition_it.advance();
-                    if (partition_it != end_it) {
-                        auto entry = *partition_it;
-                        co_await setup_clustering_for_partition(*this, this->tx, entry);
-                    }
-                } while (partition_it != end_it && partition_it != stop.partition_it && !static_only_row && clustering_it == clustering_end_it);
+            if (clustering_it != clustering_end_it) {
+                co_return;
+            }
+            ranges_done++;
+            co_await enter_next_range(*this);
+            if (clustering_it != clustering_end_it) {
+                co_return;
             }
         }
+        co_await advance_partition(stop);
     }
 
-    static coroutine::Task<void> create_clustering(RowIterator& it, pager::ReadHandle tx, schema::Table* table) {
-        if (schema::has_clustering_keys(*table) && it.partition_it != btree::end<schema::PartitionEntry>(it.partition_btree)) {
-            auto entry = *it.partition_it;
-            co_await setup_clustering_for_partition(it, tx, entry);
-        }
-    }
-
-    coroutine::Task<void> RowIterator::advance_partition() {
-        co_await this->partition_it.advance();
-        co_await create_clustering(*this, this->tx, table);
-    }
-
-    coroutine::Task<void> apply_ck_bounds_on_clustering(RowIterator& it) {
-        if (!schema::has_clustering_keys(*it.table)) {
-            co_return;
-        }
-        if (it.partition_it == btree::end<schema::PartitionEntry>(it.partition_btree)) {
-            co_return;
-        }
-        auto entry = *it.partition_it;
-        co_await setup_clustering_for_partition(it, it.tx, entry);
-    }
-
-    coroutine::Task<void> advance_past_empty_ck_partitions(RowIterator& it, const RowIterator& stop) {
-        if (!schema::has_clustering_keys(*it.table)) {
-            co_return;
-        }
-        auto part_end = btree::end<schema::PartitionEntry>(it.partition_btree);
-        while (it.partition_it != part_end && it.partition_it != stop.partition_it && !it.static_only_row && it.clustering_it == it.clustering_end_it) {
-            co_await it.partition_it.advance();
-            if (it.partition_it != part_end) {
-                auto entry = *it.partition_it;
-                co_await setup_clustering_for_partition(it, it.tx, entry);
-            }
-        }
+    coroutine::Task<void> RowIterator::advance_partition(const RowIterator& stop) {
+        co_await leave_partition(*this);
+        co_await find_first_row(*this, stop);
     }
 
     RowIterator create_table_end_it(pager::ReadHandle tx, schema::Table* table) {
@@ -478,75 +456,5 @@ namespace cql {
         it.table           = table;
         it.partition_it    = btree::end<schema::PartitionEntry>(it.partition_btree);
         return it;
-    }
-
-    coroutine::Task<RowIterator> create_table_begin_it(pager::ReadHandle tx, schema::Table* table) {
-        RowIterator it;
-        it.tx              = tx;
-        it.partition_btree = schema::partition_btree(*table, tx);
-        it.table           = table;
-        {
-            it.partition_it = co_await btree::begin<schema::PartitionEntry>(it.partition_btree);
-            co_await create_clustering(it, tx, table);
-        }
-        co_return it;
-    }
-
-    coroutine::Task<RowIterator> create_table_eq_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
-        RowIterator it;
-        it.tx              = tx;
-        it.partition_btree = schema::partition_btree(*table, tx);
-        it.table           = table;
-        {
-            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::RequireEquality>(it.partition_btree, pk_key);
-            co_await create_clustering(it, tx, table);
-        }
-        co_return it;
-    }
-
-    coroutine::Task<RowIterator> create_table_lt_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
-        RowIterator it;
-        it.tx              = tx;
-        it.partition_btree = schema::partition_btree(*table, tx);
-        it.table           = table;
-        {
-            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreaterEqual>(it.partition_btree, pk_key);
-        }
-        co_return it;
-    }
-
-    coroutine::Task<RowIterator> create_table_le_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
-        RowIterator it;
-        it.tx              = tx;
-        it.partition_btree = schema::partition_btree(*table, tx);
-        it.table           = table;
-        {
-            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreater>(it.partition_btree, pk_key);
-        }
-        co_return it;
-    }
-
-    coroutine::Task<RowIterator> create_table_gt_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
-        RowIterator it;
-        it.tx              = tx;
-        it.partition_btree = schema::partition_btree(*table, tx);
-        it.table           = table;
-        {
-            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreater>(it.partition_btree, pk_key);
-            co_await create_clustering(it, tx, table);
-        }
-        co_return it;
-    }
-
-    coroutine::Task<RowIterator> create_table_ge_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key) {
-        RowIterator it;
-        it.tx              = tx;
-        it.partition_btree = schema::partition_btree(*table, tx);
-        it.table           = table;
-        {
-            it.partition_it = co_await btree::find_it<schema::PartitionEntry, btree::SearchStrategy::FirstGreaterEqual>(it.partition_btree, pk_key);
-            co_await create_clustering(it, tx, table);
-        }
-        co_return it;
     }
 }

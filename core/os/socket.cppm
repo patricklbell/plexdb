@@ -25,13 +25,24 @@ export namespace plexdb::os {
         SocketError error;
     };
 
+    struct IPv4Address {
+        Array<U8, 4> octets; // most significant first
+
+        bool operator==(const IPv4Address&) const = default;
+    };
+    inline constexpr IPv4Address IPV4_LOOPBACK{
+        .octets = {127, 0, 0, 1}
+    };
+
     Handle socket_open();
     void   socket_close(Handle socket);
     bool   socket_set_option(Handle socket, SocketOption option, bool enabled);
     bool   socket_set_timeout(Handle socket, int timeout_ms);
     bool   socket_connect(Handle socket, const char* host, U16 port);
-    bool   socket_bind(Handle socket, U16 port);
+    bool   socket_bind(Handle socket, IPv4Address address, U16 port);
     bool   socket_listen(Handle socket, int backlog);
+    // the port `socket` is bound to, which the OS chose if it was bound to port 0
+    U16    socket_local_port(Handle socket);
     Handle socket_accept(Handle socket);
 
     SocketResult socket_send(Handle socket, const void* data, U32 length);
@@ -57,6 +68,6 @@ export namespace plexdb::os {
         operator Handle() const {
             return handle;
         }
-        operator bool() const;
+        explicit operator bool() const;
     };
 }

@@ -10,6 +10,7 @@ import plexdb.base;
 import plexdb.coroutine;
 import plexdb.os;
 import plexdb.threads;
+import plexdb.test.server_helpers;
 import plexdb.aio;
 import plexdb.os.uring;
 import plexdb.tcp;
@@ -21,23 +22,16 @@ using namespace plexdb::os;
 using namespace plexdb::tcp;
 
 namespace {
-    constexpr int    TCP_TEST_PORT_BASE = 21000;
-    std::atomic<int> port_counter{0};
-
-    int get_unique_port() {
-        return TCP_TEST_PORT_BASE + port_counter.fetch_add(1);
-    }
-
     struct TestServer {
         Handle   socket = zero_handle();
         Notifier interrupt;
         U16      port;
 
-        TestServer(int p)
-            : port(static_cast<U16>(p)) {
+        TestServer(U16 p)
+            : port(p) {
             socket = socket_open();
             socket_set_option(socket, SocketOption::Reuse, true);
-            socket_bind(socket, port);
+            socket_bind(socket, os::IPV4_LOOPBACK, port);
             socket_listen(socket, 128);
         }
 
@@ -54,13 +48,13 @@ namespace {
 }
 
 TEST_CASE("handles signal from pipe", "[cql.tcp]") {
-    TestServer server(get_unique_port());
+    TestServer server(free_port());
     REQUIRE(!is_zero_handle(server.socket));
 }
 
 TEST_CASE("receives request", "[cql.tcp]") {
     bool       try_uring = GENERATE(false, true);
-    TestServer server(get_unique_port());
+    TestServer server(free_port());
 
     threads::Semaphore done{0};
     AutoString8        received;
@@ -91,7 +85,7 @@ TEST_CASE("receives request", "[cql.tcp]") {
 }
 
 TEST_CASE("receives large request", "[cql.tcp]") {
-    TestServer server(get_unique_port());
+    TestServer server(free_port());
 
     threads::Semaphore done{0};
     U64                total_received = 0;
@@ -130,7 +124,7 @@ TEST_CASE("receives large request", "[cql.tcp]") {
 }
 
 TEST_CASE("handles multiple sequential connections", "[cql.tcp]") {
-    TestServer server(get_unique_port());
+    TestServer server(free_port());
 
     threads::Semaphore connection_sem{0};
     std::atomic<int>   connection_count{0};
@@ -163,7 +157,7 @@ TEST_CASE("handles multiple sequential connections", "[cql.tcp]") {
 }
 
 TEST_CASE("handles concurrent connections", "[cql.tcp]") {
-    TestServer server(get_unique_port());
+    TestServer server(free_port());
 
     threads::Semaphore request_sem{0};
     std::atomic<int>   request_count{0};
@@ -206,7 +200,7 @@ TEST_CASE("handles concurrent connections", "[cql.tcp]") {
 }
 
 TEST_CASE("handles client disconnect", "[cql.tcp]") {
-    TestServer server(get_unique_port());
+    TestServer server(free_port());
 
     threads::Semaphore done{0};
 
@@ -232,7 +226,7 @@ TEST_CASE("handles client disconnect", "[cql.tcp]") {
 }
 
 TEST_CASE("tracks statistics correctly", "[cql.tcp]") {
-    TestServer server(get_unique_port());
+    TestServer server(free_port());
 
     threads::Semaphore done{0};
 
@@ -262,7 +256,7 @@ TEST_CASE("tracks statistics correctly", "[cql.tcp]") {
 }
 
 TEST_CASE("binary data with null bytes", "[cql.tcp]") {
-    TestServer server(get_unique_port());
+    TestServer server(free_port());
 
     threads::Semaphore done{0};
     std::vector<U8>    received;
@@ -331,7 +325,7 @@ namespace {
 
 TEST_CASE("idle connections beyond the receive buffer count do not block others", "[cql.tcp]") {
     bool       try_uring = GENERATE(false, true);
-    TestServer server(get_unique_port());
+    TestServer server(free_port());
 
     // well past the smallest ring allowed below, so idle receives would exhaust
     // every buffer if they held one while waiting
@@ -374,7 +368,7 @@ TEST_CASE("idle connections beyond the receive buffer count do not block others"
 
 TEST_CASE("echoes a payload much larger than one receive or send", "[cql.tcp]") {
     bool          try_uring = GENERATE(false, true);
-    TestServer    server(get_unique_port());
+    TestServer    server(free_port());
     constexpr U64 DATA_SIZE = 4_mb;
 
     std::vector<U8> sent(DATA_SIZE);
@@ -415,7 +409,7 @@ TEST_CASE("echoes a payload much larger than one receive or send", "[cql.tcp]") 
 // (e.g. waiting on a commit) must not wake the event loop until something changes.
 TEST_CASE("unread input on a busy connection does not spin the event loop", "[cql.tcp]") {
     bool       try_uring = GENERATE(false, true);
-    TestServer server(get_unique_port());
+    TestServer server(free_port());
 
     Notifier          release;
     std::atomic<bool> replied{false};
@@ -437,9 +431,10 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
     });
 
     coroutine::Waker parked{};
-    auto             handler = [&](Request req) -> coroutine::Task<> {
-        DynamicArray<U8> first{};
-        if (co_await tcp::receive(req, first) != Error::None) {
+    // @note one read may return both requests, so they share one buffer
+    auto handler = [&](Request req) -> coroutine::Task<> {
+        DynamicArray<U8> received{};
+        if (co_await tcp::receive(req, received) != Error::None) {
             co_return;
         }
         co_await coroutine::Awaitable{
@@ -447,13 +442,12 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
             []() {
             }
         };
-        DynamicArray<U8> second{};
-        while (second.length < 3) {
-            if (co_await tcp::receive(req, second) != Error::None) {
+        while (received.length < 6) {
+            if (co_await tcp::receive(req, received) != Error::None) {
                 co_return;
             }
         }
-        co_await tcp::send(req, second.ptr, second.length);
+        co_await tcp::send(req, received.ptr + 3, 3);
     };
 
     Poll           poll{};

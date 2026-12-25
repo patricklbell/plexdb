@@ -151,6 +151,18 @@ export namespace plexdb {
                 plexdb::push_back(*this, v);
             }
         }
+
+        bool operator==(const DynamicArray& other) const {
+            if (length != other.length) {
+                return false;
+            }
+            for (Size i = 0; i < length; ++i) {
+                if (!(ptr[i] == other.ptr[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
     };
 
     template<typename T, typename Size>
@@ -256,6 +268,33 @@ export namespace plexdb {
         arr.length = 0;
     }
 
+    template<typename T, typename Size, typename V>
+    bool contains(const DynamicArray<T, Size>& arr, const V& value) {
+        for (const T& element : arr) {
+            if (element == value) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // removes every element equal to `value`, keeping the order of the rest
+    template<typename T, typename Size, typename V>
+    void remove_value(DynamicArray<T, Size>& arr, const V& value) {
+        Size kept = 0;
+        for (Size i = 0; i < arr.length; ++i) {
+            if (!(arr.ptr[i] == value)) {
+                if (kept != i) {
+                    arr.ptr[kept] = move(arr.ptr[i]);
+                }
+                ++kept;
+            }
+        }
+        while (arr.length > kept) {
+            pop_back(arr);
+        }
+    }
+
     // @warn @perf requires shifting all subsequent entries by copy constructing each time, generally use a linked list instead
     template<typename T, typename Size, typename... Args>
         requires TriviallyCopyable<T>
@@ -272,6 +311,19 @@ export namespace plexdb {
         new (arr.ptr + idx) T(forward<Args>(args)...);
 
         return *(arr.ptr + idx);
+    }
+
+    template<typename T, typename Size>
+        requires requires(const T& part) { String8(part); }
+    AutoString8 join(const DynamicArray<T, Size>& parts, String8 separator) {
+        AutoString8 out;
+        for (Size i = 0; i < parts.length; i++) {
+            if (i > 0) {
+                out += separator;
+            }
+            out += String8(parts[i]);
+        }
+        return out;
     }
 
     // ========================================================================
@@ -307,9 +359,7 @@ export namespace plexdb {
             U64               slot_idx = 0;
             U64               pair_idx = 0;
 
-            bool operator!=(const Iterator& other) const {
-                return map != other.map || slot_idx != other.slot_idx || pair_idx != other.pair_idx;
-            }
+            bool operator==(const Iterator&) const = default;
 
             Pair<K, V>& operator*() {
                 return map->slots[slot_idx][pair_idx];
@@ -336,9 +386,7 @@ export namespace plexdb {
             U64                     slot_idx = 0;
             U64                     pair_idx = 0;
 
-            bool operator!=(const ConstIterator& other) const {
-                return map != other.map || slot_idx != other.slot_idx || pair_idx != other.pair_idx;
-            }
+            bool operator==(const ConstIterator&) const = default;
 
             const Pair<K, V>& operator*() const {
                 return map->slots[slot_idx][pair_idx];
@@ -519,6 +567,13 @@ export namespace plexdb {
         return &map.slots[slot_idx][pair_idx].second;
     }
 
+    // the value of `key`, default constructed if there was none
+    template<typename K, typename V>
+    V& find_or_insert(DynamicMap<K, V>& map, const K& key) {
+        V* found = find(map, key);
+        return found != nullptr ? *found : insert(map, key, V{});
+    }
+
     template<typename K, typename V>
     bool remove(DynamicMap<K, V>& map, const K& key) {
         U64 slot_idx, pair_idx;
@@ -615,14 +670,14 @@ export namespace plexdb {
         using Key = K;
         DynamicArray<DynamicArray<K>> slots;
 
+        DynamicSet() = default;
+
         struct Iterator {
             DynamicSet<K>* set      = nullptr;
             U64            slot_idx = 0;
             U64            key_idx  = 0;
 
-            bool operator!=(const Iterator& other) const {
-                return set != other.set || slot_idx != other.slot_idx || key_idx != other.key_idx;
-            }
+            bool operator==(const Iterator&) const = default;
 
             K& operator*() {
                 return set->slots[slot_idx][key_idx];
@@ -650,9 +705,7 @@ export namespace plexdb {
             U64                  slot_idx = 0;
             U64                  key_idx  = 0;
 
-            bool operator!=(const ConstIterator& other) const {
-                return set != other.set || slot_idx != other.slot_idx || key_idx != other.key_idx;
-            }
+            bool operator==(const ConstIterator&) const = default;
 
             const K& operator*() const {
                 return set->slots[slot_idx][key_idx];
@@ -802,6 +855,18 @@ export namespace plexdb {
     bool contains(const DynamicSet<K>& set, const K& key) {
         U64 slot_idx, key_idx;
         return find_slot(set, key, slot_idx, key_idx);
+    }
+
+    template<typename K>
+    bool remove(DynamicSet<K>& set, const K& key) {
+        U64 slot_idx, key_idx;
+        if (!find_slot(set, key, slot_idx, key_idx)) {
+            return false;
+        }
+        DynamicArray<K>& bucket = set.slots[slot_idx];
+        bucket[key_idx]         = move(bucket[bucket.length - 1]);
+        pop_back(bucket);
+        return true;
     }
 
     template<typename K>

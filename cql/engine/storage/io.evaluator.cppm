@@ -22,17 +22,8 @@ export namespace cql::io {
     // right isn't worth it.
     constexpr U64 MAX_CQL_KEY_VALUE_BYTES = 65535;
 
-    // True if `eval` resolves to a text/blob/hex literal longer than MAX_CQL_KEY_VALUE_BYTES.
-    // Callers use this to reject an oversized value bound for a partition or clustering
-    // key column; false for every other Evaluated shape (collections, non-key literals).
-    bool evaluated_exceeds_max_key_size(const Evaluated& eval);
-
     // @todo cover non-basic targets and string/blob->wide-type coercions; caller falls back to the byte path.
     Optional<ColumnValue> resolve_literal_scalar(const Literal& lit, const type::Type& cdtype);
 
-    // @todo cover tuple/UDT literals; caller falls back to the byte path.
     Optional<ColumnValue> resolve_evaluated(const Evaluated& eval, const type::Type& cdtype, const EvalContext& ctx);
-
-    bool can_write_evaluated_as_column_value(const Evaluated& evaluated, const type::Type& cdtype, const EvalContext& ctx);
-    void write_evaluated_as_column_value(DynamicArray<U8>& out, const Evaluated& evaluated, const type::Type& cdtype, const EvalContext& ctx);
 }

@@ -20,18 +20,24 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 namespace cql::key {
+    static void append_component(DynamicArray<U8>& out, const ColumnValue& cv, const type::Type& type) {
+        assert_true(!(type == type::Type{type::Basic::duration}), "duration cannot be used as a clustering/index key component");
+        io::write_column_value(out, cv, type);
+    }
+
     static void append_component(DynamicArray<U8>& out, const ColumnValue& cv, type::Basic dtype) {
-        assert_true(dtype != type::Basic::duration, "duration cannot be used as a clustering/index key component");
-        io::write_column_value(out, cv, type::Type{dtype});
+        append_component(out, cv, type::Type{dtype});
+    }
+
+    // @note bind markers are substituted before execution, so a literal needs no bindings to resolve
+    static ColumnValue eval_to_cv(const Evaluated& eval, const type::Type& type) {
+        Optional<ColumnValue> resolved = io::resolve_evaluated(eval, type, EvalContext{});
+        assert_true(resolved.has_value(), "key value does not resolve to its column type");
+        return move(*resolved);
     }
 
     static ColumnValue eval_to_cv(const Evaluated& eval, type::Basic dtype) {
-        if (type_matches_tag<ColumnValue>(eval.value)) {
-            return get<ColumnValue>(eval.value);
-        }
-        Optional<ColumnValue> resolved = io::resolve_literal_scalar(get<Literal>(eval.value), type::Type{dtype});
-        assert_true(resolved.has_value(), "clustering/index key value must already be a ColumnValue for this type");
-        return move(*resolved);
+        return eval_to_cv(eval, type::Type{dtype});
     }
 
     template<typename ComponentFn>
@@ -55,16 +61,9 @@ namespace cql::key {
         for (U64 i = 0; i < vals.length; i++) {
             U64                   col_idx = tbl.clustering_key_col_indices[i];
             const schema::Column& col     = tbl.cols[col_idx];
-            assert_true(type_matches_tag<type::Basic>(col.type.value), "clustering key must be a basic type");
-            type::Basic dtype = get<type::Basic>(col.type.value);
-            append_component(out, eval_to_cv(vals[i], dtype), dtype);
+            append_component(out, eval_to_cv(vals[i], col.type), col.type);
         }
         return out;
-    }
-
-    DynamicArray<U8> encode_clustering_single(const schema::Table& tbl, const Evaluated& val) {
-        assert_true(tbl.clustering_key_col_indices.length >= 1, "table has no clustering key");
-        return encode_clustering_prefix(tbl, {&val, 1});
     }
 
     DynamicArray<U8> encode_clustering(const schema::Table& tbl, TArrayView<const Evaluated, U64> clustering_vals) {
@@ -82,6 +81,16 @@ namespace cql::key {
         return encode_index_prefix_from_cv(eval_to_cv(val, dtype), dtype);
     }
 
+    DynamicArray<U8> encode_index_prefix_from_cv(const ColumnValue& cv, const type::Type& type) {
+        DynamicArray<U8> out;
+        append_component(out, cv, type);
+        return out;
+    }
+
+    DynamicArray<U8> encode_index_prefix(const Evaluated& val, const type::Type& type) {
+        return encode_index_prefix_from_cv(eval_to_cv(val, type), type);
+    }
+
     DynamicArray<U8> encode_index_prefix_entries(const Evaluated& key_val, type::Basic key_dtype, const Evaluated& val_val, type::Basic val_dtype) {
         DynamicArray<U8> out;
         append_component(out, eval_to_cv(key_val, key_dtype), key_dtype);
@@ -93,8 +102,7 @@ namespace cql::key {
         DynamicArray<U8> out = encode_token_prefix(compute_partition_token(tbl, row_values));
         for (U64 pk_ci : tbl.partition_key_col_indices) {
             assert_true(pk_ci < row_values.length, "partition column index out of range");
-            type::Basic dtype = get<type::Basic>(tbl.cols[pk_ci].type.value);
-            append_component(out, row_values[pk_ci], dtype);
+            append_component(out, row_values[pk_ci], tbl.cols[pk_ci].type);
         }
         return out;
     }
@@ -102,8 +110,8 @@ namespace cql::key {
     DynamicArray<U8> encode_partition_key_from_evals(const schema::Table& tbl, TArrayView<const Evaluated, U64> evals) {
         DynamicArray<U8> out = encode_token_prefix(compute_partition_token_from_evals(tbl, evals));
         for (U64 i = 0; i < evals.length; i++) {
-            type::Basic dtype = get<type::Basic>(tbl.cols[tbl.partition_key_col_indices[i]].type.value);
-            append_component(out, eval_to_cv(evals[i], dtype), dtype);
+            const type::Type& type = tbl.cols[tbl.partition_key_col_indices[i]].type;
+            append_component(out, eval_to_cv(evals[i], type), type);
         }
         return out;
     }
@@ -130,7 +138,7 @@ namespace cql::key {
         U64 skip_count = idx.key_specs.length - ck_count;
         U16 pos        = 0;
         for (U64 i = 0; i < skip_count; i++) {
-            pos = U16(pos + codec::stored_size(key_view.ptr + pos, idx.key_specs[i].dtype));
+            pos = U16(pos + codec::stored_size(key_view.ptr + pos, idx.key_specs[i].type));
         }
         return pos;
     }
@@ -140,8 +148,7 @@ namespace cql::key {
         return hash_partition_components([&](io::Writer w) {
             for (U64 pk_ci : tbl.partition_key_col_indices) {
                 assert_true(pk_ci < row_values.length, "partition column index out of range");
-                type::Basic dtype = get<type::Basic>(tbl.cols[pk_ci].type.value);
-                token::write_component(w, row_values[pk_ci], dtype, composite);
+                token::write_component(w, row_values[pk_ci], tbl.cols[pk_ci].type, composite);
             }
         });
     }
@@ -151,8 +158,8 @@ namespace cql::key {
         bool composite = tbl.partition_key_col_indices.length > 1;
         return hash_partition_components([&](io::Writer w) {
             for (U64 i = 0; i < evals.length; i++) {
-                type::Basic dtype = get<type::Basic>(tbl.cols[tbl.partition_key_col_indices[i]].type.value);
-                token::write_component(w, eval_to_cv(evals[i], dtype), dtype, composite);
+                const type::Type& type = tbl.cols[tbl.partition_key_col_indices[i]].type;
+                token::write_component(w, eval_to_cv(evals[i], type), type, composite);
             }
         });
     }
@@ -160,10 +167,10 @@ namespace cql::key {
     static DynamicArray<ColumnValue> decode_components(const schema::Table& tbl, const DynamicArray<U64>& col_indices, TArrayView<const U8, U16> key_bytes, U16 pos) {
         DynamicArray<ColumnValue> out;
         for (U64 i = 0; i < col_indices.length && pos < key_bytes.length; i++) {
-            type::Basic dtype = get<type::Basic>(tbl.cols[col_indices[i]].type.value);
-            U64         size  = codec::stored_size(key_bytes.ptr + pos, dtype);
+            const type::Type& type = tbl.cols[col_indices[i]].type;
+            U64               size = codec::stored_size(key_bytes.ptr + pos, type);
             assert_true(pos + size <= key_bytes.length, "key component exceeds the key");
-            push_back(out, codec::decode_stored(key_bytes.ptr + pos, size, dtype));
+            push_back(out, codec::decode_stored(key_bytes.ptr + pos, size, type));
             pos = U16(pos + size);
         }
         return out;

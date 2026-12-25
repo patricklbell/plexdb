@@ -196,13 +196,10 @@ namespace plexdb::pager {
         VersionNode* node   = alloc_version(versions, 0, false);
         U8*          data   = node->value.data;
         bool         loaded = false;
-        // the active WAL holds newer frames than one being checkpointed
-        U32 order[2] = {storage.active, 1 - storage.active};
-        for (U32 w : order) {
+        // the active WAL holds newer frames than one being checkpointed, the only other with any
+        for (U32 i = 0; i < storage.wals.cap && !loaded; i++) {
+            U32  w   = U32((storage.active + i) % storage.wals.cap);
             Wal& wal = storage.wals[w];
-            if (!wal::has_file(wal) || loaded) {
-                continue;
-            }
             if (wal::FrameRef* ref = find(wal.wal_index, idx)) {
                 // @note counted so a checkpoint does not reset the WAL under an in-flight read
                 storage.reads_in_flight[w]++;

@@ -199,3 +199,34 @@ TEST_CASE("a C string equals a String8 only with the same length", "[plexdb.stri
     CHECK_FALSE(longer == String8("system"));
     CHECK_FALSE("system" == String8("system_schema"));
 }
+
+TEST_CASE("String8 orders byte-wise with a prefix first", "[plexdb.string]") {
+    char a[] = "beta";
+    char b[] = "alpha";
+    CHECK(String8(b, 5) < String8(a, 4));
+    CHECK_FALSE(String8(a, 4) < String8(b, 5));
+    CHECK(String8(a, 3) < String8(a, 4));
+    CHECK_FALSE(String8(a, 4) < String8(a, 4));
+    CHECK(String8("a") < String8("\xff"));
+}
+
+TEST_CASE("find, slice and starts_with stay within the string", "[plexdb.string]") {
+    String8 key = "data/ks/t";
+    CHECK(*find(key, '/') == 4);
+    CHECK(*find(key, '/', 5) == 7);
+    CHECK_FALSE(find(key, '/', 8).has_value());
+    CHECK(slice(key, 5, 7) == "ks");
+    CHECK(slice(key, 9, 9).length == 0);
+    CHECK(starts_with(key, "data/"));
+    CHECK(starts_with(key, ""));
+    CHECK_FALSE(starts_with(String8("data"), "data/"));
+}
+
+TEST_CASE("find gives the first position of a substring", "[plexdb.string]") {
+    CHECK(*find(String8("abcabc"), String8("bc")) == 1);
+    CHECK(*find(String8("abc"), String8("abc")) == 0);
+    CHECK(*find(String8("abc"), String8("")) == 0);
+    CHECK_FALSE(find(String8("abc"), String8("abd")));
+    CHECK_FALSE(find(String8("a"), String8("ab")));
+    CHECK(contains(String8("abc"), String8("c")));
+}

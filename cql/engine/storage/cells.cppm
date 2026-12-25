@@ -32,6 +32,8 @@ export namespace cql::cells {
     enum CellFlags : U8 {
         CELL_TOMBSTONE = 0x01,
         CELL_EXPIRING  = 0x02,
+        // a live cell whose value is Empty, which stores no value bytes
+        CELL_EMPTY = 0x04,
     };
 
     // A cell write without its value.
@@ -49,6 +51,8 @@ export namespace cql::cells {
     bool is_tombstone(const CellHeader& c);
     bool is_expiring(const CellHeader& c);
     bool is_live(const CellHeader& c, S64 now_ms);
+    // whether value bytes follow the cell's header in a stored row
+    bool has_stored_value(const CellHeader& c);
 
     CellHeader live_cell(S64 ts_us, S64 expiry_ms = 0);
     CellHeader tombstone_cell(S64 ts_us, S64 now_ms);
@@ -64,6 +68,31 @@ export namespace cql::cells {
     bool is_written(const RowMarker& m);
     bool is_live(const RowMarker& m, S64 now_ms);
 
+    // An element of a non-frozen collection or a field of a non-frozen user type, written and
+    // deleted on its own.
+    struct ElementCell {
+        // What names the element: a set or map element's key, a list element's position, a field's
+        // index. See the paths below.
+        DynamicArray<U8> path;
+        CellHeader       cell;
+        ColumnValue      value; // Null for a set element, whose path is its value, and when not live
+    };
+
+    // The state of a multi-cell column (type::is_multi_cell).
+    struct Elements {
+        // Hides the elements written at or before it, as assigning the whole column does.
+        Deletion                  deletion;
+        DynamicArray<ElementCell> cells; // in the order of their paths, which are distinct
+    };
+
+    // @note keys that compare equal name one element, whatever their bytes: 1.0 and 1.00.
+    // A list orders its elements by position. Appended ones come after every position this
+    // process gave out before, prepended ones ahead of them
+    DynamicArray<U8> key_path(const ColumnValue& key, const type::Type& key_type);
+    DynamicArray<U8> field_path(U64 field);
+    DynamicArray<U8> appended_path();
+    DynamicArray<U8> prepended_path();
+
     // A row, or a partition's static row.
     struct Row {
         RowMarker marker;
@@ -74,29 +103,61 @@ export namespace cql::cells {
         DynamicArray<ColumnValue> values;
         // One per table column.
         DynamicArray<CellHeader> cells;
+        // One per table column, used by multi-cell ones. Their `values` and `cells` are derived from
+        // it: the live elements, and a header that is live as long as any of them.
+        DynamicArray<Elements> elements;
     };
 
     Row  empty_row(U64 column_count);
     bool has_value(const Row& row, U64 slot);
+
+    // Sets a multi-cell slot, deriving its value and header.
+    void set_elements(Row& row, U64 slot, Elements elements, const type::Type& type, S64 now_ms);
+
+    // The elements of `value` as writes of their own, each with the header `cell`.
+    Elements elements_of(const ColumnValue& value, const type::Type& type, const CellHeader& cell);
+
+    // Merges `update` into `elements`, both of a column of `type`, by last-write-wins.
+    void reconcile_elements(Elements& elements, Elements update, const type::Type& type, S64 now_ms);
+
+    // Appends `elements` as a row stores them, behind their size in bytes.
+    void append_elements(DynamicArray<U8>& out, const Elements& elements, const type::Type& type);
+    // Byte size of the stored elements at `p`, which must hold ELEMENTS_SIZE_BYTES.
+    constexpr U64 ELEMENTS_SIZE_BYTES = 4;
+    U64           stored_elements_size(const U8* p);
+    Elements      decode_elements(const U8* p, const type::Type& type);
+
+    // The value and header that a column's elements amount to.
+    struct Assembled {
+        CellHeader  cell;
+        ColumnValue value;
+    };
+    Assembled assemble_elements(const Elements& elements, const type::Type& type, S64 now_ms);
+    // The same from their stored form, without building the elements.
+    Assembled assemble_stored_elements(const U8* p, const type::Type& type, S64 now_ms);
 
     // Whether write `a` of a slot wins over write `b` under last-write-wins: the higher timestamp;
     // at equal timestamps a tombstone, then the later deletion, then the greater value, then the
     // later expiry. `type` is the slot's column type.
     bool cell_wins(const CellHeader& a, const ColumnValue& a_value, const CellHeader& b, const ColumnValue& b_value, const type::Type& type, S64 now_ms);
 
-    // Reconciles `update` into `row` slot by slot, by last-write-wins. `types` has one entry per slot.
-    void reconcile_row(Row& row, Row update, TArrayView<const type::Type* const, U64> types, S64 now_ms);
+    // One per slot.
+    using SlotTypes = TArrayView<const type::Type* const, U64>;
+
+    // Reconciles `update` into `row` slot by slot, by last-write-wins.
+    // @note a deleted counter stays deleted, whatever the timestamps, until its deletion is purged
+    void reconcile_row(Row& row, Row update, SlotTypes types, S64 now_ms);
 
     // Drops what `outer` (a partition or range deletion) or the row's own deletion shadows, and
     // the row's deletion when `outer` already covers it.
-    void drop_shadowed(Row& row, Deletion outer);
+    void drop_shadowed(Row& row, Deletion outer, SlotTypes types);
 
     // Drops the cells of `slot` written at or before `dropped_at_us`.
     void drop_cells_written_until(Row& row, U64 slot, S64 dropped_at_us);
 
     // Turns cells that expired by `now_ms` into tombstones, drops an expired marker, and drops
-    // tombstones deleted before `gc_before_ms`.
-    void expire_and_purge(Row& row, S64 now_ms, S64 gc_before_ms);
+    // tombstones deleted before `gc_before_ms`. Derives the values of multi-cell slots again.
+    void expire_and_purge(Row& row, SlotTypes types, S64 now_ms, S64 gc_before_ms);
 
     // Until when a row is live, judged by its marker and the cells in `liveness_slots`.
     struct Liveness {
@@ -141,4 +202,15 @@ export namespace cql::cells {
     void purge_deletions(PartitionDeletions& d, S64 gc_before_ms);
 
     bool deletes_nothing(const PartitionDeletions& d);
+}
+
+// shared by the module's implementation units
+namespace cql::cells {
+    // the type of the element's value; for a set, which stores none, its key's
+    const type::Type& element_type(const type::Type& type, const DynamicArray<U8>& path);
+    const type::Type& element_type(const type::Type& type, const U8* path);
+    // orders values as their serialized bytes, which is how Cassandra breaks timestamp ties
+    Ordering compare_values(const ColumnValue& a, const ColumnValue& b, const type::Type& type);
+    // orders the paths of a column of `type`: keys by value, positions and fields by number
+    Ordering compare_paths(const DynamicArray<U8>& a, const DynamicArray<U8>& b, const type::Type& type);
 }

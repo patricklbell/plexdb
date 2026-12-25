@@ -22,18 +22,15 @@ export namespace cql::engine {
     // index keys
     coroutine::Task<void> update_indexes(pager::WriteHandle tx, schema::Table* tbl, TArrayView<const U8, U16> pk_view, TArrayView<const U8, U16> ck_bytes, schema::IndexEntry entry_value, const DynamicArray<ColumnValue>& old_cv, const DynamicArray<bool>& old_present, const DynamicArray<ColumnValue>& new_cv, const DynamicArray<bool>& new_present);
 
-    coroutine::Task<void> backfill_index(pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx);
+    // adds an entry for every stored row; fails, adding nothing it can keep, when an entry would be
+    // longer than `max_key_bytes`
+    coroutine::Task<Optional<AutoString8>> backfill_index(pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx, U64 max_key_bytes);
 
-    // Reads a row's current values when the table has indexes, so a mutation can replace or clear
-    // its index entries. `ck_bytes` supplies the clustering column values, which live in the key
-    // rather than the row blob.
-    coroutine::Task<void> read_old_row_for_reindex(
-        pager::ReadHandle tx, schema::Table* tbl, U64 row_page, U64 static_page, TArrayView<const U8, U16> ck_bytes, bool have_indexes,
-        DynamicArray<ColumnValue>& old_cv, DynamicArray<bool>& old_present
-    );
+    struct IndexKeyLength {
+        U64                  length = 0;
+        const schema::Index* index  = nullptr;
+    };
 
-    coroutine::Task<void> clear_indexes_for_deleted_row(
-        pager::WriteHandle tx, schema::Table* tbl, TArrayView<const U8, U16> pk_bytes, TArrayView<const U8, U16> ck_bytes, bool have_indexes,
-        const DynamicArray<ColumnValue>& old_cv, const DynamicArray<bool>& old_present
-    );
+    // the longest index key a row holding `values` (one per table slot, keys included) adds
+    IndexKeyLength longest_index_key(const schema::Table* tbl, const DynamicArray<ColumnValue>& values, U64 pk_length, U64 ck_length);
 }

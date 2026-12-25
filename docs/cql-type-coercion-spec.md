@@ -104,8 +104,7 @@ after extraction (see §8).
 `UNSET` is assignable to every target (means "no change"); it may never appear
 inside a collection or as a partition/clustering key component.
 
-Non-assignable literal→target ⇒ `CqlError::IncompatibleLiteral{col, from, to}`
-(structured errors in `cql-conformance-plan.md`), raised at plan time, before any storage mutation.
+Non-assignable literal→target ⇒ `InvalidRequest`, raised at plan time, before any storage mutation.
 
 ---
 

@@ -23,6 +23,12 @@
 #     reset_io_buffer then discards them. Any read that ends inside a 6-byte
 #     segment header misaligns the stream into a spurious "CRC mismatch on
 #     header" and a defunct connection. Rewinding keeps the partial header.
+#   - the authentication tests (AUTH_TESTS) expect the external cluster to
+#     be configured with PasswordAuthenticator and a cassandra/cassandra
+#     superuser, as CCM would configure it. They run in a second pass against
+#     a server started with --auth-file; every other test runs without auth.
+#   - the tests in ISOLATED_TESTS each run in a pytest process of their own,
+#     since they leave the driver without a connection to the one host.
 #   - a two-line ccmlib/hcd_cluster.py stub, because the pip-published `ccm`
 #     package predates HCD (Hyper-Converged Database) support that the
 #     driver's test/integration/__init__.py imports unconditionally at
@@ -175,17 +181,29 @@ if [ -f "$SKIPLIST_FILE" ]; then
     done < "$SKIPLIST_FILE"
 fi
 
-# ── Start server ──────────────────────────────────────────────────────────
+# ── Server ────────────────────────────────────────────────────────────────
 DB_DIR="$(mktemp -d)"
-"$BINARY" "$DB_DIR/test.db" --port "$PORT" --no-uring > "$DB_DIR/server.log" 2>&1 &
-SERVER_PID=$!
-cleanup() {
+SERVER_PID=""
+# start_server <name> [server options...]: a fresh database per pass
+start_server() {
+    local name="$1"
+    shift
+    "$BINARY" "$DB_DIR/$name.db" --port "$PORT" --no-uring "$@" > "$DB_DIR/$name.log" 2>&1 &
+    SERVER_PID=$!
+    sleep 1
+}
+stop_server() {
+    [ -n "$SERVER_PID" ] || return 0
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+}
+cleanup() {
+    stop_server
     rm -rf "$DB_DIR"
 }
 trap cleanup EXIT
-sleep 1
+echo "cassandra:cassandra" > "$DB_DIR/credentials"
 
 # ── Run the driver's own integration suite, unmodified ───────────────────
 export USE_CASS_EXTERNAL=1
@@ -195,10 +213,55 @@ export CLUSTER_IP=127.0.0.1
 
 cd "$DRIVER_DIR"
 
-run_pytest() {
-    python3 -m pytest "tests/integration/${TEST_PATH}" -v --tb=short --no-header -p no:warnings \
+# Tests that need a server with PasswordAuthenticator, relative to tests/integration/.
+AUTH_TESTS="standard/test_authentication.py"
+# Tests that leave the driver's session without a connection, relative to tests/integration/.
+# Upstream runs them against three nodes, where the session's next requests go to another host
+# while the first reconnects; against one host they fail until it does. Each runs in a pytest
+# process of its own, after the main pass.
+#   test_row_error_message: reads a timestamp the driver cannot decode, and the driver marks a
+#   connection defunct whenever it fails to decode a response.
+ISOLATED_TESTS=("standard/test_query.py::QueryTests::test_row_error_message")
+
+# covers <path>: whether <path> lies within TEST_PATH
+covers() {
+    [[ "$1" == "$TEST_PATH" || "$1" == "${TEST_PATH%/}/"* ]]
+}
+
+pytest_pass() {
+    python3 -m pytest "$@" -v --tb=short --no-header -p no:warnings \
         --continue-on-collection-errors \
         ${K_EXPR:+-k "$K_EXPR"}
+}
+
+# pytest_extra_pass <args...>: a pass after the main one; exit code 5 (the -k filter selected
+# nothing in it) is not a failure
+pytest_extra_pass() {
+    local pass_rc=0
+    pytest_pass "$@" || pass_rc=$?
+    [ "$pass_rc" = 5 ] && pass_rc=0
+    return $pass_rc
+}
+
+run_pytest() {
+    local rc=0 test
+    local deselect=()
+    for test in "${ISOLATED_TESTS[@]}"; do
+        deselect+=(--deselect "tests/integration/$test")
+    done
+    start_server main
+    pytest_pass "tests/integration/${TEST_PATH}" --ignore="tests/integration/$AUTH_TESTS" "${deselect[@]}" || rc=$?
+    for test in "${ISOLATED_TESTS[@]}"; do
+        covers "$test" || continue
+        pytest_extra_pass "tests/integration/$test" || rc=$?
+    done
+    stop_server
+    if covers "$AUTH_TESTS"; then
+        start_server auth --auth-file "$DB_DIR/credentials"
+        pytest_extra_pass "tests/integration/$AUTH_TESTS" || rc=$?
+        stop_server
+    fi
+    return $rc
 }
 
 if [ -n "$MUSTPASS_FILE" ] || [ -n "$OUTPUT_MUSTPASS" ]; then

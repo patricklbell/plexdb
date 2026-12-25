@@ -4,6 +4,7 @@ export module cql.engine.result;
 
 import plexdb.base;
 import plexdb.dynamic.containers;
+import plexdb.expected;
 import plexdb.tagged_union;
 
 import cql.column_types;
@@ -26,6 +27,8 @@ export namespace cql::engine {
         Invalid,
         ConfigError,
         AlreadyExists,
+        Unauthorized,
+        FunctionFailure,
     };
 
     String8 to_str(FailureKind kind);
@@ -49,19 +52,24 @@ export namespace cql::engine {
     // ========================================================================
     // execution result
     // ========================================================================
-    // `keyspace` and `table` name the subject of an ALREADY_EXISTS error.
+    // `keyspace` and `table` name the subject of an ALREADY_EXISTS error; `keyspace`, `function` and
+    // `argument_types` the call that a FUNCTION_FAILURE is about
     struct Failure {
         FailureKind kind     = FailureKind::ServerError;
         AutoString8 message  = {};
         AutoString8 keyspace = {};
         AutoString8 table    = {};
+        AutoString8 function = {};
+
+        DynamicArray<AutoString8> argument_types = {};
     };
 
     struct Done {};
 
     // A SELECT's rows went to the request's RowSink.
     struct Rows {
-        U64 count = 0;
+        U64              count        = 0;
+        DynamicArray<U8> paging_state = {}; // where the next page starts; empty after the last page
     };
 
     struct KeyspaceSet {
@@ -87,8 +95,10 @@ export namespace cql::engine {
 
     Failure invalid(AutoString8 msg);
     Failure invalid(String8 msg);
+    // an `invalid` to return as an Expected's error
+    Unexpected<Failure> fail(AutoString8 msg);
 
-    Failure system_keyspace_invalid();
+    Failure system_keyspace_unauthorized(String8 keyspace_name);
 
     Failure keyspace_already_exists(String8 keyspace_name);
 

@@ -1,67 +1,38 @@
 module;
-#include <atomic>
 #include <coroutine>
 
 export module cql.engine.database;
 
+import plexdb.aio.worker;
 import plexdb.base;
+import plexdb.os;
 import plexdb.coroutine;
 import plexdb.pager;
 
+import cql.engine.auth.roles;
 import cql.engine.schema;
+import cql.engine.tracing;
+export import cql.engine.versions;
 
 using namespace plexdb;
 
 export namespace cql::engine {
-    // ========================================================================
-    // schema versions
-    // ========================================================================
-    struct SchemaVersion;
-
-    struct SchemaPin {
-        SchemaVersion* version = nullptr;
-
-        SchemaPin() = default;
-        explicit SchemaPin(SchemaVersion* v);
-        ~SchemaPin();
-
-        SchemaPin(const SchemaPin&)            = delete;
-        SchemaPin& operator=(const SchemaPin&) = delete;
-        SchemaPin(SchemaPin&& o) noexcept;
-        SchemaPin& operator=(SchemaPin&& o) noexcept;
-    };
-
-    struct SchemaVersion {
-        schema::Schema   schema;
-        std::atomic<U64> pins{0};
-        U64              commit_seq = 0; // the commit that wrote it
-        SchemaPin        previous;       // kept while a read transaction may still see it
-    };
-
-    struct SchemaVersions {
-        SchemaPin current; // the newest, possibly of a commit that is not yet durable
-    };
-
-    SchemaPin pin(const SchemaVersions& versions);
-    // The version a read transaction with `snapshot` sees: the newest committed at or before it.
-    SchemaPin pin_at(const SchemaVersions& versions, U64 snapshot);
-    // Drops versions no read transaction can see.
-    void prune(SchemaVersions& versions, U64 oldest_snapshot);
-
-    // An unpublished version holding `schema`.
-    SchemaPin make_version(schema::Schema schema);
-    // Makes `next` the version new requests pin.
-    // @note call before the commit, with the seq the commit takes; a published version is immutable
-    void publish(SchemaVersions& versions, SchemaPin next, U64 commit_seq);
+    using SchemaPin = Pin<schema::Schema>;
+    using RolesPin  = Pin<auth::Principals>;
 
     // ========================================================================
     // database
     //   @todo guard publishing once requests run on more than one thread
     // ========================================================================
-    // What system.local reports about the node serving the database.
+    // the node serving the database: the address and port it listens on, which system.local
+    // reports
     struct LocalNode {
-        U16 native_port = 9042;
+        os::IPv4Address address     = os::IPV4_LOOPBACK;
+        U16             native_port = 9042;
     };
+    inline constexpr char CLUSTER_NAME[] = "cql";
+    // the one token of the ring, which the node owns whole
+    inline constexpr char NODE_TOKEN[] = "0";
 
     // Hands out write timestamps, in microseconds, each greater than the last: with one writer at a
     // time, timestamp order is commit order.
@@ -72,18 +43,24 @@ export namespace cql::engine {
     S64 next_timestamp(MonotonicTimestampClock& clock);
 
     struct Database {
-        Pager*                  pager = nullptr;
-        SchemaVersions          schemas;
-        LocalNode               node;
-        MonotonicTimestampClock timestamp_clock;
+        Pager*                     pager = nullptr;
+        Versions<schema::Schema>   schemas;
+        Versions<auth::Principals> roles;
+        LocalNode                  node;
+        MonotonicTimestampClock    timestamp_clock;
+        RecentTraces               traces;
+        aio::Worker*               worker = nullptr; // hashes passwords; without one the event loop does
     };
 
-    // The version a read transaction begun now sees. Unlike `pin`, it never includes a schema
+    // Makes `next` the schema new requests pin, under the version number after the current one's.
+    void publish_schema(Versions<schema::Schema>& versions, schema::Schema next, U64 commit_seq);
+
+    // The schema a read transaction begun now sees. Unlike `pin`, it never includes a schema
     // change a crash could still lose.
     SchemaPin pin_durable(const Database& database);
 
     // Creates the built-in tables in a new pager, or brings an existing database's up to date.
     coroutine::Task<void> create_database(Pager& pager);
-    // Publishes the schema stored in `database.pager` as its first version.
-    coroutine::Task<void> load_schema(Database& database);
+    // Publishes the schema and roles stored in `database.pager` as their first versions.
+    coroutine::Task<void> load_database(Database& database);
 }

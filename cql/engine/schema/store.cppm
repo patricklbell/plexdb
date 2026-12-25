@@ -61,6 +61,7 @@ export namespace cql::schema::store {
     Row new_table_row(const Schema& schema, String8 keyspace, String8 name, const UUID& id);
     // Creates the table's B-tree and writes its rows; `columns` are given in slot order.
     coroutine::Task<void> create_table(pager::WriteHandle tx, const Schema& schema, const Row& table_row, const DynamicArray<Column>& columns);
+    coroutine::Task<Row>  read_keyspace_row(pager::ReadHandle tx, const Schema& schema, String8 keyspace);
     coroutine::Task<Row>  read_table_row(pager::ReadHandle tx, const Schema& schema, String8 keyspace, String8 table);
     coroutine::Task<void> put_table_row(pager::WriteHandle tx, const Schema& schema, const Row& table_row);
     coroutine::Task<void> drop_table(pager::WriteHandle tx, const Schema& schema, String8 keyspace, String8 table);

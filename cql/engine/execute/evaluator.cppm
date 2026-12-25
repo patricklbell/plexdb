@@ -20,15 +20,28 @@ export namespace cql {
         TArrayView<const Pair<AutoString8, Literal>> named_bindings{};
         const schema::Table*                         table      = nullptr;
         const ColumnValue*                           row_values = nullptr; // array of length table->cols.length
+        // where a function call that fails records its error, the first one only; the call itself
+        // evaluates to null. Null: errors are not kept
+        Optional<AutoString8>* call_error = nullptr;
+    };
+
+    // fromJson()'s argument, which takes its type from the receiver it is written to
+    struct JsonText {
+        AutoString8 text;
     };
 
     using EvaluatedTypes = TypeList<
-        Literal, MapLiteral, SetLiteral, ListOrVectorLiteral, UdtLiteral, TupleLiteral, ColumnValue>;
+        Literal, MapLiteral, SetLiteral, ListOrVectorLiteral, UdtLiteral, TupleLiteral, ColumnValue, JsonText>;
 
     struct Evaluated {
         // @note @warn DO NOT modify without also checking TermWithIdentifier
         ExpandTaggedUnion<EvaluatedTypes> value;
+        // the term's parentheses, which make a one-element tuple of it for a tuple receiver
+        U8 parentheses = 0;
     };
+
+    bool is_null(const Evaluated& value);
+    bool is_unset(const Evaluated& value);
 
     Evaluated evaluate(const Term& term, const EvalContext& ctx);
     Evaluated evaluate(const Term& term);
@@ -36,12 +49,9 @@ export namespace cql {
 
     bool evaluate_where(TArrayView<const WhereClause::Relation> predicates, const EvalContext& ctx);
 
-    // Invoke a built-in function by name (case-insensitive) with pre-evaluated
-    // arguments. Returns Evaluated{Literal{Null{}}} when no registered function
-    // matches `name`. The lookup is the same registry the term evaluator uses
-    // for FunctionCall terms, so SELECT-projection sites can route generic
-    // function calls through it.
-    Evaluated call_registered_function(String8 name, TArrayView<const Evaluated> args, const EvalContext& ctx);
+    // the error for an unset value, a null collection element or an unknown user type field inside
+    // a tuple, user type or collection literal written as `type`; empty when there is none
+    Optional<AutoString8> nested_literal_error(const Evaluated& value, const type::Type& type, const EvalContext& ctx);
 
     // Extract the outermost TypeHint's asserted basic type from a Term or
     // TermWithIdentifiers. Empty when the outermost node is not a TypeHint or

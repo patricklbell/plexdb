@@ -6,14 +6,17 @@
 import plexdb.base;
 import plexdb.coroutine;
 import plexdb.debug;
+import plexdb.net.ipv4;
 import plexdb.os;
 import plexdb.os.uring;
 import plexdb.tagged_union;
 import plexdb.pager;
+import plexdb.support.openssl.tls;
 import plexdb.argparse;
 import plexdb.threads;
 import plexdb.arena;
 import plexdb.aio;
+import plexdb.aio.worker;
 import plexdb.dynamic.tagged_union;
 
 import cql.engine;
@@ -32,7 +35,9 @@ static void                                         assert_handler(const char* m
 static void                                         crash_handler(int signal_number);
 static void                                         signal_handler(int);
 static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override = {});
-static coroutine::Task<bool>                        open_database(engine::Database& database, aio::FileIOContext& io, pager::PagerFiles files, pager::Config config);
+static coroutine::Task<bool>                        open_database(
+                           engine::Database& database, aio::FileIOContext& io, pager::PagerOptions options
+                       );
 
 int main(int argc, char* argv[]) {
     plexdb::threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
@@ -47,14 +52,37 @@ int main(int argc, char* argv[]) {
 
     auto arg_parser = argparse::create_parser("cql", "Object store database server");
 
-    U64 db_path_arg             = argparse::add_positional(arg_parser, "db_path", "Path to the database file");
-    U64 port_arg                = argparse::add_option(arg_parser, "--port", "-p", "TCP port to listen on", "9042");
-    U64 checkpoint_interval_arg = argparse::add_option(arg_parser, "--checkpoint-interval", "-c", "Maximum number of transactions held in-memory before writing to database", "1000");
-    U64 page_cache_pages_arg    = argparse::add_option(arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536");
-    U64 max_in_flight_arg       = argparse::add_option(arg_parser, "--max-in-flight-per-connection", "", "Maximum requests of one connection executing concurrently", "128");
-    U64 no_uring_arg            = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
-    U64 wal_initial_bytes_arg   = argparse::add_option(arg_parser, "--wal-initial-bytes", "", "WAL size preallocated on create; it doubles whenever a commit does not fit", "4194304");
-    U64 auth_file_arg           = argparse::add_option(arg_parser, "--auth-file", "-a", "Enable PasswordAuthenticator with credentials read from a file of 'username:password' lines", "");
+    U64 db_path_arg        = argparse::add_positional(arg_parser, "db_path", "Path to the database file");
+    U64 port_arg           = argparse::add_option(arg_parser, "--port", "-p", "TCP port to listen on", "9042");
+    U64 listen_address_arg = argparse::add_option(
+        arg_parser, "--listen-address", "-l", "IPv4 address to listen on, which system.local reports to clients",
+        "127.0.0.1"
+    );
+    U64 checkpoint_interval_arg = argparse::add_option(
+        arg_parser, "--checkpoint-interval", "-c",
+        "Maximum number of transactions held in-memory before writing to database", "1000"
+    );
+    U64 page_cache_pages_arg = argparse::add_option(
+        arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536"
+    );
+    U64 max_connection_requests_arg = argparse::add_option(
+        arg_parser, "--max-connection-requests", "", "Maximum requests of one connection executing concurrently", "128"
+    );
+    U64 no_uring_arg          = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
+    U64 wal_initial_bytes_arg = argparse::add_option(
+        arg_parser, "--wal-initial-bytes", "",
+        "WAL size preallocated on create; it doubles whenever a commit does not fit", "4194304"
+    );
+    U64 auth_file_arg = argparse::add_option(
+        arg_parser, "--auth-file", "-a",
+        "Enable PasswordAuthenticator; each 'username:password' line of the file becomes a superuser role unless it exists",
+        ""
+    );
+
+    U64 tls_cert_arg = argparse::add_option(
+        arg_parser, "--tls-cert", "", "PEM file with the server's certificate chain; clients must then use TLS", ""
+    );
+    U64 tls_key_arg = argparse::add_option(arg_parser, "--tls-key", "", "PEM file with the certificate's private key", "");
 
     U64 net_buffer_size_arg   = argparse::add_option(arg_parser, "--net-buffer-size", "", "Override io_uring network ring buffer size in bytes");
     U64 net_buffer_count_arg  = argparse::add_option(arg_parser, "--net-buffer-count", "", "Override io_uring network ring buffer count");
@@ -74,12 +102,17 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    String8 db_path             = argparse::get_positional(args, db_path_arg);
-    U16     port                = u16_from_str(argparse::get_option(args, port_arg));
-    U64     checkpoint_interval = u64_from_str(argparse::get_option(args, checkpoint_interval_arg));
-    U64     page_cache_pages    = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
-    bool    no_uring            = argparse::has_flag(args, no_uring_arg);
-    U64     wal_initial_bytes   = u64_from_str(argparse::get_option(args, wal_initial_bytes_arg));
+    String8                   db_path             = argparse::get_positional(args, db_path_arg);
+    U16                       port                = u16_from_str(argparse::get_option(args, port_arg));
+    U64                       checkpoint_interval = u64_from_str(argparse::get_option(args, checkpoint_interval_arg));
+    U64                       page_cache_pages    = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
+    bool                      no_uring            = argparse::has_flag(args, no_uring_arg);
+    U64                       wal_initial_bytes   = u64_from_str(argparse::get_option(args, wal_initial_bytes_arg));
+    Optional<os::IPv4Address> listen_address      = net::parse_ipv4(argparse::get_option(args, listen_address_arg));
+    if (!listen_address) {
+        println("Invalid listen address");
+        return 1;
+    }
     if (port == 0) {
         println("Invalid port");
         return 1;
@@ -106,21 +139,33 @@ int main(int argc, char* argv[]) {
     };
 
     native::ServerConfig server_config{};
-    server_config.max_in_flight_per_connection = u64_from_str(argparse::get_option(args, max_in_flight_arg));
+    server_config.max_in_flight_per_connection = u64_from_str(argparse::get_option(args, max_connection_requests_arg));
     if (String8 auth_file_path = argparse::get_option(args, auth_file_arg); auth_file_path.length > 0) {
-        Optional<String8> err = native::load_credentials(auth_file_path, server_config.credentials);
-        if (err) {
-            println(*err);
+        auto credentials = native::load_credentials(auth_file_path);
+        if (!credentials) {
+            println(credentials.error());
             return 1;
         }
+        server_config.credentials = move(*credentials);
         println("authentication enabled for ", to_str(server_config.credentials.length), " user(s)");
     }
 
-    String8 pid_file_path = "plexdb_cql_server.pid";
-    {
-        os::File    pid_file{os::file_open(pid_file_path, os::AccessFlags(os::READ | os::WRITE | os::TRUNCATE))};
-        AutoString8 pid_str = to_str(os::get_process_info()->pid);
-        os::file_write(pid_file, {.start = 0, .end = pid_str.length}, pid_str.c_str);
+    Optional<support::tls::ServerContext> tls;
+    String8                               tls_cert_path = argparse::get_option(args, tls_cert_arg);
+    String8                               tls_key_path  = argparse::get_option(args, tls_key_arg);
+    if ((tls_cert_path.length > 0) != (tls_key_path.length > 0)) {
+        println("--tls-cert and --tls-key must be given together");
+        return 1;
+    }
+    if (tls_cert_path.length > 0) {
+        auto context = support::tls::create_server_context(tls_cert_path, tls_key_path);
+        if (!context) {
+            println(context.error());
+            return 1;
+        }
+        tls.emplace(move(*context));
+        server_config.tls = &*tls;
+        println("TLS enabled");
     }
 
     os::Poll io_poll{};
@@ -130,34 +175,60 @@ int main(int argc, char* argv[]) {
         auto [file_io_ctx, file_io_consumer] = create_file_io_context(file_io_resource, *scratch.arena, io_poll, file_budget_override);
 
         os::File db_file{os::file_open(db_path)};
+        if (!db_file) {
+            println("error: cannot open \"", db_path, "\"");
+            return 1;
+        }
         if (!os::file_try_lock(db_file)) {
             println("error: database \"", db_path, "\" is in use by another process");
             return 1;
         }
-        // two WAL files, so checkpoints run while commits continue
-        os::File wal_file{os::file_open(db_path + ".wal"_as)};
-        os::File wal2_file{os::file_open(db_path + ".wal2"_as)};
-        os::file_try_disable_cow(wal_file);
-        os::file_try_disable_cow(wal2_file);
 
-        Pager         pager;
-        pager::Config pager_config{
+        os::File wal1{os::file_open(db_path + ".wal1"_as)};
+        os::File wal2{os::file_open(db_path + ".wal2"_as)};
+        if (!wal1 || !wal2) {
+            println("error: cannot open the WAL files of \"", db_path, "\"");
+            return 1;
+        }
+        AutoString8 pid_file_path = db_path + ".pid"_as;
+        {
+            os::File    pid_file{os::file_open(pid_file_path, os::AccessFlags(os::READ | os::WRITE | os::TRUNCATE))};
+            AutoString8 pid_str = to_str(os::get_process_info()->pid);
+            os::file_write(pid_file, {.start = 0, .end = pid_str.length}, pid_str.c_str);
+        }
+
+        os::file_try_disable_cow(wal1);
+        os::file_try_disable_cow(wal2);
+        // @note before opening: a durable database header must never name a WAL file whose directory
+        // entry is not
+        os::directory_sync_parent(db_path);
+
+        Pager               pager;
+        const pager::Config config{
             .checkpoint_interval = checkpoint_interval,
             .page_cache_pages    = page_cache_pages,
             .wal_initial_bytes   = wal_initial_bytes,
         };
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {.native_port = port}, .timestamp_clock = {}};
+        pager::PagerOptions pager_options{
+            .db     = db_file,
+            .wal    = {wal1, wal2},
+            .config = config,
+        };
+        aio::Worker      worker{io_poll};
+        engine::Database database{
+            .pager           = &pager,
+            .schemas         = {},
+            .roles           = {},
+            .node            = {.address = *listen_address, .native_port = port},
+            .timestamp_clock = {},
+            .traces          = {},
+            .worker          = &worker,
+        };
         prepared::PreparedCache prepared_statements;
 
-        pager::PagerFiles files{
-            .db = db_file, .wal = {os::Handle(wal_file), os::Handle(wal2_file)}
-        };
-        if (aio::run(io_poll, open_database(database, file_io_ctx, files, pager_config), file_io_consumer)) {
+        if (aio::run(io_poll, open_database(database, file_io_ctx, pager_options), file_io_consumer)) {
             println("created new database \"", db_path, "\"");
         }
-        // the db and WAL files may have just been created; their entries must be durable before
-        // any commit in them is acknowledged
-        os::directory_sync_parent(db_path);
 
         auto on_ready = [&port]() {
             println("listening on port ", to_str(port));
@@ -172,11 +243,11 @@ int main(int argc, char* argv[]) {
         }
 
         aio::run(io_poll, pager::close(pager), file_io_consumer);
+        os::file_delete(pid_file_path);
     }
 
     println("shutting down");
 
-    os::file_delete(pid_file_path);
     return 0;
 }
 
@@ -241,11 +312,11 @@ static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(Tagge
 }
 
 // opens the database, creating it when its file is empty; true when it created one
-static coroutine::Task<bool> open_database(engine::Database& database, aio::FileIOContext& io, pager::PagerFiles files, pager::Config config) {
-    bool created = co_await pager::open(*database.pager, io, files, config);
+static coroutine::Task<bool> open_database(engine::Database& database, aio::FileIOContext& io, pager::PagerOptions options) {
+    bool created = co_await pager::open(*database.pager, io, options);
     if (created) {
         co_await engine::create_database(*database.pager);
     }
-    co_await engine::load_schema(database);
+    co_await engine::load_database(database);
     co_return created;
 }

@@ -5,36 +5,31 @@ module;
 
 export module plexdb.support.sort;
 
-import plexdb.base;
-
 export namespace plexdb::support::sort {
-    template<typename T, typename L>
-    void sort(TArrayView<T, L> view) {
-        ::cppsort::pdq_sort(view.ptr, view.ptr + view.length);
+    template<typename T>
+    void pdq_sort(T* start, T* end) {
+        ::cppsort::pdq_sort(start, end);
+    }
+    template<typename T, typename Less>
+    void pdq_sort(T* start, T* end, Less less) {
+        ::cppsort::pdq_sort(start, end, less);
     }
 
-    template<typename T, typename L, typename Less>
-    void sort(TArrayView<T, L> view, Less less) {
-        ::cppsort::pdq_sort(view.ptr, view.ptr + view.length, less);
+    template<typename T>
+    void tim_sort(T* start, T* end) {
+        ::cppsort::tim_sort(start, end);
+    }
+    template<typename T, typename Less>
+    void tim_sort(T* start, T* end, Less less) {
+        ::cppsort::tim_sort(start, end, less);
     }
 
-    template<typename T, typename L>
-    void stable_sort(TArrayView<T, L> view) {
-        ::cppsort::tim_sort(view.ptr, view.ptr + view.length);
+    template<typename T>
+    void insertion_sort(T* start, T* end) {
+        ::cppsort::insertion_sort(start, end);
     }
-
-    template<typename T, typename L, typename Less>
-    void stable_sort(TArrayView<T, L> view, Less less) {
-        ::cppsort::tim_sort(view.ptr, view.ptr + view.length, less);
-    }
-
-    template<typename T, typename L>
-    void small_sort(TArrayView<T, L> view) {
-        ::cppsort::insertion_sort(view.ptr, view.ptr + view.length);
-    }
-
-    template<typename T, typename L, typename Less>
-    void small_sort(TArrayView<T, L> view, Less less) {
-        ::cppsort::insertion_sort(view.ptr, view.ptr + view.length, less);
+    template<typename T, typename Less>
+    void insertion_sort(T* start, T* end, Less less) {
+        ::cppsort::insertion_sort(start, end, less);
     }
 }

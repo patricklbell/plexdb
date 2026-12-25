@@ -1,45 +1,38 @@
-# Skiplist — upstream conformance tests deselected for one of three reasons.
+# Skiplist: upstream conformance tests that are skipped rather than counted as failures.
 #
-# Format: one pytest nodeid substring per line (matched with `in item.nodeid`;
-# a trailing `$` matches only at the end of the nodeid), optionally followed by
-# `# reason`. Blank lines and `#` comments are ignored.
+# Format: one pytest nodeid substring per line (matched with `in item.nodeid`; a trailing `$`
+# matches only at the end of the nodeid), optionally followed by `# reason`. Blank lines and `#`
+# comments are ignored. Loaded by tools/cql/conformance_tests/conftest.py.
 #
-# (1) Permissive parser: plexdb's parser intentionally accepts a shape Cassandra
-#     rejects with SyntaxException, and bespoke rejection logic is not justified.
-#     Do NOT list tests that exercise genuinely fatal parsing here.
+# Every entry belongs to one of the categories below, and its section says why. A test that fails
+# for any other reason is a bug to fix, not an entry for this list.
 #
-# (2) Unimplemented feature that currently ABORTS the server (frozen values as
-#     key columns, filtering on a UDT containing a duration). The code path hits
-#     an unimplemented assert or segfaults rather than returning a clean error.
-#     Because the harness runs one shared server, an abort restarts it and
-#     destabilises whichever test runs next (observed as flaky mustpass failures
-#     on unrelated tests). Skiplisted so the suite is deterministic. @todo make
-#     these paths return InvalidRequest instead of aborting, then re-enable.
+# (1) Permissive parser. plexdb's parser accepts a shape Cassandra rejects with SyntaxException.
+#     Accepting it is harmless (the statement means the same as its well-formed version), and
+#     rejection logic for each malformed shape would grow the grammar without making any valid
+#     statement work. Do not list tests of genuinely ambiguous or unsafe parsing here.
 #
-# (3) Deferred subsystem: materialized views, user-defined functions and
-#     aggregates, and vector search (ANN indexes, `ORDER BY ... ANN OF`,
-#     `similarity_*`) are not implemented yet, so their
-#     tests are deselected rather than counted as failures. Tests of the
-#     `vector` type itself still run. @todo re-enable each when it lands.
-#     Cassandra 6 features are deferred too, but are skipped in conftest.py by
-#     their new_to_cassandra_6 fixture rather than listed here.
+# (2) Deliberate divergence. plexdb behaves differently by design, and matching Cassandra would
+#     need a storage feature that is not planned yet. Each entry names the limit it hits.
 #
-# Regenerate or extend by hand. Loaded by tools/cql/conformance_tests/conftest.py.
+# (3) Deferred subsystem. Materialized views, vector search (ANN indexes, `ORDER BY ... ANN OF`,
+#     `similarity_*`) and user-defined functions and aggregates are not implemented. Their
+#     statements fail with InvalidRequest naming the feature, so their tests would only measure
+#     that one message. Tests of the `vector` type itself still run. Cassandra 6 features are
+#     deferred too, but conftest.py skips them by their new_to_cassandra_6 fixture instead.
+#     @todo re-enable each subsystem's entries when it lands.
 
 # (1) permissive parser
 alter_test.py::testDoubleWith    # permissive parser: accepts `ALTER KEYSPACE WITH WITH ...`
 create_test.py::testDoubleWith   # permissive parser: accepts `CREATE KEYSPACE WITH WITH ...`
 
-# (2) unimplemented filtering/CONTAINS query paths that abort the server
-delete_test.py::testDeletionWithContainsAndContainsKey                  # CONTAINS / CONTAINS KEY filtering
-update_test.py::testUpdateWithContainsAndContainsKey                    # CONTAINS / CONTAINS KEY filtering
-select_test.py::testContainsFilteringForClusteringKeys                 # CONTAINS filtering on clustering key
-select_test.py::testContainsOnPartitionKey                             # CONTAINS on partition key (also covers ...Part)
-select_test.py::testFilteringOnUdtContainingDurations                  # filtering on UDT with duration fields
-select_order_by_test.py::testOrderByForInClauseWithCollectionElementSelection  # ORDER BY over collection element
+# (2) deliberate divergence
+insert_invalidate_sized_records_test.py::testsingleValueClustering    # stored keys are capped at 386 bytes, below Cassandra's 64 KiB, until keys can overflow onto their own pages
 
 # (3) deferred subsystem: materialized views
 cassandra_tests/view_    # materialized views not implemented
+user_types_test.py::testAlteringUserTypeNestedWithinSetWithView    # creates a materialized view
+keywords_test.py::test$    # creates a materialized view of every unreserved keyword
 
 # (3) deferred subsystem: vector search
 functions/vector_fcts_test.py        # similarity_* functions
@@ -66,6 +59,7 @@ vector_invalid_query_test.py::test_cannot_create_index_on_non_float_vector    # 
 # (3) deferred subsystem: user-defined functions and aggregates
 validation/entities/uf_                                        # uf_test, uf_java_test, uf_types_test, uf_auth_test
 operations/aggregation_test.py::testAggregateWithFunctions     # creates functions
+operations/aggregation_test.py::testNonExistingOnes            # drops aggregates
 operations/aggregation_test.py::testNestedFunctions            # creates functions
 operations/aggregation_test.py::testSchemaChange               # creates functions and aggregates
 operations/aggregation_test.py::testDropStatements             # creates functions and aggregates

@@ -14,6 +14,14 @@ import plexdb.tcp;
 import cql.engine;
 import cql.log;
 import cql.lz4;
+import cql.native.connection;
+import cql.native.decode;
+import cql.native.encode;
+import cql.native.framing;
+import cql.native.protocol;
+import cql.native.request;
+import cql.native.secure_transport;
+import cql.native.session;
 import cql.prepared;
 
 namespace cql::native {
@@ -24,8 +32,9 @@ namespace cql::native {
     // coroutine, which tcp cancels when the socket closes. The state is freed once the coroutine
     // has ended and neither is running.
     struct ConnectionState {
-        Connection transport;
-        Session    session;
+        Connection                transport;
+        Session                   session;
+        Optional<SecureTransport> secure; // when the client uses TLS
 
         U64                  requests = 0; // statement requests running
         U64                  events   = 0; // event sends running
@@ -95,7 +104,8 @@ namespace cql::native {
     static void broadcast_schema_change(const SchemaChangeSubscribers& subscribers, RequestTasks& tasks, const engine::SchemaChanged& change) {
         for (ConnectionState* c : subscribers) {
             if (!c->transport.write_failed) {
-                coroutine::spawn(tasks, send_schema_change(ConnectionUse{c, &ConnectionState::events}, engine::schema_changed(change.change, change.target, String8(change.keyspace), String8(change.name))));
+                engine::SchemaChanged copy = change;
+                coroutine::spawn(tasks, send_schema_change(ConnectionUse{c, &ConnectionState::events}, move(copy)));
             }
         }
     }
@@ -173,7 +183,10 @@ namespace cql::native {
     }
 
     // Runs a session message on the connection's own loop. Returns false when the connection must close.
-    static coroutine::Task<bool> handle_session_envelope(ConnectionState& c, const ServerConfig& config, SchemaChangeSubscribers& subscribers, TArrayView<const U8> envelope) {
+    static coroutine::Task<bool> handle_session_envelope(
+        ConnectionState& c, engine::Database& database, const ServerConfig& config,
+        SchemaChangeSubscribers& subscribers, TArrayView<const U8> envelope
+    ) {
         const S16              stream = read_be_s16(envelope.ptr + 2);
         const U8               op     = envelope.ptr[4];
         Optional<EnvelopeBody> body   = co_await open_envelope(c.transport, c.session, envelope);
@@ -185,7 +198,7 @@ namespace cql::native {
         }
         if (is_session_message(op)) {
             bool subscribed = c.session.events & event_types::SCHEMA_CHANGE;
-            co_await handle_session_message(c.transport, c.session, TArrayView<const AuthCredential>{config.credentials.ptr, config.credentials.length}, stream, op, body->reader);
+            co_await handle_session_message(c.transport, c.session, database, config.credentials.length > 0, stream, op, body->reader);
             if (!subscribed && (c.session.events & event_types::SCHEMA_CHANGE)) {
                 push_back(subscribers, &c);
             }
@@ -202,8 +215,12 @@ namespace cql::native {
     //   for A's response. So once a session is ready its statements run concurrently; messages
     //   that change the session wait for the others.
     // ========================================================================
-    // @note owns its envelope and keyspace: the connection's buffers and session move on
-    static coroutine::Task<> run_request(ConnectionUse use, engine::Database& database, prepared::PreparedCache& cache, const SchemaChangeSubscribers& subscribers, RequestTasks& tasks, DynamicArray<U8> envelope, AutoString8 keyspace) {
+    // @note owns its envelope, keyspace and user: the connection's buffers and session move on
+    static coroutine::Task<> run_request(
+        ConnectionUse use, engine::Database& database, prepared::PreparedCache& cache,
+        const SchemaChangeSubscribers& subscribers, RequestTasks& tasks, DynamicArray<U8> envelope,
+        AutoString8 keyspace, Optional<AutoString8> user
+    ) {
         ConnectionState* c      = use.c;
         const S16        stream = read_be_s16(envelope.ptr + 2);
         const U8         op     = envelope.ptr[4];
@@ -213,7 +230,12 @@ namespace cql::native {
             c->closing = true;
             co_return;
         }
-        RequestOutcome outcome = co_await handle_request(c->transport, database, cache, String8(keyspace), stream, op, body->reader);
+        const bool     traced  = (envelope.ptr[1] & envelope_flags::TRACING) != 0;
+        RequestOutcome outcome = co_await handle_request(
+            c->transport, database, cache,
+            RequestSession{.keyspace = keyspace, .user = user ? Optional<String8>{String8(*user)} : Optional<String8>{}},
+            stream, op, body->reader, traced
+        );
         if (outcome.keyspace) {
             c->session.keyspace = move(*outcome.keyspace);
         }
@@ -224,7 +246,10 @@ namespace cql::native {
     }
 
     // Returns false once the connection must close.
-    static coroutine::Task<bool> dispatch_envelope(ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& tasks, TArrayView<const U8> envelope) {
+    static coroutine::Task<bool> dispatch_envelope(
+        ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
+        SchemaChangeSubscribers& subscribers, RequestTasks& tasks, TArrayView<const U8> envelope
+    ) {
         log::native_info(fmt("RX frame: op=%02x(%s) version=%d stream=%d body_len=%llu", envelope.ptr[4], (const char*)op_codes_to_str(envelope.ptr[4]), (int)(envelope.ptr[0] & 0x7Fu), (int)read_be_s16(envelope.ptr + 2), (unsigned long long)(envelope.length - V4_FRAME_HEADER_BYTE_COUNT)));
         if (!runs_concurrently(c.session, envelope.ptr[4])) {
             while (c.requests > 0) {
@@ -233,7 +258,7 @@ namespace cql::native {
             if (c.closing) {
                 co_return false;
             }
-            co_return co_await handle_session_envelope(c, config, subscribers, envelope);
+            co_return co_await handle_session_envelope(c, database, config, subscribers, envelope);
         }
 
         U64 limit = max(config.max_in_flight_per_connection, U64(1));
@@ -246,11 +271,17 @@ namespace cql::native {
         DynamicArray<U8> copy{};
         resize(copy, envelope.length);
         os::memory_copy(copy.ptr, envelope.ptr, envelope.length);
-        coroutine::spawn(tasks, run_request(ConnectionUse{&c, &ConnectionState::requests}, database, cache, subscribers, tasks, move(copy), AutoString8(c.session.keyspace)));
+        coroutine::spawn(
+            tasks,
+            run_request(ConnectionUse{&c, &ConnectionState::requests}, database, cache, subscribers, tasks, move(copy), AutoString8(c.session.keyspace), c.session.user)
+        );
         co_return true;
     }
 
-    static coroutine::Task<> connection_loop(ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& tasks) {
+    static coroutine::Task<> connection_loop(
+        ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
+        SchemaChangeSubscribers& subscribers, RequestTasks& tasks
+    ) {
         Connection&      t = c.transport;
         DynamicArray<U8> buf{};
         DynamicArray<U8> payload{};
@@ -352,15 +383,31 @@ namespace cql::native {
         ~ConnectionClose() {
             unsubscribe(*subscribers, c);
             c->transport.write_failed = true;
-            c->closing                = true;
-            c->closed                 = true;
+            if (c->secure) {
+                c->secure->closed = true;
+            }
+            c->closing = true;
+            c->closed  = true;
             free_if_unused(c);
         }
     };
 
-    coroutine::Task<void> handle_connection(engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config, SchemaChangeSubscribers& subscribers, RequestTasks& tasks, const tcp::Request& req) {
+    coroutine::Task<void> create_login_roles(engine::Database& database, const ServerConfig& config) {
+        for (const AuthCredential& credential : config.credentials) {
+            co_await engine::create_superuser_if_missing(database, credential.username, credential.password);
+        }
+    }
+
+    coroutine::Task<void> handle_connection(
+        engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
+        SchemaChangeSubscribers& subscribers, RequestTasks& tasks, const tcp::Request& req
+    ) {
         auto* c          = new (os::allocate_zero(sizeof(ConnectionState))) ConnectionState{};
         c->transport.req = &req;
+        if (config.tls != nullptr) {
+            c->secure.emplace(req, *config.tls);
+            c->transport.req = &c->secure->secured;
+        }
         ConnectionClose close{c, &subscribers};
 
         co_await connection_loop(*c, database, cache, config, subscribers, tasks);

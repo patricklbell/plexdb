@@ -118,7 +118,7 @@ namespace cql::io {
 
     bool can_write_column_value(const ColumnValue& value, const type::Type& cdtype) {
         if (type_matches_tag<type::Basic>(cdtype.value)) {
-            return type_matches_tag<Null>(value) || codec::holds(value, get<type::Basic>(cdtype.value));
+            return type_matches_tag<Null>(value) || type_matches_tag<Empty>(value) || codec::holds(value, get<type::Basic>(cdtype.value));
         }
         return visit(value, [&cdtype](const auto& v) -> bool {
             using T = Decay<decltype(v)>;
@@ -132,6 +132,8 @@ namespace cql::io {
                 return type_matches_tag<type::Map>(cdtype.value);
             } else if constexpr (SameAs<T, Null>) {
                 return true;
+            } else if constexpr (SameAs<T, Empty>) {
+                return false;
             } else {
                 static_assert(!SameAs<T, T>, "missing type case");
             }

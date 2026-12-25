@@ -10,6 +10,7 @@ import plexdb.os;
 import plexdb.coroutine;
 import plexdb.tcp;
 
+import cql.column_types;
 import cql.crc;
 import cql.log;
 import cql.lz4;
@@ -35,6 +36,21 @@ namespace cql::native {
         U64 old = out.length;
         resize(out, old + len);
         os::memory_copy(out.ptr + old, data, len);
+    }
+
+    static void append_short(DynamicArray<U8>& out, U16 v) {
+        U8 bytes[2] = {U8(v >> 8), U8(v)};
+        append_raw(out, bytes, 2);
+    }
+
+    // [string list]: a [short] count, then each [string] as a [short] length and its bytes
+    static void append_warnings(DynamicArray<U8>& out, const DynamicArray<AutoString8>& warnings) {
+        append_short(out, U16(min(warnings.length, U64(MAX_U16))));
+        for (U64 i = 0; i < min(warnings.length, U64(MAX_U16)); i++) {
+            U16 length = U16(min(warnings[i].length, U64(MAX_U16)));
+            append_short(out, length);
+            append_raw(out, reinterpret_cast<const U8*>(warnings[i].c_str), length);
+        }
     }
 
     // v5 outer framing. A payload that fits one frame is sent self-contained; a larger
@@ -102,12 +118,29 @@ namespace cql::native {
         ZoneScopedN("send_frame");
         Connection& c = *f.conn;
 
-        assert_true(f.body.length <= MAX_U32, "body length too large");
-        U32 body_len = U32(f.body.length);
+        // <tracing id><[string list] warnings>
+        DynamicArray<U8> prefix_bytes{};
+        if (f.tracing_id != nullptr) {
+            append_raw(prefix_bytes, &f.tracing_id->value[0], column_types::UUID::length);
+        }
+        bool warned = f.warnings != nullptr && f.warnings->length > 0 && c.version >= 4;
+        if (warned) {
+            append_warnings(prefix_bytes, *f.warnings);
+        }
+        const U64 prefix = prefix_bytes.length;
+        assert_true(f.body.length + prefix <= MAX_U32, "body length too large");
+        U32 body_len = U32(f.body.length + prefix);
+        U8  flags    = 0;
+        if (f.tracing_id != nullptr) {
+            flags |= envelope_flags::TRACING;
+        }
+        if (warned) {
+            flags |= envelope_flags::WARNING;
+        }
         // @note responses are never envelope-compressed on v3/v4 (the flag is per envelope and
         // clients honour it); v5 compresses at the outer-frame level.
         U8 header[V4_FRAME_HEADER_BYTE_COUNT] = {
-            U8(0x80u | c.version), 0x00,
+            U8(0x80u | c.version), flags,
             U8(U16(f.stream) >> 8), U8(f.stream),
             f.op,
             U8(body_len >> 24), U8(body_len >> 16), U8(body_len >> 8), U8(body_len)
@@ -118,8 +151,11 @@ namespace cql::native {
         DynamicArray<U8> env{};
         resize(env, V4_FRAME_HEADER_BYTE_COUNT + body_len);
         os::memory_copy(env.ptr, header, V4_FRAME_HEADER_BYTE_COUNT);
-        if (body_len > 0) {
-            os::memory_copy(env.ptr + V4_FRAME_HEADER_BYTE_COUNT, f.body.ptr, body_len);
+        if (prefix > 0) {
+            os::memory_copy(env.ptr + V4_FRAME_HEADER_BYTE_COUNT, prefix_bytes.ptr, prefix);
+        }
+        if (f.body.length > 0) {
+            os::memory_copy(env.ptr + V4_FRAME_HEADER_BYTE_COUNT + prefix, f.body.ptr, f.body.length);
         }
 
         DynamicArray<U8> framed{};

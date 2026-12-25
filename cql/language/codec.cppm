@@ -47,6 +47,9 @@ export namespace cql::codec {
     // body width of a fixed-width type, 0 when it varies
     U64 fixed_width(type::Basic b);
     U64 fixed_width(const type::Type& t);
+    // width of a vector element, 0 when each is preceded by its length as an unsigned vint
+    // @note smallint, tinyint, date and time are written with lengths, as in cassandra
+    U64 vector_element_width(const type::Type& t);
 
     // whether `v` is in the ColumnValue arm that holds values of `b`
     bool holds(const ColumnValue& v, type::Basic b);
@@ -55,6 +58,10 @@ export namespace cql::codec {
     void append_stored(DynamicArray<U8>& out, const ColumnValue& v, const type::Type& t);
     // a native [bytes] value: an [int] length, -1 for null, then the body
     void append_value(DynamicArray<U8>& out, const ColumnValue& v, const type::Type& t);
+
+    // reads the [bytes] value at `p`, which ends by `end`, and moves `p` past it
+    // @note asserts on a malformed value
+    ColumnValue decode_value(const U8*& p, const U8* end, const type::Type& t);
 
     // byte size of the stored value at `p`, which must hold its length prefix when variable-width
     U64 stored_size(const U8* p, type::Basic b);

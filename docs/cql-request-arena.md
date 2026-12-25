@@ -2,8 +2,7 @@
 
 Nothing here changes a conformance test result. This is a pure
 allocation-reduction proposal: cut the malloc/free traffic a query generates
-for scratch strings and coroutine promise frames. It is independent of the
-redesigns in [`cql-conformance-plan.md`](cql-conformance-plan.md).
+for scratch strings and coroutine promise frames.
 
 **Gate — do not build any of this until a benchmark justifies it.** The
 premise is that per-query malloc traffic is a measurable cost. That is an
@@ -72,7 +71,9 @@ every coroutine. The whole mechanism reuses idioms already in the tree:
    (`post_startup_loop`, `native.cppm:486-646`, `co_await`s
    `frame_handler` to completion — `native.cppm:600,636` — before reading
    the next frame), so one arena per connection, reset between frames, is
-   enough (no multiplexing; tracked in `TODO.md`).
+   enough.
+   @note this no longer holds: a connection's requests now run concurrently, so each needs an
+   arena of its own.
 
 2. *Backing is the existing `plexdb.arena` module.* `RequestArena` wraps
    `Arena arena(cap)` (`arena.cppm:36`), one page sized to the cap up

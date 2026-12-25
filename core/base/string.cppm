@@ -54,18 +54,36 @@ export namespace plexdb {
         String8(const char* in_c_str);
         String8(const AutoString8& str);
 
+        // @note implicit for C APIs, the trade-off is that the pointer's operators also apply and
+        // ignore the length, so each is defined for the text or deleted
         constexpr operator const char*() const {
             return this->data;
         }
+        explicit operator bool() const = delete;
 
         const char* c_str() const;
+
+        char operator[](U64 i) const {
+            assert_true(i < this->length, "out of range");
+            return this->data[i];
+        }
     };
 
-    bool operator==(const String8& a, const String8& b);
-    bool operator==(const char* a, const String8& b);
+    // bytes are compared as unsigned, and a prefix orders first
+    bool                 operator==(const String8& a, const String8& b);
+    bool                 operator==(const String8& a, const char* b);
+    std::strong_ordering operator<=>(const String8& a, const String8& b);
+    std::strong_ordering operator<=>(const String8& a, const char* b);
 
-    Optional<U64> find(const String8& str, char c);
+    // the first index at or after `from` holding `c`
+    Optional<U64> find(const String8& str, char c, U64 from = 0);
+    Optional<U64> find(String8 haystack, String8 needle);
     bool          contains(String8 haystack, String8 needle);
+    bool          starts_with(String8 str, String8 prefix);
+    bool          ends_with(String8 str, String8 suffix);
+    bool          is_ascii(String8 str);
+    // the bytes [from, to) of `str`, which the result points into
+    String8 slice(String8 str, U64 from, U64 to);
 
     struct AutoString8 {
         char* c_str;
@@ -89,18 +107,48 @@ export namespace plexdb {
 
         AutoString8& operator+=(const String8& rhs);
 
+        // @note implicit for the same reason, and at the same price, as String8's
         operator const char*() const;
+        explicit operator bool() const = delete;
+
+        char& operator[](U64 i) {
+            assert_true(i < this->length, "out of range");
+            return this->c_str[i];
+        }
+        char operator[](U64 i) const {
+            assert_true(i < this->length, "out of range");
+            return this->c_str[i];
+        }
 
         bool operator==(const String8& b) const;
         bool operator==(const char* b) const;
         bool operator==(const AutoString8& b) const;
+
+        std::strong_ordering operator<=>(const String8& b) const;
+        std::strong_ordering operator<=>(const char* b) const;
+        std::strong_ordering operator<=>(const AutoString8& b) const;
     };
+
+    template<typename T>
+    concept IsString8 = Either<T, String8, AutoString8>;
+
+    template<IsString8 S, Integer I>
+    void operator+(const S&, I) = delete;
+    template<IsString8 S, Integer I>
+    void operator+(I, const S&) = delete;
+    template<IsString8 S, Integer I>
+    void operator-(const S&, I) = delete;
+    template<IsString8 A, IsString8 B>
+    void operator-(const A&, const B&) = delete;
+    template<IsString8 S>
+    void operator*(const S&) = delete;
 
     void resize(AutoString8& str, U64 size);
     void push_back(AutoString8& str, const char& c);
     void append(AutoString8& str, const char* first, const char* last);
     void append(AutoString8& str, String8 s);
     void to_lowercase_inplace(AutoString8& str);
+    void to_uppercase_inplace(AutoString8& str);
 
     U64 hash(const AutoString8& s);
     U64 hash(String8 s);
@@ -108,7 +156,8 @@ export namespace plexdb {
     AutoString8 operator+(const String8& lhs, const String8& rhs);
     AutoString8 operator""_as(const char* str, size_t len);
 
-    AutoString8 bytes_to_hex(const U8* data, U64 len);
+    AutoString8  bytes_to_hex(const U8* data, U64 len);
+    Optional<U8> hex_digit(char c);
 
     AutoString8 to_str(const String8& x);
     AutoString8 to_str(const AutoString8& x);

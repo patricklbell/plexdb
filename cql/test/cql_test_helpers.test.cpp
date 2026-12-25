@@ -1,5 +1,4 @@
 module;
-#include <atomic>
 #include <coroutine>
 
 module cql.test_helpers;
@@ -12,6 +11,7 @@ import plexdb.coroutine;
 import plexdb.dynamic.containers;
 
 import plexdb.test.pager_helpers;
+import plexdb.test.server_helpers;
 
 import cql.engine;
 import cql.crc;
@@ -22,10 +22,6 @@ using namespace cql;
 using namespace cql::column_types;
 
 namespace {
-    constexpr int    PORT_BASE  = 23000;
-    constexpr int    PORT_LIMIT = 27000;
-    std::atomic<int> g_port_count{0};
-
     // Negotiated per-connection protocol version, set by handshake() and
     // consulted by send_frame/recv_frame. Each test's client runs on its own
     // dedicated background thread with exactly one connection.
@@ -40,21 +36,6 @@ namespace {
     constexpr U64 V5_HDR_CRC24_BYTE_COUNT     = 3;
     constexpr U64 V5_PAYLOAD_CRC32_BYTE_COUNT = 4;
     constexpr U64 V5_MAX_PAYLOAD_BYTE_COUNT   = 131071u;
-
-    bool buf_contains(const U8* hay, U64 hay_len, const U8* needle, U64 needle_len) {
-        if (needle_len == 0) {
-            return true;
-        }
-        if (hay_len < needle_len) {
-            return false;
-        }
-        for (U64 i = 0; i + needle_len <= hay_len; i++) {
-            if (memory_compare(hay + i, needle, needle_len) == 0) {
-                return true;
-            }
-        }
-        return false;
-    }
 
     bool recv_all(Socket& socket, U8* out, U64 byte_count) {
         U64 got = 0;
@@ -71,20 +52,15 @@ namespace {
 
 namespace cql::test {
 
-    U16 next_test_port() {
-        int n = g_port_count.fetch_add(1);
-        return U16(PORT_BASE + (n % (PORT_LIMIT - PORT_BASE)));
-    }
-
     coroutine::Task<void> open_server(ServerFixture& f) {
-        f.port     = next_test_port();
+        f.port     = free_port();
         f.db_file  = file_tmp();
         f.wal_file = file_tmp();
         assert_true(!is_zero_handle(f.db_file) && !is_zero_handle(f.wal_file), "open_server failed to create temp files");
         co_await create_test_pager(f.pager, f.db_file, f.wal_file, f.page_size);
         co_await engine::create_database(f.pager);
-        f.database = engine::Database{.pager = &f.pager, .schemas = {}, .node = {}, .timestamp_clock = {}};
-        co_await engine::load_schema(f.database);
+        f.database = engine::Database{.pager = &f.pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        co_await engine::load_database(f.database);
     }
 
     void close_server(ServerFixture& f) {
@@ -411,25 +387,14 @@ namespace cql::test {
     }
 
     bool body_contains(const Frame& f, String8 needle) {
-        return buf_contains(f.body.ptr, f.body.length, reinterpret_cast<const U8*>(needle.data), needle.length);
+        return contains(body_str(f), needle);
     }
     bool body_contains(const Frame& f, const U8* needle, U64 needle_len) {
-        return buf_contains(f.body.ptr, f.body.length, needle, needle_len);
+        return body_contains(f, String8(reinterpret_cast<const char*>(needle), needle_len));
     }
     U64 body_index_of(const Frame& f, String8 needle) {
-        if (needle.length == 0) {
-            return 0;
-        }
-        if (f.body.length < needle.length) {
-            return MAX_U64;
-        }
-        const U8* n = reinterpret_cast<const U8*>(needle.data);
-        for (U64 i = 0; i + needle.length <= f.body.length; i++) {
-            if (memory_compare(f.body.ptr + i, n, needle.length) == 0) {
-                return i;
-            }
-        }
-        return MAX_U64;
+        Optional<U64> at = find(body_str(f), needle);
+        return at ? *at : MAX_U64;
     }
 
     TArrayView<const U8> read_prepared_id(const Frame& f) {
@@ -443,6 +408,16 @@ namespace cql::test {
     // ============================================================================
     // typed bind-value helpers
     // ============================================================================
+    DynamicArray<U8> int_value(S32 v) {
+        DynamicArray<U8> out;
+        append_cql_bind_s32(out, v);
+        return out;
+    }
+    DynamicArray<U8> text_value(String8 s) {
+        DynamicArray<U8> out;
+        append_cql_bind_str(out, s);
+        return out;
+    }
     void append_cql_bind_s32(DynamicArray<U8>& buf, S32 v) {
         U8 b[4] = {U8(U32(v) >> 24), U8(U32(v) >> 16), U8(U32(v) >> 8), U8(U32(v))};
         append_cql_bytes(buf, b, 4);

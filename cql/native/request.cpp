@@ -5,19 +5,18 @@ module;
 module cql.native.request;
 
 import plexdb.base;
-import plexdb.os;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.coroutine;
 import plexdb.dynamic.tagged_union;
 
-import cql.column_types;
 import cql.engine;
 import cql.language;
 import cql.log;
 import cql.native.encode;
 import cql.native.framing;
 import cql.native.protocol;
+import cql.native.tracing;
 import cql.prepared;
 
 namespace cql::native {
@@ -28,13 +27,14 @@ namespace cql::native {
             co_return;
         }
         if (type_matches_tag<engine::Rows>(result)) {
-            finish_rows(rows);
+            const auto& paging_state = get<engine::Rows>(result).paging_state;
+            finish_rows(rows, {paging_state.ptr, paging_state.length});
             co_await send_frame(*rows.frame);
             cql::log::db_response_returned_rows(get<engine::Rows>(result).count);
             co_return;
         }
 
-        Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+        Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream, .tracing_id = rows.frame->tracing_id, .warnings = rows.frame->warnings};
         visit(result, [&frame]<typename T>(const T& r) {
             if constexpr (SameAs<T, engine::Done>) {
                 append_result_void(frame);
@@ -50,11 +50,33 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    static coroutine::Task<RequestOutcome> execute_and_respond(Connection& c, engine::Database& database, S16 stream, const Statement& stmt, String8 keyspace, Optional<S64> timestamp_us) {
-        Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
-        RowsFrame rows{.frame = &rows_frame};
+    // the page a request asks for: a page size of zero or less asks for every row at once
+    static engine::PageRequest page_request(const QueryParameters& params) {
+        return {.size = params.page_size > 0 ? U64(params.page_size) : MAX_U64, .state = params.paging_state};
+    }
+
+    // what an EXECUTE says about the result metadata the client holds
+    struct ClientMetadata {
+        Optional<U64> id   = {}; // v5 only
+        bool          skip = false;
+    };
+
+    static coroutine::Task<RequestOutcome> execute_and_respond(
+        Connection& c, engine::Database& database, S16 stream, const Statement& stmt, String8 keyspace,
+        Optional<String8> user, Optional<S64> timestamp_us, engine::PageRequest page, RequestTrace& trace,
+        ClientMetadata metadata = {}
+    ) {
+        Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream, .tracing_id = trace.session ? &trace.session->id : nullptr};
+        RowsFrame rows{.frame = &rows_frame, .client_metadata_id = metadata.id, .skip_metadata = metadata.skip};
         ZoneScopedN("engine::execute");
-        engine::ExecutionResult result = co_await engine::execute(database, stmt, keyspace, rows_sink(rows), engine::RequestOptions{.timestamp_us = timestamp_us});
+        trace_step(trace, "Executing statement");
+        engine::ExecutionResult result = co_await engine::execute(
+            database, stmt, keyspace, rows_sink(rows),
+            engine::RequestOptions{.timestamp_us = timestamp_us, .user = user, .page = page}
+        );
+        trace_step(trace, "Request complete");
+        // @note before the response, so a client that has it finds the trace complete
+        finish_trace(trace, database.traces);
         co_await send_execution_result(c, stream, result, rows);
 
         RequestOutcome outcome{};
@@ -69,12 +91,16 @@ namespace cql::native {
 
     // Decodes the request's values for `parsed` and binds them. Returns false once a response has
     // been sent.
-    static coroutine::Task<bool> decode_and_bind(Connection& c, S16 stream, Reader& r, const RawQueryParameters& raw, prepared::ParsedStatement& parsed) {
+    static coroutine::Task<bool> decode_and_bind(
+        Connection& c, S16 stream, Reader& r, const RawQueryParameters& raw, prepared::ParsedStatement& parsed,
+        RequestTrace& trace
+    ) {
         DynamicArray<Term> values = decode_bound_values(r, raw, parsed.bind_variables, c.version);
         if (!reader_ok(r)) {
             co_await send_reader_error(c, stream, r);
             co_return false;
         }
+        trace_bound_values(trace, values);
         if (auto failure = prepared::bind(parsed.statement, values)) {
             co_await send_failure(c, stream, *failure);
             co_return false;
@@ -93,38 +119,33 @@ namespace cql::native {
         return v;
     }
 
-    // Rejects query parameters this server cannot honour. Returns false once a response has been
-    // sent.
-    static coroutine::Task<bool> check_query_parameters(Connection& c, S16 stream, const QueryParameters& params) {
-        if (params.has_paging) {
-            co_await send_error(c, stream, error_codes::INVALID, "Paging state is not supported: this server never returns one");
-            co_return false;
-        }
-        co_return true;
-    }
-
-    static coroutine::Task<RequestOutcome> handle_query(Connection& c, engine::Database& database, String8 session_keyspace, S16 stream, Reader& r) {
+    static coroutine::Task<RequestOutcome> handle_query(
+        Connection& c, engine::Database& database, RequestSession session, S16 stream, Reader& r, RequestTrace& trace
+    ) {
         String8 query = read_long_string(r);
         auto    raw   = read_raw_query_parameters(r, c.version);
         if (!reader_ok(r)) {
             co_await send_reader_error(c, stream, r);
             co_return {};
         }
-        if (!co_await check_query_parameters(c, stream, raw.params)) {
-            co_return {};
-        }
 
-        String8               keyspace = raw.params.keyspace ? *raw.params.keyspace : session_keyspace;
+        trace_step(trace, "Parsing statement");
+        String8               keyspace = raw.params.keyspace ? *raw.params.keyspace : session.keyspace;
         prepared::ParseResult parsed   = prepared::parse(database, query, keyspace);
         if (type_matches_tag<engine::Failure>(parsed)) {
+            trace_query(trace, query, nullptr);
             co_await send_failure(c, stream, get<engine::Failure>(parsed));
             co_return {};
         }
         auto& statement = get<prepared::ParsedStatement>(parsed);
-        if (!co_await decode_and_bind(c, stream, r, raw, statement)) {
+        trace_query(trace, query, &statement.statement);
+        if (!co_await decode_and_bind(c, stream, r, raw, statement, trace)) {
             co_return {};
         }
-        co_return co_await execute_and_respond(c, database, stream, statement.statement, keyspace, raw.params.timestamp);
+        co_return co_await execute_and_respond(
+            c, database, stream, statement.statement, keyspace, session.user, raw.params.timestamp,
+            page_request(raw.params), trace
+        );
     }
 
     static coroutine::Task<> handle_prepare(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 session_keyspace, S16 stream, Reader& r) {
@@ -158,17 +179,18 @@ namespace cql::native {
         co_await send_frame(frame);
     }
 
-    static coroutine::Task<RequestOutcome> handle_execute(Connection& c, engine::Database& database, prepared::PreparedCache& cache, S16 stream, Reader& r) {
+    static coroutine::Task<RequestOutcome> handle_execute(
+        Connection& c, engine::Database& database, prepared::PreparedCache& cache, Optional<String8> user, S16 stream,
+        Reader& r, RequestTrace& trace
+    ) {
         TArrayView<const U8> id = read_short_bytes(r);
+        ClientMetadata       metadata{};
         if (c.version >= 5) {
-            (void)read_short_bytes(r); // result_metadata_id
+            metadata.id = prepared_id_from_bytes(read_short_bytes(r));
         }
         auto raw = read_raw_query_parameters(r, c.version);
         if (!reader_ok(r)) {
             co_await send_reader_error(c, stream, r);
-            co_return {};
-        }
-        if (!co_await check_query_parameters(c, stream, raw.params)) {
             co_return {};
         }
 
@@ -183,10 +205,15 @@ namespace cql::native {
             co_return {};
         }
         auto& bound = get<prepared::ParsedStatement>(parsed);
-        if (!co_await decode_and_bind(c, stream, r, raw, bound)) {
+        trace_query(trace, statement->query, &bound.statement);
+        if (!co_await decode_and_bind(c, stream, r, raw, bound, trace)) {
             co_return {};
         }
-        co_return co_await execute_and_respond(c, database, stream, bound.statement, String8(statement->keyspace), raw.params.timestamp);
+        metadata.skip = raw.params.skip_metadata;
+        co_return co_await execute_and_respond(
+            c, database, stream, bound.statement, String8(statement->keyspace), user, raw.params.timestamp,
+            page_request(raw.params), trace, metadata
+        );
     }
 
     struct BatchChild {
@@ -208,7 +235,10 @@ namespace cql::native {
         return prepared::reparse(*statement);
     }
 
-    static coroutine::Task<RequestOutcome> handle_batch(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 session_keyspace, S16 stream, Reader& r) {
+    static coroutine::Task<RequestOutcome> handle_batch(
+        Connection& c, engine::Database& database, prepared::PreparedCache& cache, RequestSession session, S16 stream,
+        Reader& r, RequestTrace& trace
+    ) {
         U8 batch_type = read_u8(r);
         if (reader_ok(r) && batch_type > 2) {
             reader_fail_protocol(r, "Invalid BATCH type");
@@ -244,7 +274,7 @@ namespace cql::native {
         if (flags & query_flags::DEFAULT_TIMESTAMP) {
             batch_timestamp = read_s64(r);
         }
-        String8 keyspace = session_keyspace;
+        String8 keyspace = session.keyspace;
         if (c.version >= 5) {
             if (flags & query_flags::KEYSPACE) {
                 keyspace = read_string(r);
@@ -277,7 +307,7 @@ namespace cql::native {
             RawQueryParameters raw{};
             raw.has_values = true;
             raw.raw_values = move(child.values);
-            if (!co_await decode_and_bind(c, stream, r, raw, bound)) {
+            if (!co_await decode_and_bind(c, stream, r, raw, bound, trace)) {
                 co_return {};
             }
             if (auto failure = prepared::add_to_batch(batch, move(bound.statement))) {
@@ -288,30 +318,45 @@ namespace cql::native {
 
         Statement stmt;
         stmt.value = move(batch);
-        co_return co_await execute_and_respond(c, database, stream, stmt, keyspace, batch_timestamp);
+        co_return co_await execute_and_respond(c, database, stream, stmt, keyspace, session.user, batch_timestamp, {}, trace);
     }
 
-    coroutine::Task<RequestOutcome> handle_request(Connection& c, engine::Database& database, prepared::PreparedCache& cache, String8 keyspace, S16 stream, U8 op, Reader& r) {
-        S64            t0      = os::monotonic_us();
-        RequestOutcome outcome = {};
+    // as Cassandra names a request in system_traces.sessions
+    static String8 traced_request_name(U8 op) {
         switch (op) {
             case op_codes::QUERY:
-                outcome = co_await handle_query(c, database, keyspace, stream, r);
+                return "Execute CQL3 query";
+            case op_codes::EXECUTE:
+                return "Execute CQL3 prepared query";
+            default:
+                return "Execute batch of CQL3 queries";
+        }
+    }
+
+    coroutine::Task<RequestOutcome> handle_request(
+        Connection& c, engine::Database& database, prepared::PreparedCache& cache, RequestSession session, S16 stream,
+        U8 op, Reader& r, bool traced
+    ) {
+        RequestTrace   trace = begin_trace(traced_request_name(op), traced);
+        RequestOutcome outcome{};
+        switch (op) {
+            case op_codes::QUERY:
+                outcome = co_await handle_query(c, database, session, stream, r, trace);
                 break;
             case op_codes::PREPARE:
-                co_await handle_prepare(c, database, cache, keyspace, stream, r);
+                co_await handle_prepare(c, database, cache, session.keyspace, stream, r);
                 break;
             case op_codes::EXECUTE:
-                outcome = co_await handle_execute(c, database, cache, stream, r);
+                outcome = co_await handle_execute(c, database, cache, session.user, stream, r, trace);
                 break;
             case op_codes::BATCH:
-                outcome = co_await handle_batch(c, database, cache, keyspace, stream, r);
+                outcome = co_await handle_batch(c, database, cache, session, stream, r, trace);
                 break;
             default:
                 co_await send_error(c, stream, error_codes::PROTOCOL_ERROR, String8(fmt("Unknown or unexpected opcode 0x%02x", (unsigned)op)));
                 co_return outcome;
         }
-        cql::log::db_operation_duration(os::monotonic_us() - t0);
+        cql::log::db_operation_duration(elapsed_us(trace));
         co_return outcome;
     }
 }

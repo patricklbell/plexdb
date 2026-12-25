@@ -53,7 +53,13 @@ namespace cql::column_types {
         if (ta != tb) {
             return compare_scalar(ta, tb);
         }
-        return compare_bytes(&a.value[8], 8, &b.value[8], 8);
+        // @note Cassandra compares the clock and node as signed bytes, here but not in the uuid type
+        for (U64 i = 8; i < UUID::length; i++) {
+            if (a.value[i] != b.value[i]) {
+                return compare_scalar(S8(a.value[i]), S8(b.value[i]));
+            }
+        }
+        return 0;
     }
     // Cassandra's UUIDType.compareCustom: compare by version nibble first; version-1
     // (time-based) UUIDs then compare by embedded timestamp; everything else compares
@@ -65,7 +71,9 @@ namespace cql::column_types {
             return compare_scalar(va, vb);
         }
         if (va == 1) {
-            return compare_timeuuid(a, b);
+            U64 ta = timeuuid_timestamp(a);
+            U64 tb = timeuuid_timestamp(b);
+            return ta != tb ? compare_scalar(ta, tb) : compare_bytes(&a.value[8], 8, &b.value[8], 8);
         }
         return compare_bytes(&a.value[0], UUID::length, &b.value[0], UUID::length);
     }
@@ -142,23 +150,50 @@ namespace cql::column_types {
         }
         return cur;
     }
-    // Aligns scale (Decimal value = unscaled * 10^-scale) by growing the
-    // coarser-scale side's magnitude, then delegates to compare_varint.
+    struct DecimalExponentBounds {
+        S64 low;
+        S64 high;
+    };
+    // 10^low <= |d| < 10^high, for a nonzero `d`
+    static DecimalExponentBounds exponent_bounds(const Decimal& d) {
+        U64 start, len;
+        magnitude_bounds(d.unscaled.magnitude, start, len);
+        // @note 256^n lies between 10^(2n) and 10^(3n)
+        return {.low = S64(2 * (len - 1)) - d.scale, .high = S64(3 * len) - d.scale};
+    }
+    // a decimal's value is unscaled * 10^-scale
     static S32 compare_decimal(const Decimal& a, const Decimal& b) {
-        if (a.scale == b.scale) {
+        bool either_zero = magnitude_is_zero(a.unscaled.magnitude) || magnitude_is_zero(b.unscaled.magnitude);
+        if (a.scale == b.scale || either_zero || a.unscaled.negative != b.unscaled.negative) {
             return compare_varint(a.unscaled, b.unscaled);
+        }
+        // @note aligning scales takes time and memory in proportion to their difference, which can
+        // be billions, so values of clearly different size are told apart first
+        DecimalExponentBounds a_bounds = exponent_bounds(a);
+        DecimalExponentBounds b_bounds = exponent_bounds(b);
+        if (a_bounds.low >= b_bounds.high) {
+            return a.unscaled.negative ? -1 : 1;
+        }
+        if (b_bounds.low >= a_bounds.high) {
+            return a.unscaled.negative ? 1 : -1;
         }
         VarInt av = a.unscaled;
         VarInt bv = b.unscaled;
         if (a.scale > b.scale) {
-            bv.magnitude = magnitude_mul_pow10(bv.magnitude, U32(a.scale - b.scale));
+            bv.magnitude = magnitude_mul_pow10(bv.magnitude, U32(S64(a.scale) - b.scale));
         } else {
-            av.magnitude = magnitude_mul_pow10(av.magnitude, U32(b.scale - a.scale));
+            av.magnitude = magnitude_mul_pow10(av.magnitude, U32(S64(b.scale) - a.scale));
         }
         return compare_varint(av, bv);
     }
 
     S32 compare_column_value(const ColumnValue& a, const ColumnValue& b, Basic dtype) {
+        // an empty value orders before every other value
+        bool a_empty = type_matches_tag<Empty>(a);
+        bool b_empty = type_matches_tag<Empty>(b);
+        if (a_empty || b_empty) {
+            return S32(b_empty) - S32(a_empty);
+        }
         switch (dtype) {
             case Basic::bigint:
             case Basic::timestamp:
@@ -166,8 +201,10 @@ namespace cql::column_types {
             case Basic::time:
                 return compare_scalar(get<S64>(a), get<S64>(b));
             case Basic::int_:
-            case Basic::date:
                 return compare_scalar(get<S32>(a), get<S32>(b));
+            case Basic::date:
+                // @note a date holds its days since the epoch plus 2^31, so it compares unsigned
+                return compare_scalar(U32(get<S32>(a)), U32(get<S32>(b)));
             case Basic::smallint:
                 return compare_scalar(get<S16>(a), get<S16>(b));
             case Basic::tinyint:
@@ -206,9 +243,18 @@ namespace cql::column_types {
                 return compare_varint(get<VarInt>(a), get<VarInt>(b));
             case Basic::decimal:
                 return compare_decimal(get<Decimal>(a), get<Decimal>(b));
-            case Basic::duration:
-                assert_true(false, "duration has no total order defined (not usable as a clustering/index key column)");
-                return 0;
+            case Basic::duration: {
+                // @note durations have no meaningful order; this one only makes equal durations compare equal
+                const Duration& da = get<Duration>(a);
+                const Duration& db = get<Duration>(b);
+                if (da.months != db.months) {
+                    return da.months < db.months ? -1 : 1;
+                }
+                if (da.days != db.days) {
+                    return da.days < db.days ? -1 : 1;
+                }
+                return compare_scalar(da.nanoseconds, db.nanoseconds);
+            }
             case Basic::COUNT:
                 break;
         }
@@ -228,8 +274,8 @@ namespace cql::column_types {
     bool operator==(const NestedColumnValue& a, const NestedColumnValue& b) {
         return visit(a.value, [&b](const auto& av) -> bool {
             using T = Decay<decltype(av)>;
-            if constexpr (SameAs<T, Null>) {
-                return type_matches_tag<Null>(b.value);
+            if constexpr (SameAs<T, Null> || SameAs<T, Empty>) {
+                return type_matches_tag<T>(b.value);
             } else if constexpr (IsInTypeList<T, ColumnValueBasicTypes>) {
                 return type_matches_tag<T>(b.value) && av == get<T>(b.value);
             } else if constexpr (SameAs<T, DynamicArray<NestedColumnValue>>) {
@@ -289,6 +335,8 @@ namespace cql::column_types {
             using T = Decay<decltype(v)>;
             if constexpr (SameAs<T, Null>) {
                 return 0x9e3779b97f4a7c15ULL;
+            } else if constexpr (SameAs<T, Empty>) {
+                return 0x7f4a7c159e3779b9ULL;
             } else if constexpr (SameAs<T, AutoString8>) {
                 return plexdb::hash(v);
             } else if constexpr (Either<T, S64, S32, S16, U8>) {
@@ -385,6 +433,29 @@ namespace plexdb {
         return "unknown";
     }
 
+    AutoString8 to_str(const cql::column_types::Duration& d) {
+        bool        negative = d.months < 0 || d.days < 0 || d.nanoseconds < 0;
+        AutoString8 out      = AutoString8(negative ? "-" : "");
+        S64         months   = d.months < 0 ? -S64(d.months) : d.months;
+        S64         days     = d.days < 0 ? -S64(d.days) : d.days;
+        S64         ns       = d.nanoseconds < 0 ? -d.nanoseconds : d.nanoseconds;
+        auto        part     = [&](S64 value, const char* unit) {
+            if (value != 0) {
+                out = out + to_str(value) + unit;
+            }
+        };
+        part(months / 12, "y");
+        part(months % 12, "mo");
+        part(days, "d");
+        part(ns / 3600000000000LL, "h");
+        part(ns / 60000000000LL % 60, "m");
+        part(ns / 1000000000LL % 60, "s");
+        part(ns / 1000000LL % 1000, "ms");
+        part(ns / 1000LL % 1000, "us");
+        part(ns % 1000, "ns");
+        return out.length == U64(negative) ? out + "0s" : out;
+    }
+
     AutoString8 to_str(const cql::column_types::ColumnValue& value, [[maybe_unused]] cql::column_types::Basic dtype) {
         return visit(value, [](auto& v) -> AutoString8 {
             using T = Decay<decltype(v)>;
@@ -392,6 +463,8 @@ namespace plexdb {
                 return to_str(v);
             } else if constexpr (SameAs<T, cql::column_types::Null>) {
                 return "null"_as;
+            } else if constexpr (SameAs<T, cql::column_types::Empty>) {
+                return ""_as;
             } else if constexpr (SameAs<T, cql::column_types::UUID>) {
                 AutoString8 hex = bytes_to_hex(&v.value[0], 16);
                 AutoString8 result{36};
@@ -439,7 +512,7 @@ namespace plexdb {
                 AutoString8 prefix = v.unscaled.negative ? "-0x"_as : "0x"_as;
                 return prefix + bytes_to_hex(v.unscaled.magnitude.ptr, v.unscaled.magnitude.length) + "e-" + to_str(static_cast<S64>(v.scale));
             } else if constexpr (SameAs<T, cql::column_types::Duration>) {
-                return to_str(static_cast<S64>(v.months)) + "mo" + to_str(static_cast<S64>(v.days)) + "d" + to_str(v.nanoseconds) + "ns";
+                return to_str(v);
             }
             assert_not_implemented("to_str for collection ColumnValue types is not implemented");
             return ""_as;

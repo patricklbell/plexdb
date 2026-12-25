@@ -28,18 +28,6 @@ using namespace cql::test;
 namespace {
     constexpr S32 ERR_INVALID = 0x2200;
 
-    DynamicArray<U8> int_value(S32 x) {
-        DynamicArray<U8> v;
-        append_cql_bind_s32(v, x);
-        return v;
-    }
-
-    DynamicArray<U8> text_value(String8 s) {
-        DynamicArray<U8> v;
-        append_cql_bind_str(v, s);
-        return v;
-    }
-
     DynamicArray<U8> length_only(S32 n) {
         DynamicArray<U8> v;
         append_be_s32(v, n);
@@ -159,8 +147,140 @@ CQL_NATIVE_TEST_CASE("Bind markers are numbered in query-text order with schema 
         Frame unknown_col = send_prepare(s, "SELECT val FROM b.t WHERE nope = ?;");
         CHECK(result_kind(unknown_col) == ERR_INVALID);
         CHECK(body_contains(unknown_col, "nope"));
+        // a function argument takes its parameter's type
         Frame fn_arg = send_prepare(s, "INSERT INTO b.t (pkey, val) VALUES (?, blobAsText(?));");
-        CHECK(result_kind(fn_arg) == ERR_INVALID);
+        CHECK(result_kind(fn_arg) == result::PREPARED);
+        Frame unknown_fn = send_prepare(s, "INSERT INTO b.t (pkey, val) VALUES (?, nofunction(?));");
+        CHECK(result_kind(unknown_fn) == ERR_INVALID);
+        signal_notify_safe(interrupt);
+    });
+}
+
+CQL_NATIVE_TEST_CASE("a malformed bound collection is rejected with the reason", "[cql.native][bind]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE b.t (pkey int PRIMARY KEY, l list<text>, m map<text, text>);").opcode == op::RESULT);
+        Frame list_ins = send_prepare(s, "INSERT INTO b.t (pkey, l) VALUES (?, ?);");
+        Frame map_ins  = send_prepare(s, "INSERT INTO b.t (pkey, m) VALUES (?, ?);");
+        REQUIRE(result_kind(list_ins) == result::PREPARED);
+        REQUIRE(result_kind(map_ins) == result::PREPARED);
+
+        auto bind = [&](const Frame& prepared, DynamicArray<U8> body) {
+            DynamicArray<U8> value;
+            append_be_s32(value, S32(body.length));
+            append_bytes(value, body.ptr, body.length);
+            DynamicArray<DynamicArray<U8>> values;
+            push_back(values, int_value(1));
+            push_back(values, move(value));
+            return execute(s, read_prepared_id(prepared), values);
+        };
+
+        Frame empty = bind(list_ins, {});
+        CHECK(result_kind(empty) == ERR_INVALID);
+        CHECK(body_contains(empty, "Not enough bytes to read a list"));
+
+        Frame huge = bind(list_ins, length_only(0x7fffffff));
+        CHECK(result_kind(huge) == ERR_INVALID);
+        CHECK(body_contains(huge, "Not enough bytes to read a list"));
+
+        Frame negative = bind(map_ins, length_only(-1));
+        CHECK(result_kind(negative) == ERR_INVALID);
+        CHECK(body_contains(negative, "The data cannot be deserialized as a map"));
+        signal_notify_safe(interrupt);
+    });
+}
+
+CQL_NATIVE_TEST_CASE("a tuple literal of the wrong shape names what is wrong", "[cql.native][bind]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE b.t (k int PRIMARY KEY, t frozen<tuple<int, text>>, n frozen<tuple<int, tuple<int, text>>>);").opcode == op::RESULT);
+
+        Frame long_tuple = send_query(s, "INSERT INTO b.t (k, t) VALUES (0, (1, 'a', 2));");
+        CHECK(result_kind(long_tuple) == ERR_INVALID);
+        CHECK(body_contains(long_tuple, "Invalid tuple literal for t: too many elements. Type frozen<tuple<int, text>> expects 2 but got 3"));
+
+        Frame long_component = send_query(s, "INSERT INTO b.t (k, n) VALUES (0, (1, (1, 'a', 2)));");
+        CHECK(result_kind(long_component) == ERR_INVALID);
+        CHECK(body_contains(long_component, "Invalid tuple literal for n: component 1 is not of type frozen<tuple<int, text>>"));
+
+        Frame not_tuple = send_query(s, "SELECT * FROM b.t WHERE k = (1, 2);");
+        CHECK(result_kind(not_tuple) == ERR_INVALID);
+        CHECK(body_contains(not_tuple, "Invalid tuple type literal for k of type int"));
+        signal_notify_safe(interrupt);
+    });
+}
+
+CQL_NATIVE_TEST_CASE("a marker inside a function call is named for its argument", "[cql.native][bind]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE b.t (k int PRIMARY KEY, v int);").opcode == op::RESULT);
+        Frame sel = send_prepare(s, "SELECT * FROM b.t WHERE k = blobAsInt(?);");
+        REQUIRE(result_kind(sel) == result::PREPARED);
+        CHECK(body_contains(sel, "arg0(system.blobasint)"));
+        signal_notify_safe(interrupt);
+    });
+}
+
+CQL_NATIVE_TEST_CASE("a vector of user type values binds", "[cql.native][bind]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TYPE b.u (y int);").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE b.t (k int PRIMARY KEY, v vector<frozen<u>, 2>);").opcode == op::RESULT);
+        Frame ins = send_prepare(s, "INSERT INTO b.t (k, v) VALUES (0, ?);");
+        REQUIRE(result_kind(ins) == result::PREPARED);
+
+        // each element is a vint length, then the user type value: one [bytes] field
+        DynamicArray<U8> body;
+        for (S32 y : {7, 9}) {
+            append_u8(body, 8);
+            append_cql_bind_s32(body, y);
+        }
+        DynamicArray<U8> value;
+        append_be_s32(value, S32(body.length));
+        append_bytes(value, body.ptr, body.length);
+        DynamicArray<DynamicArray<U8>> values;
+        push_back(values, move(value));
+        CHECK(execute(s, read_prepared_id(ins), values).opcode == op::RESULT);
+        CHECK(body_contains(send_query(s, "SELECT JSON v FROM b.t;"), "[{\"y\": 7}, {\"y\": 9}]"));
+        signal_notify_safe(interrupt);
+    });
+}
+
+CQL_NATIVE_TEST_CASE("a marker in a parenthesized multi-column IN binds one tuple", "[cql.native][bind]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE b.t (a int, b int, c int, PRIMARY KEY (a, b, c));").opcode == op::RESULT);
+        CHECK(send_query(s, "INSERT INTO b.t (a, b, c) VALUES (0, 4, 7);").opcode == op::RESULT);
+        Frame sel = send_prepare(s, "SELECT c FROM b.t WHERE a = ? AND (b, c) IN (?);");
+        REQUIRE(result_kind(sel) == result::PREPARED);
+
+        DynamicArray<U8> tuple;
+        append_cql_bind_s32(tuple, 4);
+        append_cql_bind_s32(tuple, 7);
+        DynamicArray<U8> value;
+        append_be_s32(value, S32(tuple.length));
+        append_bytes(value, tuple.ptr, tuple.length);
+        DynamicArray<DynamicArray<U8>> values;
+        push_back(values, int_value(0));
+        push_back(values, move(value));
+        Frame rows = execute(s, read_prepared_id(sel), values);
+        CHECK(result_kind(rows) == result::ROWS);
+        signal_notify_safe(interrupt);
+    });
+}
+
+CQL_NATIVE_TEST_CASE("statements Cassandra rejects at prepare time are rejected there", "[cql.native][bind]") {
+    run_native_server_with_handshake(fixture, [](Socket& s, Notifier& interrupt) {
+        CHECK(send_query(s, "CREATE KEYSPACE b;").opcode == op::RESULT);
+        CHECK(send_query(s, "CREATE TABLE b.t (k int PRIMARY KEY, v int, s frozen<set<tuple<int, text>>>);").opcode == op::RESULT);
+
+        Frame not_null = send_prepare(s, "SELECT * FROM b.t WHERE v IS NOT NULL;");
+        CHECK(result_kind(not_null) == ERR_INVALID);
+        CHECK(body_contains(not_null, "v IS NOT NULL is only supported in materialized view creation"));
+
+        Frame long_element = send_prepare(s, "INSERT INTO b.t (k, s) VALUES (0, {(1, 'a', 1.0)});");
+        CHECK(result_kind(long_element) == ERR_INVALID);
+        CHECK(body_contains(long_element, "Invalid set literal for s: value (1, 'a', 1.0) is not of type frozen<tuple<int, text>>"));
         signal_notify_safe(interrupt);
     });
 }

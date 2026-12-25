@@ -4,7 +4,8 @@ module;
 module cql.engine.schema;
 
 import plexdb.os;
-import plexdb.support.sort;
+import plexdb.sort;
+import plexdb.dynamic.tagged_union;
 
 import cql.engine.schema.builtin;
 import cql.log;
@@ -86,23 +87,20 @@ namespace cql::schema {
             S32            cmp = lim > 0 ? os::memory_compare(na.data, nb.data, lim) : 0;
             return cmp != 0 ? cmp < 0 : na.length < nb.length;
         };
-        support::sort::small_sort<U64, U64>(tbl.partition_key_col_indices, by_key_position);
-        support::sort::small_sort<U64, U64>(tbl.clustering_key_col_indices, by_key_position);
-        support::sort::small_sort<U64, U64>(tbl.static_col_indices, by_name);
-        support::sort::sort<U64, U64>(tbl.regular_col_indices, by_name);
+        sort::small_sort<U64, U64>(tbl.partition_key_col_indices, by_key_position);
+        sort::small_sort<U64, U64>(tbl.clustering_key_col_indices, by_key_position);
+        sort::small_sort<U64, U64>(tbl.static_col_indices, by_name);
+        sort::sort<U64, U64>(tbl.regular_col_indices, by_name);
 
-        // @note non-Basic (frozen collection) CK types store a COUNT sentinel; the comparator
-        // asserts on use, not here, matching today's behavior for these still-unsupported types.
         for (U64 ci : tbl.clustering_key_col_indices) {
-            const Column& col   = tbl.cols[ci];
-            type::Basic   dtype = type_matches_tag<type::Basic>(col.type.value) ? get<type::Basic>(col.type.value) : type::Basic::COUNT;
-            push_back(tbl.clustering_key_specs, clustering_compare::ClusteringColumnSpec{dtype, col.clustering_order});
+            push_back(
+                tbl.clustering_key_specs,
+                clustering_compare::ClusteringColumnSpec{.type = tbl.cols[ci].type, .direction = tbl.cols[ci].clustering_order}
+            );
         }
-        push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{type::Basic::bigint, Sort::ASC});
+        push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{.type = {type::Basic::bigint}, .direction = Sort::ASC});
         for (U64 ci : tbl.partition_key_col_indices) {
-            const Column& col   = tbl.cols[ci];
-            type::Basic   dtype = type_matches_tag<type::Basic>(col.type.value) ? get<type::Basic>(col.type.value) : type::Basic::COUNT;
-            push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{dtype, Sort::ASC});
+            push_back(tbl.partition_key_specs, clustering_compare::ClusteringColumnSpec{.type = tbl.cols[ci].type, .direction = Sort::ASC});
         }
 
         reserve(tbl.select_star_col_indices, tbl.partition_key_col_indices.length + tbl.clustering_key_col_indices.length + tbl.static_col_indices.length + tbl.regular_col_indices.length);
@@ -209,6 +207,15 @@ namespace cql::schema {
         return tbl.clustering_key_col_indices.length > 0;
     }
 
+    bool has_counters(const Table& tbl) {
+        for (const Column& col : tbl.cols) {
+            if (!col.dropped && type::is_counter(col.type)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     ClusteringKeyPolicy make_clustering_key_policy(const Table& tbl) {
         return ClusteringKeyPolicy{
             clustering_compare::ClusteringKeyComparator{
@@ -220,32 +227,31 @@ namespace cql::schema {
     DynamicArray<clustering_compare::ClusteringColumnSpec> make_index_key_specs(const Table& tbl, U64 col_idx, IndexKind kind) {
         DynamicArray<clustering_compare::ClusteringColumnSpec> specs;
         const type::Type&                                      col_type = tbl.cols[col_idx].type;
-        auto                                                   push     = [&](type::Basic b) {
-            push_back(specs, clustering_compare::ClusteringColumnSpec{b, Sort::ASC});
+        auto                                                   push     = [&](const type::Type& t) {
+            push_back(specs, clustering_compare::ClusteringColumnSpec{.type = t, .direction = Sort::ASC});
         };
 
         visit(col_type.value, [&](const auto& v) {
             using T = RemoveCVRef<decltype(v)>;
-            if constexpr (SameAs<T, type::Basic>) {
-                push(v);
+            if (indexes_whole_value(col_type, kind)) {
+                push(col_type);
             } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Vector>) {
-                push(get<type::Basic>(v.element.value));
+                push(v.element);
             } else if constexpr (SameAs<T, type::Set>) {
-                push(get<type::Basic>(v.key.value));
+                push(v.key);
             } else if constexpr (SameAs<T, type::Map>) {
                 switch (kind) {
                     case IndexKind::Values:
-                        push(get<type::Basic>(v.value.value));
+                        push(v.value);
                         break;
                     case IndexKind::Keys:
-                        push(get<type::Basic>(v.key.value));
+                        push(v.key);
                         break;
                     case IndexKind::Entries:
-                        push(get<type::Basic>(v.key.value));
-                        push(get<type::Basic>(v.value.value));
+                        push(v.key);
+                        push(v.value);
                         break;
                     case IndexKind::Full:
-                        assert_not_implemented("Full map index lookup");
                         break;
                 }
             } else {
@@ -307,14 +313,16 @@ namespace cql::schema {
     bool index_key_kind_supported(const type::Type& col_type, IndexKind kind) {
         return visit(col_type.value, [&](const auto& v) -> bool {
             using T = RemoveCVRef<decltype(v)>;
-            if constexpr (SameAs<T, type::Basic> || SameAs<T, type::List> || SameAs<T, type::Vector> || SameAs<T, type::Set>) {
-                return true;
-            } else if constexpr (SameAs<T, type::Map>) {
-                return kind != IndexKind::Full;
+            if constexpr (SameAs<T, type::Basic> || SameAs<T, type::Tuple> || SameAs<T, type::UdtRef>) {
+                return kind == IndexKind::Values;
             } else {
-                return false;
+                return true;
             }
         });
+    }
+
+    bool indexes_whole_value(const type::Type& col_type, IndexKind kind) {
+        return kind == IndexKind::Full || type_matches_tag<type::Basic>(col_type.value) || type_matches_tag<type::Tuple>(col_type.value) || type_matches_tag<type::UdtRef>(col_type.value);
     }
 }
 
@@ -336,13 +344,15 @@ namespace cql::schema {
         }
         return {*p};
     }
-    Result<Column*> read_column(Table& tbl, String8 name) {
-        const U64* p = find(tbl.cols_by_name, name);
-        if (p == nullptr) {
-            return {nullptr, Error::MissingColumn};
+    const Index* find_index(const Table& tbl, U64 col_idx, IndexKind kind) {
+        for (const Index& index : tbl.indexes) {
+            if (index.col_idx == col_idx && index.kind == kind) {
+                return &index;
+            }
         }
-        return {&tbl.cols[*p]};
+        return nullptr;
     }
+
     Optional<U64> find_column(const Table& tbl, String8 name) {
         const U64* p = find(tbl.cols_by_name, name);
         return p == nullptr ? Optional<U64>{} : Optional<U64>{*p};
@@ -479,7 +489,7 @@ namespace cql::schema {
                 }
                 out.do_durable_writes = get<bool>(vc.value);
             } else {
-                return {{}, Error::InvalidOptions, "Unknown option in keyspace WITH"};
+                return {{}, Error::SyntaxOptions, "Unknown property in keyspace WITH"};
             }
         }
         return {out};

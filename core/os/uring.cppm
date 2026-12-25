@@ -18,7 +18,6 @@ export namespace plexdb::uring {
         U32  available_ring_count;
     };
 
-    // @todo thread safe
     // a snapshot of the ring budget
     RingSettings get_ring_settings();
 
@@ -108,21 +107,20 @@ export namespace plexdb::uring {
         os::Handle client;
     };
 
+    // @note `result` is the count of bytes transferred, or a negated errno
     struct FileReadEvent {
-        Error error;
-        U32   buffer_idx;
-        U32   bytes_read;
-        U64   token;
+        S32 result;
+        U32 buffer_idx;
+        U64 token;
     };
     struct FileWriteEvent {
-        Error error;
-        U32   buffer_idx;
-        U32   bytes_written;
-        U64   token;
+        S32 result;
+        U32 buffer_idx;
+        U64 token;
     };
     struct FileSyncEvent {
-        Error error;
-        U64   token;
+        S32 result;
+        U64 token;
     };
 
     struct AcceptRetryEvent {};

@@ -14,7 +14,7 @@
 FROM ubuntu:24.04 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    cmake ninja-build liburing-dev clang-19 clang-tools-19 ca-certificates git pkg-config \
+    cmake ninja-build liburing-dev libsodium-dev clang-19 clang-tools-19 ca-certificates git pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -29,7 +29,7 @@ RUN cmake -B build -G Ninja \
 
 FROM ubuntu:24.04
 
-RUN apt-get update && apt-get install -y --no-install-recommends liburing2 \
+RUN apt-get update && apt-get install -y --no-install-recommends liburing2 libsodium23 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/build/cql/plexdb_cql_server /usr/local/bin/plexdb_cql_server

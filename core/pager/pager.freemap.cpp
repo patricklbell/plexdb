@@ -34,8 +34,9 @@ namespace plexdb::pager {
         co_return reinterpret_cast<U64*>(co_await writer_page(writer, versions, storage, idx, true));
     }
 
-    static coroutine::Task<> set_extent(WriteState& writer, PageVersions& versions, Storage& storage, U64 extent) {
-        writer.extent = extent;
+    static coroutine::Task<> set_extent(WriteState& writer, PageVersions& versions, Storage& storage, U64 page_count) {
+        writer.extent = page_count;
+        Extent extent = make_extent(page_count);
         os::memory_copy(co_await writer_page(writer, versions, storage, EXTENT_PAGE, true), &extent, sizeof(extent));
     }
 

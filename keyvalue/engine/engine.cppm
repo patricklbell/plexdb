@@ -104,18 +104,7 @@ export namespace keyvalue::engine {
         U64 hash;
         U64 id;
 
-        friend bool operator<(IndexKey a, IndexKey b) {
-            return a.hash != b.hash ? a.hash < b.hash : a.id < b.id;
-        }
-        friend bool operator>(IndexKey a, IndexKey b) {
-            return b < a;
-        }
-        friend bool operator<=(IndexKey a, IndexKey b) {
-            return !(b < a);
-        }
-        friend bool operator==(IndexKey a, IndexKey b) {
-            return a.hash == b.hash && a.id == b.id;
-        }
+        friend auto operator<=>(const IndexKey&, const IndexKey&) = default;
     };
     using IndexKeyPolicy = btree::FixedKeyPolicy<IndexKey>;
 

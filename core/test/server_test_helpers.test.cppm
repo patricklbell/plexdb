@@ -1,5 +1,6 @@
 export module plexdb.test.server_helpers;
 
+import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
 import plexdb.threads;
@@ -7,6 +8,14 @@ import plexdb.threads;
 using namespace plexdb;
 
 export {
+    // a port nothing on this machine was listening on when it was chosen
+    inline U16 free_port() {
+        os::Socket probe{os::socket_open()};
+        bool       bound = os::socket_bind(probe, os::IPV4_LOOPBACK, 0);
+        assert_true_always(bound, "bind to a port chosen by the OS");
+        return os::socket_local_port(probe);
+    }
+
     // Launch client_fn on a background thread and server_fn on the calling
     // (main) thread. client_fn receives the interrupt notifier and must call
     // os::signal_notify_safe(interrupt) when done. server_fn receives

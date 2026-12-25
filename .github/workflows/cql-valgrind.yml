@@ -24,7 +24,7 @@ jobs:
         run: |
           sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
           sudo apt-get update
-          sudo apt-get install -y ninja-build liburing-dev clang-19 clang-tools-19 valgrind
+          sudo apt-get install -y ninja-build liburing-dev libsodium-dev clang-19 clang-tools-19 valgrind
 
       - name: Configure
         # Debug (not Release): valgrind needs unoptimised frames for readable stacks

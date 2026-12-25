@@ -19,7 +19,10 @@ import cql.language.types;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    coroutine::Task<void> drain_columns(const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present, DynamicArray<cells::CellHeader>* out_cells) {
+    coroutine::Task<void> drain_columns(
+        const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present,
+        DynamicArray<cells::CellHeader>* out_cells, DynamicArray<cells::Elements>* out_elements
+    ) {
         resize(values, tbl->cols.length);
         resize(present, tbl->cols.length);
         if (out_cells != nullptr) {
@@ -33,6 +36,9 @@ namespace cql::engine {
             values[ci]      = move(val);
             if (out_cells != nullptr) {
                 (*out_cells)[ci] = col_it.current_cell;
+            }
+            if (out_elements != nullptr && col_it.current_elements.length > 0) {
+                (*out_elements)[ci] = cells::decode_elements(col_it.current_elements.ptr, tbl->cols[ci].type);
             }
             co_await col_it.advance();
             ++ci;
@@ -51,7 +57,7 @@ namespace cql::engine {
         pager::ReadHandle tx, const schema::Table* tbl, U64 page_idx, U64 static_page_idx,
         DynamicArray<ColumnValue>& values, DynamicArray<bool>& present,
         io::RowHeader* out_header, DynamicArray<cells::CellHeader>* out_cells,
-        TArrayView<const U8, U16> ck_bytes
+        TArrayView<const U8, U16> ck_bytes, DynamicArray<cells::Elements>* out_elements
     ) {
         resize(values, tbl->cols.length);
         resize(present, tbl->cols.length);
@@ -76,14 +82,14 @@ namespace cql::engine {
         if (out_header != nullptr) {
             *out_header = col_it.header;
         }
-        co_await drain_columns(tbl, col_it, values, present, out_cells);
+        co_await drain_columns(tbl, col_it, values, present, out_cells, out_elements);
     }
 
     coroutine::Task<cells::Row> read_row_cells(pager::ReadHandle tx, const schema::Table* tbl, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes) {
         cells::Row         row = cells::empty_row(tbl->cols.length);
         DynamicArray<bool> present;
         io::RowHeader      header;
-        co_await read_row_into(tx, tbl, page_idx, static_page_idx, row.values, present, &header, &row.cells, ck_bytes);
+        co_await read_row_into(tx, tbl, page_idx, static_page_idx, row.values, present, &header, &row.cells, ck_bytes, &row.elements);
         row.marker   = header.marker;
         row.deletion = header.deletion;
         co_return row;
@@ -145,9 +151,14 @@ namespace cql::engine {
         io::write_row_header(write, header);
         io::write_column_mask(write, io::to_checker(is_stored), tbl->cols.length);
         for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-            if (is_stored(ci)) {
-                io::write_cell_header(write, row.cells[ci]);
-                if (!cells::is_tombstone(row.cells[ci])) {
+            if (is_stored(ci) && type::is_multi_cell(tbl->cols[ci].type)) {
+                cells::append_elements(out, row.elements[ci], tbl->cols[ci].type);
+            } else if (is_stored(ci)) {
+                cells::CellHeader cell = row.cells[ci];
+                bool              live = !cells::is_tombstone(cell);
+                cell.flags             = U8((cell.flags & ~cells::CELL_EMPTY) | (live && type_matches_tag<Empty>(row.values[ci]) ? cells::CELL_EMPTY : 0));
+                io::write_cell_header(write, cell);
+                if (cells::has_stored_value(cell)) {
                     io::write_column_value(out, row.values[ci], tbl->cols[ci].type);
                 }
             }
@@ -178,51 +189,26 @@ namespace cql::engine {
         entry.static_page = co_await write_blob_in_place(tx, entry.static_page, buf.ptr, buf.length);
     }
 
-    coroutine::Task<RowRange> create_table_range_it(pager::ReadHandle tx, schema::Table* tbl, const planner::RowLocator& locator) {
-        auto copy_ck_bounds = [&](RowIterator& it) {
-            it.ck                 = locator.ck;
-            it.reverse_clustering = locator.reverse_clustering;
-        };
-
-        RowIterator start_it, stop_it;
-        bool        has_ck_bounds = locator.ck.has_begin || locator.ck.has_end;
-
-        if (locator.pk.is_equality) {
-            start_it = co_await create_table_eq_it(tx, tbl, locator.pk.begin);
-            stop_it  = create_table_end_it(tx, tbl);
-            if (start_it != stop_it) {
-                stop_it = co_await create_table_le_it(tx, tbl, locator.pk.begin);
-            }
+    coroutine::Task<RowRange> create_table_range_it(
+        pager::ReadHandle tx, schema::Table* tbl, const KeyBounds& partitions, TArrayView<const KeyBounds, U64> ranges, bool reverse_clustering
+    ) {
+        using btree::SearchStrategy;
+        RowIterator start        = create_table_end_it(tx, tbl);
+        RowIterator stop         = create_table_end_it(tx, tbl);
+        start.ranges             = ranges;
+        start.reverse_clustering = reverse_clustering;
+        start.single_partition   = partitions.is_equality;
+        if (partitions.is_equality) {
+            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::RequireEquality>(start.partition_btree, partitions.begin);
+        } else if (!partitions.has_begin) {
+            start.partition_it = co_await btree::begin<schema::PartitionEntry>(start.partition_btree);
+        } else if (partitions.begin_inclusive) {
+            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::FirstGreaterEqual>(start.partition_btree, partitions.begin);
         } else {
-            if (locator.pk.has_begin) {
-                if (locator.pk.begin_inclusive) {
-                    start_it = co_await create_table_ge_it(tx, tbl, locator.pk.begin);
-                } else {
-                    start_it = co_await create_table_gt_it(tx, tbl, locator.pk.begin);
-                }
-            } else {
-                start_it = co_await create_table_begin_it(tx, tbl);
-            }
-            if (locator.pk.has_end) {
-                if (locator.pk.end_inclusive) {
-                    stop_it = co_await create_table_le_it(tx, tbl, locator.pk.end);
-                } else {
-                    stop_it = co_await create_table_lt_it(tx, tbl, locator.pk.end);
-                }
-            } else {
-                stop_it = create_table_end_it(tx, tbl);
-            }
+            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::FirstGreater>(start.partition_btree, partitions.begin);
         }
-
-        // reverse_clustering re-runs setup with the reverse path even when there are no
-        // explicit CK bounds (clustering_it must start at the last key, not the first).
-        if (has_ck_bounds || locator.reverse_clustering) {
-            copy_ck_bounds(start_it);
-            co_await apply_ck_bounds_on_clustering(start_it);
-            co_await advance_past_empty_ck_partitions(start_it, stop_it);
-        }
-
-        co_return RowRange{move(start_it), move(stop_it)};
+        assert_true(partitions.is_equality || !partitions.has_end, "partitions are read by name or to the last");
+        co_await find_first_row(start, stop);
+        co_return RowRange{move(start), move(stop)};
     }
-
 }

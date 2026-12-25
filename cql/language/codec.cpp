@@ -57,6 +57,30 @@ namespace cql::codec {
         return type_matches_tag<type::Basic>(t.value) ? fixed_width(get<type::Basic>(t.value)) : 0;
     }
 
+    U64 vector_element_width(const type::Type& t) {
+        if (type_matches_tag<type::Vector>(t.value)) {
+            const type::Vector& v = get<type::Vector>(t.value);
+            return U64(v.count) * vector_element_width(v.element);
+        }
+        if (!type_matches_tag<type::Basic>(t.value)) {
+            return 0;
+        }
+        switch (get<type::Basic>(t.value)) {
+            case type::Basic::boolean:
+            case type::Basic::int_:
+            case type::Basic::float_:
+            case type::Basic::bigint:
+            case type::Basic::timestamp:
+            case type::Basic::counter:
+            case type::Basic::double_:
+            case type::Basic::uuid:
+            case type::Basic::timeuuid:
+                return fixed_width(get<type::Basic>(t.value));
+            default:
+                return 0;
+        }
+    }
+
     bool holds(const ColumnValue& v, type::Basic b) {
         switch (b) {
             case type::Basic::boolean:
@@ -137,7 +161,7 @@ namespace cql::codec {
 
     static void append_vector_element(DynamicArray<U8>& out, const ColumnValue& v, const type::Type& element) {
         assert_true(!type_matches_tag<Null>(v), "vector elements cannot be null");
-        if (fixed_width(element) != 0) {
+        if (vector_element_width(element) != 0) {
             append_body(out, v, element);
             return;
         }
@@ -162,13 +186,18 @@ namespace cql::codec {
                 append_vector_element(out, e.value, vec.element);
             }
         } else {
-            // @note one [bytes] per field and no count; a UDT value written before ALTER TYPE ADD
-            // carries fewer fields than its type
+            // one [bytes] per field and no count
+            // @note trailing null UDT fields are omitted so keys stay equal after ALTER TYPE ADD
             const bool        is_tuple    = type_matches_tag<type::Tuple>(t.value);
             const type::Type* field_types = is_tuple ? get<type::Tuple>(t.value).elements.ptr : get<type::UdtRef>(t.value).udt->field_types.ptr;
             U64               field_count = is_tuple ? get<type::Tuple>(t.value).elements.length : get<type::UdtRef>(t.value).udt->field_types.length;
             assert_true(v.length <= field_count, "tuple or UDT value has more fields than its type");
-            for (U64 i = 0; i < v.length; i++) {
+            U64 written = v.length;
+            // @note the first field is always written: a value of zero bytes reads as null
+            while (!is_tuple && written > 1 && type_matches_tag<Null>(v[written - 1].value)) {
+                written--;
+            }
+            for (U64 i = 0; i < written; i++) {
                 append_value(out, v[i].value, field_types[i]);
             }
         }
@@ -218,6 +247,8 @@ namespace cql::codec {
                     append_value(out, e->first.value, m.key);
                     append_value(out, e->second.value, m.value);
                 }
+            } else if constexpr (SameAs<T, Empty>) {
+                // zero bytes
             } else if constexpr (SameAs<T, Null>) {
                 assert_true(false, "null has no body");
             } else {
@@ -338,8 +369,7 @@ namespace cql::codec {
         return ColumnValue{Null{}};
     }
 
-    // one [bytes] value at `p`, advancing past it; -1 is null
-    static ColumnValue decode_value(const U8*& p, const U8* end, const type::Type& t) {
+    ColumnValue decode_value(const U8*& p, const U8* end, const type::Type& t) {
         assert_true(U64(end - p) >= LENGTH_PREFIX_BYTES, "truncated value length");
         S32 len = load_be<S32>(p);
         p += LENGTH_PREFIX_BYTES;
@@ -405,7 +435,7 @@ namespace cql::codec {
                 assert_true(p == end, "map value has trailing bytes");
                 return ColumnValue{move(out)};
             } else if constexpr (SameAs<T, type::Vector>) {
-                U64                             width = fixed_width(tv.element);
+                U64                             width = vector_element_width(tv.element);
                 DynamicArray<NestedColumnValue> out;
                 for (U64 i = 0; i < tv.count; i++) {
                     U64 element_len = width;

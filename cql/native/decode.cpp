@@ -239,14 +239,22 @@ namespace cql::native {
             reader_fail_invalid(r, "Invalid duration value: unexpected trailing bytes");
             return false;
         }
-        if (parts[0] < MIN_S32 || parts[0] > MAX_S32 || parts[1] < MIN_S32 || parts[1] > MAX_S32) {
-            reader_fail_invalid(r, "Invalid duration value: months and days must fit in a 32-bit integer");
-            return false;
+        for (U64 i = 0; i < 2; i++) {
+            if (parts[i] < MIN_S32 || parts[i] > MAX_S32) {
+                reader_fail_invalid_owned(
+                    r,
+                    fmt("The duration %s must be a 32 bit integer, but got %lld", i == 0 ? "months" : "days", (long long)parts[i])
+                );
+                return false;
+            }
         }
         bool any_neg = parts[0] < 0 || parts[1] < 0 || parts[2] < 0;
         bool any_pos = parts[0] > 0 || parts[1] > 0 || parts[2] > 0;
         if (any_neg && any_pos) {
-            reader_fail_invalid(r, "The duration months, days and nanoseconds must be all of the same sign");
+            reader_fail_invalid_owned(
+                r,
+                fmt("The duration months, days and nanoseconds must be all of the same sign (%lld, %lld, %lld)", (long long)parts[0], (long long)parts[1], (long long)parts[2])
+            );
             return false;
         }
         return true;
@@ -294,11 +302,9 @@ namespace cql::native {
             case type::Basic::duration:
                 return validate_duration(r, data, len);
             case type::Basic::ascii:
-                for (S32 i = 0; i < len; i++) {
-                    if (data[i] >= 0x80) {
-                        reader_fail_invalid(r, "Invalid byte for ascii");
-                        return false;
-                    }
+                if (!is_ascii(String8(data, U64(len)))) {
+                    reader_fail_invalid(r, "Invalid byte for ascii");
+                    return false;
                 }
                 return true;
             case type::Basic::text:
@@ -321,6 +327,7 @@ namespace cql::native {
         Top,     // a bind value: null and (v4+) unset allowed
         Element, // a collection element: neither null nor unset allowed
         Field,   // a tuple / UDT field: null allowed, unset not
+        InList,  // an element of an IN list: null allowed, written by some drivers as an empty value
     };
 
     static Term read_value_in_context(Reader& r, const type::Type& dtype, U8 version, ValueContext ctx);
@@ -337,7 +344,8 @@ namespace cql::native {
                 }
                 return Term{.value = Literal{.value = S64(S8(v))}};
             } else if constexpr (SameAs<T, S16> || SameAs<T, S32> || SameAs<T, S64>) {
-                return Term{.value = Literal{.value = S64(v)}};
+                // @note a date is its days since the epoch plus 2^31, unsigned
+                return Term{.value = Literal{.value = b == type::Basic::date ? S64(U32(v)) : S64(v)}};
             } else if constexpr (SameAs<T, F32> || SameAs<T, F64>) {
                 return Term{.value = Literal{.value = F64(v)}};
             } else if constexpr (SameAs<T, Blob>) {
@@ -356,8 +364,30 @@ namespace cql::native {
         });
     }
 
+    // a collection's element count, checked against the bytes its elements need at the least:
+    // each element is at least its [int] length
+    static S32 read_collection_size(Reader& cr, const char* kind, U64 min_element_bytes) {
+        if (U64(cr.end - cr.p) < 4) {
+            reader_fail_invalid_owned(cr, fmt("Not enough bytes to read a %s", kind));
+            return 0;
+        }
+        S32 count = read_s32(cr);
+        if (reader_ok(cr) && count < 0) {
+            reader_fail_invalid_owned(cr, fmt("The data cannot be deserialized as a %s", kind));
+            return 0;
+        }
+        if (reader_ok(cr) && U64(count) * min_element_bytes > U64(cr.end - cr.p)) {
+            reader_fail_invalid_owned(cr, fmt("Not enough bytes to read a %s", kind));
+            return 0;
+        }
+        return count;
+    }
+
     // Decodes a non-null value body.
-    static Term decode_value_body(Reader& r, const type::Type& dtype, const U8* data, S32 len, U8 version) {
+    static Term decode_value_body(
+        Reader& r, const type::Type& dtype, const U8* data, S32 len, U8 version,
+        ValueContext element_ctx = ValueContext::Element
+    ) {
         return visit(dtype.value, [&](const auto& v) -> Term {
             using T = RemoveCVRef<decltype(v)>;
             if constexpr (SameAs<T, type::Basic>) {
@@ -366,12 +396,9 @@ namespace cql::native {
                 }
                 return basic_term(v, data, len);
             } else if constexpr (SameAs<T, type::List> || SameAs<T, type::Set>) {
-                constexpr bool is_list = SameAs<T, type::List>;
-                Reader         cr{.p = data, .end = data + len};
-                S32            count = read_s32(cr);
-                if (reader_ok(cr) && count < 0) {
-                    reader_fail_invalid(cr, "Invalid negative collection size");
-                }
+                constexpr bool    is_list = SameAs<T, type::List>;
+                Reader            cr{.p = data, .end = data + len};
+                S32               count         = read_collection_size(cr, is_list ? "list" : "set", 4);
                 const type::Type* elem_type_ptr = nullptr;
                 if constexpr (is_list) {
                     elem_type_ptr = &v.element;
@@ -381,7 +408,7 @@ namespace cql::native {
                 const type::Type&  elem_type = *elem_type_ptr;
                 DynamicArray<Term> elements;
                 for (S32 i = 0; i < count && reader_ok(cr); i++) {
-                    push_back(elements, read_value_in_context(cr, elem_type, version, ValueContext::Element));
+                    push_back(elements, read_value_in_context(cr, elem_type, version, element_ctx));
                 }
                 if (reader_ok(cr) && cr.p != cr.end) {
                     reader_fail_invalid(cr, "Unexpected extraneous bytes after collection value");
@@ -396,11 +423,8 @@ namespace cql::native {
                     return Term{.value = SetLiteral{.keys = move(elements)}};
                 }
             } else if constexpr (SameAs<T, type::Map>) {
-                Reader cr{.p = data, .end = data + len};
-                S32    count = read_s32(cr);
-                if (reader_ok(cr) && count < 0) {
-                    reader_fail_invalid(cr, "Invalid negative collection size");
-                }
+                Reader     cr{.p = data, .end = data + len};
+                S32        count = read_collection_size(cr, "map", 8);
                 MapLiteral lit{};
                 for (S32 i = 0; i < count && reader_ok(cr); i++) {
                     Term key = read_value_in_context(cr, v.key, version, ValueContext::Element);
@@ -450,12 +474,7 @@ namespace cql::native {
                     return Term{.value = move(lit)};
                 }
             } else if constexpr (SameAs<T, type::Vector>) {
-                if (!type_matches_tag<type::Basic>(v.element.value)) {
-                    reader_fail_invalid(r, "Vectors of non-scalar elements are not supported as bind values");
-                    return Term{.value = Literal{.value = Null{}}};
-                }
-                const type::Basic   eb    = get<type::Basic>(v.element.value);
-                U64                 width = codec::fixed_width(eb);
+                U64                 width = codec::vector_element_width(v.element);
                 const U8*           p     = data;
                 const U8*           end   = data + len;
                 ListOrVectorLiteral lit{};
@@ -507,11 +526,25 @@ namespace cql::native {
             }
             return Term{.value = Literal{.value = Null{}}};
         }
+        if (ctx == ValueContext::InList && len == 0 && type_matches_tag<type::Basic>(dtype.value) && codec::fixed_width(get<type::Basic>(dtype.value)) > 0) {
+            return Term{.value = Literal{.value = Null{}}};
+        }
         return decode_value_body(r, dtype, data, len, version);
     }
 
-    Term read_value_as_term(Reader& r, const type::Type& dtype, U8 version) {
-        return read_value_in_context(r, dtype, version, ValueContext::Top);
+    Term read_value_as_term(Reader& r, const type::Type& dtype, U8 version, bool in_list) {
+        if (!in_list) {
+            return read_value_in_context(r, dtype, version, ValueContext::Top);
+        }
+        const U8* data = nullptr;
+        S32       len  = read_bytes(r, data);
+        if (!reader_ok(r) || len == -1) {
+            return Term{.value = Literal{.value = Null{}}};
+        }
+        if (len < 0) {
+            return Term{.value = Literal{.value = Unset{}}};
+        }
+        return decode_value_body(r, dtype, data, len, version, ValueContext::InList);
     }
 
     // ------------------------------------------------------------------------
@@ -549,8 +582,11 @@ namespace cql::native {
             out.params.page_size = read_s32(r);
         }
         if (flags & query_flags::PAGING_STATE) {
-            out.params.has_paging = true;
-            skip_value(r);
+            const U8* data   = nullptr;
+            S32       length = read_bytes(r, data);
+            if (length > 0) {
+                out.params.paging_state = {data, U64(length)};
+            }
         }
         if (flags & query_flags::SERIAL_CONSISTENCY) {
             (void)read_u16(r);
@@ -578,7 +614,7 @@ namespace cql::native {
             }
             for (U64 i = 0; i < specs.length && reader_ok(err); i++) {
                 Reader vr{.p = raw.raw_values[i].at, .end = err.end};
-                push_back(values, read_value_as_term(vr, specs[i].type, version));
+                push_back(values, read_value_as_term(vr, specs[i].type, version, specs[i].in_list));
                 if (!reader_ok(vr)) {
                     vr.invalid_error.length ? reader_fail_invalid_owned(err, AutoString8(vr.invalid_error)) : reader_fail_protocol(err, vr.protocol_error);
                 }
@@ -599,7 +635,7 @@ namespace cql::native {
                 }
                 matched = true;
                 Reader vr{.p = rv.at, .end = err.end};
-                values[i] = read_value_as_term(vr, specs[i].type, version);
+                values[i] = read_value_as_term(vr, specs[i].type, version, specs[i].in_list);
                 filled[i] = true;
                 if (!reader_ok(vr)) {
                     vr.invalid_error.length ? reader_fail_invalid_owned(err, AutoString8(vr.invalid_error)) : reader_fail_protocol(err, vr.protocol_error);

@@ -34,7 +34,8 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++-19 \
             -DCMAKE_C_COMPILER=clang-19 \
             -DCMAKE_CXX_SCAN_FOR_MODULES=ON \
-            -DBUILD_SHARED_LIBS=OFF
+            -DBUILD_SHARED_LIBS=OFF \
+            -DPLEXDB_BUILD_SODIUM=ON
 
       - name: Build
         run: ninja -C build

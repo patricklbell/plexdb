@@ -10,7 +10,7 @@ import plexdb.dynamic.containers;
 
 import cql.language.column_value;
 import cql.engine.storage.io;
-import cql.engine.execute.planner;
+import cql.engine.storage.locator;
 import cql.engine.schema;
 import cql.language.statements;
 
@@ -30,9 +30,6 @@ export namespace cql {
         bool operator==(const ColumnIterator& other) const {
             return (table == nullptr && other.table == nullptr) || (table == other.table && current_column_idx == other.current_column_idx);
         }
-        bool operator!=(const ColumnIterator& other) const {
-            return !(*this == other);
-        }
 
         friend coroutine::Task<> load(ColumnIterator& it, pager::ReadHandle tx, const schema::Table* table, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes);
 
@@ -43,14 +40,19 @@ export namespace cql {
         // Set by deref() to the cell it just read: a tombstone or an expired cell reads as Null
         // but keeps its CellHeader here. Empty when the column has no stored cell.
         cells::CellHeader current_cell{};
+        // The stored elements deref() read, for a multi-cell column that has any; else empty.
+        DynamicArray<U8> current_elements;
 
         const schema::Table* table = nullptr;
 
         blob::BlobCursor row_cursor;
         blob::BlobCursor static_cursor; // not valid when there is no static page
 
-        U64 row_column_count   = 0;
-        U64 current_column_idx = 0;
+        // @note a record stores only the columns the table had when it was written; later
+        // columns read as absent
+        U64 row_column_count    = 0;
+        U64 static_column_count = 0;
+        U64 current_column_idx  = 0;
 
         // All mask words loaded upfront in load(); safe to hold across transactions.
         DynamicArray<U64> masks;
@@ -86,27 +88,28 @@ export namespace cql {
     using PartitionBTree  = schema::PartitionBTree<pager::ReadHandle>;
     using ClusteringBTree = schema::ClusteringBTree<pager::ReadHandle>;
 
-    // Iterates a table's rows through one transaction. Holds its own copy of the table's
-    // partition tree bound to that transaction, which partition_it points at.
+    // Iterates the rows of a table's partitions that lie within `ranges`, through one transaction.
+    // Holds its own copy of the table's partition tree bound to that transaction, which partition_it
+    // points at.
     struct RowIterator {
         pager::ReadHandle tx    = {};
         schema::Table*    table = nullptr;
 
         PartitionBTree                                          partition_btree;
         btree::Iterator<PartitionBTree, schema::PartitionEntry> partition_it;
+        bool                                                    single_partition = false; // ends after the partition it starts at
+
+        // disjoint, in stored order, and read backwards when reversed
+        // @note must outlive the iterator
+        TArrayView<const engine::KeyBounds, U64> ranges{nullptr, 0};
+        U64                                      ranges_done        = 0; // of the current partition
+        bool                                     reverse_clustering = false;
 
         ClusteringBTree                       clustering_btree;
         btree::Iterator<ClusteringBTree, U64> clustering_it;
-        btree::Iterator<ClusteringBTree, U64> clustering_end_it;
+        btree::Iterator<ClusteringBTree, U64> clustering_end_it; // of the current range
 
         bool static_only_row = false; // @note true when partition has static data but no clustering rows
-
-        // CK iteration bounds; applied per-partition in setup_clustering_for_partition.
-        planner::KeyBounds ck;
-
-        // @note when reverse_clustering is true, clustering_end_it is rend
-        // (leaf=nullptr) and the lower bound is checked on each advance.
-        bool reverse_clustering = false;
 
         RowIterator() = default;
 
@@ -119,31 +122,19 @@ export namespace cql {
 
         coroutine::Task<ColumnRange> deref();
         coroutine::Task<void>        advance(const RowIterator& stop);
-        coroutine::Task<void>        advance_partition();
+        coroutine::Task<void>        advance_partition(const RowIterator& stop);
 
         bool operator==(const RowIterator& other) const {
             assert_true(table == other.table || table == nullptr || other.table == nullptr, "invalid iterator comparison");
             return partition_it == other.partition_it;
         }
-        bool operator!=(const RowIterator& other) const {
-            return !(*this == other);
-        }
     };
 
-    // @note must be called after assigning it.ck_* bounds and before iteration begins
-    coroutine::Task<void> apply_ck_bounds_on_clustering(RowIterator& it);
-
-    // @note skips leading partitions whose CK range contains no rows and no static data
-    coroutine::Task<void> advance_past_empty_ck_partitions(RowIterator& it, const RowIterator& stop);
-
+    // past the last partition
     RowIterator create_table_end_it(pager::ReadHandle tx, schema::Table* table);
 
-    coroutine::Task<RowIterator> create_table_begin_it(pager::ReadHandle tx, schema::Table* table);
-    coroutine::Task<RowIterator> create_table_eq_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key);
-    coroutine::Task<RowIterator> create_table_lt_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key);
-    coroutine::Task<RowIterator> create_table_le_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key);
-    coroutine::Task<RowIterator> create_table_gt_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key);
-    coroutine::Task<RowIterator> create_table_ge_it(pager::ReadHandle tx, schema::Table* table, TArrayView<const U8, U16> pk_key);
+    // moves from the start of the partition `it` is at to the first row before `stop`
+    coroutine::Task<void> find_first_row(RowIterator& it, const RowIterator& stop);
 
     // The clustering key of the row `it` points at: empty for a static-only row or a table without
     // clustering keys. Valid until `it` moves.

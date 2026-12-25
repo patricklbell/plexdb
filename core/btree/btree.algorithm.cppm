@@ -140,10 +140,10 @@ export namespace plexdb::btree {
             if (ret == 0) {
                 ret = static_cast<CountType>(page.count / 2);
             }
-            if (ret >= page.count) {
-                ret = static_cast<CountType>(page.count - 1);
-            }
-            return ret;
+            // @note the key at ret - 1 moves up as the separator, so each half keeps a key only
+            // when 2 <= ret < count
+            assert_true(page.count >= 3, "split_index_internal: an internal node needs 3 keys to split");
+            return min(max(ret, CountType(2)), static_cast<CountType>(page.count - 1));
         }
     }
 

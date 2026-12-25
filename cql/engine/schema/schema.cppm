@@ -71,7 +71,7 @@ export namespace cql::schema {
 // ============================================================================
 export namespace cql::schema {
     // The layout of stored keys, rows and schema rows.
-    constexpr U64 SCHEMA_FORMAT_VERSION = 4;
+    constexpr U64 SCHEMA_FORMAT_VERSION = 8;
 
     enum class KeyKind : U8 {
         None = 0,
@@ -231,6 +231,7 @@ export namespace cql::schema {
     DeletionsBTree<H> deletions_btree(const Table& tbl, H tx);
 
     bool                has_clustering_keys(const Table& tbl);
+    bool                has_counters(const Table& tbl);
     ClusteringKeyPolicy make_clustering_key_policy(const Table& tbl);
     // The components of an index key: the indexed value (map key then value for
     // IndexKind::Entries), then the partition key (token first), then the clustering key.
@@ -238,6 +239,9 @@ export namespace cql::schema {
     ClusteringKeyPolicy                                    make_index_key_policy(const Index& idx);
     // Whether an index of `kind` can be built on a column of this type.
     bool index_key_kind_supported(const type::Type& col_type, IndexKind kind);
+    // whether an index of `kind` keys on the column's whole value (a scalar, a tuple, a user type
+    // or a full() collection) rather than on the elements of a collection
+    bool indexes_whole_value(const type::Type& col_type, IndexKind kind);
 
     // ========================================================================
     // errors and result wrapper
@@ -283,8 +287,8 @@ export namespace cql::schema {
     // ========================================================================
     Result<Keyspace*>  read_keyspace(const Schema& schema, String8 name);
     Result<Table*>     read_table(const Keyspace& ks, String8 name);
-    Result<Column*>    read_column(Table& tbl, String8 name);
     Optional<U64>      find_column(const Table& tbl, String8 name);
+    const Index*       find_index(const Table& tbl, U64 col_idx, IndexKind kind);
     Result<Index*>     read_index(Table& tbl, String8 name);
     Result<type::UDT*> read_udt(const Keyspace& ks, String8 name);
 

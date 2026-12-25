@@ -9,7 +9,7 @@ import plexdb.pager.types;
 
 export namespace plexdb::wal {
     constexpr Array<U8, 8> MAGIC{'p', 'X', 'W', 'A', 'L', 1, 0, 0};
-    constexpr Array<U8, 2> CURRENT_VERSION{0, 4};
+    constexpr Array<U8, 2> CURRENT_VERSION{0, 5};
 
     constexpr U64 RECORD_FLAG_COMMIT = 1;
 
@@ -22,9 +22,12 @@ export namespace plexdb::wal {
         Array<U8, sizeof(CURRENT_VERSION)> version;
         Array<U8, 6>                       reserved;
         U64                                page_size;
-        U64                                salt;       // rotated on every reset; records with another salt are not part of the log
-        U64                                generation; // increases on every reset; the valid copy with the larger one is current, and with two WAL files the lower one replays first
-        U64                                checksum;   // xxh64 over the fields above
+        U64                                database_id; // as in the db file's header
+        U64                                salt;        // rotated on every reset; records with another salt are not part of the log
+        // increases on every reset: the valid copy with the larger one is current, and of two WAL
+        // files the one with the lower replays first
+        U64 generation;
+        U64 checksum; // xxh64 over the fields above
     };
 
     struct RecordHeader {
@@ -82,18 +85,15 @@ export namespace plexdb::wal {
         DynamicMap<U64, FrameRef> pending   = {}; // written, not yet committed
     };
 
-    // false for an unused WAL slot
-    bool has_file(const Wal& wal);
-
     enum class LoadResult : U8 {
         Loaded,
-        Empty,       // no WAL yet (empty or all-zero file)
+        Empty,       // empty or all-zero file
         Unsupported, // a WAL written by another format version
         Corrupt,     // durable records or the current header are damaged
     };
 
     // replaces the file's contents with an empty WAL of `sizing.initial_bytes`
-    coroutine::Task<> create(Wal& wal, aio::FileIOContext& ctx, U64 page_size, U64 generation = 1);
+    coroutine::Task<> create(Wal& wal, aio::FileIOContext& ctx, U64 page_size, U64 database_id, U64 generation = 1);
 
     // reads the header and the committed records into wal_index
     coroutine::Task<LoadResult> load(Wal& wal, aio::FileIOContext& ctx, U64 expected_page_size);

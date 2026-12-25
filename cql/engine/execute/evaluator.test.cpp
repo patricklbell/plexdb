@@ -9,6 +9,7 @@ import plexdb.dynamic.tagged_union;
 
 import cql.language.column_value;
 import cql.engine.execute.evaluator;
+import cql.engine.execute.literal_widen;
 import cql.engine.storage.io;
 import cql.language.codec;
 import cql.language.statements;
@@ -139,10 +140,10 @@ TEST_CASE("evaluator - builtins", "[cql.engine.execute.evaluator]") {
         Term term{move(call)};
 
         Evaluated out = evaluate(term, ctx);
-        REQUIRE(type_matches_tag<Literal>(out.value));
-        REQUIRE(type_matches_tag<UUID>(as_constant(out).value));
-        REQUIRE(uuid_version(get<UUID>(as_constant(out).value)) == 4);
-        REQUIRE(uuid_variant(get<UUID>(as_constant(out).value)) == 2);
+        REQUIRE(type_matches_tag<ColumnValue>(out.value));
+        REQUIRE(type_matches_tag<UUID>(get<ColumnValue>(out.value)));
+        REQUIRE(uuid_version(get<UUID>(get<ColumnValue>(out.value))) == 4);
+        REQUIRE(uuid_variant(get<UUID>(get<ColumnValue>(out.value))) == 2);
     }
 
     SECTION("now() returns a version 1 timeuuid") {
@@ -151,10 +152,10 @@ TEST_CASE("evaluator - builtins", "[cql.engine.execute.evaluator]") {
         Term term{move(call)};
 
         Evaluated out = evaluate(term, ctx);
-        REQUIRE(type_matches_tag<Literal>(out.value));
-        REQUIRE(type_matches_tag<UUID>(as_constant(out).value));
-        REQUIRE(uuid_version(get<UUID>(as_constant(out).value)) == 1);
-        REQUIRE(uuid_variant(get<UUID>(as_constant(out).value)) == 2);
+        REQUIRE(type_matches_tag<ColumnValue>(out.value));
+        REQUIRE(type_matches_tag<UUID>(get<ColumnValue>(out.value)));
+        REQUIRE(uuid_version(get<UUID>(get<ColumnValue>(out.value))) == 1);
+        REQUIRE(uuid_variant(get<UUID>(get<ColumnValue>(out.value))) == 2);
     }
 
     SECTION("toTimestamp(minTimeuuid(x)) round-trips the timestamp") {
@@ -168,20 +169,20 @@ TEST_CASE("evaluator - builtins", "[cql.engine.execute.evaluator]") {
 
         Term      term{move(outer_call)};
         Evaluated out = evaluate(term, ctx);
-        REQUIRE(type_matches_tag<Literal>(out.value));
-        REQUIRE(type_matches_tag<S64>(as_constant(out).value));
-        REQUIRE(get<S64>(as_constant(out).value) == 1234567890);
+        REQUIRE(type_matches_tag<ColumnValue>(out.value));
+        REQUIRE(type_matches_tag<S64>(get<ColumnValue>(out.value)));
+        REQUIRE(get<S64>(get<ColumnValue>(out.value)) == 1234567890);
     }
 
-    SECTION("toDate(timestamp) returns days since epoch") {
+    SECTION("toDate(timestamp) returns the date a day after the epoch") {
         FunctionCall call;
         call.identifier = AutoString8("toDate");
         push_back(call.arguments, constant_s64(86400000));
         Term term{move(call)};
 
         Evaluated out = evaluate(term, ctx);
-        REQUIRE(type_matches_tag<Literal>(out.value));
-        REQUIRE(get<S64>(as_constant(out).value) == 1);
+        REQUIRE(type_matches_tag<ColumnValue>(out.value));
+        REQUIRE(get<S32>(get<ColumnValue>(out.value)) == date_from_days(1));
     }
 }
 
@@ -210,7 +211,7 @@ TEST_CASE("evaluator - nested expression evaluation in collection writes", "[cql
 
     type::Type       list_type = type::create_list(type::Basic::bigint);
     DynamicArray<U8> buf;
-    write_evaluated_as_column_value(buf, evaluated, list_type, ctx);
+    write_column_value(buf, *resolve_evaluated(evaluated, list_type, ctx), list_type);
 
     REQUIRE(codec::stored_size(buf.ptr, list_type) == buf.length);
     auto out = codec::decode_stored(buf.ptr, buf.length, list_type);

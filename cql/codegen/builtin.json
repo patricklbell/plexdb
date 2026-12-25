@@ -14,10 +14,18 @@
       "name": "system_schema",
       "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}
     },
+    {
+      "name": "system_traces",
+      "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}
+    },
+    {
+      "name": "system_auth",
+      "replication": {"class": "org.apache.cassandra.locator.LocalStrategy"}
+    },
     {"name": "system_views", "virtual": true},
     {"name": "system_virtual_schema", "virtual": true}
   ],
-  "reserved_keyspaces": ["system_auth", "system_distributed", "system_traces"],
+  "reserved_keyspaces": ["system_distributed"],
   "tables": [
     {
       "keyspace": "system_schema",
@@ -298,6 +306,64 @@
       ]
     },
     {
+      "keyspace": "system_auth",
+      "name": "roles",
+      "source": "stored",
+      "partition_key": ["role"],
+      "columns": [
+        ["role", "text"],
+        ["can_login", "boolean"],
+        ["is_superuser", "boolean"],
+        ["member_of", "set<text>"],
+        ["salted_hash", "text"]
+      ]
+    },
+    {
+      "keyspace": "system_auth",
+      "name": "role_permissions",
+      "source": "stored",
+      "partition_key": ["role"],
+      "clustering": ["resource"],
+      "columns": [
+        ["role", "text"],
+        ["resource", "text"],
+        ["permissions", "set<text>"]
+      ]
+    },
+    {
+      "keyspace": "system_traces",
+      "name": "sessions",
+      "source": "generated",
+      "partition_key": ["session_id"],
+      "columns": [
+        ["session_id", "uuid"],
+        ["client", "inet"],
+        ["command", "text"],
+        ["coordinator", "inet"],
+        ["coordinator_port", "int"],
+        ["duration", "int"],
+        ["parameters", "map<text, text>"],
+        ["request", "text"],
+        ["started_at", "timestamp"]
+      ]
+    },
+    {
+      "keyspace": "system_traces",
+      "name": "events",
+      "source": "generated",
+      "partition_key": ["session_id"],
+      "clustering": ["event_id"],
+      "columns": [
+        ["session_id", "uuid"],
+        ["event_id", "timeuuid"],
+        ["activity", "text"],
+        ["source", "inet"],
+        ["source_elapsed", "int"],
+        ["source_port", "int"],
+        ["thread", "text"]
+      ]
+    },
+    {
       "keyspace": "system",
       "name": "size_estimates",
       "source": "stored",
@@ -365,7 +431,7 @@
     "options": [
       {"name": "additional_write_policy", "default": "99p"},
       {"name": "allow_auto_snapshot", "default": true},
-      {"name": "bloom_filter_fp_chance", "default": 0.01, "above": 0, "max": 1},
+      {"name": "bloom_filter_fp_chance", "default": 0.01, "above": 6.71e-05, "max": 1},
       {
         "name": "caching",
         "default": {"keys": "ALL", "rows_per_partition": "NONE"}

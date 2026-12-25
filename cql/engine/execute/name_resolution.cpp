@@ -10,7 +10,7 @@ namespace cql::engine {
             return {.keyspace = nullptr, .failure = no_keyspace_specified(), .not_found = false};
         }
         if (access == Access::Write && schema::is_reserved_keyspace(name)) {
-            return {.keyspace = nullptr, .failure = system_keyspace_invalid(), .not_found = false};
+            return {.keyspace = nullptr, .failure = system_keyspace_unauthorized(name), .not_found = false};
         }
         schema::Keyspace* keyspace = schema::read_keyspace(schema, name).value;
         if (keyspace == nullptr) {

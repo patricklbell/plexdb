@@ -20,7 +20,7 @@ import cql.log;
 import cql.native.protocol;
 import cql.language.codec;
 
-import xxhash;
+import cql.engine.execute.select;
 
 using namespace cql::column_types;
 
@@ -271,6 +271,10 @@ namespace cql::native {
                 return error_codes::CONFIG_ERROR;
             case engine::FailureKind::AlreadyExists:
                 return error_codes::ALREADY_EXISTS;
+            case engine::FailureKind::Unauthorized:
+                return error_codes::UNAUTHORIZED;
+            case engine::FailureKind::FunctionFailure:
+                return error_codes::FUNCTION_FAILURE;
         }
         return error_codes::SERVER_ERROR;
     }
@@ -282,6 +286,14 @@ namespace cql::native {
         if (failure.kind == engine::FailureKind::AlreadyExists) {
             append_cql_string(f, String8(failure.keyspace));
             append_cql_string(f, String8(failure.table));
+        }
+        if (failure.kind == engine::FailureKind::FunctionFailure) {
+            append_cql_string(f, String8(failure.keyspace));
+            append_cql_string(f, String8(failure.function));
+            append_be_u16(f, U16(failure.argument_types.length));
+            for (const AutoString8& type : failure.argument_types) {
+                append_cql_string(f, String8(type));
+            }
         }
     }
 
@@ -319,19 +331,47 @@ namespace cql::native {
     // ========================================================================
     // rows
     // ========================================================================
+    static void append_id_bytes(Frame& f, U64 id) {
+        U8 id_bytes[8];
+        for (int i = 7; i >= 0; i--) {
+            id_bytes[i] = U8(id);
+            id >>= 8;
+        }
+        append_cql_short_bytes(f, id_bytes, 8);
+    }
+
+    // <global_table_spec><col_spec_i>...
+    static void append_column_specs(Frame& f, String8 keyspace, String8 table, TArrayView<const engine::ResultColumn> columns) {
+        append_cql_string(f, keyspace);
+        append_cql_string(f, table);
+        for (const auto& column : columns) {
+            append_cql_string(f, String8(column.name));
+            append_type_codes_option(f, column.type);
+        }
+    }
+
     static void begin_rows(void* context, const engine::ResultSpec& spec) {
         RowsFrame& rows = *static_cast<RowsFrame*>(context);
         Frame&     f    = *rows.frame;
         rows.columns    = spec.columns;
 
+        U64  id      = engine::result_metadata_id(spec);
+        bool changed = rows.client_metadata_id && *rows.client_metadata_id != id;
+        bool omitted = rows.client_metadata_id && !changed && rows.skip_metadata;
+        rows.flags   = omitted ? rows_flags::NO_METADATA : rows_flags::GLOBAL_TABLES_SPEC;
+        if (changed) {
+            rows.flags |= rows_flags::METADATA_CHANGED;
+        }
+
         append_be_s32(f, result_codes::ROWS);
-        append_be_s32(f, 0x0001); // Global_tables_spec flag
+        rows.flags_pos = f.body.length;
+        append_be_s32(f, rows.flags);
         append_be_s32(f, S32(spec.columns.length));
-        append_cql_string(f, spec.keyspace);
-        append_cql_string(f, spec.table);
-        for (const auto& column : spec.columns) {
-            append_cql_string(f, String8(column.name));
-            append_type_codes_option(f, column.type);
+        if (changed) {
+            append_id_bytes(f, id);
+        }
+        if (!omitted) {
+            append_column_specs(f, spec.keyspace, spec.table, spec.columns);
         }
         rows.count_pos = f.body.length;
         append_be_s32(f, 0);
@@ -345,21 +385,45 @@ namespace cql::native {
         rows.count++;
     }
 
+    static void collect_warning(void* context, String8 message) {
+        RowsFrame& rows = *static_cast<RowsFrame*>(context);
+        push_back(rows.warnings, AutoString8(message));
+        rows.frame->warnings = &rows.warnings;
+    }
+
     engine::RowSink rows_sink(RowsFrame& rows) {
-        return {.context = &rows, .begin = begin_rows, .row = append_row};
+        return {.context = &rows, .begin = begin_rows, .row = append_row, .warn = collect_warning};
     }
 
-    void finish_rows(RowsFrame& rows) {
-        patch_be_s32(*rows.frame, rows.count_pos, rows.count);
+    // inserts `bytes` into the body at `at`, moving what follows
+    static void insert_body_bytes(Frame& f, U64 at, TArrayView<const U8> bytes) {
+        U64 tail = f.body.length - at;
+        resize(f.body, f.body.length + bytes.length);
+        os::memory_move(f.body.ptr + at + bytes.length, f.body.ptr + at, tail);
+        os::memory_copy(f.body.ptr + at, bytes.ptr, bytes.length);
     }
 
-    static void append_id_bytes(Frame& f, U64 id) {
-        U8 id_bytes[8];
-        for (int i = 7; i >= 0; i--) {
-            id_bytes[i] = U8(id);
-            id >>= 8;
+    void finish_rows(RowsFrame& rows, TArrayView<const U8> paging_state) {
+        Frame& f = *rows.frame;
+        patch_be_s32(f, rows.count_pos, rows.count);
+        if (paging_state.length == 0) {
+            return;
         }
-        append_cql_short_bytes(f, id_bytes, 8);
+        // <metadata> is <flags><columns_count>[<paging_state>]...; the count is already written
+        rows.flags |= rows_flags::HAS_MORE_PAGES;
+        patch_be_s32(f, rows.flags_pos, rows.flags);
+        DynamicArray<U8> encoded;
+        U32              n = U32(paging_state.length);
+        push_back(encoded, U8(n >> 24));
+        push_back(encoded, U8(n >> 16));
+        push_back(encoded, U8(n >> 8));
+        push_back(encoded, U8(n));
+        for (U8 b : paging_state) {
+            push_back(encoded, b);
+        }
+        U64 at = rows.flags_pos + 8;
+        insert_body_bytes(f, at, {encoded.ptr, encoded.length});
+        rows.count_pos += encoded.length;
     }
 
     void append_result_prepared(Frame& f, U64 id, const prepared::PreparedStatement& statement) {
@@ -368,15 +432,10 @@ namespace cql::native {
         append_id_bytes(f, id);
 
         if (version >= 5) {
-            // result_metadata_id: only the table identity, since result metadata is never
-            // sent with the PREPARED response (No_metadata below).
-            XXHash64 h(0xCA550DA7_u64);
-            h.add(statement.table_keyspace.c_str, statement.table_keyspace.length);
-            h.add(statement.table.c_str, statement.table.length);
-            append_id_bytes(f, h.hash());
+            append_id_bytes(f, statement.result_metadata_id);
         }
 
-        append_be_s32(f, 0x0001); // Global_tables_spec
+        append_be_s32(f, rows_flags::GLOBAL_TABLES_SPEC);
         append_be_s32(f, S32(statement.bind_variables.length));
         if (version >= 4) {
             append_be_s32(f, S32(statement.pk_indices.length));
@@ -393,8 +452,15 @@ namespace cql::native {
             append_type_codes_option(f, statement.bind_variables[i].type);
         }
 
-        append_be_s32(f, 0x0004); // result metadata: No_metadata
-        append_be_s32(f, 0);
+        if (statement.result) {
+            const engine::ResultMetadata& result = *statement.result;
+            append_be_s32(f, rows_flags::GLOBAL_TABLES_SPEC);
+            append_be_s32(f, S32(result.columns.length));
+            append_column_specs(f, String8(result.keyspace), String8(result.table), {result.columns.ptr, result.columns.length});
+        } else {
+            append_be_s32(f, rows_flags::NO_METADATA);
+            append_be_s32(f, 0);
+        }
     }
 
     coroutine::Task<> send_error(Connection& c, S16 stream, S32 code, String8 message) {

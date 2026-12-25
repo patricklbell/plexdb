@@ -16,7 +16,7 @@ Pre-built server binaries are attached to each [release](../../releases/latest).
 
 ### Servers
 
-Requires: CMake ≥ 3.28, liburing-devel ≥ 2.0. Tested with: Ninja, Clang ≥ 19.
+Requires: CMake ≥ 3.28, liburing-devel ≥ 2.0. libsodium is built from source unless libsodium-devel is installed. Tested with: Ninja, Clang ≥ 19.
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -29,6 +29,14 @@ To enable io_uring as the I/O backend requires the `CAP_IPC_LOCK` capability or 
 
 ```sh
 sudo setcap cap_ipc_lock+ep build/cql/plexdb_cql_server
+```
+
+### TLS
+
+Configure with `-DPLEXDB_ENABLE_TLS=ON` (requires openssl-devel ≥ 3.0), then give the CQL server a certificate; all clients must then use TLS.
+
+```sh
+plexdb_cql_server --tls-cert cert.pem --tls-key key.pem <db>
 ```
 
 ### Plugins

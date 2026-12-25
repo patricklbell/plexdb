@@ -47,7 +47,8 @@ export namespace cql::native {
     void skip_bytes_map(Reader& r);
 
     // [value] decoded as a bind Term of the given type. v3 has no UNSET values.
-    Term read_value_as_term(Reader& r, const type::Type& dtype, U8 version);
+    // `in_list`: the value is the list of an IN relation, whose elements may be null
+    Term read_value_as_term(Reader& r, const type::Type& dtype, U8 version, bool in_list);
 
     U16 read_be_u16(const U8* p);
     S16 read_be_s16(const U8* p);
@@ -55,14 +56,14 @@ export namespace cql::native {
     S64 read_be_s64(const U8* p);
 
     struct QueryParameters {
-        U16                consistency   = 0;
-        U32                flags         = 0;
-        DynamicArray<Term> values        = {};
-        bool               skip_metadata = false;
-        S32                page_size     = -1;
-        bool               has_paging    = false;
-        Optional<S64>      timestamp     = {};
-        Optional<String8>  keyspace      = {};
+        U16                  consistency   = 0;
+        U32                  flags         = 0;
+        DynamicArray<Term>   values        = {};
+        bool                 skip_metadata = false;
+        S32                  page_size     = -1;
+        TArrayView<const U8> paging_state  = {nullptr, 0}; // empty for the first page
+        Optional<S64>        timestamp     = {};
+        Optional<String8>    keyspace      = {};
     };
 
     struct RawValue {

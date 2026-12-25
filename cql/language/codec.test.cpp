@@ -80,11 +80,18 @@ namespace {
                 add(ColumnValue{S16(0x0102)});
                 break;
             case type::Basic::int_:
-            case type::Basic::date:
                 add(ColumnValue{S32(MIN_S32)});
                 add(ColumnValue{S32(-1)});
                 add(ColumnValue{S32(1)});
                 add(ColumnValue{S32(MAX_S32)});
+                break;
+            case type::Basic::date:
+                // a date is days since the epoch plus 2^31, ordered unsigned
+                add(ColumnValue{S32(0)});
+                add(ColumnValue{S32(1)});
+                add(ColumnValue{S32(MAX_S32)});
+                add(ColumnValue{S32(MIN_S32)});
+                add(ColumnValue{S32(-1)});
                 break;
             case type::Basic::bigint:
             case type::Basic::timestamp:
@@ -309,6 +316,63 @@ TEST_CASE("collections use the native protocol layout", "[cql.codec]") {
         ColumnValue tv{move(texts)};
         type::Type  tt = type::create_vector(B::text, 2);
         require_bytes(body(tv, tt), bytes({0x02, 0x61, 0x62, 0x00}));
+        require_round_trip(tv, tt);
+    }
+
+    SECTION("vector elements are prefixed unless Cassandra fixes their length") {
+        // smallint, tinyint, date and time are fixed-width when stored, but not in a vector
+        DynamicArray<NestedColumnValue> shorts{};
+        push_back(shorts, NestedColumnValue{ColumnValue{S16(1)}});
+        push_back(shorts, NestedColumnValue{ColumnValue{S16(-1)}});
+        ColumnValue sv{move(shorts)};
+        type::Type  st = type::create_vector(B::smallint, 2);
+        require_bytes(body(sv, st), bytes({0x02, 0x00, 0x01, 0x02, 0xFF, 0xFF}));
+        require_round_trip(sv, st);
+
+        DynamicArray<NestedColumnValue> dates{};
+        push_back(dates, NestedColumnValue{ColumnValue{S32(0x7FFFFFFF)}});
+        ColumnValue dv{move(dates)};
+        type::Type  dt = type::create_vector(B::date, 1);
+        require_bytes(body(dv, dt), bytes({0x04, 0x7F, 0xFF, 0xFF, 0xFF}));
+        require_round_trip(dv, dt);
+
+        DynamicArray<NestedColumnValue> tiny{};
+        push_back(tiny, NestedColumnValue{ColumnValue{U8(7)}});
+        ColumnValue yv{move(tiny)};
+        type::Type  yt = type::create_vector(B::tinyint, 1);
+        require_bytes(body(yv, yt), bytes({0x01, 0x07}));
+        require_round_trip(yv, yt);
+
+        DynamicArray<NestedColumnValue> times{};
+        push_back(times, NestedColumnValue{ColumnValue{S64(5)}});
+        ColumnValue mv{move(times)};
+        type::Type  mt = type::create_vector(B::time, 1);
+        require_bytes(body(mv, mt), bytes({0x08, 0, 0, 0, 0, 0, 0, 0, 5}));
+        require_round_trip(mv, mt);
+    }
+
+    SECTION("a vector of fixed-length vectors concatenates them, of variable ones prefixes them") {
+        auto ints = [](S32 a, S32 b) {
+            DynamicArray<NestedColumnValue> inner{};
+            push_back(inner, NestedColumnValue{ColumnValue{a}});
+            push_back(inner, NestedColumnValue{ColumnValue{b}});
+            return NestedColumnValue{ColumnValue{move(inner)}};
+        };
+        DynamicArray<NestedColumnValue> outer{};
+        push_back(outer, ints(1, 2));
+        push_back(outer, ints(3, 4));
+        ColumnValue v{move(outer)};
+        type::Type  t = type::create_vector(type::create_vector(B::int_, 2), 2);
+        require_bytes(body(v, t), bytes({0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4}));
+        require_round_trip(v, t);
+
+        DynamicArray<NestedColumnValue> inner{};
+        push_back(inner, NestedColumnValue{ColumnValue{AutoString8("a")}});
+        DynamicArray<NestedColumnValue> texts{};
+        push_back(texts, NestedColumnValue{ColumnValue{move(inner)}});
+        ColumnValue tv{move(texts)};
+        type::Type  tt = type::create_vector(type::create_vector(B::text, 1), 1);
+        require_bytes(body(tv, tt), bytes({0x02, 0x01, 0x61}));
         require_round_trip(tv, tt);
     }
 

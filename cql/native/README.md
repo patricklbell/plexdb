@@ -1,10 +1,11 @@
 # cql native protocol
 
-The CQL native protocol (v3–v5) server, in three layers:
+The CQL native protocol (v3–v5) server, in four layers:
 
 | Layer     | Modules                                     | Holds                                                    |
 |-----------|---------------------------------------------|----------------------------------------------------------|
 | protocol  | `protocol`, `decode`, `encode`, `framing`, `connection`, `auth` | wire constants, message codecs, the socket and its negotiated format (`Connection`) |
+| transport | `secure_transport`                          | TLS around the socket's send and receive, unseen by the other layers |
 | session   | `session`                                   | STARTUP, authentication, REGISTER and the keyspace (`Session`) |
 | request   | `request`                                   | QUERY, PREPARE, EXECUTE, BATCH: decode → `cql.prepared` → `engine::execute` → respond |
 

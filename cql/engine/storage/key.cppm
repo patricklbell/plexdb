@@ -22,13 +22,14 @@ export namespace cql::key {
     // @note clustering-key bytes are not memcmp-orderable; always compare via this.
     Ordering compare_clustering(const schema::Table& tbl, TArrayView<const U8, U16> a, TArrayView<const U8, U16> b);
 
-    DynamicArray<U8> encode_clustering_single(const schema::Table& tbl, const Evaluated& val);
     DynamicArray<U8> encode_clustering(const schema::Table& tbl, TArrayView<const Evaluated, U64> clustering_vals);
     DynamicArray<U8> encode_clustering_prefix(const schema::Table& tbl, TArrayView<const Evaluated, U64> vals);
 
     // @note index keys use the same self-delimiting encoding as clustering keys.
     DynamicArray<U8> encode_index_prefix(const Evaluated& val, type::Basic dtype);
     DynamicArray<U8> encode_index_prefix_from_cv(const ColumnValue& cv, type::Basic dtype);
+    DynamicArray<U8> encode_index_prefix(const Evaluated& val, const type::Type& type);
+    DynamicArray<U8> encode_index_prefix_from_cv(const ColumnValue& cv, const type::Type& type);
 
     // Prefix for `WHERE m[k] = v`: key component then value component.
     DynamicArray<U8> encode_index_prefix_entries(const Evaluated& key_val, type::Basic key_dtype, const Evaluated& val_val, type::Basic val_dtype);

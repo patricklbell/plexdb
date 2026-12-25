@@ -6,6 +6,7 @@ export module cql.test_helpers;
 import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
+import plexdb.aio.worker;
 import plexdb.threads;
 import plexdb.pager;
 import plexdb.coroutine;
@@ -65,8 +66,6 @@ export namespace cql::test {
         U16                     port      = 0;
         U64                     page_size = 4_kb;
     };
-
-    U16 next_test_port();
 
     coroutine::Task<void> open_server(ServerFixture& f);
     void                  close_server(ServerFixture& f);
@@ -158,6 +157,10 @@ export namespace cql::test {
     void append_cql_bind_f64(DynamicArray<U8>& buf, F64 v);     // [bytes] of 8
     void append_cql_bind_str(DynamicArray<U8>& buf, String8 s); // [bytes] of s.length
 
+    // one bind value on its own
+    DynamicArray<U8> int_value(S32 v);
+    DynamicArray<U8> text_value(String8 s);
+
     // Named-value prefix: [string] name then the bind value bytes
     void append_cql_named_s32(DynamicArray<U8>& buf, String8 name, S32 v);
     void append_cql_named_s64(DynamicArray<U8>& buf, String8 name, S64 v);
@@ -184,7 +187,11 @@ export namespace cql::test {
     // receives the port so it can open extra connections.
     template<typename ClientFn>
     void run_native_server_with_config(ServerFixture& f, const native::ServerConfig& config, ClientFn&& client_fn) {
-        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(f.port, f.database, f.cache, on_ready, false, g_test_sync_consumer, server_interrupt, poll, {}, config); });
+        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) {
+            aio::Worker worker{poll};
+            f.database.worker = &worker;
+            native::run(f.port, f.database, f.cache, on_ready, false, g_test_sync_consumer, server_interrupt, poll, {}, config);
+            f.database.worker = nullptr; });
     }
 
     // Variant for multi-session / WAL / crash tests where the caller manages

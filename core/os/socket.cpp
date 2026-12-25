@@ -98,17 +98,24 @@ namespace plexdb::os {
         return ::connect(fd, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
 
-    bool socket_bind(Handle socket, U16 port) {
+    bool socket_bind(Handle socket, IPv4Address address, U16 port) {
         int         fd = handle_to_fd(socket);
         sockaddr_in addr{};
         addr.sin_family      = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_addr.s_addr = memory_cast<U32>(address.octets.values);
         addr.sin_port        = htons(port);
         return ::bind(fd, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
 
     bool socket_listen(Handle socket, int backlog) {
         return ::listen(handle_to_fd(socket), backlog) == 0;
+    }
+
+    U16 socket_local_port(Handle socket) {
+        sockaddr_in addr{};
+        socklen_t   length = sizeof(addr);
+        assert_true_always(::getsockname(handle_to_fd(socket), (sockaddr*)&addr, &length) == 0, "socket is bound");
+        return ntohs(addr.sin_port);
     }
 
     Handle socket_accept(Handle socket) {
@@ -283,17 +290,24 @@ namespace plexdb::os {
         return ::connect(s, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
 
-    bool socket_bind(Handle socket, U16 port) {
+    bool socket_bind(Handle socket, IPv4Address address, U16 port) {
         SOCKET      s = handle_to_sock(socket);
         sockaddr_in addr{};
         addr.sin_family      = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_addr.s_addr = memory_cast<U32>(address.octets.values);
         addr.sin_port        = htons(port);
         return ::bind(s, (sockaddr*)&addr, sizeof(addr)) == 0;
     }
 
     bool socket_listen(Handle socket, int backlog) {
         return ::listen(handle_to_sock(socket), backlog) == 0;
+    }
+
+    U16 socket_local_port(Handle socket) {
+        sockaddr_in addr{};
+        int         length = sizeof(addr);
+        assert_true_always(::getsockname(handle_to_sock(socket), (sockaddr*)&addr, &length) == 0, "socket is bound");
+        return ntohs(addr.sin_port);
     }
 
     Handle socket_accept(Handle socket) {

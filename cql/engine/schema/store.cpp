@@ -826,6 +826,12 @@ namespace cql::schema::store {
         co_await put_storage_page(tx, storage, keyspace, name, STORAGE_DELETIONS, "", co_await create_partition_btree(tx));
     }
 
+    coroutine::Task<Row> read_keyspace_row(pager::ReadHandle tx, const Schema& schema, String8 keyspace) {
+        const Table&      keyspaces = builtin_table(schema, ss::keyspaces::TABLE);
+        DynamicArray<Row> rows      = co_await read_rows(tx, keyspaces, key_of(keyspaces, keyspace));
+        co_return rows.length > 0 ? move(rows[0]) : Row{};
+    }
+
     coroutine::Task<Row> read_table_row(pager::ReadHandle tx, const Schema& schema, String8 keyspace, String8 table) {
         const Table&      tables = builtin_table(schema, ss::tables::TABLE);
         DynamicArray<Row> rows   = co_await read_rows(tx, tables, key_of(tables, keyspace, table), 1);

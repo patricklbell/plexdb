@@ -32,6 +32,19 @@ namespace plexdb {
         return result;
     }
 
+    Optional<U8> hex_digit(char c) {
+        if (c >= '0' && c <= '9') {
+            return U8(c - '0');
+        }
+        if (c >= 'a' && c <= 'f') {
+            return U8(c - 'a' + 10);
+        }
+        if (c >= 'A' && c <= 'F') {
+            return U8(c - 'A' + 10);
+        }
+        return {};
+    }
+
     String8::String8(const AutoString8& str)
         : data(str.c_str)
         , length(str.length) {
@@ -57,18 +70,27 @@ namespace plexdb {
         }
         return true;
     }
-    bool operator==(const char* a, const String8& b) {
+    std::strong_ordering operator<=>(const String8& a, const String8& b) {
+        U64 shared = min(a.length, b.length);
+        S32 order  = shared > 0 ? os::memory_compare(a.data, b.data, shared) : 0;
+        return order != 0 ? order <=> 0 : a.length <=> b.length;
+    }
+    std::strong_ordering operator<=>(const String8& a, const char* b) {
+        return a <=> String8(b);
+    }
+
+    bool operator==(const String8& a, const char* b) {
         U64 i = 0;
-        for (; a[i] != '\0' && i < b.length; i++) {
-            if (a[i] != b.data[i]) {
+        for (; b[i] != '\0' && i < a.length; i++) {
+            if (a.data[i] != b[i]) {
                 return false;
             }
         }
-        return i == b.length && a[i] == '\0';
+        return i == a.length && b[i] == '\0';
     }
 
-    Optional<U64> find(const String8& str, char c) {
-        for (U64 i = 0; i < str.length; i++) {
+    Optional<U64> find(const String8& str, char c, U64 from) {
+        for (U64 i = from; i < str.length; i++) {
             if (str.data[i] == c) {
                 return {i};
             }
@@ -76,23 +98,39 @@ namespace plexdb {
         return {};
     }
 
+    bool starts_with(String8 str, String8 prefix) {
+        return str.length >= prefix.length && slice(str, 0, prefix.length) == prefix;
+    }
+
+    String8 slice(String8 str, U64 from, U64 to) {
+        assert_true(from <= to && to <= str.length, "slice is within the string");
+        return String8{str.data + from, to - from};
+    }
+
+    Optional<U64> find(String8 haystack, String8 needle) {
+        for (U64 i = 0; i + needle.length <= haystack.length; i++) {
+            if (slice(haystack, i, i + needle.length) == needle) {
+                return i;
+            }
+        }
+        return {};
+    }
+
+    bool ends_with(String8 str, String8 suffix) {
+        return str.length >= suffix.length && slice(str, str.length - suffix.length, str.length) == suffix;
+    }
+
+    bool is_ascii(String8 str) {
+        for (U64 i = 0; i < str.length; i++) {
+            if (U8(str[i]) >= 0x80) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool contains(String8 haystack, String8 needle) {
-        if (needle.length > haystack.length) {
-            return false;
-        }
-        for (U64 i = 0; i <= haystack.length - needle.length; i++) {
-            bool match = true;
-            for (U64 j = 0; j < needle.length; j++) {
-                if (haystack.data[i + j] != needle.data[j]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                return true;
-            }
-        }
-        return false;
+        return bool(find(haystack, needle));
     }
 
     AutoString8::AutoString8()
@@ -163,31 +201,24 @@ namespace plexdb {
     }
 
     bool AutoString8::operator==(const String8& b) const {
-        if (this->length != b.length) {
-            return false;
-        }
-
-        for (U64 i = 0; i < b.length; i++) {
-            if (b.data[i] != this->c_str[i]) {
-                return false;
-            }
-        }
-        return true;
+        return String8(*this) == b;
     }
     bool AutoString8::operator==(const char* b) const {
-        return strcmp(this->c_str, b) == 0;
+        return String8(*this) == b;
     }
     bool AutoString8::operator==(const AutoString8& b) const {
-        if (this->length != b.length) {
-            return false;
-        }
-        for (U64 i = 0; i < this->length; i++) {
-            if (this->c_str[i] != b.c_str[i]) {
-                return false;
-            }
-        }
-        return true;
+        return String8(*this) == String8(b);
     }
+    std::strong_ordering AutoString8::operator<=>(const String8& b) const {
+        return String8(*this) <=> b;
+    }
+    std::strong_ordering AutoString8::operator<=>(const char* b) const {
+        return String8(*this) <=> b;
+    }
+    std::strong_ordering AutoString8::operator<=>(const AutoString8& b) const {
+        return String8(*this) <=> String8(b);
+    }
+
     U64 hash(const AutoString8& s) {
         U64 result = XXHash64::hash(s.c_str, s.length, 0);
         return result | (result == 0);
@@ -245,6 +276,13 @@ namespace plexdb {
 
     void append(AutoString8& str, String8 s) {
         append(str, s.data, s.data + s.length);
+    }
+
+    void to_uppercase_inplace(AutoString8& str) {
+        for (U64 i = 0; i < str.length; i++) {
+            char c       = str.c_str[i];
+            str.c_str[i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c;
+        }
     }
 
     void to_lowercase_inplace(AutoString8& str) {

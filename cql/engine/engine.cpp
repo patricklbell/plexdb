@@ -3,19 +3,27 @@ module;
 
 module cql.engine;
 
+import plexdb.aio.worker;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.pager.types;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
+import cql.engine.auth.authorize;
+import cql.engine.auth.resource;
+import cql.engine.auth.role_statements;
+import cql.engine.auth.roles;
 import cql.engine.execute.ddl;
-import cql.engine.schema;
-import cql.language;
+import cql.engine.execute.describe;
 import cql.engine.execute.evaluator;
-import cql.engine.execute.mutation;
+import cql.engine.execute.name_resolution;
 import cql.engine.execute.select;
+import cql.engine.mutation;
+import cql.engine.schema;
 import cql.engine.schema.store;
+import cql.language;
+import cql.password;
 
 namespace cql::engine {
     // @note every statement type is in exactly one list; an unlisted type does not compile
@@ -24,16 +32,20 @@ namespace cql::engine {
         Read,
         Write,
         SchemaChange,
+        RoleRead,
+        RoleWrite,
     };
 
     using SessionStatements      = TypeList<UseKeyspace>;
-    using ReadStatements         = TypeList<Select>;
+    using ReadStatements         = TypeList<Select, Describe>;
     using WriteStatements        = TypeList<Insert, Update, Delete, Batch>;
     using SchemaChangeStatements = TypeList<
         CreateKeyspace, AlterKeyspace, DropKeyspace,
         CreateTable, AlterTable, DropTable, TruncateTable,
         CreateIndex, DropIndex,
         CreateType, AlterType, DropType>;
+    using RoleReadStatements  = TypeList<ListRoles, ListPermissions>;
+    using RoleWriteStatements = TypeList<CreateRole, AlterRole, DropRole, RoleGrant, PermissionGrant>;
 
     template<typename T>
     static constexpr StatementAccess access_of() {
@@ -43,6 +55,10 @@ namespace cql::engine {
             return StatementAccess::Read;
         } else if constexpr (IsInTypeList<T, WriteStatements>) {
             return StatementAccess::Write;
+        } else if constexpr (IsInTypeList<T, RoleReadStatements>) {
+            return StatementAccess::RoleRead;
+        } else if constexpr (IsInTypeList<T, RoleWriteStatements>) {
+            return StatementAccess::RoleWrite;
         } else {
             static_assert(IsInTypeList<T, SchemaChangeStatements>, "statement type has no access class");
             return StatementAccess::SchemaChange;
@@ -56,64 +72,281 @@ namespace cql::engine {
         return KeyspaceSet{.keyspace = AutoString8(stmt.keyspace)};
     }
 
-    static coroutine::Task<ExecutionResult> execute_read(Database& database, const Select& stmt, String8 keyspace, RowSink sink) {
+    // a read transaction and the state its snapshot sees
+    struct ReadSnapshot {
+        pager::ReadTx tx;
+        SchemaPin     schema;
+        RolesPin      roles;
+    };
+
+    static coroutine::Task<ReadSnapshot> begin_read(Database& database) {
         pager::ReadTx tx = co_await pager::begin_read(*database.pager);
         prune(database.schemas, pager::oldest_snapshot(*database.pager));
+        prune(database.roles, pager::oldest_snapshot(*database.pager));
         SchemaPin schema = pin_at(database.schemas, pager::read_snapshot(tx));
-        co_return co_await execute_select(database.node, schema.version->schema, tx.handle, stmt, EvalContext{}, keyspace, sink);
+        RolesPin  roles  = pin_at(database.roles, pager::read_snapshot(tx));
+        co_return ReadSnapshot{.tx = move(tx), .schema = move(schema), .roles = move(roles)};
+    }
+
+    // a write transaction and the newest state
+    // @note writers run one at a time and see every earlier commit, so theirs is the newest version
+    struct WriteSnapshot {
+        pager::WriteTx tx;
+        SchemaPin      schema;
+        RolesPin       roles;
+    };
+
+    static coroutine::Task<WriteSnapshot> begin_write(Database& database) {
+        pager::WriteTx tx = co_await pager::begin_write(*database.pager);
+        co_return WriteSnapshot{.tx = move(tx), .schema = pin(database.schemas), .roles = pin(database.roles)};
+    }
+
+    // @note `snapshot` is the one the statement runs in, so no REVOKE comes between the two
+    static Optional<Failure> authorize(const auto& snapshot, const Statement& statement, String8 keyspace, Optional<String8> user) {
+        if (!user) {
+            return {};
+        }
+        return auth::authorize(snapshot.schema.version->value, snapshot.roles.version->value, *user, keyspace, statement);
+    }
+
+    // @note published before the commit: readers pin a version only once its commit is durable, and
+    // the next writer begins after this commit. A change always writes pages, so the commit takes
+    // next_commit_seq.
+    static coroutine::Task<void> publish_roles(Database& database, const WriteSnapshot& snapshot, const auth::RoleChanges& changes) {
+        if (changes.any) {
+            auth::Principals next = co_await auth::load_principals(snapshot.schema.version->value, snapshot.tx.handle);
+            publish(database.roles, move(next), pager::next_commit_seq(snapshot.tx));
+        }
     }
 
     template<typename T>
-    static coroutine::Task<ExecutionResult> execute_write(Database& database, const T& stmt, String8 keyspace, RequestOptions options) {
-        // @note writers run one at a time and see every earlier commit, so they use the newest version
-        pager::WriteTx tx     = co_await pager::begin_write(*database.pager);
-        SchemaPin      schema = pin(database.schemas);
-        // @note taken once the transaction begins, so server timestamps follow commit order
-        WriteTime       time{.timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.timestamp_clock), .now_ms = S64(os::unix_ms_now())};
-        ExecutionResult result = co_await execute_mutation(schema.version->schema, tx.handle, EvalContext{}, time, keyspace, stmt);
-        if (type_matches_tag<Failure>(result)) {
-            co_await pager::abort(move(tx));
+    static coroutine::Task<ExecutionResult> execute_read(
+        Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options
+    ) {
+        ReadSnapshot snapshot = co_await begin_read(database);
+        if (Optional<Failure> failure = authorize(snapshot, statement, keyspace, options.user)) {
+            co_return move(*failure);
+        }
+        const T&              stmt   = get<T>(statement.value);
+        const schema::Schema& schema = snapshot.schema.version->value;
+        if constexpr (SameAs<T, Describe>) {
+            co_return co_await execute_describe(database.node, schema, snapshot.tx.handle, stmt, keyspace, sink);
         } else {
-            co_await pager::commit(move(tx));
+            co_return co_await execute_select(
+                database.node, database.traces, schema, snapshot.tx.handle, stmt, EvalContext{}, keyspace, sink,
+                options.page
+            );
+        }
+    }
+
+    template<typename T>
+    static coroutine::Task<ExecutionResult> execute_write(
+        Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options
+    ) {
+        WriteSnapshot snapshot = co_await begin_write(database);
+        if (Optional<Failure> failure = authorize(snapshot, statement, keyspace, options.user)) {
+            co_await pager::abort(move(snapshot.tx));
+            co_return move(*failure);
+        }
+        // @note taken once the transaction begins, so server timestamps follow commit order
+        WriteTime time{
+            .timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.timestamp_clock),
+            .now_ms       = S64(os::unix_ms_now()),
+        };
+        Optional<AutoString8> call_error;
+        ExecutionResult       result = co_await execute_mutation(
+            snapshot.schema.version->value, snapshot.tx.handle, EvalContext{.call_error = &call_error}, time, keyspace,
+            sink, get<T>(statement.value)
+        );
+        if (call_error && !type_matches_tag<Failure>(result)) {
+            result = Failure{.kind = FailureKind::Invalid, .message = move(*call_error)};
+        }
+        if (type_matches_tag<Failure>(result)) {
+            co_await pager::abort(move(snapshot.tx));
+        } else {
+            co_await pager::commit(move(snapshot.tx));
         }
         co_return result;
     }
 
+    // gives the role that created a keyspace or table every permission on it, and removes every
+    // role's permissions on what was dropped
+    static coroutine::Task<void> update_permissions(
+        const schema::Schema& schema, pager::WriteHandle tx, auth::RoleChanges& changes, Optional<String8> user,
+        String8 session_keyspace, const auto& stmt
+    ) {
+        using T = Decay<decltype(stmt)>;
+        if constexpr (SameAs<T, CreateKeyspace> || SameAs<T, CreateTable>) {
+            if (user) {
+                auth::Resource created;
+                if constexpr (SameAs<T, CreateKeyspace>) {
+                    created = auth::keyspace_resource(stmt.name);
+                } else {
+                    created = auth::table_resource(statement_keyspace(stmt.name.keyspace_name, session_keyspace), stmt.name.table_name);
+                }
+                co_await auth::write_permissions(schema, tx, changes, *user, created, auth::applicable_permissions(created.kind));
+            }
+        } else if constexpr (SameAs<T, DropKeyspace>) {
+            co_await auth::remove_permissions_within(schema, tx, changes, auth::keyspace_resource(stmt.keyspace));
+            co_await auth::remove_permissions_within(schema, tx, changes, auth::keyspace_functions(stmt.keyspace));
+        } else if constexpr (SameAs<T, DropTable>) {
+            co_await auth::remove_permissions_within(
+                schema, tx, changes,
+                auth::table_resource(statement_keyspace(stmt.table.keyspace_name, session_keyspace), stmt.table.table_name)
+            );
+        }
+        co_return;
+    }
+
     template<typename T>
-    static coroutine::Task<ExecutionResult> execute_schema_change(Database& database, const T& stmt, String8 keyspace) {
-        pager::WriteTx         tx      = co_await pager::begin_write(*database.pager);
-        SchemaPin              current = pin(database.schemas);
+    static coroutine::Task<ExecutionResult> execute_schema_change(
+        Database& database, const Statement& statement, String8 keyspace, RequestOptions options
+    ) {
+        WriteSnapshot snapshot = co_await begin_write(database);
+        if (Optional<Failure> failure = authorize(snapshot, statement, keyspace, options.user)) {
+            co_await pager::abort(move(snapshot.tx));
+            co_return move(*failure);
+        }
+        const T&               stmt    = get<T>(statement.value);
+        const schema::Schema&  current = snapshot.schema.version->value;
+        pager::WriteHandle     tx      = snapshot.tx.handle;
         schema::store::Changes changes;
         WriteTime              time{.timestamp_us = next_timestamp(database.timestamp_clock), .now_ms = S64(os::unix_ms_now())};
-        ExecutionResult        result = co_await execute_ddl(current.version->schema, tx.handle, time, keyspace, changes, stmt);
+        ExecutionResult        result = co_await execute_ddl(current, tx, time, keyspace, changes, stmt);
         if (type_matches_tag<Failure>(result)) {
-            co_await pager::abort(move(tx));
+            co_await pager::abort(move(snapshot.tx));
             co_return result;
         }
-        // @note published before the commit: readers pin it only once its commit is durable, and the
-        // next writer begins after this commit. A changed schema always writes pages, so the commit
-        // takes next_commit_seq.
         if (schema::store::any(changes)) {
-            SchemaPin next = make_version(co_await schema::store::refresh(tx.handle, current.version->schema, changes));
-            publish(database.schemas, move(next), pager::next_commit_seq(tx));
+            auth::RoleChanges role_changes;
+            co_await update_permissions(current, tx, role_changes, options.user, keyspace, stmt);
+            co_await publish_roles(database, snapshot, role_changes);
+            publish_schema(database.schemas, co_await schema::store::refresh(tx, current, changes), pager::next_commit_seq(snapshot.tx));
         }
-        co_await pager::commit(move(tx));
+        co_await pager::commit(move(snapshot.tx));
         co_return result;
+    }
+
+    template<typename T>
+    static coroutine::Task<ExecutionResult> execute_role_write(
+        Database& database, const Statement& statement, String8 keyspace, String8 user
+    ) {
+        const T&              stmt = get<T>(statement.value);
+        Optional<AutoString8> salted_hash;
+        if constexpr (SameAs<T, CreateRole> || SameAs<T, AlterRole>) {
+            if (Optional<AutoString8> password = auth::plain_password(stmt.options)) {
+                // @note before the transaction begins, which holds up other writers
+                salted_hash = co_await aio::run_on<AutoString8>(database.worker, AutoFunctor<AutoString8()>{[password = move(*password)] {
+                                                                    return password::hash(password);
+                                                                }});
+            }
+        }
+        WriteSnapshot           snapshot   = co_await begin_write(database);
+        const schema::Schema&   schema     = snapshot.schema.version->value;
+        const auth::Principals& principals = snapshot.roles.version->value;
+        const auth::Principal   actor      = auth::principal_named(principals, user);
+        pager::WriteHandle      tx         = snapshot.tx.handle;
+        auth::RoleChanges       changes;
+        ExecutionResult         result;
+        if constexpr (SameAs<T, CreateRole>) {
+            result = co_await auth::create_role(schema, tx, changes, actor, stmt, move(salted_hash));
+        } else if constexpr (SameAs<T, AlterRole>) {
+            result = co_await auth::alter_role(schema, tx, changes, actor, stmt, move(salted_hash));
+        } else if constexpr (SameAs<T, DropRole>) {
+            result = co_await auth::drop_role(schema, tx, changes, actor, stmt);
+        } else if constexpr (SameAs<T, RoleGrant>) {
+            result = co_await auth::grant_or_revoke_role(schema, tx, changes, principals, actor, stmt);
+        } else {
+            static_assert(SameAs<T, PermissionGrant>, "unhandled role statement");
+            result = co_await auth::grant_or_revoke_permissions(schema, tx, changes, actor, keyspace, stmt);
+        }
+        if (type_matches_tag<Failure>(result)) {
+            co_await pager::abort(move(snapshot.tx));
+            co_return result;
+        }
+        co_await publish_roles(database, snapshot, changes);
+        co_await pager::commit(move(snapshot.tx));
+        co_return result;
+    }
+
+    template<typename T>
+    static coroutine::Task<ExecutionResult> execute_role_read(
+        Database& database, const Statement& statement, String8 keyspace, RowSink sink, String8 user
+    ) {
+        ReadSnapshot            snapshot   = co_await begin_read(database);
+        const T&                stmt       = get<T>(statement.value);
+        const schema::Schema&   schema     = snapshot.schema.version->value;
+        const auth::Principals& principals = snapshot.roles.version->value;
+        const auth::Principal   actor      = auth::principal_named(principals, user);
+        if constexpr (SameAs<T, ListRoles>) {
+            co_return co_await auth::list_roles(schema, snapshot.tx.handle, principals, actor, sink, stmt);
+        } else {
+            static_assert(SameAs<T, ListPermissions>, "unhandled role statement");
+            co_return co_await auth::list_permissions(schema, snapshot.tx.handle, principals, actor, keyspace, sink, stmt);
+        }
     }
 
     coroutine::Task<ExecutionResult> execute(Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options) {
-        co_return co_await visit(statement.value, [&database, keyspace, sink, options]<typename T>(const T& stmt) -> coroutine::Task<ExecutionResult> {
+        co_return co_await visit(statement.value, [&database, &statement, keyspace, sink, options]<typename T>(const T& stmt) -> coroutine::Task<ExecutionResult> {
             constexpr StatementAccess access = access_of<T>();
             if constexpr (access == StatementAccess::Session) {
                 SchemaPin schema = pin_durable(database);
-                co_return execute_use(schema.version->schema, stmt);
+                co_return execute_use(schema.version->value, stmt);
             } else if constexpr (access == StatementAccess::Read) {
-                co_return co_await execute_read(database, stmt, keyspace, sink);
+                co_return co_await execute_read<T>(database, statement, keyspace, sink, options);
             } else if constexpr (access == StatementAccess::Write) {
-                co_return co_await execute_write(database, stmt, keyspace, options);
+                co_return co_await execute_write<T>(database, statement, keyspace, sink, options);
+            } else if constexpr (access == StatementAccess::SchemaChange) {
+                co_return co_await execute_schema_change<T>(database, statement, keyspace, options);
             } else {
-                co_return co_await execute_schema_change(database, stmt, keyspace);
+                if (!options.user) {
+                    co_return auth::unauthorized("You have to be logged in and not anonymous to perform this request"_as);
+                }
+                if constexpr (access == StatementAccess::RoleRead) {
+                    co_return co_await execute_role_read<T>(database, statement, keyspace, sink, *options.user);
+                } else {
+                    co_return co_await execute_role_write<T>(database, statement, keyspace, *options.user);
+                }
             }
         });
+    }
+
+    static coroutine::Task<Optional<auth::Role>> read_stored_role(Database& database, String8 name) {
+        ReadSnapshot snapshot = co_await begin_read(database);
+        co_return co_await auth::read_role(snapshot.schema.version->value, snapshot.tx.handle, name);
+    }
+
+    coroutine::Task<bool> authenticate(Database& database, String8 role, String8 password) {
+        const Optional<auth::Role> stored = co_await read_stored_role(database, role);
+        Optional<AutoString8>      salted_hash;
+        if (stored && stored->can_login) {
+            salted_hash = stored->salted_hash;
+        }
+        co_return co_await aio::run_on<bool>(database.worker, AutoFunctor<bool()>{[password = AutoString8(password), salted_hash = move(salted_hash)] {
+                                                 if (!salted_hash) {
+                                                     password::verify_nothing(password);
+                                                     return false;
+                                                 }
+                                                 return password::verify(password, *salted_hash);
+                                             }});
+    }
+
+    coroutine::Task<void> create_superuser_if_missing(Database& database, String8 role, String8 password) {
+        WriteSnapshot snapshot = co_await begin_write(database);
+        if (find(snapshot.roles.version->value, AutoString8(role)) != nullptr) {
+            co_await pager::abort(move(snapshot.tx));
+            co_return;
+        }
+        auth::Role superuser{
+            .name        = AutoString8(role),
+            .can_login   = true,
+            .superuser   = true,
+            .member_of   = {},
+            .salted_hash = password::hash(password),
+        };
+        auth::RoleChanges changes;
+        co_await auth::write_role(snapshot.schema.version->value, snapshot.tx.handle, changes, superuser);
+        co_await publish_roles(database, snapshot, changes);
+        co_await pager::commit(move(snapshot.tx));
     }
 }

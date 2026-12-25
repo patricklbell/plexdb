@@ -3,13 +3,13 @@ module;
 
 #include <plexdb/macros/macros.h>
 
-module plexdb.coroutine.base;
+module plexdb.coroutine;
 
 import plexdb.base;
 import plexdb.coroutine.debug;
 import plexdb.coroutine.fiber;
 
-namespace plexdb::coroutine {
+namespace plexdb::coroutine::detail {
     static thread_local Scheduler g_scheduler;
 
     Waiter::~Waiter() {
@@ -90,10 +90,6 @@ namespace plexdb::coroutine {
         return ran;
     }
 
-    bool has_ready() {
-        return g_scheduler.ready.length > 0;
-    }
-
     void suspend(Suspension& s, std::coroutine_handle<> h) {
         debug::save_frame(s.saved_frame);
         fiber::park(s.parked);
@@ -110,23 +106,29 @@ namespace plexdb::coroutine {
         fiber::unpark(s.parked);
     }
 
-    void wake(Waker& w) {
-        if (!w.waiter) {
-            return;
-        }
-        Waiter* waiter = w.waiter;
-        w.waiter       = nullptr;
-        schedule(*waiter);
-    }
-
     Task<void> TaskPromise<void>::get_return_object() noexcept {
         debug::capture_frame_from_stacktrace(this->debug_frame);
         auto h = std::coroutine_handle<TaskPromise<void>>::from_promise(*this);
         fiber::created(this->fiber_state, h.address(), false);
         return Task<void>{h};
     }
+}
 
-    YieldAwaiter yield() {
-        return YieldAwaiter{};
+namespace plexdb::coroutine {
+    bool has_ready() {
+        return detail::thread_scheduler().ready.length > 0;
+    }
+
+    void wake(Waker& w) {
+        if (!w.waiter) {
+            return;
+        }
+        detail::Waiter* waiter = w.waiter;
+        w.waiter               = nullptr;
+        detail::schedule(*waiter);
+    }
+
+    detail::YieldAwaiter yield() {
+        return detail::YieldAwaiter{};
     }
 }

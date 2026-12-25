@@ -10,6 +10,7 @@ import plexdb.os;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
+import cql.language.types;
 import cql.engine.execute.evaluator;
 import cql.engine.storage.io;
 import cql.engine.storage.key;
@@ -44,7 +45,12 @@ namespace cql::engine::row_store {
         out.marker     = cells::RowMarker{.ts_us = 0, .expiry_ms = 0};
         out.values     = row;
         for (U64 i = 0; i < row.length; i++) {
-            if (!type_matches_tag<Null>(row[i]) && is_regular_slot(&tbl, i)) {
+            if (type_matches_tag<Null>(row[i]) || !is_regular_slot(&tbl, i)) {
+                continue;
+            }
+            if (type::is_multi_cell(tbl.cols[i].type)) {
+                cells::set_elements(out, i, cells::elements_of(row[i], tbl.cols[i].type, cells::live_cell(0)), tbl.cols[i].type, 0);
+            } else {
                 out.cells[i] = cells::live_cell(0);
             }
         }
@@ -86,8 +92,10 @@ namespace cql::engine::row_store {
 
         if (!entry) {
             schema::PartitionEntry created{};
-            created.data_page = co_await btree::create_paged(tx, schema::make_clustering_key_policy(tbl), btree::FixedValuePolicy<sizeof(U64)>{});
-            co_await rewrite_static(tx, created, &tbl, cells::Row{.marker = {}, .deletion = {}, .values = row, .cells = cells::empty_row(tbl.cols.length).cells});
+            created.data_page     = co_await btree::create_paged(tx, schema::make_clustering_key_policy(tbl), btree::FixedValuePolicy<sizeof(U64)>{});
+            cells::Row static_row = cells::empty_row(tbl.cols.length);
+            static_row.values     = row;
+            co_await rewrite_static(tx, created, &tbl, move(static_row));
             co_await btree::tinsert(partitions, view(pk_bytes), created);
             entry = created;
         }

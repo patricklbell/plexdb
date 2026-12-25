@@ -374,7 +374,7 @@ CQL_NATIVE_TEST_CASE("Native protocol PREPARE and EXECUTE", "[cql.native]") {
         // Evaluator coverage: constant-folding expressions via QUERY
         CHECK(send_query(client, "CREATE TABLE prep_ks.expr_values (val bigint PRIMARY KEY, tag text);").opcode == op::RESULT);
         CHECK(send_query(client, "CREATE TABLE prep_ks.expr_texts (tag text PRIMARY KEY, note text);").opcode == op::RESULT);
-        CHECK(send_query(client, "CREATE TABLE prep_ks.expr_now (tag text PRIMARY KEY, val bigint);").opcode == op::RESULT);
+        CHECK(send_query(client, "CREATE TABLE prep_ks.expr_now (tag text PRIMARY KEY, val bigint, d date, t time);").opcode == op::RESULT);
 
         struct NumericCase {
             const char* query;
@@ -388,7 +388,6 @@ CQL_NATIVE_TEST_CASE("Native protocol PREPARE and EXECUTE", "[cql.native]") {
             {                            "INSERT INTO prep_ks.expr_values (val, tag) VALUES (20 / 5 / 2, 'left_div');",          2,       "left_div"},
             {                                 "INSERT INTO prep_ks.expr_values (val, tag) VALUES (20 % 6 % 4, 'mod');",          2,            "mod"},
             {                                         "INSERT INTO prep_ks.expr_values (val, tag) VALUES (-7, 'neg');",         -7,            "neg"},
-            {                          "INSERT INTO prep_ks.expr_values (val, tag) VALUES (toDate(86400000), 'date');",          1,           "date"},
             {     "INSERT INTO prep_ks.expr_values (val, tag) VALUES (toTimestamp(minTimeuuid(1234567890)), 'mints');", 1234567890,          "mints"},
             {     "INSERT INTO prep_ks.expr_values (val, tag) VALUES (toTimestamp(maxTimeuuid(1234567891)), 'maxts');", 1234567891,          "maxts"},
             {"INSERT INTO prep_ks.expr_values (val, tag) VALUES (toUnixTimestamp(minTimeuuid(1234567892)), 'unixts');", 1234567892,         "unixts"},
@@ -409,8 +408,9 @@ CQL_NATIVE_TEST_CASE("Native protocol PREPARE and EXECUTE", "[cql.native]") {
 
         const char* now_inserts[] = {
             "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('currentTimestamp', currentTimestamp());",
-            "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('currentDate', currentDate());",
-            "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('currentTime', currentTime());",
+            "INSERT INTO prep_ks.expr_now (tag, d) VALUES ('currentDate', currentDate());",
+            "INSERT INTO prep_ks.expr_now (tag, t) VALUES ('currentTime', currentTime());",
+            "INSERT INTO prep_ks.expr_now (tag, d) VALUES ('toDate', toDate(86400000));",
             "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('toTimestampNow', toTimestamp(now()));",
             "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('toUnixTimestampNow', toUnixTimestamp(now()));",
         };
@@ -424,6 +424,12 @@ CQL_NATIVE_TEST_CASE("Native protocol PREPARE and EXECUTE", "[cql.native]") {
         CHECK(body_contains(now_sel, "currentDate"));
         CHECK(body_contains(now_sel, "currentTime"));
         CHECK(body_contains(now_sel, "toTimestampNow"));
+        CHECK(body_contains(now_sel, "toDate"));
+
+        // a call's result must suit its receiver
+        Frame date_into_bigint = send_query(client, "INSERT INTO prep_ks.expr_now (tag, val) VALUES ('x', currentDate());");
+        CHECK(date_into_bigint.opcode == op::ERROR);
+        CHECK(body_contains(date_into_bigint, "cannot assign result of function system.currentdate"));
         CHECK(body_contains(now_sel, "toUnixTimestampNow"));
 
         // Bind marker in prepared statement (bigint)
@@ -662,8 +668,8 @@ static coroutine::Task<> init_database(Pager& pager) {
 }
 
 TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
-    U16    port1       = next_test_port();
-    U16    port2       = next_test_port();
+    U16    port1       = free_port();
+    U16    port2       = free_port();
     Handle db_file     = file_tmp();
     Handle db_file_wal = file_tmp();
     REQUIRE(!is_zero_handle(db_file));
@@ -672,9 +678,9 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
         Pager pager;
         run_test_task(create_test_pager(pager, db_file, db_file_wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         run_native_server_with_handshake(database, cache, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE pks;").opcode == op::RESULT);
@@ -688,9 +694,9 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
     {
         Pager pager;
         run_test_task(open_test_pager(pager, db_file, db_file_wal));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         run_native_server_with_handshake(database, cache, port2, [&](Socket& client, Notifier& interrupt) {
             Frame sel = send_query(client, "SELECT * FROM pks.data;");
@@ -705,8 +711,8 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
 }
 
 TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.native]") {
-    U16         port1    = next_test_port();
-    U16         port2    = next_test_port();
+    U16         port1    = free_port();
+    U16         port2    = free_port();
     Handle      pid      = process_get_handle();
     AutoString8 db_path  = fmt("/tmp/plexdb_cql::wal_%" PLEXDB_FMT_U64 "_db", pid.u64[0]);
     AutoString8 wal_path = fmt("/tmp/plexdb_cql::wal_%" PLEXDB_FMT_U64 "_wal", pid.u64[0]);
@@ -724,14 +730,14 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
         Pager  pager;
         run_test_task(create_test_pager(pager, db, wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         run_native_server_with_handshake(database, cache, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE wks;").opcode == op::RESULT);
-            CHECK(send_query(client, "CREATE TABLE wks.entries (id int PRIMARY KEY, msg text);").opcode == op::RESULT);
-            CHECK(send_query(client, "INSERT INTO wks.entries (id, msg) VALUES (1, 'durable');").opcode == op::RESULT);
+            CHECK(send_query(client, "CREATE TABLE wks.journal (id int PRIMARY KEY, msg text);").opcode == op::RESULT);
+            CHECK(send_query(client, "INSERT INTO wks.journal (id, msg) VALUES (1, 'durable');").opcode == op::RESULT);
             signal_notify_safe(interrupt);
         });
         run_test_task(close_test_pager(pager));
@@ -744,12 +750,12 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
         Handle wal = file_open(wal_path);
         Pager  pager;
         run_test_task(open_test_pager(pager, db, wal));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         run_native_server_with_handshake(database, cache, port2, [&](Socket& client, Notifier& interrupt) {
-            Frame sel = send_query(client, "SELECT * FROM wks.entries;");
+            Frame sel = send_query(client, "SELECT * FROM wks.journal;");
             CHECK(result_kind(sel) == result::ROWS);
             CHECK(body_contains(sel, "durable"));
             signal_notify_safe(interrupt);
@@ -764,8 +770,8 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
 }
 
 TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
-    U16         port1    = next_test_port();
-    U16         port2    = next_test_port();
+    U16         port1    = free_port();
+    U16         port2    = free_port();
     Handle      pid      = process_get_handle();
     AutoString8 db_path  = fmt("/tmp/plexdb_cql::static_%" PLEXDB_FMT_U64 "_db", pid.u64[0]);
     AutoString8 wal_path = fmt("/tmp/plexdb_cql::static_%" PLEXDB_FMT_U64 "_wal", pid.u64[0]);
@@ -786,9 +792,9 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
         Pager pager;
         run_test_task(create_test_pager(pager, db_file, wal_file, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         run_native_server_with_handshake(database, cache, port1, [&](Socket& client, Notifier& interrupt) {
             CHECK(send_query(client, "CREATE KEYSPACE ks;").opcode == op::RESULT);
@@ -803,9 +809,9 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
     Handle wal2 = file_open(wal_path);
     Pager  pager2;
     run_test_task(open_test_pager(pager2, db2, wal2));
-    engine::Database        database2{.pager = &pager2, .schemas = {}, .node = {}, .timestamp_clock = {}};
+    engine::Database        database2{.pager = &pager2, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
     prepared::PreparedCache cache2;
-    run_test_task(engine::load_schema(database2));
+    run_test_task(engine::load_database(database2));
 
     run_native_server_with_handshake(database2, cache2, port2, [&](Socket& client, Notifier& interrupt) {
         Frame sel = send_query(client, "SELECT * FROM ks.t WHERE pk = 7;");
@@ -842,8 +848,8 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
         file_delete(wal_path);
     }
 
-    U16 port1 = next_test_port();
-    U16 port2 = next_test_port();
+    U16 port1 = free_port();
+    U16 port2 = free_port();
 
     int confirmed_count = GENERATE(take(1, random(5, 20)));
 
@@ -858,9 +864,9 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
         Pager  pager;
         run_test_task(create_test_pager(pager, db, wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
         prepared::PreparedCache cache;
-        run_test_task(engine::load_schema(database));
+        run_test_task(engine::load_database(database));
 
         Poll           poll{};
         Notifier       interrupt{};
@@ -898,9 +904,9 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
     Handle wal = file_open(wal_path);
     Pager  pager;
     run_test_task(open_test_pager(pager, db, wal));
-    engine::Database        database2{.pager = &pager, .schemas = {}, .node = {}, .timestamp_clock = {}};
+    engine::Database        database2{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
     prepared::PreparedCache cache2;
-    run_test_task(engine::load_schema(database2));
+    run_test_task(engine::load_database(database2));
 
     run_native_server_with_handshake(database2, cache2, port2, [&](Socket& client, Notifier& interrupt) {
         Frame sel = send_query(client, "SELECT * FROM ks.t;");
@@ -1109,7 +1115,8 @@ CQL_NATIVE_TEST_CASE("CREATE INDEX: collection columns accept values/keys/entrie
         // Map: plain identifier defaults to values(), matching Cassandra/Scylla behavior.
         CHECK(send_query(client, "CREATE INDEX m_default ON ks.t (m);").opcode == op::RESULT);
         CHECK(send_query(client, "CREATE INDEX m_keys ON ks.t (keys(m));").opcode == op::RESULT);
-        CHECK(send_query(client, "CREATE INDEX m_values ON ks.t (values(m));").opcode == op::RESULT);
+        // values(m) is the default's target, so it duplicates m_default
+        CHECK(send_query(client, "CREATE INDEX m_values ON ks.t (values(m));").opcode == op::ERROR);
         CHECK(send_query(client, "CREATE INDEX m_entries ON ks.t (entries(m));").opcode == op::RESULT);
 
         // Selector on a scalar column is rejected.

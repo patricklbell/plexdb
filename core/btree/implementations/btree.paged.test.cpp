@@ -614,3 +614,51 @@ PAGER_TEST_CASE("reverse iteration after splits and merges", "[plexdb.btree.page
     co_await pager::commit(move(tx));
     co_await close_test_pager(pager);
 }
+
+PAGER_TEST_CASE("keys of the largest varlen size split, merge and stay findable", "[plexdb.btree.paged]") {
+    using PartBTree = BTreePaged<VarlenKeyPolicy<>, FixedValuePolicy<16>, pager::WriteHandle>;
+    os::File pfile(os::file_tmp());
+    os::File pfile_wal{os::file_tmp()};
+    Pager    pager;
+    co_await create_test_pager(pager, pfile, pfile_wal, 4096_u64);
+
+    const U16 key_bytes = max_varlen_key_bytes(4096, 16);
+    REQUIRE(key_bytes >= 256);
+    constexpr U64 N   = 1200;
+    U64           rng = 0x9e3779b97f4a7c15;
+    auto          key = [&](U64 i, U8* out) {
+        rng = i * 0x9e3779b97f4a7c15 + 1;
+        for (U16 j = 0; j < key_bytes; j++) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            out[j] = U8(rng);
+        }
+    };
+    DynamicArray<U8> buf;
+    resize(buf, U64(key_bytes));
+    U8 value[16] = {};
+
+    pager::WriteTx tx     = co_await pager::begin_write(pager);
+    U64            header = co_await btree::create_paged(tx.handle, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+    PartBTree      t(tx.handle, header, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+    for (U64 i = 0; i < N; i++) {
+        key(i, buf.ptr);
+        co_await insert(t, TArrayView<const U8, U16>{buf.ptr, key_bytes}, TArrayView<const U8, U16>{value, 16});
+    }
+    REQUIRE(co_await btree::size(t) == N);
+    for (U64 i = 0; i < N; i += 2) {
+        key(i, buf.ptr);
+        co_await btree::remove(t, TArrayView<const U8, U16>{buf.ptr, key_bytes});
+    }
+    REQUIRE(co_await btree::size(t) == N / 2);
+    for (U64 i = 0; i < N; i++) {
+        key(i, buf.ptr);
+        U8   out[16];
+        U16  size  = 0;
+        bool found = co_await find(t, TArrayView<const U8, U16>{buf.ptr, key_bytes}, out, 16, &size);
+        CHECK(found == (i % 2 == 1));
+    }
+    co_await pager::commit(move(tx));
+    co_await close_test_pager(pager);
+}

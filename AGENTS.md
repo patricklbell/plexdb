@@ -13,8 +13,9 @@
 - Never reference specific tasks, fixes, callers, or changes in comments. No "added for X", "changed to Y", "round-trip:", "old/new path:", or any annotation that will rot as the code evolves.
 
 ## Coroutines
-- Suspend through `coroutine::Awaitable`, the primitives in `core/coroutine/sync.cppm` (`WaitQueue`, `Event`, `Mutex`), or `Task`/`Job`/`JobSet`/`when_all`, rather than a hand-written awaiter. A hand-written awaiter must suspend and resume through `Suspension` (`suspend`/`resumed`), otherwise Tracy captures break for every coroutine above it.
-- Wakes are deferred: `wake`, `wake_one`, `wake_all`, `set` and `unlock` only queue the coroutine, which runs later from the scheduler, never on the waker's stack. Store an operation's result where the waiting coroutine can read it (its own frame) before waking it, and do not rely on shared state still being valid when it runs. Waiting is Mesa-style: re-check the condition in a loop (`while (!ready) co_await wait(q);` or `wait_until`).
+- `core/coroutine/README.md` lists what to use when. Never write an awaiter by hand: wrap an external event in `coroutine::Awaitable`, which also keeps Tracy captures and async stacks correct.
+- To wait for several independent operations at once use `when_all`. Await one after the other when their order matters, e.g. writes that must reach the WAL in sequence.
+- Wakes are deferred: `wake`, `wake_one`, `wake_all`, `set` and `unlock` only queue the coroutine, which runs later from the scheduler, never on the waker's stack. Store an operation's result where the waiting coroutine can read it (its own frame) before waking it, and do not rely on shared state still being valid when it runs. Waiting is Mesa-style: re-check the condition in a loop (`while (!ready) co_await wait(q);`).
 - `Task` is lazy and only ever `co_await`ed. To run work alongside the caller, start it in a `Job` (`start`/`join`/`cancel`) or spawn it into a `JobSet` (`spawn`/`join_all`); nothing runs inside `start`/`spawn`. Join or cancel a `Job` before it is destroyed, and never cancel a job from inside its own task.
 - `coroutine::run` (or `aio::run` with an event loop) is the only bridge from plain code into coroutines: call it from plain code, never from inside a coroutine (it asserts when nested). Tests that need `co_await` use `PAGER_TEST_CASE`/`IO_TEST_CASE`; inside a test coroutine, `co_await settle()` lets everything already woken run. A test that starts a server (which runs its own event loop) is a plain `TEST_CASE` that does its async setup and teardown through `run_test_task`.
 - Coroutine parameters: the C++20 coroutine frame copies reference parameters as references (not their referents). A `const T&` parameter whose referent is a temporary will dangle after the first suspension point. Pass by value for any parameter whose address is captured or reinterpreted inside the coroutine body (e.g. as a byte span), or whenever the coroutine may outlive the call site.
@@ -26,12 +27,11 @@
 
 ## Architecture
 
-Module layers: `cql.parsers` → `cql.engine` (types, schema, key, iterator, statements, engine) → `cql.native`.
+Module layers: `cql.parsers` → `cql.engine` (see `cql/engine/README.md`) → `cql.native`.
 
 Non-obvious invariants:
 - Tables with clustering keys use a two-level BTree: the partition BTree value points to a per-partition clustering BTree root (plus an optional static row page). Tables without clustering keys store the row blob page directly in the partition BTree value.
 - Partition, clustering and index keys are compared per component (`clustering_compare::ClusteringKeyComparator`), not by `memcmp`. A partition key is its token followed by its columns. Any change to stored key or record layout must bump `schema::SCHEMA_FORMAT_VERSION`.
-- Frozen collection types (LIST, SET, MAP) are parsed and stored but treated identically to non-frozen counterparts; this is intentional.
 - Row count from `btree::size` is incorrect for filtered or range queries; always count from actual iteration.
 
 ## Guarantees
@@ -48,7 +48,9 @@ Non-obvious invariants:
 
 ## Testing
 - Tests use [Catch2](https://github.com/catchorg/Catch2/blob/devel/docs/). Create tests for your changes.
+- Before writing a test helper, look for one in core or a `test/` folder. Add a new one there if it is useful to other tests, or to core if it is useful outside them.
 - Additional test-file conventions (applied to `*.test.cpp`) are in `.github/instructions/tests.instructions.md`.
+- Test I/O failures by injecting them, not by waiting for them: the machine running the tests may never fail, or keep promises the API does not make. Cover every operation and every failure the API allows, through `core/test/sim_io` for files and a mock `tcp::Request` for connections. Randomized tests complement this and find combinations nobody listed; keep them, with their seed in the failure message.
 - Test executables: `build/core/core_tests`, `build/cql/cql_tests`, `build/resp/resp_tests`. Use `--skip-benchmarks` for normal runs.
 - Configure test builds with `-DPLEXDB_DEBUG=ON`, as CI does: without it `assert_true` checks are compiled out and debug-only tests skip.
 - **Server/client thread roles in integration tests:** Always run the server on the main test thread and the client on a background thread (`threads::launch`). Catch2 is built with `CATCH_CONFIG_THREAD_SAFE_ASSERTIONS`, so `CHECK`/`FAIL_CHECK`/`INFO` work from any thread, but a failing `REQUIRE`/`FAIL`/`SKIP` terminates the process off the main thread — the client uses only the `CHECK` family. The main thread also already has the scratch arena context equipped by `main.test.cpp`. Pattern: launch client thread → client calls `os::signal_notify_safe(interrupt)` when done → call `server::run(...)` on main thread (blocks until interrupt). See `resp/server/server.test.cpp` and `cql/native/native.test.cpp`.

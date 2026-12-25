@@ -56,14 +56,16 @@ export namespace cql::native {
     }
 
     namespace error_codes {
-        constexpr S32 SERVER_ERROR    = 0x0000;
-        constexpr S32 PROTOCOL_ERROR  = 0x000A;
-        constexpr S32 BAD_CREDENTIALS = 0x0100;
-        constexpr S32 SYNTAX_ERROR    = 0x2000;
-        constexpr S32 INVALID         = 0x2200;
-        constexpr S32 CONFIG_ERROR    = 0x2300;
-        constexpr S32 ALREADY_EXISTS  = 0x2400;
-        constexpr S32 UNPREPARED      = 0x2500;
+        constexpr S32 SERVER_ERROR     = 0x0000;
+        constexpr S32 PROTOCOL_ERROR   = 0x000A;
+        constexpr S32 BAD_CREDENTIALS  = 0x0100;
+        constexpr S32 SYNTAX_ERROR     = 0x2000;
+        constexpr S32 FUNCTION_FAILURE = 0x1400;
+        constexpr S32 UNAUTHORIZED     = 0x2100;
+        constexpr S32 INVALID          = 0x2200;
+        constexpr S32 CONFIG_ERROR     = 0x2300;
+        constexpr S32 ALREADY_EXISTS   = 0x2400;
+        constexpr S32 UNPREPARED       = 0x2500;
     }
 
     namespace event_types {
@@ -116,6 +118,14 @@ export namespace cql::native {
         constexpr S32 SET_KEYSPACE  = 0x0003;
         constexpr S32 PREPARED      = 0x0004;
         constexpr S32 SCHEMA_CHANGE = 0x0005;
+    }
+
+    // <metadata> flags of a ROWS or PREPARED result
+    namespace rows_flags {
+        constexpr S32 GLOBAL_TABLES_SPEC = 0x0001;
+        constexpr S32 HAS_MORE_PAGES     = 0x0002;
+        constexpr S32 NO_METADATA        = 0x0004;
+        constexpr S32 METADATA_CHANGED   = 0x0008;
     }
 
     namespace type_codes {
