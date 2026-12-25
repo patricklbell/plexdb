@@ -43,6 +43,12 @@ cat /tmp/cql_logs/server.log
 `skiplist.txt` gives the reason for every skipped test. Tests upstream marks `xfail` fail on ScyllaDB;
 run them with `PYTEST_ADDOPTS=--runxfail` to see what plexdb does.
 
+## Status badge
+
+Each push to master runs `status_matrix.py` on the pytest JUnit report and publishes the feature
+matrix and badge to the `cql-status` branch. Tests are grouped by module (`FEATURES` in the script).
+An `xfail` is listed separately and left out of the score; an `xpass` counts as a pass.
+
 ## Architecture
 
 ```
@@ -52,6 +58,7 @@ tools/cql/conformance_tests/
   util.py         ← Helper functions expected by upstream test porting layer
   nodetool.py     ← No-op shims for nodetool operations
   test_materialized_view.py ← The one helper upstream porting.py imports from it
+  status_matrix.py ← Turns the JUnit report into the feature matrix and badge
   pytest.ini      ← Minimal pytest config
   .gitignore      ← Ignores fetched tests, venv, pycache
 ```

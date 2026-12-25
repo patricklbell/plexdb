@@ -168,15 +168,41 @@ jobs:
 
   cql-conformance:
     needs: test
-    if: github.event_name == 'push'
     uses: ./.github/workflows/cql-conformance.yml
+
+  # The README badge reads badge.json from the cql-status branch and links to its matrix.
+  publish-cql-status:
+    needs: cql-conformance
+    # also publish when a mustpass test regresses
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.cql-conformance.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: publish-cql-status
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cql-conformance
+
+      - name: Publish to the cql-status branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/cql/conformance_tests/status_matrix.py cql-conformance.xml "$RUNNER_TEMP/out"
+          cat "$RUNNER_TEMP/out/README.md" >> "$GITHUB_STEP_SUMMARY"
+          cd "$RUNNER_TEMP/out"
+          git init -q -b cql-status
+          git add .
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
+            commit -qm "CQL conformance for $GITHUB_SHA"
+          git push -f "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" cql-status
 
   cql-driver-tests:
     needs: test
-    if: github.event_name == 'push'
     uses: ./.github/workflows/cql-driver-tests.yml
 
   keyvalue-conformance:
     needs: test
-    if: github.event_name == 'push'
     uses: ./.github/workflows/keyvalue-conformance.yml

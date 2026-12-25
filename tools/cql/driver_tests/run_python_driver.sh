@@ -98,6 +98,11 @@ fi
 
 # Resolve before the later `cd "$DRIVER_DIR"` so relative paths are relative
 # to the caller's invocation directory, not the driver checkout.
+if [ ! -x "$BINARY" ]; then
+    echo "error: server binary not found or not executable: $BINARY" >&2
+    exit 1
+fi
+BINARY="$(realpath "$BINARY")"
 [ -n "$MUSTPASS_FILE" ] && MUSTPASS_FILE="$(cd "$(dirname "$MUSTPASS_FILE")" && pwd)/$(basename "$MUSTPASS_FILE")"
 if [ -n "$OUTPUT_MUSTPASS" ]; then
     [[ "$OUTPUT_MUSTPASS" = /* ]] || OUTPUT_MUSTPASS="$ORIG_DIR/$OUTPUT_MUSTPASS"
@@ -191,6 +196,11 @@ start_server() {
     "$BINARY" "$DB_DIR/$name.db" --port "$PORT" --no-uring "$@" > "$DB_DIR/$name.log" 2>&1 &
     SERVER_PID=$!
     sleep 1
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        echo "error: server exited on startup:" >&2
+        cat "$DB_DIR/$name.log" >&2
+        return 1
+    fi
 }
 stop_server() {
     [ -n "$SERVER_PID" ] || return 0
@@ -249,7 +259,7 @@ run_pytest() {
     for test in "${ISOLATED_TESTS[@]}"; do
         deselect+=(--deselect "tests/integration/$test")
     done
-    start_server main
+    start_server main || return 1
     pytest_pass "tests/integration/${TEST_PATH}" --ignore="tests/integration/$AUTH_TESTS" "${deselect[@]}" || rc=$?
     for test in "${ISOLATED_TESTS[@]}"; do
         covers "$test" || continue
@@ -257,7 +267,7 @@ run_pytest() {
     done
     stop_server
     if covers "$AUTH_TESTS"; then
-        start_server auth --auth-file "$DB_DIR/credentials"
+        start_server auth --auth-file "$DB_DIR/credentials" || return 1
         pytest_extra_pass "tests/integration/$AUTH_TESTS" || rc=$?
         stop_server
     fi

@@ -57,6 +57,7 @@ jobs:
       - name: Run CQL conformance tests
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PYTEST_ADDOPTS: --junitxml=${{ github.workspace }}/build/cql-conformance.xml
         run: |
           set -o pipefail
           ARGS="-b build/cql/plexdb_cql_server -P 9042"
@@ -69,6 +70,13 @@ jobs:
             ARGS="$ARGS -t '${{ inputs.test_filter }}'"
           fi
           bash tools/cql/conformance_tests/run.sh $ARGS 2>&1 | tee "$RUNNER_TEMP/cql_test_output.txt"
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cql-conformance
+          path: build/cql-conformance.xml
 
       - name: Generate test summary
         if: always()
