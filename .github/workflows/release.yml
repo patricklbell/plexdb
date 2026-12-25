@@ -4,6 +4,14 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "existing tag to build and attach packages to"
+        required: true
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -19,6 +27,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
 
       - name: Install dependencies
         run: |
@@ -87,12 +97,12 @@ jobs:
 
       - name: Build RPM
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          # neither format takes a "-" as part of the version; "~" sorts a pre-release before its release
+          version="$(echo "${TAG#v}" | tr - '~')"
           topdir="$PWD/rpmbuild"
           mkdir -p "$topdir/SOURCES" "$topdir/BUILD" "$topdir/RPMS" "$topdir/SPECS" "$topdir/BUILDROOT"
           cp plexdb-cql-linux-${{ matrix.arch }}               "$topdir/SOURCES/plexdb_cql_server"
           cp plexdb-keyvalue-linux-${{ matrix.arch }}          "$topdir/SOURCES/plexdb_keyvalue_server"
-          cp libplexdb_otel_plugin-linux-${{ matrix.arch }}.so "$topdir/SOURCES/libplexdb_otel_plugin.so"
           rpmbuild -bb packaging/rpm/plexdb.spec \
             --define "_topdir $topdir" \
             --define "plexdb_version $version" \
@@ -126,7 +136,8 @@ jobs:
 
       - name: Build DEB
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          # neither format takes a "-" as part of the version; "~" sorts a pre-release before its release
+          version="$(echo "${TAG#v}" | tr - '~')"
           pkgroot="$PWD/pkgroot"
           mkdir -p "$pkgroot/DEBIAN" "$pkgroot/usr/bin" "$pkgroot/usr/lib/plexdb/plugins"
           install -m755 plexdb-cql-linux-${{ matrix.arch }}               "$pkgroot/usr/bin/plexdb_cql_server"
@@ -183,6 +194,7 @@ jobs:
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
           files: |
             plexdb-cql-linux-x64
             plexdb-keyvalue-linux-x64

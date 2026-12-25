@@ -4,6 +4,7 @@ Section: database
 Priority: optional
 Architecture: __ARCH__
 Maintainer: PlexDB release automation <noreply@plexdb>
+Depends: libc6, libstdc++6, liburing2
 Recommends: libcap2-bin
 Description: PlexDB CQL and key-value database server
  PlexDB CQL and key-value database server binaries.
