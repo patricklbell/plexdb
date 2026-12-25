@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 184" width="760" height="184" role="img" aria-label="cassandra-stress throughput and p99 latency">
+<style>
+text { font: 13px system-ui, sans-serif; fill: #666666 }
+.title { font-weight: 600; fill: #191919 }
+.value { fill: #191919 }
+.bg { fill: #ffffff }
+.axis { stroke: #c2c2c2 }
+.plexdb { fill: #257de0 }
+.cassandra { fill: #f47230 }
+@media (prefers-color-scheme: dark) {
+  text { fill: #9c9c9c }
+  .title, .value { fill: #efefef }
+  .bg { fill: #191919 }
+  .axis { stroke: #474747 }
+  .plexdb { fill: #338ced }
+  .cassandra { fill: #e76624 }
+}
+</style>
+<rect class="bg" width="760" height="184" rx="6"/>
+<rect class="plexdb" x="16" y="14" width="10" height="10" rx="2"/>
+<text x="32" y="24">PlexDB</text>
+<rect class="cassandra" x="106" y="14" width="10" height="10" rx="2"/>
+<text x="122" y="24">Cassandra</text>
+<text class="title" x="16" y="52">Throughput (ops/s, higher is better)</text>
+<text x="16" y="92.0">Write</text>
+<path class="plexdb" d="M60,68h12.3q4,0 4,4v10q0,4 -4,4h-12.3z"/>
+<text class="value" x="82.3" y="81.5">3,987</text>
+<path class="cassandra" d="M60,88h236.0q4,0 4,4v10q0,4 -4,4h-236.0z"/>
+<text class="value" x="306.0" y="101.5">58,616</text>
+<text x="16" y="150.0">Read</text>
+<path class="plexdb" d="M60,126h137.5q4,0 4,4v10q0,4 -4,4h-137.5z"/>
+<text class="value" x="207.5" y="139.5">34,562</text>
+<path class="cassandra" d="M60,146h201.0q4,0 4,4v10q0,4 -4,4h-201.0z"/>
+<text class="value" x="271.0" y="159.5">50,068</text>
+<line class="axis" x1="60" x2="60" y1="64" y2="170"/>
+<text class="title" x="386" y="52">p99 latency (ms, lower is better)</text>
+<text x="386" y="92.0">Write</text>
+<path class="plexdb" d="M430,68h236.0q4,0 4,4v10q0,4 -4,4h-236.0z"/>
+<text class="value" x="676.0" y="81.5">6.30</text>
+<path class="cassandra" d="M430,88h53.1q4,0 4,4v10q0,4 -4,4h-53.1z"/>
+<text class="value" x="493.1" y="101.5">1.50</text>
+<text x="386" y="150.0">Read</text>
+<path class="plexdb" d="M430,126h26.5q4,0 4,4v10q0,4 -4,4h-26.5z"/>
+<text class="value" x="466.5" y="139.5">0.80</text>
+<path class="cassandra" d="M430,146h57.0q4,0 4,4v10q0,4 -4,4h-57.0z"/>
+<text class="value" x="497.0" y="159.5">1.60</text>
+<line class="axis" x1="430" x2="430" y1="64" y2="170"/>
+</svg>
