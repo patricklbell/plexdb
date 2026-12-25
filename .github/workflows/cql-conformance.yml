@@ -56,7 +56,6 @@ jobs:
 
       - name: Run CQL conformance tests
         env:
-          GITHUB_TOKEN: ${{ github.token }}
           PYTEST_ADDOPTS: --junitxml=${{ github.workspace }}/build/cql-conformance.xml
         run: |
           set -o pipefail

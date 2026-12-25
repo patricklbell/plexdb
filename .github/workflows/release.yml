@@ -77,11 +77,13 @@ jobs:
     strategy:
       matrix:
         include:
-          - arch: x64
+          - runner: ubuntu-24.04
+            arch: x64
             rpm_arch: x86_64
-          - arch: arm64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
             rpm_arch: aarch64
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     container: fedora:40
 
     steps:

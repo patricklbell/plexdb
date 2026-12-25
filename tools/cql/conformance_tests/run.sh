@@ -134,44 +134,33 @@ TESTS_DIR="$SCRIPT_DIR/scylla_cql_tests"
 STAMP="$TESTS_DIR/.ref"
 
 fetch_tests() {
-    local ref="$1"
-    local api_url="https://api.github.com/repos/scylladb/scylladb/git/trees/${ref}?recursive=1"
-    local base_url="https://raw.githubusercontent.com/scylladb/scylladb/${ref}"
+    local ref="$1" clone="$SCRIPT_DIR/scylla_clone" attempt
+    local path="test/cqlpy/cassandra_tests"
 
     echo "Fetching ScyllaDB CQL tests (ref: ${ref})..."
-    rm -rf "$TESTS_DIR"
-    mkdir -p "$TESTS_DIR/cassandra_tests"
+    rm -rf "$TESTS_DIR" "$clone"
+    mkdir -p "$TESTS_DIR"
 
-    # Mirror the ENTIRE upstream test/cqlpy/cassandra_tests/ tree (root files,
-    # functions/, validation/operations/, validation/entities/, __init__.py's)
-    # instead of hardcoding a file list. Relative imports in upstream files
-    # (from .porting import *, from ...porting import *) depend on the exact
-    # nesting depth, so mirroring 1:1 is what keeps them resolvable -- and it
-    # means new upstream files show up automatically on the next fetch.
-    python3 - "$api_url" "$base_url" "$TESTS_DIR/cassandra_tests" <<'PYEOF2'
-import json, os, sys, urllib.request
-
-api_url, base_url, dest = sys.argv[1], sys.argv[2], sys.argv[3]
-prefix = "test/cqlpy/cassandra_tests/"
-
-# unauthenticated API calls share a small per-IP limit, which CI runners exhaust
-headers = {"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}"} if os.environ.get("GITHUB_TOKEN") else {}
-with urllib.request.urlopen(urllib.request.Request(api_url, headers=headers)) as r:
-    tree = json.load(r)["tree"]
-
-paths = sorted(
-    t["path"] for t in tree
-    if t["type"] == "blob" and t["path"].startswith(prefix)
-    and not t["path"].endswith("/README")
-)
-for path in paths:
-    rel = path[len(prefix):]
-    out = os.path.join(dest, rel)
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    urllib.request.urlretrieve(f"{base_url}/{path}", out)
-
-print(f"Mirrored {len(paths)} files from upstream cassandra_tests/")
-PYEOF2
+    # Mirror the ENTIRE upstream directory instead of hardcoding a file list: relative
+    # imports in upstream files (from .porting import *, from ...porting import *) depend
+    # on the exact nesting depth, and new upstream files show up on the next fetch.
+    # A blobless fetch and sparse checkout download only this directory, in a single batch.
+    git init -q "$clone"
+    git -C "$clone" remote add origin https://github.com/scylladb/scylladb.git
+    git -C "$clone" sparse-checkout set "$path"
+    for attempt in 1 2 3 4; do
+        if git -C "$clone" fetch -q --depth 1 --filter=blob:none origin "$ref" &&
+            git -C "$clone" checkout -q FETCH_HEAD; then
+            break
+        fi
+        if [ "$attempt" = 4 ]; then
+            echo "error: could not fetch the ScyllaDB tests" >&2
+            exit 1
+        fi
+        sleep $((attempt * 10))
+    done
+    mv "$clone/$path" "$TESTS_DIR/cassandra_tests"
+    rm -rf "$clone"
 
     # __init__.py for the parent package (test.cqlpy equivalent -- upstream
     # has no file at this level since it's above cassandra_tests/)
