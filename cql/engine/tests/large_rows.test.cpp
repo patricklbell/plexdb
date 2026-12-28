@@ -48,3 +48,45 @@ TEST_CASE("a column added after a row was written reads as null", "[cql.engine][
     exec(d, "UPDATE ks.t SET b = 3 WHERE k = 1;");
     CHECK(select_text(d, "SELECT k, a, b FROM ks.t;") == "1, 2, 3");
 }
+
+TEST_CASE("a row found by key and by index stays whole as its size changes", "[cql.engine][large_rows]") {
+    Database d;
+    create_keyspace(d);
+    bool clustered = GENERATE(false, true);
+    CAPTURE(clustered);
+    exec(d, clustered ? "CREATE TABLE ks.t (k int, c int, s text STATIC, a text, b int, PRIMARY KEY (k, c));" : "CREATE TABLE ks.t (k int PRIMARY KEY, c int, s text, a text, b int);");
+    exec(d, "CREATE INDEX ON ks.t (b);");
+
+    auto text = [](U64 size) {
+        return AutoString8('x', size);
+    };
+    auto row = [&](int k) {
+        return AutoString8(" WHERE k = ") + plexdb::to_str(S64(k)) + (clustered ? " AND c = 1;" : ";");
+    };
+    constexpr int ROWS = 20;
+    for (int k = 0; k < ROWS; k++) {
+        exec(d, AutoString8("INSERT INTO ks.t (k, c, a, b) VALUES (") + plexdb::to_str(S64(k)) + ", 1, 'x', 7);");
+    }
+
+    // small, just under and over a quarter page, and over a page, in both directions
+    for (U64 size : {10, 1200, 30, 900, 1000, 1100, 5000, 9000, 1, 5000}) {
+        CAPTURE(size);
+        for (int k = 0; k < ROWS; k += 2) {
+            exec(d, AutoString8("UPDATE ks.t SET a = '") + text(size) + "'" + row(k));
+        }
+        for (int k = 0; k < ROWS; k++) {
+            AutoString8 expected = AutoString8("7, ") + text(k % 2 == 0 ? size : 1);
+            CHECK(select_text(d, AutoString8("SELECT b, a FROM ks.t") + row(k)) == expected);
+        }
+        CHECK(select(d, "SELECT a FROM ks.t WHERE b = 7;").rows.length == ROWS);
+        CHECK(select(d, AutoString8("SELECT k FROM ks.t WHERE b = 7 AND a = '") + text(size) + "' ALLOW FILTERING;").rows.length == (size == 1 ? ROWS : ROWS / 2));
+    }
+
+    exec(d, AutoString8("UPDATE ks.t SET b = 8") + row(0));
+    CHECK(select_text(d, "SELECT k, a FROM ks.t WHERE b = 8;") == AutoString8("0, ") + text(5000));
+    exec(d, AutoString8("DELETE FROM ks.t") + row(0));
+    exec(d, AutoString8("DELETE FROM ks.t") + row(1));
+    CHECK(select(d, "SELECT k FROM ks.t WHERE b = 8;").rows.length == 0);
+    CHECK(select(d, "SELECT k FROM ks.t WHERE b = 7;").rows.length == ROWS - 2);
+    CHECK(select(d, "SELECT k FROM ks.t;").rows.length == ROWS - 2);
+}

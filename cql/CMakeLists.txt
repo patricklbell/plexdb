@@ -108,6 +108,7 @@ target_sources(plexdb_cql
             engine/execute/generated_tables.cppm
             engine/storage/row_store.cppm
             engine/storage/clustering_compare.cppm
+            engine/storage/records.cppm
             engine/storage/row_iterator.cppm
             engine/storage/locator.cppm
             engine/storage/io.codec.cppm
@@ -189,6 +190,7 @@ target_sources(plexdb_cql
         engine/execute/generated_tables.cpp
         engine/storage/row_store.cpp
         engine/storage/clustering_compare.cpp
+        engine/storage/records.cpp
         engine/storage/row_iterator.cpp
         engine/storage/io.codec.cpp
         engine/storage/io.evaluator.cpp

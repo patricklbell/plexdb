@@ -55,4 +55,6 @@ export namespace cql::key {
     DynamicArray<ColumnValue> decode_clustering(const schema::Table& tbl, TArrayView<const U8, U16> key_bytes);
     // The partition-key columns of an encode_partition_key result, in key order.
     DynamicArray<ColumnValue> decode_partition_key(const schema::Table& tbl, TArrayView<const U8, U16> key_bytes);
+    // sets the slots of the key columns in `values`, one per table slot; an empty key sets none
+    void fill_key_slots(const schema::Table& tbl, TArrayView<const U8, U16> pk_bytes, TArrayView<const U8, U16> ck_bytes, DynamicArray<ColumnValue>& values);
 }

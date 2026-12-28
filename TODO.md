@@ -1,16 +1,8 @@
-- Pack small rows and trees into shared pages. Every row, static row and tree takes whole pages, so
-  most of each is unused. The cost is in the page cache (it counts pages), the db file, the WAL
+- Pack small trees into shared pages. Every tree takes whole pages, so most of a small partition's
+  are unused. The cost is in the page cache (it counts pages), the db file, the WAL
   (whole-page frames) and checkpoints.
-    - Measured: `cassandra-stress` with 400k rows of a few hundred bytes at most fills a 1.7 GB db
-      file. The default cache of 65536 pages holds a sixth of the rows; a cache that holds them all
-      raises random reads from 11.7k to 20k/s and cuts server CPU per read from 95 to 53 us.
-    - Rows: each is a `blob::create_paged_dynamic` page of its own
-      (`cql/engine/storage/rows.cpp`). Either store small rows inline as B-tree leaf values, with
-      large ones overflowing to a blob, or put rows in slotted heap pages addressed by (page, slot).
-      Inline saves the extra page read per row, but puts fewer rows in a leaf and moves rows on
-      splits, which index entries that point at a row's page must follow.
     - Partitions with clustering keys: each has a B-tree of its own with a header page and a root
-      page, so a partition of one row takes three pages. Keep the header beside the partition entry,
+      page, so a partition of one row takes two pages. Keep the header beside the partition entry,
       and small partitions inline.
     - Varlen internal nodes: the child array is sized for 1-byte keys and wastes most of the page;
       store children beside their keys.

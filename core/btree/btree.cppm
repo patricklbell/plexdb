@@ -21,7 +21,7 @@ export namespace plexdb::btree {
     using plexdb::btree::max_varlen_key_bytes;
 
     // ========================================================================
-    // Iterator<BT, T> — T is the value type returned by operator*
+    // Iterator<BT, T> — T is the value type returned by operator*, a byte view for the stored bytes
     // ========================================================================
     template<BTree BT, typename T>
     struct Iterator {
@@ -44,9 +44,13 @@ export namespace plexdb::btree {
 
         T operator*() const {
             auto v = leaf_value_const(impl.leaf, impl.node_size, impl.kp, impl.vp, impl.idx);
-            T    val;
-            os::memory_copy(&val, v.ptr, sizeof(T));
-            return val;
+            if constexpr (SameAs<T, TArrayView<const U8, U16>>) {
+                return v;
+            } else {
+                T val;
+                os::memory_copy(&val, v.ptr, sizeof(T));
+                return val;
+            }
         }
 
         BTreeKeyType<BT> key() const {
@@ -70,6 +74,7 @@ export namespace plexdb::btree {
     template<BTree BT>
     coroutine::Task<bool> update(BT& t, BTreeKeyType<BT> key, TArrayView<const U8, U16> value) {
         if (Search<true> s = co_await search_impl<true>(t, key)) {
+            assert_true(value.length <= s.value_length, "an update keeps the value's size");
             os::memory_copy(s.value, value.ptr, value.length);
             co_return true;
         }
@@ -87,6 +92,26 @@ export namespace plexdb::btree {
             co_return true;
         }
         co_return false;
+    }
+
+    // an entry as its leaf stores it, valid until the tree is next written
+    template<BTree BT>
+    struct Entry {
+        BTreeKeyType<BT>          key;
+        TArrayView<const U8, U16> value;
+    };
+
+    template<BTree BT>
+    coroutine::Task<Optional<Entry<BT>>> find_entry(BT& t, BTreeKeyType<BT> key) {
+        Search<false> s = co_await search_impl<false>(t, key);
+        if (!s) {
+            co_return Optional<Entry<BT>>{};
+        }
+        auto kp     = key_policy(t);
+        auto stored = leaf_get_key_bytes(s.leaf, node_size(t), kp, value_policy(t), s.idx);
+        co_return Entry<BT>{
+            .key = read_key(kp, stored.ptr, stored.length), .value = {s.value, s.value_length}
+        };
     }
 
     // ========================================================================

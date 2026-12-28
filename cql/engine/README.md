@@ -58,6 +58,22 @@ A built-in table is either *stored* (a B-tree, like any user table) or *generate
 schema and node on each read by `execute/generated_tables`, then sorted and filtered by key like a
 stored table's. No built-in keyspace accepts DDL or DML.
 
+## Where rows live
+
+A table is a tree of partitions, and each of its indexes is a tree. All map a typed key to a
+*record* (`storage/records`):
+
+| Tree                     | Key                                      | Record                                        |
+|--------------------------|------------------------------------------|-----------------------------------------------|
+| partitions               | token, partition key                     | the row, or for a table with clustering keys the page of the partition's clustering tree, then its static cells |
+| clustering, per partition | clustering key                          | the row                                       |
+| index                    | value, token, partition key, clustering key | empty: a hit looks the row up by its key   |
+| deletions                | token, partition key                     | the partition's deletions, which reads never see |
+
+A record lies in its leaf beside its key, so reading a small row reads no further page. One that
+would take more than a quarter of a page with its key goes to a blob instead, and the leaf holds
+the blob's page. Key columns are stored only in the keys.
+
 ## Reloading what a DDL changed
 
 A DDL writes its rows and marks what it changed in `store::Changes`; `store::refresh` reloads only

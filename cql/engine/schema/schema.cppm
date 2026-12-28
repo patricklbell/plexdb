@@ -1,3 +1,6 @@
+module;
+#include <coroutine>
+
 export module cql.engine.schema;
 
 import plexdb.base;
@@ -6,6 +9,7 @@ import plexdb.dynamic.shared;
 import plexdb.dynamic.shared_list;
 import plexdb.pager;
 import plexdb.btree;
+import plexdb.coroutine;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
@@ -18,52 +22,21 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 export namespace cql::schema {
-#pragma pack(push, 1)
-    struct PartitionEntry {
-        // if (table has clustering keys) then (clustering btree page) else (row blob page)
-        U64 data_page;
-        // if (this partition contains static columns) then (static row blob page) else (0)
-        U64 static_page;
-    };
-    static_assert(sizeof(PartitionEntry) == 16);
-#pragma pack(pop)
-
     // Keys of typed components compared per component; used by the partition, clustering and
     // index BTrees
     using ClusteringKeyPolicy = btree::VarlenKeyPolicy<NumericLimits<U16>::max(), clustering_compare::ClusteringKeyComparator>;
 
-    // Outer partition BTree: [bigint: Murmur3 token] ++ [partition-key columns] → PartitionEntry.
-    // Ordered by token, then key, as Cassandra orders partitions; see key::encode_partition_key.
-    // Each tree is read or written through the handle type `H`.
+    // Every tree of a table and its indexes maps a key to a record, read and written through
+    // cql.engine.storage.records. `H` is the handle the tree is accessed through.
+    //   partitions  partition key → the row, or in a table with clustering keys the page of the
+    //               partition's clustering tree and its static cells
+    //   clustering  clustering key → the row
+    //   index       index key → nothing: the key holds the row's
+    //   deletions   partition key → the partition's deletions, kept apart from its live rows so
+    //               that reads never see them
+    // A partition key is ordered by its token, then its columns; see key::encode_partition_key.
     template<pager::Handle H>
-    using PartitionBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(PartitionEntry)>, H>;
-
-    // Inner clustering BTree: ck_bytes → row_page (U64)
-    template<pager::Handle H>
-    using ClusteringBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>, H>;
-
-#pragma pack(push, 1)
-    // static_page/row_page of the indexed row, captured at index-entry-write time so a hit
-    // jumps straight to the row without re-walking the partition/clustering BTrees. row_page
-    // is 0 for an entry keyed off a static column (no single row owns the value).
-    struct IndexEntry {
-        U64 static_page;
-        U64 row_page;
-    };
-    static_assert(sizeof(IndexEntry) == 16);
-#pragma pack(pop)
-
-    // Secondary index BTree: index_key → IndexEntry. Same key policy shape as
-    // ClusteringBTree — an index key is a longer sequence of typed components (indexed
-    // value, then partition token, then pk columns, then ck columns; see Index::key_specs)
-    // using the identical wire encoding and comparator.
-    template<pager::Handle H>
-    using IndexBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(IndexEntry)>, H>;
-
-    // Deletions BTree: partition key → the page of a blob holding the partition's deletions, kept
-    // apart from its live rows so that reads never see them.
-    template<pager::Handle H>
-    using DeletionsBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>, H>;
+    using RecordBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::VarlenValuePolicy<>, H>;
 }
 
 // ============================================================================
@@ -71,7 +44,7 @@ export namespace cql::schema {
 // ============================================================================
 export namespace cql::schema {
     // The layout of stored keys, rows and schema rows.
-    constexpr U64 SCHEMA_FORMAT_VERSION = 9;
+    constexpr U64 SCHEMA_FORMAT_VERSION = 10;
 
     enum class KeyKind : U8 {
         None = 0,
@@ -222,13 +195,17 @@ export namespace cql::schema {
     void put_table(Keyspace& keyspace, Table table);
     void remove_table(Keyspace& keyspace, String8 name);
 
-    // the table's partition BTree accessed through `tx`
+    // the trees of a table and its indexes, accessed through `tx`
     template<pager::Handle H>
-    PartitionBTree<H> partition_btree(const Table& tbl, H tx);
+    RecordBTree<H> partition_btree(const Table& tbl, H tx);
     template<pager::Handle H>
-    IndexBTree<H> index_btree(const Index& idx, H tx);
+    RecordBTree<H> clustering_btree(const Table& tbl, H tx, U64 page);
     template<pager::Handle H>
-    DeletionsBTree<H> deletions_btree(const Table& tbl, H tx);
+    RecordBTree<H> index_btree(const Index& idx, H tx);
+    template<pager::Handle H>
+    RecordBTree<H> deletions_btree(const Table& tbl, H tx);
+    // the page of an empty one
+    coroutine::Task<U64> create_btree(pager::WriteHandle tx);
 
     bool                has_clustering_keys(const Table& tbl);
     bool                has_counters(const Table& tbl);

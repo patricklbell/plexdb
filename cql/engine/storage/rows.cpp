@@ -5,7 +5,6 @@ module;
 
 module cql.engine.storage.rows;
 
-import plexdb.blob;
 import plexdb.btree;
 import plexdb.btree.types;
 import plexdb.os;
@@ -72,12 +71,6 @@ namespace cql::engine {
         return header;
     }
 
-    static void take_pk_preamble(const U8*& p, const schema::Table* tbl, cells::Row& row) {
-        for (U64 slot : tbl->partition_key_col_indices) {
-            row.values[slot] = take_value(p, tbl->cols[slot].type);
-        }
-    }
-
     static void clear_slots(cells::Row& row, U64 column_count) {
         resize(row.values, column_count);
         resize(row.cells, column_count);
@@ -92,47 +85,49 @@ namespace cql::engine {
     }
 
     coroutine::Task<io::RowHeader> read_row(
-        pager::ReadHandle tx, const schema::Table* tbl, const RowLocation& at, S64 now_ms, cells::Row& row, bool with_elements
+        pager::ReadHandle tx, const schema::Table* tbl, const RowSource& source, S64 now_ms, cells::Row& row, bool with_elements
     ) {
         clear_slots(row, tbl->cols.length);
-        DynamicArray<ColumnValue> clustering = key::decode_clustering(*tbl, at.clustering);
-        for (U64 i = 0; i < clustering.length; i++) {
-            row.values[tbl->clustering_key_col_indices[i]] = move(clustering[i]);
-        }
+        key::fill_key_slots(*tbl, source.partition_key, source.clustering_key, row.values);
         DynamicArray<U8> buffer;
-        if (at.static_page != 0) {
-            TArrayView<const U8> bytes = co_await blob::read_all(tx, at.static_page, buffer);
-            const U8*            p     = bytes.ptr;
-            take_pk_preamble(p, tbl, row);
-            // @note a partition without static cells stores only its key
+        if (source.partition.length > 0) {
+            TArrayView<const U8> bytes = co_await load_record(tx, source.partition, buffer);
+            const U8*            p     = bytes.ptr + sizeof(U64);
+            // @note a partition without static cells stores none of the rest
             if (p < bytes.ptr + bytes.length) {
                 take_row_cells(p, tbl, now_ms, row, with_elements);
             }
         }
-        if (at.row_page == 0) {
+        if (source.row.length == 0) {
             co_return io::RowHeader{};
         }
-        TArrayView<const U8> bytes = co_await blob::read_all(tx, at.row_page, buffer);
-        const U8*            p     = bytes.ptr;
-        if (!schema::has_clustering_keys(*tbl)) {
-            take_pk_preamble(p, tbl, row);
-        }
+        const U8* p = (co_await load_record(tx, source.row, buffer)).ptr;
         co_return take_row_cells(p, tbl, now_ms, row, with_elements);
     }
 
-    coroutine::Task<io::RowHeader> read_row_header(pager::ReadHandle tx, const schema::Table* tbl, const RowLocation& at) {
-        if (at.row_page == 0) {
+    coroutine::Task<io::RowHeader> read_row_header(pager::ReadHandle tx, const RowSource& source) {
+        if (source.row.length == 0) {
             co_return io::RowHeader{};
         }
-        // @note the key before the header is at most a quarter page, so both lie in the first page
-        blob::Head first = co_await blob::head(tx, at.row_page);
-        const U8*  p     = first.bytes.ptr;
-        if (!schema::has_clustering_keys(*tbl)) {
-            for (U64 slot : tbl->partition_key_col_indices) {
-                p += codec::stored_size(p, tbl->cols[slot].type);
-            }
-        }
+        const U8* p = (co_await load_record_head(tx, source.row)).ptr;
         co_return io::take_row_header(p);
+    }
+
+    coroutine::Task<RowSource> find_row(pager::ReadHandle tx, const schema::Table& tbl, KeyView partition_key, KeyView clustering_key) {
+        auto         partitions = schema::partition_btree(tbl, tx);
+        StoredRecord partition  = co_await find_record(partitions, partition_key);
+        if (partition.length == 0) {
+            co_return RowSource{};
+        }
+        if (!schema::has_clustering_keys(tbl)) {
+            co_return RowSource{.partition_key = partition_key, .row = partition};
+        }
+        RowSource source{.partition_key = partition_key, .clustering_key = clustering_key, .partition = partition};
+        if (clustering_key.length > 0) {
+            auto rows  = schema::clustering_btree(tbl, tx, co_await clustering_page(tx, partition));
+            source.row = co_await find_record(rows, clustering_key);
+        }
+        co_return source;
     }
 
     bool is_regular_slot(const schema::Table* tbl, U64 slot) {
@@ -152,34 +147,6 @@ namespace cql::engine {
             }
         }
         return slots;
-    }
-
-    coroutine::Task<U64> write_blob_in_place(pager::WriteHandle tx, U64 existing_page, const U8* data, U64 length) {
-        if (existing_page == 0) {
-            U64                                        page = co_await blob::create_paged_dynamic(tx);
-            blob::BlobDynamicPaged<pager::WriteHandle> b;
-            co_await blob::load(b, tx, page);
-            co_await blob::insert(b, data, length);
-            co_return page;
-        }
-        blob::BlobDynamicPaged<pager::WriteHandle> b;
-        co_await blob::load(b, tx, existing_page);
-        co_await blob::resize(b, length);
-        co_await blob::update(b, data, length, 0);
-        co_return existing_page;
-    }
-
-    coroutine::Task<void> remove_blob(pager::WriteHandle tx, U64 page) {
-        blob::BlobDynamicPaged<pager::WriteHandle> b;
-        co_await blob::load(b, tx, page);
-        co_await blob::remove(b);
-    }
-
-    void write_pk_preamble(DynamicArray<U8>& out, const schema::Table* tbl, const DynamicArray<ColumnValue>& values) {
-        for (U64 pk_ci : tbl->partition_key_col_indices) {
-            assert_true(pk_ci < values.length && !type_matches_tag<Null>(values[pk_ci]), "partition-key columns must already be populated to write the pk preamble");
-            io::write_column_value(out, values[pk_ci], tbl->cols[pk_ci].type);
-        }
     }
 
     void write_row_cells(DynamicArray<U8>& out, const schema::Table* tbl, const cells::Row& row, const io::RowHeader& header, bool (*stored)(const schema::Table*, U64)) {
@@ -205,28 +172,25 @@ namespace cql::engine {
         }
     }
 
-    coroutine::Task<U64> write_row_blob(pager::WriteHandle tx, const schema::Table* tbl, const cells::Row& row, const io::RowHeader& header, U64 existing_page) {
-        DynamicArray<U8> buf;
-        // @note tables without a clustering key have exactly one row blob per partition and no
-        // static columns, so the partition key goes here rather than in a separate static page
-        if (!schema::has_clustering_keys(*tbl)) {
-            write_pk_preamble(buf, tbl, row.values);
-        }
-        write_row_cells(buf, tbl, row, header, is_regular_slot);
-        co_return co_await write_blob_in_place(tx, existing_page, buf.ptr, buf.length);
+    DynamicArray<U8> encode_row(const schema::Table* tbl, const cells::Row& row, const io::RowHeader& header) {
+        DynamicArray<U8> out;
+        write_row_cells(out, tbl, row, header, is_regular_slot);
+        return out;
     }
 
-    coroutine::Task<void> rewrite_static(pager::WriteHandle tx, schema::PartitionEntry& entry, const schema::Table* tbl, const cells::Row& row) {
+    DynamicArray<U8> encode_partition(const schema::Table* tbl, U64 clustering_page, const cells::Row& row) {
+        DynamicArray<U8> out;
+        resize(out, sizeof(clustering_page));
+        os::memory_copy(out.ptr, &clustering_page, sizeof(clustering_page));
         bool any_static = false;
-        for (U64 si = 0; si < row.cells.length && si < tbl->cols.length; si++) {
-            any_static = any_static || (cells::is_written(row.cells[si]) && is_static_slot(tbl, si));
+        // @note a dropped column keeps the cells written after its drop
+        for (U64 slot = 0; slot < tbl->cols.length; slot++) {
+            any_static = any_static || (is_static_slot(tbl, slot) && cells::is_written(row.cells[slot]));
         }
-        DynamicArray<U8> buf;
-        write_pk_preamble(buf, tbl, row.values);
         if (any_static) {
-            write_row_cells(buf, tbl, row, io::RowHeader{}, is_static_slot);
+            write_row_cells(out, tbl, row, io::RowHeader{}, is_static_slot);
         }
-        entry.static_page = co_await write_blob_in_place(tx, entry.static_page, buf.ptr, buf.length);
+        return out;
     }
 
     coroutine::Task<RowRange> create_table_range_it(
@@ -239,13 +203,13 @@ namespace cql::engine {
         start.reverse_clustering = reverse_clustering;
         start.single_partition   = partitions.is_equality;
         if (partitions.is_equality) {
-            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::RequireEquality>(start.partition_btree, partitions.begin);
+            start.partition_it = co_await btree::find_it<StoredRecord, SearchStrategy::RequireEquality>(start.partition_btree, partitions.begin);
         } else if (!partitions.has_begin) {
-            start.partition_it = co_await btree::begin<schema::PartitionEntry>(start.partition_btree);
+            start.partition_it = co_await btree::begin<StoredRecord>(start.partition_btree);
         } else if (partitions.begin_inclusive) {
-            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::FirstGreaterEqual>(start.partition_btree, partitions.begin);
+            start.partition_it = co_await btree::find_it<StoredRecord, SearchStrategy::FirstGreaterEqual>(start.partition_btree, partitions.begin);
         } else {
-            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::FirstGreater>(start.partition_btree, partitions.begin);
+            start.partition_it = co_await btree::find_it<StoredRecord, SearchStrategy::FirstGreater>(start.partition_btree, partitions.begin);
         }
         assert_true(partitions.is_equality || !partitions.has_end, "partitions are read by name or to the last");
         co_await find_first_row(start, stop);

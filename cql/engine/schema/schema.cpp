@@ -1,4 +1,5 @@
 module;
+#include <coroutine>
 #include <plexdb/macros/macros.h>
 
 module cql.engine.schema;
@@ -276,37 +277,46 @@ namespace cql::schema {
         };
     }
 
-    template<pager::Handle H>
-    PartitionBTree<H> partition_btree(const Table& tbl, H tx) {
-        ClusteringKeyPolicy policy{
+    static ClusteringKeyPolicy make_partition_key_policy(const Table& tbl) {
+        return ClusteringKeyPolicy{
             clustering_compare::ClusteringKeyComparator{
                 TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.partition_key_specs.ptr, tbl.partition_key_specs.length)
             }
         };
-        return PartitionBTree<H>{tx, tbl.partition_page, policy, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}};
     }
 
     template<pager::Handle H>
-    IndexBTree<H> index_btree(const Index& idx, H tx) {
-        return IndexBTree<H>{tx, idx.btree_page, make_index_key_policy(idx), btree::FixedValuePolicy<sizeof(IndexEntry)>{}};
+    RecordBTree<H> partition_btree(const Table& tbl, H tx) {
+        return {tx, tbl.partition_page, make_partition_key_policy(tbl), btree::VarlenValuePolicy<>{}};
     }
 
     template<pager::Handle H>
-    DeletionsBTree<H> deletions_btree(const Table& tbl, H tx) {
-        ClusteringKeyPolicy policy{
-            clustering_compare::ClusteringKeyComparator{
-                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.partition_key_specs.ptr, tbl.partition_key_specs.length)
-            }
-        };
-        return DeletionsBTree<H>{tx, tbl.deletions_page, policy, btree::FixedValuePolicy<sizeof(U64)>{}};
+    RecordBTree<H> clustering_btree(const Table& tbl, H tx, U64 page) {
+        return {tx, page, make_clustering_key_policy(tbl), btree::VarlenValuePolicy<>{}};
     }
 
-    template DeletionsBTree<pager::ReadHandle>  deletions_btree(const Table&, pager::ReadHandle);
-    template DeletionsBTree<pager::WriteHandle> deletions_btree(const Table&, pager::WriteHandle);
-    template PartitionBTree<pager::ReadHandle>  partition_btree(const Table&, pager::ReadHandle);
-    template PartitionBTree<pager::WriteHandle> partition_btree(const Table&, pager::WriteHandle);
-    template IndexBTree<pager::ReadHandle>      index_btree(const Index&, pager::ReadHandle);
-    template IndexBTree<pager::WriteHandle>     index_btree(const Index&, pager::WriteHandle);
+    template<pager::Handle H>
+    RecordBTree<H> index_btree(const Index& idx, H tx) {
+        return {tx, idx.btree_page, make_index_key_policy(idx), btree::VarlenValuePolicy<>{}};
+    }
+
+    template<pager::Handle H>
+    RecordBTree<H> deletions_btree(const Table& tbl, H tx) {
+        return {tx, tbl.deletions_page, make_partition_key_policy(tbl), btree::VarlenValuePolicy<>{}};
+    }
+
+    template RecordBTree<pager::ReadHandle>  partition_btree(const Table&, pager::ReadHandle);
+    template RecordBTree<pager::WriteHandle> partition_btree(const Table&, pager::WriteHandle);
+    template RecordBTree<pager::ReadHandle>  clustering_btree(const Table&, pager::ReadHandle, U64);
+    template RecordBTree<pager::WriteHandle> clustering_btree(const Table&, pager::WriteHandle, U64);
+    template RecordBTree<pager::ReadHandle>  index_btree(const Index&, pager::ReadHandle);
+    template RecordBTree<pager::WriteHandle> index_btree(const Index&, pager::WriteHandle);
+    template RecordBTree<pager::ReadHandle>  deletions_btree(const Table&, pager::ReadHandle);
+    template RecordBTree<pager::WriteHandle> deletions_btree(const Table&, pager::WriteHandle);
+
+    coroutine::Task<U64> create_btree(pager::WriteHandle tx) {
+        co_return co_await btree::create_paged(tx, ClusteringKeyPolicy{}, btree::VarlenValuePolicy<>{});
+    }
 }
 
 namespace cql::schema {

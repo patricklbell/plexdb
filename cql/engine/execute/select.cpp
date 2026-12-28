@@ -480,9 +480,12 @@ namespace cql::engine {
     // Each source reads live rows into `row` and hands them to the pipeline until it is exhausted
     // or the pipeline wants no more.
 
-    // false when the row at `at` has expired
-    static coroutine::Task<bool> read_if_live(pager::ReadHandle tx, RowLocation at, const SelectPipeline& p, StoredRow& row) {
-        io::RowHeader header = p.reads_values ? co_await read_row(tx, p.table, at, p.now_unix_ms, row.row) : co_await read_row_header(tx, p.table, at);
+    // false when the row is not there or has expired
+    static coroutine::Task<bool> read_if_live(pager::ReadHandle tx, const RowSource& source, const SelectPipeline& p, StoredRow& row) {
+        if (source.row.length == 0 && source.partition.length == 0) {
+            co_return false;
+        }
+        io::RowHeader header = p.reads_values ? co_await read_row(tx, p.table, source, p.now_unix_ms, row.row) : co_await read_row_header(tx, source);
         co_return !io::row_is_expired(header, p.now_unix_ms);
     }
 
@@ -493,7 +496,7 @@ namespace cql::engine {
             resize(row.clustering_key, U64(ck.length));
             os::memory_copy(row.clustering_key.ptr, ck.ptr, ck.length);
         }
-        co_return co_await read_if_live(it.tx, row_location(it), p, row);
+        co_return co_await read_if_live(it.tx, row_source(it), p, row);
     }
 
     static DynamicArray<U8> copy_bytes(TArrayView<const U8, U16> bytes) {
@@ -613,24 +616,6 @@ namespace cql::engine {
         co_await scan_range(co_await create_table_range_it(tx, tbl, partitions, locator.clustering, reverse), distinct, p, row);
     }
 
-    // Reads the row an index entry points to. The entry carries the row's pages, so this needs no
-    // partition or clustering BTree lookup. False when the entry has no data or the row expired.
-    static coroutine::Task<bool> read_indexed_row(pager::ReadHandle tx, const schema::Index& index, TArrayView<const U8, U16> index_key, schema::IndexEntry entry, const SelectPipeline& p, StoredRow& row) {
-        if (entry.row_page == 0 && entry.static_page == 0) {
-            co_return false;
-        }
-        // @note the key is copied out first: reading the row can evict the index page it lives on
-        U16 ck_start = key::index_key_ck_start(*p.table, index, index_key);
-        U16 ck_len   = max(index_key.length, ck_start) - ck_start;
-        resize(row.clustering_key, U64(ck_len));
-        os::memory_copy(row.clustering_key.ptr, index_key.ptr + ck_start, ck_len);
-
-        RowLocation at{
-            .row_page = entry.row_page, .static_page = entry.static_page, .clustering = {row.clustering_key.ptr, ck_len}
-        };
-        co_return co_await read_if_live(tx, at, p, row);
-    }
-
     // `cursor`, when there is one, names an entry of the index, and for a static column's entry a
     // row of its partition
     static coroutine::Task<void> scan_index(
@@ -641,22 +626,22 @@ namespace cql::engine {
         auto                          prefix = locator.index_key_prefix;
         auto                          from   = cursor != nullptr ? cursor->index_key : prefix;
         auto                          tree   = schema::index_btree(index, tx);
-        auto                          it     = co_await btree::find_it<schema::IndexEntry, btree::SearchStrategy::FirstGreaterEqual>(tree, from);
-        auto                          end    = btree::end<schema::IndexEntry>(tree);
+        auto                          it     = co_await btree::find_it<StoredRecord, btree::SearchStrategy::FirstGreaterEqual>(tree, from);
+        auto                          end    = btree::end<StoredRecord>(tree);
         while (it != end) {
             auto key = it.key();
             if (key.length < prefix.length || os::memory_compare(key.ptr, prefix.ptr, prefix.length) != 0) {
                 co_return;
             }
-            // @note the key is copied before reading rows, which can evict the index page it lives on
+            // the entry's key holds the row's, behind the indexed value
+            U16               ck_start  = key::index_key_ck_start(*p.table, index, key);
+            KeyView           pk        = {key.ptr + prefix.length, U16(ck_start - prefix.length)};
+            KeyView           ck        = {key.ptr + ck_start, U16(key.length - ck_start)};
             DynamicArray<U8>  entry_key = copy_bytes(key);
             const PageCursor* resumed   = cursor != nullptr && entry_key == cursor->index_key ? cursor : nullptr;
             // @note a static column's entry stands for every row of its partition
             if (schema::has_clustering_keys(*p.table) && p.table->cols[index.col_idx].is_static) {
-                U16              ck_start = key::index_key_ck_start(*p.table, index, key);
-                DynamicArray<U8> partition_key;
-                resize(partition_key, U64(ck_start - prefix.length));
-                os::memory_copy(partition_key.ptr, key.ptr + prefix.length, ck_start - prefix.length);
+                DynamicArray<U8> partition_key = copy_bytes(pk);
                 co_await it.advance();
                 if (!co_await scan_partition(tx, tbl, partition_key, every_row, false, false, resumed, p, row)) {
                     if (p.page_full) {
@@ -671,7 +656,8 @@ namespace cql::engine {
                 co_await it.advance();
                 continue;
             }
-            bool live = co_await read_indexed_row(tx, index, key, *it, p, row);
+            row.clustering_key = copy_bytes(ck);
+            bool live          = co_await read_if_live(tx, co_await find_row(tx, *tbl, pk, ck), p, row);
             if (live && !accept_row(p, row)) {
                 if (p.page_full) {
                     p.resume.source    = PageCursor::Source::Index;

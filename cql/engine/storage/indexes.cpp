@@ -138,216 +138,113 @@ namespace cql::engine {
         return longest;
     }
 
-    static coroutine::Task<void> apply_index_entry_diff(
-        pager::WriteHandle                     tx,
-        schema::Index&                         idx,
-        const type::Type&                      col_type,
-        TArrayView<const CollectionIndexEntry> removed,
-        TArrayView<const CollectionIndexEntry> added,
-        TArrayView<const U8, U16>              pk_bytes,
-        TArrayView<const U8, U16>              ck_bytes,
-        schema::IndexEntry                     entry_value
-    ) {
-        auto idx_tree = schema::index_btree(idx, tx);
-        for (const auto& e : removed) {
-            DynamicArray<U8> prefix = encode_collection_index_prefix(e, idx.kind, col_type);
-            DynamicArray<U8> ikey   = key::make_full_index_key(prefix, pk_bytes, ck_bytes);
-            auto             kv     = TArrayView<const U8, U16>(ikey.ptr, static_cast<U16>(ikey.length));
-            co_await btree::remove(idx_tree, kv);
+    static bool contains_entry(const DynamicArray<CollectionIndexEntry>& entries, const CollectionIndexEntry& entry, schema::IndexKind kind) {
+        for (const CollectionIndexEntry& e : entries) {
+            if (collection_entry_equal(e, entry, kind)) {
+                return true;
+            }
         }
-        for (const auto& e : added) {
-            DynamicArray<U8> prefix = encode_collection_index_prefix(e, idx.kind, col_type);
-            DynamicArray<U8> ikey   = key::make_full_index_key(prefix, pk_bytes, ck_bytes);
-            auto             kv     = TArrayView<const U8, U16>(ikey.ptr, static_cast<U16>(ikey.length));
-            co_await btree::tinsert(idx_tree, kv, entry_value);
-        }
+        return false;
     }
 
-    coroutine::Task<void> update_indexes(pager::WriteHandle tx, schema::Table* tbl, TArrayView<const U8, U16> pk_view, TArrayView<const U8, U16> ck_bytes, schema::IndexEntry entry_value, const DynamicArray<ColumnValue>& old_cv, const DynamicArray<bool>& old_present, const DynamicArray<ColumnValue>& new_cv, const DynamicArray<bool>& new_present) {
-        if (tbl->indexes.length == 0) {
+    static bool is_indexed(const schema::Index& idx, const DynamicArray<ColumnValue>& values) {
+        return idx.col_idx < values.length && indexable(values[idx.col_idx]);
+    }
+
+    // `old_values` and `new_values` as in update_indexes
+    static coroutine::Task<void> update_index(
+        pager::WriteHandle tx, const schema::Table* tbl, const schema::Index& idx, KeyView pk, KeyView ck,
+        const DynamicArray<ColumnValue>& old_values, const DynamicArray<ColumnValue>& new_values
+    ) {
+        const type::Type& col_type = tbl->cols[idx.col_idx].type;
+        auto              tree     = schema::index_btree(idx, tx);
+        auto              add      = [&](const DynamicArray<U8>& prefix) -> coroutine::Task<void> {
+            DynamicArray<U8> key = key::make_full_index_key(prefix, pk, ck);
+            co_await put_record(tree, KeyView(key.ptr, U16(key.length)), {});
+        };
+        auto drop = [&](const DynamicArray<U8>& prefix) -> coroutine::Task<void> {
+            DynamicArray<U8> key = key::make_full_index_key(prefix, pk, ck);
+            co_await remove_record(tree, KeyView(key.ptr, U16(key.length)));
+        };
+
+        bool had = is_indexed(idx, old_values);
+        bool has = is_indexed(idx, new_values);
+        if (schema::indexes_whole_value(col_type, idx.kind)) {
+            if (had) {
+                co_await drop(key::encode_index_prefix_from_cv(old_values[idx.col_idx], col_type));
+            }
+            if (has) {
+                co_await add(key::encode_index_prefix_from_cv(new_values[idx.col_idx], col_type));
+            }
             co_return;
         }
-
-        for (auto& idx : tbl->indexes) {
-            U64               ci       = idx.col_idx;
-            const type::Type& col_type = tbl->cols[ci].type;
-            auto              idx_tree = schema::index_btree(idx, tx);
-
-            if (schema::indexes_whole_value(col_type, idx.kind)) {
-                bool old_has = ci < old_cv.length && old_present[ci] && indexable(old_cv[ci]);
-                bool new_has = ci < new_cv.length && new_present[ci] && indexable(new_cv[ci]);
-                if (old_has) {
-                    DynamicArray<U8> old_key = key::make_full_index_key(
-                        key::encode_index_prefix_from_cv(old_cv[ci], col_type), pk_view, ck_bytes
-                    );
-                    auto kv = TArrayView<const U8, U16>(old_key.ptr, static_cast<U16>(old_key.length));
-                    co_await btree::remove(idx_tree, kv);
-                }
-                if (new_has) {
-                    DynamicArray<U8> new_key = key::make_full_index_key(
-                        key::encode_index_prefix_from_cv(new_cv[ci], col_type), pk_view, ck_bytes
-                    );
-                    auto kv = TArrayView<const U8, U16>(new_key.ptr, static_cast<U16>(new_key.length));
-                    co_await btree::tinsert(idx_tree, kv, entry_value);
-                }
-                continue;
+        using Entries       = DynamicArray<CollectionIndexEntry>;
+        Entries old_entries = had ? enumerate_collection_entries(old_values[idx.col_idx]) : Entries{};
+        Entries new_entries = has ? enumerate_collection_entries(new_values[idx.col_idx]) : Entries{};
+        for (const CollectionIndexEntry& e : old_entries) {
+            if (!contains_entry(new_entries, e, idx.kind)) {
+                co_await drop(encode_collection_index_prefix(e, idx.kind, col_type));
             }
-
-            bool                               old_has = ci < old_cv.length && old_present[ci] && indexable(old_cv[ci]);
-            bool                               new_has = ci < new_cv.length && new_present[ci] && indexable(new_cv[ci]);
-            DynamicArray<CollectionIndexEntry> old_entries =
-                old_has ? enumerate_collection_entries(old_cv[ci]) : DynamicArray<CollectionIndexEntry>{};
-            DynamicArray<CollectionIndexEntry> new_entries =
-                new_has ? enumerate_collection_entries(new_cv[ci]) : DynamicArray<CollectionIndexEntry>{};
-
-            DynamicArray<CollectionIndexEntry> removed;
-            DynamicArray<CollectionIndexEntry> added;
-            for (const auto& oe : old_entries) {
-                bool present_in_new = false;
-                for (const auto& ne : new_entries) {
-                    if (collection_entry_equal(oe, ne, idx.kind)) {
-                        present_in_new = true;
-                        break;
-                    }
-                }
-                if (!present_in_new) {
-                    push_back(removed, oe);
-                }
+        }
+        for (const CollectionIndexEntry& e : new_entries) {
+            if (!contains_entry(old_entries, e, idx.kind)) {
+                co_await add(encode_collection_index_prefix(e, idx.kind, col_type));
             }
-            for (const auto& ne : new_entries) {
-                bool present_in_old = false;
-                for (const auto& oe : old_entries) {
-                    if (collection_entry_equal(ne, oe, idx.kind)) {
-                        present_in_old = true;
-                        break;
-                    }
-                }
-                if (!present_in_old) {
-                    push_back(added, ne);
-                }
-            }
-
-            co_await apply_index_entry_diff(
-                tx, idx, col_type,
-                TArrayView<const CollectionIndexEntry>(removed.ptr, removed.length),
-                TArrayView<const CollectionIndexEntry>(added.ptr, added.length),
-                pk_view, ck_bytes, entry_value
-            );
         }
     }
 
-    static Optional<AutoString8> oversized_backfill_entry(
-        const schema::Table* tbl, const schema::Index& idx, const DynamicArray<ColumnValue>& values, U64 pk_length,
-        U64 ck_length, U64 max_key_bytes
+    coroutine::Task<void> update_indexes(
+        pager::WriteHandle tx, schema::Table* tbl, TArrayView<const U8, U16> pk_view, TArrayView<const U8, U16> ck_bytes,
+        const DynamicArray<ColumnValue>& old_values, const DynamicArray<ColumnValue>& new_values
     ) {
-        U64 length = index_key_length(tbl, idx, values, pk_length, ck_length);
-        if (length <= max_key_bytes) {
-            return {};
+        for (const schema::Index& idx : tbl->indexes) {
+            co_await update_index(tx, tbl, idx, pk_view, ck_bytes, old_values, new_values);
         }
-        return fmt(
-            "Cannot index value of size %llu for index %s (maximum allowed size=%llu)",
-            (unsigned long long)(length - pk_length - ck_length), idx.name.c_str,
-            (unsigned long long)(max(max_key_bytes, pk_length + ck_length) - pk_length - ck_length)
-        );
+    }
+
+    static coroutine::Task<Optional<AutoString8>> backfill_row(
+        pager::WriteHandle tx, const schema::Table* tbl, const schema::Index& idx, const RowSource& source, S64 now_ms, U64 max_key_bytes
+    ) {
+        cells::Row row;
+        co_await read_row(tx, tbl, source, now_ms, row);
+        U64 pk_length = source.partition_key.length;
+        U64 ck_length = source.clustering_key.length;
+        U64 length    = index_key_length(tbl, idx, row.values, pk_length, ck_length);
+        if (length > max_key_bytes) {
+            co_return fmt(
+                "Cannot index value of size %llu for index %s (maximum allowed size=%llu)",
+                (unsigned long long)(length - pk_length - ck_length), idx.name.c_str,
+                (unsigned long long)(max(max_key_bytes, pk_length + ck_length) - pk_length - ck_length)
+            );
+        }
+        co_await update_index(tx, tbl, idx, source.partition_key, source.clustering_key, {}, row.values);
+        co_return Optional<AutoString8>{};
     }
 
     coroutine::Task<Optional<AutoString8>> backfill_index(
         pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx, U64 max_key_bytes
     ) {
-        const type::Type& col_type    = tbl->cols[idx.col_idx].type;
-        bool              whole_value = schema::indexes_whole_value(col_type, idx.kind);
-        U64               ci          = idx.col_idx;
-        auto              idx_tree    = schema::index_btree(idx, tx);
-        S64               now_ms      = S64(os::unix_ms_now());
-
+        S64  now_ms     = S64(os::unix_ms_now());
+        bool clustered  = schema::has_clustering_keys(*tbl);
         auto partitions = schema::partition_btree(*tbl, tx);
-        auto part_it    = co_await btree::begin<schema::PartitionEntry>(partitions);
-        auto part_end   = btree::end<schema::PartitionEntry>(partitions);
-
-        while (part_it != part_end) {
-            DynamicArray<U8> pk_bytes;
-            {
-                auto pk_key = part_it.key();
-                resize(pk_bytes, U64(pk_key.length));
-                os::memory_copy(pk_bytes.ptr, pk_key.ptr, pk_key.length);
-            }
-            auto pk_view = TArrayView<const U8, U16>(pk_bytes.ptr, static_cast<U16>(pk_bytes.length));
-
-            schema::PartitionEntry entry = *part_it;
-
+        for (auto it = co_await btree::begin<StoredRecord>(partitions); it != btree::end<StoredRecord>(partitions); co_await it.advance()) {
+            RowSource source{.partition_key = it.key()};
+            (clustered ? source.partition : source.row) = *it;
             // @note a static column is indexed once per partition, under an empty clustering key
-            bool per_row = schema::has_clustering_keys(*tbl) && !tbl->cols[ci].is_static;
-            if (per_row) {
-                schema::ClusteringBTree ck_btree{
-                    tx, entry.data_page,
-                    schema::make_clustering_key_policy(*tbl), btree::FixedValuePolicy<sizeof(U64)>{}
-                };
-                auto ck_it  = co_await btree::begin<U64>(ck_btree);
-                auto ck_end = btree::end<U64>(ck_btree);
-                while (ck_it != ck_end) {
-                    auto             ck_view = ck_it.key();
-                    DynamicArray<U8> ck_buf;
-                    resize(ck_buf, U64(ck_view.length));
-                    os::memory_copy(ck_buf.ptr, ck_view.ptr, ck_view.length);
-                    TArrayView<const U8, U16> ck_bytes{ck_buf.ptr, ck_view.length};
-
-                    cells::Row row;
-                    co_await read_row(tx, tbl, {.row_page = *ck_it, .static_page = entry.static_page, .clustering = ck_bytes}, now_ms, row);
-                    const DynamicArray<ColumnValue>& cv = row.values;
-
-                    if (indexable(cv[ci])) {
-                        if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, ck_bytes.length, max_key_bytes)) {
-                            co_return error;
-                        }
-                        schema::IndexEntry entry_value = {entry.static_page, *ck_it};
-                        if (whole_value) {
-                            DynamicArray<U8> ikey = key::make_full_index_key(
-                                key::encode_index_prefix_from_cv(cv[ci], col_type), pk_view, ck_bytes
-                            );
-                            auto kv = TArrayView<const U8, U16>(ikey.ptr, static_cast<U16>(ikey.length));
-                            co_await btree::tinsert(idx_tree, kv, entry_value);
-                        } else {
-                            auto entries = enumerate_collection_entries(cv[ci]);
-                            co_await apply_index_entry_diff(
-                                tx, idx, col_type,
-                                TArrayView<const CollectionIndexEntry>{},
-                                TArrayView<const CollectionIndexEntry>(entries.ptr, entries.length),
-                                pk_view, ck_bytes, entry_value
-                            );
-                        }
-                    }
-                    co_await ck_it.advance();
+            if (!clustered || tbl->cols[idx.col_idx].is_static) {
+                if (Optional<AutoString8> error = co_await backfill_row(tx, tbl, idx, source, now_ms, max_key_bytes)) {
+                    co_return error;
                 }
-            } else {
-                TArrayView<const U8, U16> ck_bytes{nullptr, 0};
-                U64                       row_page = schema::has_clustering_keys(*tbl) ? 0 : entry.data_page;
-                cells::Row                row;
-                co_await read_row(tx, tbl, {.row_page = row_page, .static_page = entry.static_page}, now_ms, row);
-                const DynamicArray<ColumnValue>& cv = row.values;
-
-                if (indexable(cv[ci])) {
-                    if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, 0, max_key_bytes)) {
-                        co_return error;
-                    }
-                    schema::IndexEntry entry_value = {entry.static_page, row_page};
-                    if (whole_value) {
-                        DynamicArray<U8> ikey = key::make_full_index_key(
-                            key::encode_index_prefix_from_cv(cv[ci], col_type), pk_view, ck_bytes
-                        );
-                        auto kv = TArrayView<const U8, U16>(ikey.ptr, static_cast<U16>(ikey.length));
-                        co_await btree::tinsert(idx_tree, kv, entry_value);
-                    } else {
-                        auto entries = enumerate_collection_entries(cv[ci]);
-                        co_await apply_index_entry_diff(
-                            tx, idx, col_type,
-                            TArrayView<const CollectionIndexEntry>{},
-                            TArrayView<const CollectionIndexEntry>(entries.ptr, entries.length),
-                            pk_view, ck_bytes, entry_value
-                        );
-                    }
+                continue;
+            }
+            auto rows = schema::clustering_btree(*tbl, tx, co_await clustering_page(tx, *it));
+            for (auto row_it = co_await btree::begin<StoredRecord>(rows); row_it != btree::end<StoredRecord>(rows); co_await row_it.advance()) {
+                source.clustering_key = row_it.key();
+                source.row            = *row_it;
+                if (Optional<AutoString8> error = co_await backfill_row(tx, tbl, idx, source, now_ms, max_key_bytes)) {
+                    co_return error;
                 }
             }
-            co_await part_it.advance();
         }
         co_return Optional<AutoString8>{};
     }

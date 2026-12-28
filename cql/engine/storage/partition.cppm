@@ -28,9 +28,7 @@ export namespace cql::engine {
 
     // What one statement writes to one partition, resolved to cells and deletions.
     struct PartitionWrite {
-        DynamicArray<U8> pk;
-        // One per table slot; the partition-key slots hold the key's values.
-        DynamicArray<ColumnValue> key_values;
+        DynamicArray<U8>          pk;
         cells::PartitionDeletions deletions;
         Optional<cells::Row>      static_row; // its static slots
         DynamicArray<RowWrite>    rows;

@@ -7,22 +7,27 @@ import plexdb.btree;
 import plexdb.dynamic.containers;
 
 import cql.engine.storage.locator;
+import cql.engine.storage.records;
 import cql.engine.schema;
 
 using namespace plexdb;
 
 export namespace cql::engine {
-    // The pages that hold a row and its partition's static cells; 0 when there is none.
-    struct RowLocation {
-        U64                       row_page    = 0;
-        U64                       static_page = 0;
-        TArrayView<const U8, U16> clustering{nullptr, 0}; // its encoded clustering key
+    // A row as its table's trees hold it. An empty key or record is not there, or not wanted.
+    struct RowSource {
+        KeyView      partition_key{nullptr, 0};
+        KeyView      clustering_key{nullptr, 0};
+        StoredRecord row{nullptr, 0};
+        StoredRecord partition{nullptr, 0}; // in a table with clustering keys, for its static cells
     };
+
+    // the page of the clustering tree a partition's record names
+    coroutine::Task<U64> clustering_page(pager::ReadHandle tx, StoredRecord partition);
 }
 
 export namespace cql {
-    using PartitionBTree  = schema::PartitionBTree<pager::ReadHandle>;
-    using ClusteringBTree = schema::ClusteringBTree<pager::ReadHandle>;
+    using RecordBTree    = schema::RecordBTree<pager::ReadHandle>;
+    using RecordIterator = btree::Iterator<RecordBTree, engine::StoredRecord>;
 
     // Iterates the rows of a table's partitions that lie within `ranges`, through one transaction.
     // Holds its own copy of the table's partition tree bound to that transaction, which partition_it
@@ -31,9 +36,9 @@ export namespace cql {
         pager::ReadHandle tx    = {};
         schema::Table*    table = nullptr;
 
-        PartitionBTree                                          partition_btree;
-        btree::Iterator<PartitionBTree, schema::PartitionEntry> partition_it;
-        bool                                                    single_partition = false; // ends after the partition it starts at
+        RecordBTree    partition_btree;
+        RecordIterator partition_it;
+        bool           single_partition = false; // ends after the partition it starts at
 
         // disjoint, in stored order, and read backwards when reversed
         // @note must outlive the iterator
@@ -41,9 +46,9 @@ export namespace cql {
         U64                                      ranges_done        = 0; // of the current partition
         bool                                     reverse_clustering = false;
 
-        ClusteringBTree                       clustering_btree;
-        btree::Iterator<ClusteringBTree, U64> clustering_it;
-        btree::Iterator<ClusteringBTree, U64> clustering_end_it; // of the current range
+        RecordBTree    clustering_btree;
+        RecordIterator clustering_it;
+        RecordIterator clustering_end_it; // of the current range
 
         bool static_only_row = false; // @note true when partition has static data but no clustering rows
 
@@ -75,8 +80,8 @@ export namespace cql {
     // clustering keys. Valid until `it` moves.
     TArrayView<const U8, U16> clustering_key(const RowIterator& it);
 
-    // where the row `it` points at is stored
-    engine::RowLocation row_location(const RowIterator& it);
+    // the row `it` points at, valid until `it` moves
+    engine::RowSource row_source(const RowIterator& it);
 
     struct RowRange {
         RowIterator start;

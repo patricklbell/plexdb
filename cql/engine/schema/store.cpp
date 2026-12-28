@@ -373,10 +373,6 @@ namespace cql::schema::store {
         }
     }
 
-    static coroutine::Task<U64> create_partition_btree(pager::WriteHandle tx) {
-        co_return co_await btree::create_paged(tx, ClusteringKeyPolicy{}, btree::FixedValuePolicy<sizeof(PartitionEntry)>{});
-    }
-
     coroutine::Task<void> open(pager::WriteHandle tx) {
         co_await directory::ensure(tx);
         U64           hash         = builtin_hash();
@@ -389,7 +385,7 @@ namespace cql::schema::store {
                 co_return;
             }
         } else {
-            storage_page = co_await create_partition_btree(tx);
+            storage_page = co_await create_btree(tx);
             co_await directory::set(tx, cstr(STORAGE_ENTRY), *storage_page);
             co_await directory::set(tx, cstr(FORMAT_ENTRY), SCHEMA_FORMAT_VERSION);
         }
@@ -405,7 +401,7 @@ namespace cql::schema::store {
             }
             if (builtin_table(schema, i).partition_page == 0) {
                 Keyspace ks = *read_keyspace(schema, cstr(t.keyspace)).value;
-                put_table(ks, make_builtin_table(i, co_await create_partition_btree(tx), ks.types));
+                put_table(ks, make_builtin_table(i, co_await create_btree(tx), ks.types));
                 put_keyspace(schema, move(ks));
             }
             co_await put_storage_page(tx, storage, cstr(t.keyspace), cstr(t.name), STORAGE_TABLE, "", builtin_table(schema, i).partition_page);
@@ -822,8 +818,8 @@ namespace cql::schema::store {
             co_await put_row(tx, column_table, describe_column(column_table, keyspace, name, columns[slot]));
             co_await put_storage_slot(tx, storage, keyspace, name, columns[slot].name, slot);
         }
-        co_await put_storage_page(tx, storage, keyspace, name, STORAGE_TABLE, "", co_await create_partition_btree(tx));
-        co_await put_storage_page(tx, storage, keyspace, name, STORAGE_DELETIONS, "", co_await create_partition_btree(tx));
+        co_await put_storage_page(tx, storage, keyspace, name, STORAGE_TABLE, "", co_await create_btree(tx));
+        co_await put_storage_page(tx, storage, keyspace, name, STORAGE_DELETIONS, "", co_await create_btree(tx));
     }
 
     coroutine::Task<Row> read_keyspace_row(pager::ReadHandle tx, const Schema& schema, String8 keyspace) {
@@ -898,11 +894,7 @@ namespace cql::schema::store {
         const Table& index_info = builtin_table(schema, spec::system::IndexInfo::TABLE);
         const Table& storage    = builtin_table(schema, ss::plexdb_storage::TABLE);
 
-        DynamicArray<clustering_compare::ClusteringColumnSpec> key_specs = make_index_key_specs(table, col_idx, kind);
-        U64                                                    page      = co_await btree::create_paged(
-            tx, ClusteringKeyPolicy{clustering_compare::ClusteringKeyComparator{{key_specs.ptr, key_specs.length}}}, btree::FixedValuePolicy<sizeof(IndexEntry)>{}
-        );
-        co_await put_storage_page(tx, storage, keyspace, table.name, STORAGE_INDEX, name, page);
+        co_await put_storage_page(tx, storage, keyspace, table.name, STORAGE_INDEX, name, co_await create_btree(tx));
 
         Row           row         = key_of(indexes, keyspace, String8(table.name), name);
         AutoString8   target      = index_target(table, col_idx, kind);
