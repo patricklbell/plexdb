@@ -250,7 +250,9 @@ namespace cql::native {
         ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
         SchemaChangeSubscribers& subscribers, RequestTasks& tasks, TArrayView<const U8> envelope
     ) {
-        log::native_info(fmt("RX frame: op=%02x(%s) version=%d stream=%d body_len=%llu", envelope.ptr[4], (const char*)op_codes_to_str(envelope.ptr[4]), (int)(envelope.ptr[0] & 0x7Fu), (int)read_be_s16(envelope.ptr + 2), (unsigned long long)(envelope.length - V4_FRAME_HEADER_BYTE_COUNT)));
+        if (log::listening()) {
+            log::native_info(fmt("RX frame: op=%02x(%s) version=%d stream=%d body_len=%llu", envelope.ptr[4], (const char*)op_codes_to_str(envelope.ptr[4]), (int)(envelope.ptr[0] & 0x7Fu), (int)read_be_s16(envelope.ptr + 2), (unsigned long long)(envelope.length - V4_FRAME_HEADER_BYTE_COUNT)));
+        }
         if (!runs_concurrently(c.session, envelope.ptr[4])) {
             while (c.requests > 0) {
                 co_await coroutine::wait(c.requests_changed);

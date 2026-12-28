@@ -10,7 +10,6 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.plugin;
 import plexdb.aio;
-import plexdb.threads;
 import plexdb.arena;
 import plexdb.coroutine;
 import plexdb.pager.wal;
@@ -22,7 +21,9 @@ namespace plexdb::pager {
     static plugin::Stat stat_cache_pages{&pager_producer, "cache.pages"};
     static plugin::Stat stat_cache_versions{&pager_producer, "cache.versions"};
 
-    static constexpr U64 MAX_SPARE_PAGES = 1024;
+    static constexpr U64 MAX_SPARE_PAGES            = 1024;
+    static constexpr U64 EVICT_BASE_INSPECTIONS     = 64;
+    static constexpr U64 EVICT_INSPECTIONS_PER_PAGE = 4;
 
     VersionNode* alloc_version(PageVersions& versions, U64 seq, bool zero) {
         VersionNode* node = versions.free.top;
@@ -107,58 +108,52 @@ namespace plexdb::pager {
 
     void release_retired(PageVersions& versions, const Readers& readers) {
         U64 oldest = readers.active.length > 0 ? readers.active.head->value->ticket : MAX_U64;
-        for (U64 i = 0; i < versions.retired.length;) {
-            if (versions.retired[i].ticket < oldest) {
-                free_chain(versions, versions.retired[i].versions);
-                versions.retired[i] = versions.retired[versions.retired.length - 1];
-                pop_back(versions.retired);
-            } else {
-                i++;
+        while (RetiredVersions* retired = front(versions.retired)) {
+            if (retired->ticket >= oldest) {
+                break;
             }
+            free_chain(versions, retired->versions);
+            pop_front(versions.retired);
         }
     }
 
-    // sweeps the cache down to 7/8 of its limit; a referenced page gets a second chance
+    // evicts down to the limit, sweeping on from where the last call stopped; a page referenced
+    // since the hand last passed it gets a second chance
+    // @note looks at a bounded number of pages, so transactions do not each pay for a sweep of the
+    // whole cache while a reader or checkpoint pins it; the cache is over its limit until later
+    // calls catch up
     void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const WriteState& writer, const CheckpointState& checkpoint) {
-        U64 limit = versions.limit;
-        if (length(versions.pages) <= limit) {
+        if (length(versions.pages) <= versions.limit) {
             return;
         }
         ZoneScopedN("pager::evict");
-        U64 target     = limit - limit / 8;
-        U64 oldest     = horizon(readers, marks);
-        U64 page_count = length(versions.pages);
-
-        threads::Scope sc    = threads::scratch();
-        U64*           evict = arena::push_array_no_zero<U64>(*sc.arena, page_count);
-
-        for (U64 pass = 0; pass < 2 && length(versions.pages) > target; pass++) {
-            U64 evict_count = 0;
-            U64 remaining   = length(versions.pages);
-            for (auto& pair : versions.pages) {
-                if (remaining - evict_count <= target) {
-                    break;
-                }
-                CachedPage& page = pair.second;
-                trim(versions, page, page_horizon(checkpoint, oldest, pair.first));
-                bool pinned = page.versions.length > 1 || page.versions.top->value.seq > oldest || find(writer.pages, pair.first) != nullptr
-                           || checkpoint_holds(checkpoint, pair.first);
-                if (pinned) {
-                    continue;
-                }
-                if (page.referenced) {
-                    page.referenced = false;
-                    continue;
-                }
-                evict[evict_count++] = pair.first;
+        U64 oldest  = horizon(readers, marks);
+        U64 excess  = length(versions.pages) - versions.limit;
+        U64 evicted = 0;
+        for (U64 left = EVICT_BASE_INSPECTIONS + excess * EVICT_INSPECTIONS_PER_PAGE; left > 0 && evicted < excess; left--) {
+            if (versions.clock_hand >= length(versions.pages)) {
+                versions.clock_hand = 0;
             }
-            for (U64 i = 0; i < evict_count; i++) {
-                CachedPage* page = find(versions.pages, evict[i]);
-                retire(versions, readers, page->versions);
-                remove(versions.pages, evict[i]);
+            auto&       pair = versions.pages.entries[versions.clock_hand];
+            U64         idx  = pair.first;
+            CachedPage& page = pair.second;
+            if (page.referenced) {
+                page.referenced = false;
+                versions.clock_hand++;
+                continue;
             }
-            plugin::stat(stat_cache_evicted, evict_count);
+            trim(versions, page, page_horizon(checkpoint, oldest, idx));
+            bool pinned = page.versions.length > 1 || page.versions.top->value.seq > oldest || find(writer.pages, idx) != nullptr
+                       || checkpoint_holds(checkpoint, idx);
+            if (pinned) {
+                versions.clock_hand++;
+                continue;
+            }
+            retire(versions, readers, page.versions);
+            remove(versions.pages, idx);
+            evicted++;
         }
+        plugin::stat(stat_cache_evicted, evicted);
         plugin::stat(stat_cache_pages, length(versions.pages));
         plugin::stat(stat_cache_versions, versions.count);
     }

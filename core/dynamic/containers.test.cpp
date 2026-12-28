@@ -1,4 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
+#include <map>
+#include <random>
 
 import plexdb.base;
 import plexdb.dynamic.containers;
@@ -33,6 +35,84 @@ TEST_CASE("DynamicSet holds each key once until it is removed", "[containers][dy
     for (U64 i = 0; i < 100; i++) {
         CHECK(contains(set, i) == (i % 2 == 1));
     }
+}
+
+// @note few distinct hashes, so that probes run into each other and wrap around the table
+struct CollidingKey {
+    U64 value = 0;
+
+    bool operator==(const CollidingKey&) const = default;
+};
+static U64 hash(const CollidingKey& key) {
+    return key.value % 7 == 0 ? MAX_U64 : key.value % 3;
+}
+
+template<typename K>
+static void check_against_model(U64 seed, U64 key_count) {
+    INFO("seed " << seed);
+    std::mt19937_64    rng{seed};
+    std::map<U64, U64> model;
+    DynamicMap<K, U64> map;
+    for (U64 step = 0; step < 20'000; step++) {
+        U64 key = rng() % key_count;
+        U64 op  = rng() % 100;
+        if (op < 50) {
+            insert(map, K{key}, U64(step));
+            model[key] = step;
+        } else if (op < 99) {
+            CHECK(remove(map, K{key}) == (model.erase(key) == 1));
+        } else if (rng() % 20 == 0) {
+            clear(map);
+            model.clear();
+        }
+        REQUIRE(length(map) == model.size());
+        U64  probe = rng() % key_count;
+        U64* found = find(map, K{probe});
+        auto want  = model.find(probe);
+        REQUIRE((found != nullptr) == (want != model.end()));
+        REQUIRE((found == nullptr || *found == want->second));
+    }
+    U64 seen = 0;
+    for (const auto& pair : map) {
+        CHECK(find(map, pair.first) == &pair.second);
+        seen++;
+    }
+    CHECK(seen == model.size());
+}
+
+TEST_CASE("DynamicMap agrees with a reference map under random operations", "[core.dynamic.map]") {
+    for (U64 seed = 1; seed <= 4; seed++) {
+        check_against_model<U64>(seed, 40);
+        check_against_model<U64>(seed, 5000);
+        check_against_model<CollidingKey>(seed, 60);
+    }
+}
+
+TEST_CASE("DynamicMap can be used again after a move or after shrinking on clear", "[core.dynamic.map]") {
+    DynamicMap<U64, U64> map;
+    for (U64 i = 0; i < 1000; i++) {
+        insert(map, i, i * 2);
+    }
+
+    DynamicMap<U64, U64> moved = move(map);
+    CHECK(length(moved) == 1000);
+    CHECK(length(map) == 0);
+    CHECK(find(map, 1_u64) == nullptr);
+    insert(map, 1_u64, 5_u64);
+    CHECK(*find(map, 1_u64) == 5);
+    CHECK(*find(moved, 1_u64) == 2);
+
+    DynamicMap<U64, U64> copy = moved;
+    remove(moved, 7_u64);
+    CHECK(*find(copy, 7_u64) == 14);
+
+    clear(moved);
+    insert(moved, 3_u64, 4_u64);
+    clear(moved);
+    CHECK(moved.index.cells.length == 0);
+    CHECK(find(moved, 3_u64) == nullptr);
+    insert(moved, 3_u64, 6_u64);
+    CHECK(*find(moved, 3_u64) == 6);
 }
 
 TEST_CASE("join puts the separator between the parts only", "[containers][string]") {

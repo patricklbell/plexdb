@@ -327,20 +327,129 @@ export namespace plexdb {
     }
 
     // ========================================================================
-    // map
+    // hash index
+    //   Open addressed table from hashes to positions in a dense array its owner keeps. Holds part
+    //   of each hash, so it grows and erases without looking at the entries.
     // ========================================================================
-    constexpr U64 DYNAMIC_MAP_MAX_PAIRS_PER_SLOT = 4;
-    constexpr U64 DYNAMIC_MAP_INITIAL_SLOTS      = 4;
-    constexpr U64 DYNAMIC_MAP_SLOT_GROWTH_RATE   = 2;
+    constexpr U64 HASH_INDEX_INITIAL_CELLS = 16;
 
+    struct HashCell {
+        U32 tag      = 0;
+        U32 position = 0; // 1 + position in the entries, 0 when empty
+    };
+
+    struct HashIndex {
+        DynamicArray<HashCell> cells; // a power of two, at most 3/4 used
+    };
+
+    // @note the top bits pick the cell, so hashes that differ only in their low bits spread out
+    inline U32 hash_tag(U64 hash) {
+        return U32((hash * 0x9E3779B97F4A7C15_u64) >> 32);
+    }
+
+    inline U64 home_cell(const HashIndex& index, U32 tag) {
+        return (U64(tag) * index.cells.length) >> 32;
+    }
+
+    // the cell of the entry with this tag for which `matches(position)` holds, or MAX_U64
+    template<typename Matches>
+    U64 find_cell(const HashIndex& index, U32 tag, Matches matches) {
+        if (index.cells.length == 0) {
+            return MAX_U64;
+        }
+        U64 mask = index.cells.length - 1;
+        for (U64 i = home_cell(index, tag);; i = (i + 1) & mask) {
+            HashCell cell = index.cells.ptr[i];
+            if (cell.position == 0) {
+                return MAX_U64;
+            }
+            if (cell.tag == tag && matches(U64(cell.position - 1))) {
+                return i;
+            }
+        }
+    }
+
+    inline void place_cell(HashIndex& index, HashCell cell) {
+        U64 mask = index.cells.length - 1;
+        U64 i    = home_cell(index, cell.tag);
+        while (index.cells.ptr[i].position != 0) {
+            i = (i + 1) & mask;
+        }
+        index.cells.ptr[i] = cell;
+    }
+
+    // makes room for `count` entries in total
+    inline void reserve(HashIndex& index, U64 count) {
+        U64 cell_count = max(index.cells.length, HASH_INDEX_INITIAL_CELLS);
+        while (count * 4 > cell_count * 3) {
+            cell_count *= 2;
+        }
+        if (cell_count == index.cells.length) {
+            return;
+        }
+        DynamicArray<HashCell> old = move(index.cells);
+        index.cells                = DynamicArray<HashCell>(cell_count);
+        for (HashCell cell : old) {
+            if (cell.position != 0) {
+                place_cell(index, cell);
+            }
+        }
+    }
+
+    // adds the entry at `position`, the last one
+    inline void insert_cell(HashIndex& index, U32 tag, U64 position) {
+        assert_true(position < MAX_U32, "too many entries for a hash index");
+        reserve(index, position + 1);
+        place_cell(index, HashCell{.tag = tag, .position = U32(position + 1)});
+    }
+
+    // moves later cells back over the hole, so a probe never has to skip one
+    inline void erase_cell(HashIndex& index, U64 hole) {
+        U64 mask = index.cells.length - 1;
+        for (U64 i = (hole + 1) & mask; index.cells.ptr[i].position != 0; i = (i + 1) & mask) {
+            U64 distance = (i - home_cell(index, index.cells.ptr[i].tag)) & mask;
+            if (distance >= ((i - hole) & mask)) {
+                index.cells.ptr[hole] = index.cells.ptr[i];
+                hole                  = i;
+            }
+        }
+        index.cells.ptr[hole] = HashCell{};
+    }
+
+    // erases the cell at `cell_idx` and points the last entry's cell at the position it frees,
+    // which the owner must fill with that entry
+    inline U64 erase_and_relocate_last(HashIndex& index, U64 cell_idx, U32 last_tag, U64 last) {
+        U64 position = index.cells.ptr[cell_idx].position - 1;
+        erase_cell(index, cell_idx);
+        if (position != last) {
+            U64 last_cell = find_cell(index, last_tag, [last](U64 p) { return p == last; });
+
+            index.cells.ptr[last_cell].position = U32(position + 1);
+        }
+        return position;
+    }
+
+    // forgets every entry; `count` is how many there were
+    // @note clearing costs as much as the table is large, so one far too large for its last use is
+    // released rather than cleared each time from then on
+    inline bool clear(HashIndex& index, U64 count) {
+        bool oversized = index.cells.length > 4 * HASH_INDEX_INITIAL_CELLS && count * 16 < index.cells.length;
+        if (oversized) {
+            index.cells = DynamicArray<HashCell>();
+        } else if (count > 0) {
+            os::memory_zero(index.cells.ptr, index.cells.length * sizeof(HashCell));
+        }
+        return oversized;
+    }
+
+    // ========================================================================
+    // map
+    //   Entries are contiguous and in insertion order until one is removed, which moves the last
+    //   entry into its place.
+    //   @note inserting or removing invalidates iterators and pointers to values
+    // ========================================================================
     template<typename K, typename V>
     struct DynamicMap;
-
-    template<typename K, typename V>
-    bool find_slot_and_pair(const DynamicMap<K, V>& map, const K& key, U64& slot_idx, U64& pair_idx);
-
-    template<typename K, typename V>
-    void reserve_for_push(DynamicMap<K, V>& map);
 
     template<typename K, typename V, typename KArgs, typename VArgs>
     V& insert(DynamicMap<K, V>& map, KArgs&& key, VArgs&& value);
@@ -350,221 +459,51 @@ export namespace plexdb {
         using Key   = K;
         using Value = V;
 
-        DynamicArray<DynamicArray<Pair<K, V>>> slots;
+        DynamicArray<Pair<K, V>> entries;
+        HashIndex                index;
 
         DynamicMap() = default;
-
-        struct Iterator {
-            DynamicMap<K, V>* map      = nullptr;
-            U64               slot_idx = 0;
-            U64               pair_idx = 0;
-
-            bool operator==(const Iterator&) const = default;
-
-            Pair<K, V>& operator*() {
-                return map->slots[slot_idx][pair_idx];
-            }
-
-            Iterator& operator++() {
-                if (!map) {
-                    return *this;
-                }
-                pair_idx++;
-                while (slot_idx < map->slots.length && pair_idx >= map->slots[slot_idx].length) {
-                    slot_idx++;
-                    pair_idx = 0;
-                }
-                if (slot_idx >= map->slots.length) {
-                    map      = nullptr;
-                    slot_idx = 0;
-                }
-                return *this;
-            }
-        };
-        struct ConstIterator {
-            const DynamicMap<K, V>* map      = nullptr;
-            U64                     slot_idx = 0;
-            U64                     pair_idx = 0;
-
-            bool operator==(const ConstIterator&) const = default;
-
-            const Pair<K, V>& operator*() const {
-                return map->slots[slot_idx][pair_idx];
-            }
-
-            ConstIterator& operator++() {
-                if (!map) {
-                    return *this;
-                }
-                pair_idx++;
-                while (slot_idx < map->slots.length && pair_idx >= map->slots[slot_idx].length) {
-                    slot_idx++;
-                    pair_idx = 0;
-                }
-                if (slot_idx >= map->slots.length) {
-                    map      = nullptr;
-                    slot_idx = 0;
-                }
-                return *this;
-            }
-        };
-
-        Iterator begin() {
-            U64 s = 0;
-            while (s < slots.length && slots[s].length == 0) {
-                s++;
-            }
-            if (s >= slots.length) {
-                return Iterator{.map = nullptr};
-            }
-            return Iterator{.map = this, .slot_idx = s, .pair_idx = 0};
-        }
-
-        Iterator end() {
-            return Iterator{.map = nullptr};
-        }
-
-        ConstIterator begin() const {
-            U64 s = 0;
-            while (s < slots.length && slots[s].length == 0) {
-                s++;
-            }
-            if (s >= slots.length) {
-                return ConstIterator{.map = nullptr};
-            }
-            return ConstIterator{.map = this, .slot_idx = s, .pair_idx = 0};
-        }
-
-        ConstIterator end() const {
-            return ConstIterator{.map = nullptr};
-        }
-
-        Iterator operator[](const K& key) noexcept {
-            U64 slot_idx, pair_idx;
-            if (find_slot_and_pair(*this, key, slot_idx, pair_idx)) {
-                return Iterator{.map = this, .slot_idx = slot_idx, .pair_idx = pair_idx};
-            }
-
-            reserve_for_push(*this);
-            slot_idx                         = hash(key) % slots.length;
-            DynamicArray<Pair<K, V>>& bucket = slots[slot_idx];
-            push_back(bucket, Pair<K, V>(key, V{}));
-            pair_idx = bucket.length - 1;
-            return Iterator{.map = this, .slot_idx = slot_idx, .pair_idx = pair_idx};
-        }
-
-        ConstIterator operator[](const K& key) const noexcept {
-            U64  slot_idx, pair_idx;
-            bool found = find_slot_and_pair(*this, key, slot_idx, pair_idx);
-            assert_true(found, "cannot insert key into const map");
-            return ConstIterator{.map = const_cast<DynamicMap*>(this), .slot_idx = slot_idx, .pair_idx = pair_idx};
-        }
 
         DynamicMap(std::initializer_list<Pair<K, V>> init) {
             for (const Pair<K, V>& p : init) {
                 insert(*this, p.first, p.second);
             }
         }
+
+        Pair<K, V>* begin() noexcept {
+            return entries.begin();
+        }
+        Pair<K, V>* end() noexcept {
+            return entries.end();
+        }
+        const Pair<K, V>* begin() const noexcept {
+            return entries.begin();
+        }
+        const Pair<K, V>* end() const noexcept {
+            return entries.end();
+        }
     };
 
     template<typename K, typename V>
-    void rehash(DynamicMap<K, V>& map, U64 new_slot_count) {
-        assert_true(new_slot_count != 0, "zero rehash not allowed");
-
-        DynamicArray<DynamicArray<Pair<K, V>>> old_slots = move(map.slots);
-
-        DynamicArray<DynamicArray<Pair<K, V>>> new_slots;
-        resize(new_slots, new_slot_count);
-        for (U64 i = 0; i < new_slot_count; i++) {
-            reserve(new_slots[i], DYNAMIC_MAP_MAX_PAIRS_PER_SLOT);
-        }
-
-        for (U64 i = 0; i < old_slots.length; i++) {
-            DynamicArray<Pair<K, V>>& bucket = old_slots[i];
-            for (U64 j = 0; j < bucket.length; j++) {
-                U64 new_idx = hash(bucket[j].first) % new_slot_count;
-                push_back(new_slots[new_idx], plexdb::move(bucket[j]));
-            }
-        }
-
-        map.slots = move(new_slots);
-    }
-
-    template<typename K, typename V>
-    void reserve_for_push(DynamicMap<K, V>& map) {
-        if (map.slots.length == 0) {
-            resize(map.slots, DYNAMIC_MAP_INITIAL_SLOTS);
-            return;
-        }
-
-        for (U64 i = 0; i < map.slots.length; i++) {
-            if (map.slots[i].length > DYNAMIC_MAP_MAX_PAIRS_PER_SLOT) {
-                U64 new_slot_count = map.slots.length * DYNAMIC_MAP_SLOT_GROWTH_RATE + 1;
-                rehash(map, new_slot_count);
-                break;
-            }
-        }
-    }
-
-    template<typename K, typename V>
-    bool find_slot_and_pair(const DynamicMap<K, V>& map, const K& key, U64& slot_idx, U64& pair_idx) {
-        if (map.slots.length == 0) {
-            return false;
-        }
-        slot_idx                               = hash(key) % map.slots.length;
-        const DynamicArray<Pair<K, V>>& bucket = map.slots[slot_idx];
-        for (U64 i = 0; i < bucket.length; i++) {
-            if (bucket[i].first == key) {
-                pair_idx = i;
-                return true;
-            }
-        }
-        return false;
+    U64 find_cell(const DynamicMap<K, V>& map, const K& key) {
+        return find_cell(map.index, hash_tag(hash(key)), [&map, &key](U64 i) { return map.entries.ptr[i].first == key; });
     }
 
     template<typename K, typename V>
     U64 length(const DynamicMap<K, V>& map) {
-        U64 n = 0;
-        for (U64 i = 0; i < map.slots.length; i++) {
-            n += map.slots[i].length;
-        }
-        return n;
-    }
-
-    template<typename K, typename V>
-    typename DynamicMap<K, V>::Iterator find_it(DynamicMap<K, V>& map, const K& key) {
-        U64 slot_idx, pair_idx;
-        if (!find_slot_and_pair(map, key, slot_idx, pair_idx)) {
-            return map.end();
-        }
-        return typename DynamicMap<K, V>::Iterator{.map = &map, .slot_idx = slot_idx, .pair_idx = pair_idx};
-    }
-
-    template<typename K, typename V>
-    typename DynamicMap<K, V>::ConstIterator find_it(const DynamicMap<K, V>& map, const K& key) {
-        U64 slot_idx, pair_idx;
-        if (!find_slot_and_pair(map, key, slot_idx, pair_idx)) {
-            return map.end();
-        }
-        return typename DynamicMap<K, V>::ConstIterator{.map = &map, .slot_idx = slot_idx, .pair_idx = pair_idx};
+        return map.entries.length;
     }
 
     template<typename K, typename V>
     V* find(DynamicMap<K, V>& map, const K& key) {
-        U64 slot_idx, pair_idx;
-        if (!find_slot_and_pair(map, key, slot_idx, pair_idx)) {
-            return nullptr;
-        }
-        return &map.slots[slot_idx][pair_idx].second;
+        U64 cell = find_cell(map, key);
+        return cell == MAX_U64 ? nullptr : &map.entries[map.index.cells[cell].position - 1].second;
     }
 
     template<typename K, typename V>
     const V* find(const DynamicMap<K, V>& map, const K& key) {
-        U64 slot_idx, pair_idx;
-        if (!find_slot_and_pair(map, key, slot_idx, pair_idx)) {
-            return nullptr;
-        }
-        return &map.slots[slot_idx][pair_idx].second;
+        U64 cell = find_cell(map, key);
+        return cell == MAX_U64 ? nullptr : &map.entries[map.index.cells[cell].position - 1].second;
     }
 
     // the value of `key`, default constructed if there was none
@@ -576,91 +515,53 @@ export namespace plexdb {
 
     template<typename K, typename V>
     bool remove(DynamicMap<K, V>& map, const K& key) {
-        U64 slot_idx, pair_idx;
-        if (!find_slot_and_pair(map, key, slot_idx, pair_idx)) {
+        U64 cell = find_cell(map, key);
+        if (cell == MAX_U64) {
             return false;
         }
-        DynamicArray<Pair<K, V>>& bucket = map.slots[slot_idx];
-        bucket[pair_idx]                 = move(bucket[bucket.length - 1]);
-        pop_back(bucket);
+        U64 last     = map.entries.length - 1;
+        U64 position = erase_and_relocate_last(map.index, cell, hash_tag(hash(map.entries[last].first)), last);
+        if (position != last) {
+            map.entries[position] = move(map.entries[last]);
+        }
+        pop_back(map.entries);
         return true;
     }
 
     template<typename K, typename V, typename KArgs, typename VArgs>
     V& insert(DynamicMap<K, V>& map, KArgs&& key, VArgs&& value) {
-        U64 slot_idx, pair_idx;
-        if (find_slot_and_pair(map, key, slot_idx, pair_idx)) {
-            map.slots[slot_idx][pair_idx].second = forward<VArgs>(value);
-            return map.slots[slot_idx][pair_idx].second;
+        if (V* found = find(map, key)) {
+            *found = forward<VArgs>(value);
+            return *found;
         }
-
-        reserve_for_push(map);
-        slot_idx                         = hash(key) % map.slots.length;
-        DynamicArray<Pair<K, V>>& bucket = map.slots[slot_idx];
-        emplace_back(bucket, forward<KArgs>(key), forward<VArgs>(value));
-        return bucket[bucket.length - 1].second;
+        U32 tag = hash_tag(hash(key));
+        emplace_back(map.entries, forward<KArgs>(key), forward<VArgs>(value));
+        U64 position = map.entries.length - 1;
+        insert_cell(map.index, tag, position);
+        return map.entries[position].second;
     }
 
     template<typename K, typename V>
-    const K& extract_key(const Pair<K, V>& p) {
-        return p.first;
-    }
-
-    template<typename K, typename V>
-    const K& extract_key(const K& key, const V&) {
-        return key;
-    }
-
-    template<typename K, typename V>
-    const K& extract_key(const K& key) {
-        return key;
-    }
-
-    template<typename K, typename V, typename... Args>
-    V& emplace(DynamicMap<K, V>& map, Args&&... args) {
-        U64 slot_idx, pair_idx;
-        if (find_slot_and_pair(map, extract_key(forward<Args>(args)...), slot_idx, pair_idx)) {
-            return map.slots[slot_idx][pair_idx].second;
+    void clear(DynamicMap<K, V>& map) {
+        if (clear(map.index, map.entries.length)) {
+            map.entries = DynamicArray<Pair<K, V>>();
+        } else {
+            clear(map.entries);
         }
-
-        reserve_for_push(map);
-        slot_idx                         = hash(extract_key(forward<Args>(args)...)) % map.slots.length;
-        DynamicArray<Pair<K, V>>& bucket = map.slots[slot_idx];
-        emplace_back(bucket, forward<Args>(args)...);
-        return bucket[bucket.length - 1].second;
-    }
-
-    template<typename K, typename V>
-    typename DynamicMap<K, V>::Iterator clear(DynamicMap<K, V>& map) {
-        for (U64 i = 0; i < map.slots.length; i++) {
-            clear(map.slots[i]);
-        }
-        return map.end();
     }
 
     template<typename K, typename V>
     void reserve(DynamicMap<K, V>& map, U64 count) {
-        reserve(map.slots, 1 + count / DYNAMIC_MAP_MAX_PAIRS_PER_SLOT);
-        for (U64 i = 0; i < map.slots.length; i++) {
-            reserve(map.slots[i], DYNAMIC_MAP_MAX_PAIRS_PER_SLOT);
-        }
+        reserve(map.entries, count);
+        reserve(map.index, count);
     }
 
     // ========================================================================
     // set
+    //   Ordered and invalidated as DynamicMap is.
     // ========================================================================
-    constexpr U64 DYNAMIC_SET_MAX_KEYS_PER_SLOT = 4;
-    constexpr U64 DYNAMIC_SET_INITIAL_SLOTS     = 4;
-    constexpr U64 DYNAMIC_SET_SLOT_GROWTH_RATE  = 2;
-
     template<typename K>
     struct DynamicSet;
-
-    template<typename K>
-    bool find_slot(const DynamicSet<K>& set, const K& key, U64& slot_idx, U64& key_idx);
-
-    template<typename K>
-    void reserve_for_push(DynamicSet<K>& set);
 
     template<typename K>
     bool insert(DynamicSet<K>& set, const K& key);
@@ -668,223 +569,79 @@ export namespace plexdb {
     template<typename K>
     struct DynamicSet {
         using Key = K;
-        DynamicArray<DynamicArray<K>> slots;
+
+        DynamicArray<K> entries;
+        HashIndex       index;
 
         DynamicSet() = default;
-
-        struct Iterator {
-            DynamicSet<K>* set      = nullptr;
-            U64            slot_idx = 0;
-            U64            key_idx  = 0;
-
-            bool operator==(const Iterator&) const = default;
-
-            K& operator*() {
-                return set->slots[slot_idx][key_idx];
-            }
-
-            Iterator& operator++() {
-                if (!set) {
-                    return *this;
-                }
-                key_idx++;
-                while (slot_idx < set->slots.length && key_idx >= set->slots[slot_idx].length) {
-                    slot_idx++;
-                    key_idx = 0;
-                }
-                if (slot_idx >= set->slots.length) {
-                    set      = nullptr;
-                    slot_idx = 0;
-                }
-                return *this;
-            }
-        };
-
-        struct ConstIterator {
-            const DynamicSet<K>* set      = nullptr;
-            U64                  slot_idx = 0;
-            U64                  key_idx  = 0;
-
-            bool operator==(const ConstIterator&) const = default;
-
-            const K& operator*() const {
-                return set->slots[slot_idx][key_idx];
-            }
-
-            ConstIterator& operator++() {
-                if (!set) {
-                    return *this;
-                }
-                key_idx++;
-                while (slot_idx < set->slots.length && key_idx >= set->slots[slot_idx].length) {
-                    slot_idx++;
-                    key_idx = 0;
-                }
-                if (slot_idx >= set->slots.length) {
-                    set      = nullptr;
-                    slot_idx = 0;
-                }
-                return *this;
-            }
-        };
-
-        Iterator begin() {
-            U64 s = 0;
-            while (s < slots.length && slots[s].length == 0) {
-                s++;
-            }
-            if (s >= slots.length) {
-                return Iterator{nullptr};
-            }
-            return Iterator{this, s, 0};
-        }
-
-        Iterator end() {
-            return Iterator{nullptr};
-        }
-
-        ConstIterator begin() const {
-            U64 s = 0;
-            while (s < slots.length && slots[s].length == 0) {
-                s++;
-            }
-            if (s >= slots.length) {
-                return ConstIterator{nullptr};
-            }
-            return ConstIterator{const_cast<DynamicSet*>(this), s, 0};
-        }
-
-        ConstIterator end() const {
-            return ConstIterator{.set = nullptr};
-        }
-
-        Iterator operator[](const K& key) {
-            U64 slot_idx, key_idx;
-            if (find_slot(*this, key, slot_idx, key_idx)) {
-                return Iterator{this, slot_idx, key_idx};
-            }
-
-            reserve_for_push(*this);
-            slot_idx                = hash(key) % slots.length;
-            DynamicArray<K>& bucket = slots[slot_idx];
-            push_back(bucket, key);
-            key_idx = bucket.length - 1;
-            return Iterator{this, slot_idx, key_idx};
-        }
-
-        ConstIterator operator[](const K& key) const {
-            U64  slot_idx, key_idx;
-            bool found = find_slot(*this, key, slot_idx, key_idx);
-            assert_true(found, "cannot insert key into const map");
-            return ConstIterator{const_cast<DynamicSet*>(this), slot_idx, key_idx};
-        }
 
         DynamicSet(std::initializer_list<K> init) {
             for (const K& k : init) {
                 insert(*this, k);
             }
         }
+
+        K* begin() noexcept {
+            return entries.begin();
+        }
+        K* end() noexcept {
+            return entries.end();
+        }
+        const K* begin() const noexcept {
+            return entries.begin();
+        }
+        const K* end() const noexcept {
+            return entries.end();
+        }
     };
 
     template<typename K>
-    bool find_slot(const DynamicSet<K>& set, const K& key, U64& slot_idx, U64& key_idx) {
-        if (set.slots.length == 0) {
-            return false;
-        }
-        slot_idx                      = hash(key) % set.slots.length;
-        const DynamicArray<K>& bucket = set.slots[slot_idx];
-        for (U64 i = 0; i < bucket.length; i++) {
-            if (bucket[i] == key) {
-                key_idx = i;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    template<typename K>
-    void reserve_for_push(DynamicSet<K>& set) {
-        if (set.slots.length == 0) {
-            resize(set.slots, DYNAMIC_SET_INITIAL_SLOTS);
-            return;
-        }
-
-        for (U64 i = 0; i < set.slots.length; i++) {
-            if (set.slots[i].length > DYNAMIC_SET_MAX_KEYS_PER_SLOT) {
-                U64 new_slot_count = set.slots.length * DYNAMIC_SET_SLOT_GROWTH_RATE + 1;
-                rehash(set, new_slot_count);
-                break;
-            }
-        }
-    }
-
-    template<typename K>
-    void rehash(DynamicSet<K>& set, U64 new_slot_count) {
-        assert_true(new_slot_count != 0, "zero rehash not allowed");
-
-        DynamicArray<DynamicArray<K>> old_slots = move(set.slots);
-        DynamicArray<DynamicArray<K>> new_slots;
-        resize(new_slots, new_slot_count);
-
-        for (U64 i = 0; i < new_slot_count; i++) {
-            reserve(new_slots[i], DYNAMIC_SET_MAX_KEYS_PER_SLOT);
-        }
-
-        for (U64 i = 0; i < old_slots.length; i++) {
-            DynamicArray<K>& bucket = old_slots[i];
-            for (U64 j = 0; j < bucket.length; j++) {
-                const K& key = bucket[j];
-                U64      idx = hash(key) % new_slot_count;
-                push_back(new_slots[idx], key);
-            }
-        }
-
-        set.slots = move(new_slots);
+    U64 find_cell(const DynamicSet<K>& set, const K& key) {
+        return find_cell(set.index, hash_tag(hash(key)), [&set, &key](U64 i) { return set.entries.ptr[i] == key; });
     }
 
     template<typename K>
     U64 length(const DynamicSet<K>& set) {
-        U64 n = 0;
-        for (U64 i = 0; i < set.slots.length; i++) {
-            n += set.slots[i].length;
-        }
-        return n;
+        return set.entries.length;
     }
 
     template<typename K>
     bool contains(const DynamicSet<K>& set, const K& key) {
-        U64 slot_idx, key_idx;
-        return find_slot(set, key, slot_idx, key_idx);
+        return find_cell(set, key) != MAX_U64;
     }
 
     template<typename K>
     bool remove(DynamicSet<K>& set, const K& key) {
-        U64 slot_idx, key_idx;
-        if (!find_slot(set, key, slot_idx, key_idx)) {
+        U64 cell = find_cell(set, key);
+        if (cell == MAX_U64) {
             return false;
         }
-        DynamicArray<K>& bucket = set.slots[slot_idx];
-        bucket[key_idx]         = move(bucket[bucket.length - 1]);
-        pop_back(bucket);
+        U64 last     = set.entries.length - 1;
+        U64 position = erase_and_relocate_last(set.index, cell, hash_tag(hash(set.entries[last])), last);
+        if (position != last) {
+            set.entries[position] = move(set.entries[last]);
+        }
+        pop_back(set.entries);
         return true;
     }
 
     template<typename K>
     bool insert(DynamicSet<K>& set, const K& key) {
-        U64 slot_idx, key_idx;
-        if (find_slot(set, key, slot_idx, key_idx)) {
+        if (contains(set, key)) {
             return false;
         }
-        reserve_for_push(set);
-        slot_idx = hash(key) % set.slots.length;
-        push_back(set.slots[slot_idx], key);
+        U32 tag = hash_tag(hash(key));
+        push_back(set.entries, key);
+        insert_cell(set.index, tag, set.entries.length - 1);
         return true;
     }
 
     template<typename K>
     void clear(DynamicSet<K>& set) {
-        for (U64 i = 0; i < set.slots.length; i++) {
-            clear(set.slots[i]);
+        if (clear(set.index, set.entries.length)) {
+            set.entries = DynamicArray<K>();
+        } else {
+            clear(set.entries);
         }
     }
 

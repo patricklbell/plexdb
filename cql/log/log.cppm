@@ -5,6 +5,9 @@ import plexdb.plugin;
 
 export namespace cql::log {
     void cql_parse_error(const plexdb::String8& error);
+    // false while nothing listens: check it before building a costly message
+    bool listening();
+
     void native_info(const plexdb::String8& info);
     void native_error(const plexdb::String8& error);
     void request_step(const plexdb::String8& activity);

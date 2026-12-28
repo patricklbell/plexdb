@@ -3289,7 +3289,9 @@ namespace cql::parsers {
         if (result.is_success()) {
             pr.statement = result.value();
         }
-        log::db_query_text(recorded_text(bytes, pr.statement ? &*pr.statement : nullptr));
+        if (log::listening()) {
+            log::db_query_text(recorded_text(bytes, pr.statement ? &*pr.statement : nullptr));
+        }
         if (pr.statement) {
             return pr;
         }

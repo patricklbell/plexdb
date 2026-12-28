@@ -185,8 +185,8 @@ TEST_CASE("a refused system call stops the process with its error", "[plexdb.aio
         const char* reason;
     };
     Case c = GENERATE(
-        Case{Backend::Sync, SYS_fsync, EIO, "file sync failed: Input/output error (errno 5)"},
-        Case{Backend::Sync, SYS_fsync, ENOSPC, "file sync failed: No space left on device (errno 28)"},
+        Case{Backend::Sync, SYS_fdatasync, EIO, "file sync failed: Input/output error (errno 5)"},
+        Case{Backend::Sync, SYS_fdatasync, ENOSPC, "file sync failed: No space left on device (errno 28)"},
         Case{Backend::Aio, SYS_io_submit, EIO, "file sync failed: Input/output error (errno 5)"},
         Case{Backend::Aio, SYS_io_submit, EAGAIN, "file sync failed: Resource temporarily unavailable (errno 11)"}
     );
