@@ -304,6 +304,48 @@ export namespace plexdb::coroutine {
     }
 
     // ========================================================================
+    // ValueTask<T>
+    //   A value, or the Task that produces it. For functions that rarely wait: they are plain
+    //   functions which return the value, or call a coroutine when they have to wait, so the
+    //   common case has no coroutine frame.
+    //   @note not lazy, the function has already run up to its first wait
+    // ========================================================================
+    template<typename T>
+    struct [[nodiscard]] ValueTask {
+        Optional<T>       value;
+        Optional<Task<T>> task;
+
+        ValueTask(T v)
+            : value(move(v)) {
+        }
+        ValueTask(Task<T> t)
+            : task(move(t)) {
+        }
+
+        bool await_ready() const noexcept {
+            return value.has_value();
+        }
+        std::coroutine_handle<> await_suspend(std::coroutine_handle<> caller) noexcept {
+            return task->await_suspend(caller);
+        }
+        T await_resume() {
+            return value.has_value() ? move(*value) : task->await_resume();
+        }
+    };
+
+    // fn(value), once there is one
+    template<typename T, typename Fn>
+    auto then(ValueTask<T> source, Fn fn) -> ValueTask<decltype(fn(declval<T>()))> {
+        using U = decltype(fn(declval<T>()));
+        if (source.value.has_value()) {
+            return fn(move(*source.value));
+        }
+        return [](Task<T> task, Fn fn) -> Task<U> {
+            co_return fn(co_await task);
+        }(move(*source.task), move(fn));
+    }
+
+    // ========================================================================
     // Awaitable
     //   Generic bridge between a coroutine and an external async event source
     //   (e.g. io_uring, timers, inter-thread signals).

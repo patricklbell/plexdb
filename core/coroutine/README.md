@@ -5,6 +5,7 @@ What callers use; everything in a `detail` namespace is not part of the API.
 | To                                               | Use                                             |
 |--------------------------------------------------|-------------------------------------------------|
 | write an asynchronous function                   | return a `Task<T>`, `co_await` it               |
+| write one that rarely has to wait                | return a `ValueTask<T>` from a plain function: the value, or a `Task` |
 | wait for several independent operations          | `co_await when_all(a(), b())`, `when_all(items, fn)` |
 | run a task alongside the caller                  | `Job` for one, `JobSet` for any number          |
 | wait for another coroutine                       | `WaitQueue`, `Event`, `Mutex`                   |

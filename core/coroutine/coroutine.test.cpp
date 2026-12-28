@@ -98,6 +98,55 @@ TEST_CASE("Task move semantics", "[coroutine]") {
     REQUIRE(run(move(t2)) == 7);
 }
 
+TEST_CASE("a ValueTask holds a value or waits for a task", "[coroutine]") {
+    Waker waker;
+    auto  source = [&](bool wait) -> ValueTask<int> {
+        if (!wait) {
+            return 20;
+        }
+        return [](Waker& slot) -> Task<int> {
+            co_await park(slot);
+            co_return 20;
+        }(waker);
+    };
+    auto twice = [](int x) {
+        return x * 2 + 0.5;
+    };
+
+    ValueTask<double> ready = then(source(false), twice);
+    CHECK(ready.await_ready());
+    CHECK(run([&]() -> Task<double> {
+              co_return co_await ready;
+          }())
+          == 40.5);
+
+    double result = 0;
+    auto   waits  = [&]() -> Task<> {
+        result = co_await then(source(true), twice);
+    };
+    run([&]() -> Task<> {
+        Job job;
+        start(job, waits());
+        co_await settle();
+        CHECK(result == 0);
+        wake(waker);
+        co_await join(job);
+    }());
+    CHECK(result == 40.5);
+}
+
+TEST_CASE("a ValueTask rethrows its task's exception", "[coroutine]") {
+    ValueTask<int> task = []() -> Task<int> {
+        co_await throw_boom();
+        co_return 1;
+    }();
+    auto mapped = then(move(task), [](int x) { return x + 1; });
+    CHECK_THROWS_AS(run([&]() -> Task<int> {
+                        co_return co_await mapped;
+                    }()),
+                    std::runtime_error);
+}
+
 TEST_CASE("Task<void> chaining", "[coroutine]") {
     int  counter = 0;
     auto step    = [&]() -> Task<> {

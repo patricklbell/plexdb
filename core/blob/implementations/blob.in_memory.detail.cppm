@@ -11,12 +11,12 @@ import plexdb.blob.in_memory;
 using namespace plexdb;
 
 export namespace plexdb::blob {
-    coroutine::Task<TArrayView<const U8>> rblock(BlobInMemory& blob, U64 offset) {
-        co_return TArrayView<const U8>{blob.data.ptr + offset, blob.size_bytes - offset};
+    coroutine::ValueTask<TArrayView<const U8>> rblock(BlobInMemory& blob, U64 offset) {
+        return TArrayView<const U8>{blob.data.ptr + offset, blob.size_bytes - offset};
     }
 
-    coroutine::Task<TArrayView<U8>> rwblock(BlobInMemory& blob, U64 offset) {
-        co_return TArrayView<U8>{blob.data.ptr + offset, blob.size_bytes - offset};
+    coroutine::ValueTask<TArrayView<U8>> rwblock(BlobInMemory& blob, U64 offset) {
+        return TArrayView<U8>{blob.data.ptr + offset, blob.size_bytes - offset};
     }
 
     coroutine::Task<void> resize_impl(BlobInMemory& blob, U64 new_size) {

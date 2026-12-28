@@ -12,15 +12,15 @@ export namespace plexdb::blob {
     template<pager::Handle H>
     U64 size(const BlobStaticPaged<H>& blob);
     template<pager::Handle H>
-    coroutine::Task<TArrayView<const U8>> rblock(BlobStaticPaged<H>& blob, U64 offset);
-    coroutine::Task<TArrayView<U8>>       rwblock(BlobStaticPaged<pager::WriteHandle>& blob, U64 offset);
-    coroutine::Task<void>                 remove_impl(BlobStaticPaged<pager::WriteHandle>& blob);
+    coroutine::ValueTask<TArrayView<const U8>> rblock(BlobStaticPaged<H>& blob, U64 offset);
+    coroutine::ValueTask<TArrayView<U8>>       rwblock(BlobStaticPaged<pager::WriteHandle>& blob, U64 offset);
+    coroutine::Task<void>                      remove_impl(BlobStaticPaged<pager::WriteHandle>& blob);
 
     template<pager::Handle H>
     U64 size(const BlobDynamicPaged<H>& blob);
     template<pager::Handle H>
-    coroutine::Task<TArrayView<const U8>> rblock(BlobDynamicPaged<H>& blob, U64 offset);
-    coroutine::Task<TArrayView<U8>>       rwblock(BlobDynamicPaged<pager::WriteHandle>& blob, U64 offset);
-    coroutine::Task<void>                 remove_impl(BlobDynamicPaged<pager::WriteHandle>& blob);
-    coroutine::Task<void>                 resize_impl(BlobDynamicPaged<pager::WriteHandle>& blob, U64 new_size);
+    coroutine::ValueTask<TArrayView<const U8>> rblock(BlobDynamicPaged<H>& blob, U64 offset);
+    coroutine::ValueTask<TArrayView<U8>>       rwblock(BlobDynamicPaged<pager::WriteHandle>& blob, U64 offset);
+    coroutine::Task<void>                      remove_impl(BlobDynamicPaged<pager::WriteHandle>& blob);
+    coroutine::Task<void>                      resize_impl(BlobDynamicPaged<pager::WriteHandle>& blob, U64 new_size);
 }

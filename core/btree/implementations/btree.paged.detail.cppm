@@ -26,28 +26,20 @@ export namespace plexdb::btree {
         return static_cast<U32>(pager::page_size(*b.tx.pager));
     }
     template<KeyPolicy KP, ValuePolicy VP, pager::Handle H>
-    coroutine::Task<const Header*> read_header(BTreePaged<KP, VP, H>& b) {
-        co_return reinterpret_cast<const Header*>(
-            co_await pager::rpage(b.tx, b.header_page)
-        );
+    coroutine::ValueTask<const Header*> read_header(BTreePaged<KP, VP, H>& b) {
+        return coroutine::then(pager::rpage(b.tx, b.header_page), [](auto* page) { return reinterpret_cast<const Header*>(page); });
     }
     template<KeyPolicy KP, ValuePolicy VP, pager::Handle H>
-    coroutine::Task<Header*> update_header(BTreePaged<KP, VP, H>& b) {
-        co_return reinterpret_cast<Header*>(
-            co_await pager::rwpage(b.tx, b.header_page)
-        );
+    coroutine::ValueTask<Header*> update_header(BTreePaged<KP, VP, H>& b) {
+        return coroutine::then(pager::rwpage(b.tx, b.header_page), [](auto* page) { return reinterpret_cast<Header*>(page); });
     }
     template<KeyPolicy KP, ValuePolicy VP, pager::Handle H>
-    coroutine::Task<const Node*> read_node(BTreePaged<KP, VP, H>& b, const NodeRef& ref) {
-        co_return reinterpret_cast<const Node*>(
-            co_await pager::rpage(b.tx, ref)
-        );
+    coroutine::ValueTask<const Node*> read_node(BTreePaged<KP, VP, H>& b, const NodeRef& ref) {
+        return coroutine::then(pager::rpage(b.tx, ref), [](auto* page) { return reinterpret_cast<const Node*>(page); });
     }
     template<KeyPolicy KP, ValuePolicy VP, pager::Handle H>
-    coroutine::Task<Node*> update_node(BTreePaged<KP, VP, H>& b, const NodeRef& ref) {
-        co_return reinterpret_cast<Node*>(
-            co_await pager::rwpage(b.tx, ref)
-        );
+    coroutine::ValueTask<Node*> update_node(BTreePaged<KP, VP, H>& b, const NodeRef& ref) {
+        return coroutine::then(pager::rwpage(b.tx, ref), [](auto* page) { return reinterpret_cast<Node*>(page); });
     }
     template<KeyPolicy KP, ValuePolicy VP, pager::Handle H>
     coroutine::Task<NodeRef> create_internal(BTreePaged<KP, VP, H>& b) {

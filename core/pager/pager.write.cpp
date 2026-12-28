@@ -26,23 +26,30 @@ namespace plexdb::pager {
         writer.base_seq     = marks.visible;
     }
 
-    coroutine::Task<U8*> writer_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx, bool write) {
-        if (PrivatePage* page = find(writer.pages, idx)) {
-            page->dirty |= write;
-            co_return page->node->value.data;
+    static U8* find_private(WriteState& writer, U64 idx, bool write) {
+        PrivatePage* page = find(writer.pages, idx);
+        if (!page) {
+            return nullptr;
         }
-        co_await ensure_cached(versions, storage, idx);
-        if (PrivatePage* page = find(writer.pages, idx)) {
-            page->dirty |= write;
-            co_return page->node->value.data;
-        }
+        page->dirty |= write;
+        return page->node->value.data;
+    }
 
-        CachedPage* cached = find(versions.pages, idx);
-        cached->referenced = true;
-        VersionNode* node  = alloc_version(versions, 0, false);
-        os::memory_copy(node->value.data, cached->versions.top->value.data, versions.page_size);
-        insert(writer.pages, idx, PrivatePage{.node = node, .dirty = write});
-        co_return node->value.data;
+    coroutine::ValueTask<U8*> writer_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx, bool write) {
+        if (U8* data = find_private(writer, idx, write)) {
+            return data;
+        }
+        return coroutine::then(cached_page(versions, storage, idx), [&writer, &versions, idx, write](CachedPage* cached) {
+            // @note another access may have copied the page while this one waited for it
+            if (U8* data = find_private(writer, idx, write)) {
+                return data;
+            }
+            cached->referenced = true;
+            VersionNode* node  = alloc_version(versions, 0, false);
+            os::memory_copy(node->value.data, cached->versions.top->value.data, versions.page_size);
+            insert(writer.pages, idx, PrivatePage{.node = node, .dirty = write});
+            return node->value.data;
+        });
     }
 
     void private_page_zeroed(WriteState& writer, PageVersions& versions, U64 idx) {

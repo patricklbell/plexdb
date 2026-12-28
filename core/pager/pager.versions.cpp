@@ -184,11 +184,7 @@ namespace plexdb::pager {
 
     // @note the durable copy is correct for every active snapshot: a page is only evicted once
     // nothing newer than the oldest snapshot exists, and a WAL's index only holds durable frames
-    coroutine::Task<> ensure_cached(PageVersions& versions, Storage& storage, U64 idx) {
-        if (find(versions.pages, idx)) {
-            plugin::stat(stat_cache_hit, 1);
-            co_return;
-        }
+    static coroutine::Task<CachedPage*> load_page(PageVersions& versions, Storage& storage, U64 idx) {
         plugin::stat(stat_cache_miss, 1);
         ZoneScopedNC("pager::page_miss", 0xC0A040);
         ZoneValue(idx);
@@ -217,11 +213,20 @@ namespace plexdb::pager {
         }
 
         // @note a concurrent load of the same page may have finished first
-        if (find(versions.pages, idx)) {
+        if (CachedPage* page = find(versions.pages, idx)) {
             free_version(versions, node);
-            co_return;
+            co_return page;
         }
         CachedPage& page = insert(versions.pages, idx, CachedPage{});
         push_front(page.versions, node);
+        co_return &page;
+    }
+
+    coroutine::ValueTask<CachedPage*> cached_page(PageVersions& versions, Storage& storage, U64 idx) {
+        if (CachedPage* page = find(versions.pages, idx)) {
+            plugin::stat(stat_cache_hit, 1);
+            return page;
+        }
+        return load_page(versions, storage, idx);
     }
 }
