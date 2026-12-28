@@ -199,12 +199,7 @@ namespace cql::native {
             co_await send_unprepared(c, stream, id);
             co_return {};
         }
-        prepared::ParseResult parsed = prepared::reparse(*statement);
-        if (type_matches_tag<engine::Failure>(parsed)) {
-            co_await send_failure(c, stream, get<engine::Failure>(parsed));
-            co_return {};
-        }
-        auto& bound = get<prepared::ParsedStatement>(parsed);
+        prepared::ParsedStatement bound = prepared::instantiate(*statement);
         trace_query(trace, statement->query, &bound.statement);
         if (!co_await decode_and_bind(c, stream, r, raw, bound, trace)) {
             co_return {};
@@ -232,7 +227,7 @@ namespace cql::native {
         if (statement == nullptr) {
             return {};
         }
-        return prepared::reparse(*statement);
+        return prepared::ParseResult{prepared::instantiate(*statement)};
     }
 
     static coroutine::Task<RequestOutcome> handle_batch(

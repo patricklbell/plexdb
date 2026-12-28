@@ -937,6 +937,8 @@ namespace cql::prepared {
             };
         }
         entry.result_metadata_id = engine::result_metadata_id(spec);
+        qualify_statement(*pr.statement, keyspace);
+        entry.statement = move(pr.statement);
         return {};
     }
 
@@ -1009,13 +1011,9 @@ namespace cql::prepared {
         return ParsedStatement{.statement = move(*parsed.statement), .bind_variables = move(binds.variables)};
     }
 
-    ParseResult reparse(const PreparedStatement& prepared) {
-        auto parsed = parsers::parse(String8(prepared.query));
-        if (!parsed.statement) {
-            return server_error("Failed to re-parse a prepared statement");
-        }
-        qualify_statement(*parsed.statement, String8(prepared.keyspace));
-        return ParsedStatement{.statement = move(*parsed.statement), .bind_variables = prepared.bind_variables};
+    ParsedStatement instantiate(const PreparedStatement& prepared) {
+        ZoneScopedN("prepared::instantiate");
+        return ParsedStatement{.statement = *prepared.statement, .bind_variables = prepared.bind_variables};
     }
 
     Optional<engine::Failure> bind(Statement& statement, DynamicArray<Term>& values) {

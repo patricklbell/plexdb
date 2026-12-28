@@ -46,6 +46,7 @@ export namespace cql::prepared {
         AutoString8                keyspace; // unqualified names resolve against it
         AutoString8                table_keyspace = {};
         AutoString8                table          = {};
+        Optional<Statement>        statement      = {}; // names qualified, markers unbound
         DynamicArray<BindVariable> bind_variables = {};
         // Bind indices of every partition key component, in partition key order; empty unless
         // each component is bound by exactly one marker.
@@ -77,5 +78,6 @@ export namespace cql::prepared {
     // Returns nullptr when the id is unknown or was prepared against an older schema; the client
     // must then re-prepare.
     PreparedStatement* find(PreparedCache& cache, engine::Database& database, U64 id);
-    ParseResult        reparse(const PreparedStatement& prepared);
+    // a copy to bind values into
+    ParsedStatement instantiate(const PreparedStatement& prepared);
 }
