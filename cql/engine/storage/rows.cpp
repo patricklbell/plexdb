@@ -14,85 +14,125 @@ import plexdb.dynamic.tagged_union;
 import plexdb.dynamic.containers;
 
 import cql.engine.storage.key;
+import cql.language.codec;
 import cql.language.types;
 
 using namespace cql::column_types;
 
 namespace cql::engine {
-    coroutine::Task<void> drain_columns(
-        const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present,
-        DynamicArray<cells::CellHeader>* out_cells, DynamicArray<cells::Elements>* out_elements
-    ) {
-        resize(values, tbl->cols.length);
-        resize(present, tbl->cols.length);
-        if (out_cells != nullptr) {
-            resize(*out_cells, tbl->cols.length);
+    static ColumnValue take_value(const U8*& p, const type::Type& type) {
+        U64         size  = codec::stored_size(p, type);
+        ColumnValue value = codec::decode_stored(p, size, type);
+        p += size;
+        return value;
+    }
+
+    static void take_elements(const U8*& p, const type::Type& type, S64 now_ms, cells::Row& row, U64 slot, bool with_elements) {
+        if (with_elements) {
+            cells::set_elements(row, slot, cells::decode_elements(p, type), type, now_ms);
+        } else {
+            cells::Assembled assembled = cells::assemble_stored_elements(p, type, now_ms);
+            row.cells[slot]            = assembled.cell;
+            row.values[slot]           = move(assembled.value);
         }
-        ColumnIterator col_end{};
-        U64            ci = 0;
-        while (col_it != col_end && ci < tbl->cols.length) {
-            ColumnValue val = co_await col_it.deref();
-            present[ci]     = !type_matches_tag<Null>(val);
-            values[ci]      = move(val);
-            if (out_cells != nullptr) {
-                (*out_cells)[ci] = col_it.current_cell;
-            }
-            if (out_elements != nullptr && col_it.current_elements.length > 0) {
-                (*out_elements)[ci] = cells::decode_elements(col_it.current_elements.ptr, tbl->cols[ci].type);
-            }
-            co_await col_it.advance();
-            ++ci;
-        }
-        // Columns the iterator never reached are still default-constructed (invalid) slots.
-        for (U64 j = ci; j < tbl->cols.length; j++) {
-            present[j] = false;
-            values[j]  = ColumnValue{Null{}};
-            if (out_cells != nullptr) {
-                (*out_cells)[j] = {};
-            }
+        p += cells::stored_elements_size(p);
+    }
+
+    static void take_cell(const U8*& p, const type::Type& type, S64 now_ms, cells::Row& row, U64 slot) {
+        cells::CellHeader cell = io::take_cell_header(p);
+        row.cells[slot]        = cell;
+        const U8* value        = p;
+        p += cells::has_stored_value(cell) ? codec::stored_size(p, type) : 0;
+        if (cells::is_live(cell, now_ms)) {
+            row.values[slot] = cells::has_stored_value(cell) ? take_value(value, type) : ColumnValue{Empty{}};
         }
     }
 
-    coroutine::Task<void> read_row_into(
-        pager::ReadHandle tx, const schema::Table* tbl, U64 page_idx, U64 static_page_idx,
-        DynamicArray<ColumnValue>& values, DynamicArray<bool>& present,
-        io::RowHeader* out_header, DynamicArray<cells::CellHeader>* out_cells,
-        TArrayView<const U8, U16> ck_bytes, DynamicArray<cells::Elements>* out_elements
-    ) {
-        resize(values, tbl->cols.length);
-        resize(present, tbl->cols.length);
-        if (out_header != nullptr) {
-            *out_header = {};
-        }
-        if (out_cells != nullptr) {
-            resize(*out_cells, tbl->cols.length);
-        }
-        if (page_idx == 0 && static_page_idx == 0) {
-            for (U64 i = 0; i < tbl->cols.length; i++) {
-                present[i] = false;
-                values[i]  = ColumnValue{Null{}};
-                if (out_cells != nullptr) {
-                    (*out_cells)[i] = {};
-                }
+    io::RowHeader take_row_cells(const U8*& p, const schema::Table* tbl, S64 now_ms, cells::Row& row, bool with_elements) {
+        io::RowHeader header = io::take_row_header(p);
+        row.marker           = header.marker;
+        row.deletion         = header.deletion;
+        // @note a record stores only the columns the table had when it was written
+        U64 column_count = os::memory_cast<U64>(p);
+        assert_true(column_count <= tbl->cols.length, "a stored row has more columns than its table");
+        const U8* mask = p + io::COLUMN_COUNT_BYTE_COUNT;
+        p              = mask + ceil_div(column_count, io::MASK_BIT_COUNT) * io::MASK_BYTE_COUNT;
+        for (U64 slot = 0; slot < column_count; slot++) {
+            U64 word = os::memory_cast<U64>(mask + slot / io::MASK_BIT_COUNT * io::MASK_BYTE_COUNT);
+            if ((word & (1_u64 << (slot % io::MASK_BIT_COUNT))) == 0) {
+                continue;
             }
-            co_return;
+            const type::Type& type = tbl->cols[slot].type;
+            if (type::is_multi_cell(type)) {
+                take_elements(p, type, now_ms, row, slot, with_elements);
+            } else {
+                take_cell(p, type, now_ms, row, slot);
+            }
         }
-        ColumnIterator col_it;
-        co_await load(col_it, tx, tbl, page_idx, static_page_idx, ck_bytes);
-        if (out_header != nullptr) {
-            *out_header = col_it.header;
-        }
-        co_await drain_columns(tbl, col_it, values, present, out_cells, out_elements);
+        return header;
     }
 
-    coroutine::Task<cells::Row> read_row_cells(pager::ReadHandle tx, const schema::Table* tbl, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes) {
-        cells::Row         row = cells::empty_row(tbl->cols.length);
-        DynamicArray<bool> present;
-        io::RowHeader      header;
-        co_await read_row_into(tx, tbl, page_idx, static_page_idx, row.values, present, &header, &row.cells, ck_bytes, &row.elements);
-        row.marker   = header.marker;
-        row.deletion = header.deletion;
-        co_return row;
+    static void take_pk_preamble(const U8*& p, const schema::Table* tbl, cells::Row& row) {
+        for (U64 slot : tbl->partition_key_col_indices) {
+            row.values[slot] = take_value(p, tbl->cols[slot].type);
+        }
+    }
+
+    static void clear_slots(cells::Row& row, U64 column_count) {
+        resize(row.values, column_count);
+        resize(row.cells, column_count);
+        clear(row.elements);
+        resize(row.elements, column_count);
+        for (U64 slot = 0; slot < column_count; slot++) {
+            row.values[slot] = ColumnValue{Null{}};
+            row.cells[slot]  = {};
+        }
+        row.marker   = {};
+        row.deletion = {};
+    }
+
+    coroutine::Task<io::RowHeader> read_row(
+        pager::ReadHandle tx, const schema::Table* tbl, const RowLocation& at, S64 now_ms, cells::Row& row, bool with_elements
+    ) {
+        clear_slots(row, tbl->cols.length);
+        DynamicArray<ColumnValue> clustering = key::decode_clustering(*tbl, at.clustering);
+        for (U64 i = 0; i < clustering.length; i++) {
+            row.values[tbl->clustering_key_col_indices[i]] = move(clustering[i]);
+        }
+        DynamicArray<U8> buffer;
+        if (at.static_page != 0) {
+            TArrayView<const U8> bytes = co_await blob::read_all(tx, at.static_page, buffer);
+            const U8*            p     = bytes.ptr;
+            take_pk_preamble(p, tbl, row);
+            // @note a partition without static cells stores only its key
+            if (p < bytes.ptr + bytes.length) {
+                take_row_cells(p, tbl, now_ms, row, with_elements);
+            }
+        }
+        if (at.row_page == 0) {
+            co_return io::RowHeader{};
+        }
+        TArrayView<const U8> bytes = co_await blob::read_all(tx, at.row_page, buffer);
+        const U8*            p     = bytes.ptr;
+        if (!schema::has_clustering_keys(*tbl)) {
+            take_pk_preamble(p, tbl, row);
+        }
+        co_return take_row_cells(p, tbl, now_ms, row, with_elements);
+    }
+
+    coroutine::Task<io::RowHeader> read_row_header(pager::ReadHandle tx, const schema::Table* tbl, const RowLocation& at) {
+        if (at.row_page == 0) {
+            co_return io::RowHeader{};
+        }
+        // @note the key before the header is at most a quarter page, so both lie in the first page
+        blob::Head first = co_await blob::head(tx, at.row_page);
+        const U8*  p     = first.bytes.ptr;
+        if (!schema::has_clustering_keys(*tbl)) {
+            for (U64 slot : tbl->partition_key_col_indices) {
+                p += codec::stored_size(p, tbl->cols[slot].type);
+            }
+        }
+        co_return io::take_row_header(p);
     }
 
     bool is_regular_slot(const schema::Table* tbl, U64 slot) {

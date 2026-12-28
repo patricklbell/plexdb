@@ -1,6 +1,3 @@
-module;
-#include <coroutine>
-
 module cql.engine.storage.io.codec;
 import cql.column_types.io;
 import cql.language.codec;
@@ -10,7 +7,6 @@ import plexdb.tagged_union;
 import plexdb.os;
 import plexdb.dynamic.containers;
 import plexdb.dynamic.tagged_union;
-import plexdb.coroutine;
 
 import cql.language.column_value;
 import cql.language.types;
@@ -32,10 +28,10 @@ namespace cql::io {
     }
 
     template<typename T>
-    static coroutine::Task<T> take(Reader r) {
-        T v{};
-        co_await r(reinterpret_cast<U8*>(&v), sizeof(v));
-        co_return v;
+    static T take(const U8*& p) {
+        T v = os::memory_cast<T>(p);
+        p += sizeof(T);
+        return v;
     }
 
     RowHeader make_row_header(const cells::Row& row, cells::Liveness liveness) {
@@ -64,23 +60,23 @@ namespace cql::io {
         }
     }
 
-    coroutine::Task<RowHeader> read_row_header(Reader r) {
+    RowHeader take_row_header(const U8*& p) {
         RowHeader h{};
-        h.flags = co_await take<U8>(r);
+        h.flags = take<U8>(p);
         if ((h.flags & ROW_EXPIRES) != 0) {
-            h.expiry_ms = co_await take<S64>(r);
+            h.expiry_ms = take<S64>(p);
         }
         if ((h.flags & ROW_HAS_MARKER) != 0) {
-            h.marker.ts_us = co_await take<S64>(r);
+            h.marker.ts_us = take<S64>(p);
         }
         if ((h.flags & ROW_MARKER_EXPIRES) != 0) {
-            h.marker.expiry_ms = co_await take<S64>(r);
+            h.marker.expiry_ms = take<S64>(p);
         }
         if ((h.flags & ROW_HAS_DELETION) != 0) {
-            h.deletion.ts_us         = co_await take<S64>(r);
-            h.deletion.deleted_at_ms = co_await take<S64>(r);
+            h.deletion.ts_us         = take<S64>(p);
+            h.deletion.deleted_at_ms = take<S64>(p);
         }
-        co_return h;
+        return h;
     }
 
     // @note a cell that is neither a tombstone nor expiring stores no deletion time
@@ -92,14 +88,14 @@ namespace cql::io {
         }
     }
 
-    coroutine::Task<cells::CellHeader> read_cell_header(Reader r) {
+    cells::CellHeader take_cell_header(const U8*& p) {
         cells::CellHeader c{};
-        c.flags = co_await take<U8>(r);
-        c.ts_us = co_await take<S64>(r);
+        c.flags = take<U8>(p);
+        c.ts_us = take<S64>(p);
         if (c.flags != 0) {
-            c.dead_from_ms = co_await take<S64>(r);
+            c.dead_from_ms = take<S64>(p);
         }
-        co_return c;
+        return c;
     }
 
     void write_mask_bits(Writer w, ColumnActiveChecker is_set, U64 column_count) {

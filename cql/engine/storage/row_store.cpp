@@ -149,21 +149,20 @@ namespace cql::engine::row_store {
     }
 
     static coroutine::Task<void> read_partition_rows(pager::ReadHandle tx, const schema::Table& tbl, const schema::PartitionEntry& entry, const DynamicArray<U8>* prefix, DynamicArray<Row>& out) {
+        S64 now_ms = S64(os::unix_ms_now());
         if (!schema::has_clustering_keys(tbl)) {
-            Row                row;
-            DynamicArray<bool> present;
-            co_await read_row_into(tx, &tbl, entry.data_page, 0, row, present);
-            push_back(out, move(row));
+            cells::Row row;
+            co_await read_row(tx, &tbl, {.row_page = entry.data_page}, now_ms, row);
+            push_back(out, move(row.values));
             co_return;
         }
         auto rows = clustering_btree(tbl, tx, entry.data_page);
         auto it   = prefix != nullptr ? co_await btree::find_it<U64, btree::SearchStrategy::FirstGreaterEqual>(rows, view(*prefix)) : co_await btree::begin<U64>(rows);
         auto end  = btree::end<U64>(rows);
         while (it != end && (prefix == nullptr || key::compare_clustering(tbl, it.key(), view(*prefix)) == Ordering::Equal)) {
-            Row                row;
-            DynamicArray<bool> present;
-            co_await read_row_into(tx, &tbl, *it, entry.static_page, row, present, nullptr, nullptr, it.key());
-            push_back(out, move(row));
+            cells::Row row;
+            co_await read_row(tx, &tbl, {.row_page = *it, .static_page = entry.static_page, .clustering = it.key()}, now_ms, row);
+            push_back(out, move(row.values));
             co_await it.advance();
         }
     }

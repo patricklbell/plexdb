@@ -1,21 +1,12 @@
-module;
-#include <coroutine>
-
 export module cql.column_types.io;
 
 import plexdb.base;
 import plexdb.os;
 import plexdb.dynamic.containers;
-import plexdb.coroutine;
 
 using namespace plexdb;
 
 export namespace cql::io {
-    template<typename F>
-    concept Read = requires(F f, U8* src, U64 size) {
-        { f(src, size) } -> SameAs<coroutine::Task<void>>;
-    };
-
     template<typename F>
     concept Write = requires(F f, const U8* src, U64 size) {
         f(src, size);
@@ -28,16 +19,11 @@ export namespace cql::io {
     };
 
     // Type-erased concrete IO handles — 16 bytes, pass by value
-    using Reader              = plexdb::Functor<coroutine::Task<void>, U8*, U64>;
     using Writer              = plexdb::Functor<void, const U8*, U64>;
     using ColumnActiveChecker = plexdb::Functor<bool, U64>;
 
     // Bridge helpers: wrap a concept-satisfying callable into the concrete erased handle.
     // The callable must outlive the handle.
-    template<Read F>
-    Reader to_reader(F& f) {
-        return plexdb::to_functor<coroutine::Task<void>, U8*, U64>(f);
-    }
     template<Write F>
     Writer to_writer(F& f) {
         return plexdb::to_functor<void, const U8*, U64>(f);

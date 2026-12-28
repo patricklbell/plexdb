@@ -1,6 +1,3 @@
-module;
-#include <coroutine>
-
 export module cql.engine.storage.io.codec;
 
 export import cql.column_types.io;
@@ -10,7 +7,6 @@ import plexdb.tagged_union;
 import plexdb.os;
 import plexdb.dynamic.containers;
 import plexdb.dynamic.tagged_union;
-import plexdb.coroutine;
 
 import cql.language.column_value;
 import cql.language.types;
@@ -50,11 +46,12 @@ export namespace cql::io {
     // The header for `row`: its marker and deletion, and when it stops being live.
     RowHeader make_row_header(const cells::Row& row, cells::Liveness liveness);
 
-    void                       write_row_header(Writer w, const RowHeader& h);
-    coroutine::Task<RowHeader> read_row_header(Reader r);
+    void write_row_header(Writer w, const RowHeader& h);
+    // reads the header at `p` and moves `p` past it
+    RowHeader take_row_header(const U8*& p);
 
-    void                               write_cell_header(Writer w, const cells::CellHeader& c);
-    coroutine::Task<cells::CellHeader> read_cell_header(Reader r);
+    void              write_cell_header(Writer w, const cells::CellHeader& c);
+    cells::CellHeader take_cell_header(const U8*& p);
 
     // Writes a ceil(column_count/MASK_BIT_COUNT)-word bitmask, one bit per column, set
     // whenever is_set(idx) is true; write_column_mask prefixes it with the column count.

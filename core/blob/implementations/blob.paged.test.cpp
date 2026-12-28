@@ -7,6 +7,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.blob;
+import plexdb.dynamic.containers;
 import plexdb.threads;
 import plexdb.arena;
 import plexdb.test.pager_helpers;
@@ -481,6 +482,42 @@ PAGER_TEST_CASE("dynamic blob - remove", "[plexdb.blob.paged]") {
 
         REQUIRE(pager.writer.extent == initial_page_count);
     }
+    co_await pager::commit(move(tx));
+    co_await close_test_pager(pager);
+}
+
+static constexpr U64 HEAD_PAGE_BYTES     = 128;
+static constexpr U64 HEAD_CAPACITY_BYTES = HEAD_PAGE_BYTES - 2 * sizeof(U64);
+
+PAGER_TEST_CASE("head and read_all return a blob's bytes, whether or not they fit its first page", "[plexdb.blob.paged]") {
+    U64 size = GENERATE(U64(0), U64(1), HEAD_CAPACITY_BYTES - 1, HEAD_CAPACITY_BYTES, HEAD_CAPACITY_BYTES + 1, 5 * HEAD_PAGE_BYTES);
+    CAPTURE(size);
+    os::File pfile(os::file_tmp());
+    os::File pfile_wal{os::file_tmp()};
+    Pager    pager;
+    co_await create_test_pager(pager, pfile, pfile_wal, HEAD_PAGE_BYTES);
+
+    DynamicArray<U8> data;
+    for (U64 i = 0; i < size; i++) {
+        push_back(data, U8(i * 7 + 1));
+    }
+    pager::WriteTx                       tx   = co_await pager::begin_write(pager);
+    U64                                  page = co_await create_paged_dynamic(tx.handle);
+    BlobDynamicPaged<pager::WriteHandle> b;
+    co_await blob::load(b, tx.handle, page);
+    co_await blob::insert(b, data.ptr, data.length);
+
+    Head first = co_await blob::head(tx.handle, page);
+    CHECK(first.size_bytes == size);
+    REQUIRE(first.bytes.length == min(size, HEAD_CAPACITY_BYTES));
+    CHECK(os::memory_compare(first.bytes.ptr, data.ptr, first.bytes.length) == 0);
+
+    DynamicArray<U8>     buffer;
+    TArrayView<const U8> bytes = co_await blob::read_all(tx.handle, page, buffer);
+    REQUIRE(bytes.length == size);
+    CHECK(os::memory_compare(bytes.ptr, data.ptr, size) == 0);
+    CHECK((buffer.length > 0) == (size > HEAD_CAPACITY_BYTES));
+
     co_await pager::commit(move(tx));
     co_await close_test_pager(pager);
 }
