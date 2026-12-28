@@ -114,99 +114,40 @@ export namespace plexdb::btree {
         return internal_page(const_cast<Node*>(node), node_size, kp);
     }
 
-    // Varlen leaf page
-    template<KeyPolicy KP, ValuePolicy VP>
-        requires(!KP::is_fixed_size)
-    SlottedLeafPage<true> leaf_page(Node* node, U32 node_size, KP, VP) noexcept {
-        using Page         = SlottedLeafPage<true>;
-        U8*       base     = reinterpret_cast<U8*>(node) + sizeof(Node);
-        U16       page_cap = static_cast<U16>(node_size - sizeof(Node));
-        CountType n        = node->key_count;
-        U16       slot_end = static_cast<U16>(n * sizeof(typename Page::Entry));
-        Page      p{};
-        p.base       = base;
-        p.count      = n;
-        p.page_size  = page_cap;
-        p.key_stride = 0;
-        p.slot_end   = slot_end;
-        if (n == 0) {
-            p.data_low = page_cap;
-        } else {
-            p.data_low        = page_cap;
-            const auto* slots = p.slots();
-            for (CountType i = 0; i < n; i++) {
-                const auto& e = slots[i];
-                if (e.key_off < p.data_low) {
-                    p.data_low = e.key_off;
-                }
-                if (e.val_off < p.data_low) {
-                    p.data_low = e.val_off;
-                }
-            }
-        }
-        return p;
+    // the slotted page of a node with varlen keys, after `reserved_bytes` at its start
+    inline SlottedPage slotted_page(const Node* node, U32 node_size, U16 reserved_bytes) noexcept {
+        U16 header_bytes = static_cast<U16>(sizeof(Node) + reserved_bytes);
+        return {
+            .base      = const_cast<U8*>(reinterpret_cast<const U8*>(node)) + header_bytes,
+            .count     = node->key_count,
+            .page_size = static_cast<U16>(node_size - header_bytes),
+        };
     }
 
     template<KeyPolicy KP, ValuePolicy VP>
         requires(!KP::is_fixed_size)
-    SlottedLeafPage<true> leaf_page(const Node* node, U32 node_size, KP kp, VP vp) noexcept {
-        return leaf_page(const_cast<Node*>(node), node_size, kp, vp);
+    SlottedPage leaf_page(const Node* node, U32 node_size, KP, VP) noexcept {
+        return slotted_page(node, node_size, 0);
     }
 
-    // largest varlen key which leaves room to split, 3 keys + 1 in an internal node, 4 entries in a leaf
-    // @todo store children beside their keys, the region is sized for 1-byte keys and wastes most of the page
+    // An internal node with varlen keys starts with its first child. The value of each entry is the
+    // child right of its key.
+    template<KeyPolicy KP>
+        requires(!KP::is_fixed_size)
+    SlottedPage internal_page(const Node* node, U32 node_size, KP) noexcept {
+        return slotted_page(node, node_size, sizeof(NodeRef));
+    }
+
+    inline TArrayView<const U8, U16> child_bytes(const NodeRef& child) noexcept {
+        return {reinterpret_cast<const U8*>(&child), sizeof(NodeRef)};
+    }
+
+    // largest varlen key which leaves room to split: 4 entries fit in either kind of node
     inline U16 max_varlen_key_bytes(U32 node_size, U16 max_value_bytes) noexcept {
-        U64 page_cap        = node_size - sizeof(Node);
-        U64 max_children    = page_cap / (sizeof(SlotEntry<true, false>) + 1 + sizeof(NodeRef)) + 1;
-        U64 internal_usable = page_cap - max_children * sizeof(NodeRef);
-        U64 internal_key    = max(internal_usable / 4, U64(sizeof(SlotEntry<true, false>))) - sizeof(SlotEntry<true, false>);
-        U64 leaf_entry      = page_cap / 4;
-        U64 leaf_key        = max(
-                           leaf_entry, U64(sizeof(SlotEntry<true, true>) + max_value_bytes)
-                       )
-                     - sizeof(SlotEntry<true, true>) - max_value_bytes;
+        U64 internal_key = (node_size - sizeof(Node) - sizeof(NodeRef)) / 4 - entry_bytes(0, sizeof(NodeRef));
+        U64 leaf_entry   = (node_size - sizeof(Node)) / 4;
+        U64 leaf_key     = max(leaf_entry, U64(entry_bytes(0, max_value_bytes))) - entry_bytes(0, max_value_bytes);
         return static_cast<U16>(min(min(internal_key, leaf_key), U64(NumericLimits<U16>::max())));
-    }
-
-    // Varlen internal page
-    template<KeyPolicy KP>
-        requires(!KP::is_fixed_size)
-    SlottedInternalPage<true> internal_page(Node* node, U32 node_size, KP) noexcept {
-        using Page             = SlottedInternalPage<true>;
-        U8*       base         = reinterpret_cast<U8*>(node) + sizeof(Node);
-        U16       page_cap     = static_cast<U16>(node_size - sizeof(Node));
-        CountType max_children = static_cast<CountType>(
-            (page_cap) / (sizeof(SlotEntry<true, false>) + 1 + sizeof(NodeRef)) + 1
-        );
-        U16       children_region = static_cast<U16>(max_children * sizeof(NodeRef));
-        U16       usable_cap      = static_cast<U16>(page_cap - children_region);
-        CountType n               = node->key_count;
-        U16       slot_end        = static_cast<U16>(n * sizeof(SlotEntry<true, false>));
-        Page      p{};
-        p.base         = base;
-        p.count        = n;
-        p.page_size    = page_cap;
-        p.key_stride   = 0;
-        p.max_children = max_children;
-        p.slot_end     = slot_end;
-        if (n == 0) {
-            p.data_low = usable_cap;
-        } else {
-            p.data_low        = usable_cap;
-            const auto* slots = p.slots();
-            for (CountType i = 0; i < n; i++) {
-                if (slots[i].key_off < p.data_low) {
-                    p.data_low = slots[i].key_off;
-                }
-            }
-        }
-        return p;
-    }
-
-    template<KeyPolicy KP>
-        requires(!KP::is_fixed_size)
-    SlottedInternalPage<true> internal_page(const Node* node, U32 node_size, KP kp) noexcept {
-        return internal_page(const_cast<Node*>(node), node_size, kp);
     }
 
     template<BinarySearchPolicy Policy, KeyPolicy KP, ValuePolicy VP>
@@ -302,20 +243,22 @@ export namespace plexdb::btree {
     }
 
     template<KeyPolicy KP>
-    NodeRef* internal_children(Node* node, U32 ns, KP kp) noexcept {
+    NodeRef internal_child(const Node* node, U32 ns, KP kp, CountType i) noexcept {
         if constexpr (KP::is_fixed_size) {
-            return children_raw(node, ns, KP::key_stride);
+            return children_raw(node, ns, KP::key_stride)[i];
+        } else if (i == 0) {
+            return *keys_raw<NodeRef>(node);
         } else {
-            return internal_page(node, ns, kp).children();
+            return os::memory_cast<NodeRef>(value_at(internal_page(node, ns, kp), static_cast<CountType>(i - 1)).ptr);
         }
     }
 
     template<KeyPolicy KP>
-    const NodeRef* internal_children(const Node* node, U32 ns, KP kp) noexcept {
+    void internal_set_first_child(Node* node, U32 ns, KP, NodeRef child) noexcept {
         if constexpr (KP::is_fixed_size) {
-            return children_raw(node, ns, KP::key_stride);
+            children_raw(node, ns, KP::key_stride)[0] = child;
         } else {
-            return internal_page(node, ns, kp).children();
+            *keys_raw<NodeRef>(node) = child;
         }
     }
 
@@ -330,21 +273,31 @@ export namespace plexdb::btree {
         }
     }
 
+    // @note `key_bytes` must not point into the node
     template<KeyPolicy KP>
     void internal_set_sep(Node* node, U32 ns, KP kp, CountType i, TArrayView<const U8, U16> key_bytes) noexcept {
         auto page = internal_page(node, ns, kp);
-        replace_key(page, i, key_bytes);
+        if constexpr (KP::is_fixed_size) {
+            replace_key(page, i, key_bytes);
+        } else {
+            NodeRef child = internal_child(node, ns, kp, static_cast<CountType>(i + 1));
+            remove(page, i);
+            assert_true(insert(page, i, key_bytes, child_bytes(child)), "internal_set_sep: the separator does not fit");
+        }
     }
 
+    // inserts a key and the child to its right
     template<KeyPolicy KP>
     void internal_insert_entry(Node* node, U32 ns, KP kp, CountType idx, TArrayView<const U8, U16> key_bytes, NodeRef right_child) noexcept {
         auto page = internal_page(node, ns, kp);
-        bool ok   = insert_key(page, idx, key_bytes);
-        assert_true(ok, "internal_insert_entry: insert_key failed — internal node unexpectedly full");
-        insert_child(page, idx + 1, right_child);
         if constexpr (KP::is_fixed_size) {
+            bool ok = insert_key(page, idx, key_bytes);
+            assert_true(ok, "internal_insert_entry: internal node unexpectedly full");
+            insert_child(page, idx + 1, right_child);
             node->key_count++;
         } else {
+            bool ok = insert(page, idx, key_bytes, child_bytes(right_child));
+            assert_true(ok, "internal_insert_entry: internal node unexpectedly full");
             node->key_count = page.count;
         }
     }
@@ -354,7 +307,20 @@ export namespace plexdb::btree {
         auto sp = internal_page(src, ns, kp);
         auto dp = internal_page(dst, ns, kp);
         copy_suffix_to(sp, from, dp);
+        if constexpr (!KP::is_fixed_size) {
+            internal_set_first_child(dst, ns, kp, internal_child(src, ns, kp, from));
+        }
         dst->key_count = dp.count;
+    }
+
+    // keeps the first `count` keys and the children around them
+    template<KeyPolicy KP>
+    void internal_truncate(Node* node, U32 ns, KP kp, CountType count) noexcept {
+        if constexpr (!KP::is_fixed_size) {
+            auto page = internal_page(node, ns, kp);
+            truncate(page, count);
+        }
+        node->key_count = count;
     }
 
     template<KeyPolicy KP>
@@ -444,7 +410,7 @@ export namespace plexdb::btree {
                         os::memory_zero(v.ptr + val_bytes.length, VP::value_stride - val_bytes.length);
                     } else {
                         remove(page, idx);
-                        insert(page, idx, key, val_bytes);
+                        assert_true(insert(page, idx, key, val_bytes), "leaf_upsert: the new value does not fit");
                     }
                     node->key_count = page.count;
                     return false;
@@ -481,4 +447,13 @@ export namespace plexdb::btree {
         dst->key_count = dp.count;
     }
 
+    // keeps the first `count` entries
+    template<KeyPolicy KP, ValuePolicy VP>
+    void leaf_truncate(Node* node, U32 ns, KP kp, VP vp, CountType count) noexcept {
+        if constexpr (!KP::is_fixed_size) {
+            auto page = leaf_page(node, ns, kp, vp);
+            truncate(page, count);
+        }
+        node->key_count = count;
+    }
 }

@@ -56,10 +56,9 @@ namespace plexdb::btree {
         if (depth == btree.header.depth) {
             os::deallocate(node);
         } else {
-            NodeRef*  ch = internal_children(node, btree.node_bytes, btree.kp);
-            CountType n  = static_cast<CountType>(node->key_count + 1);
+            CountType n = static_cast<CountType>(node->key_count + 1);
             for (CountType i = 0; i < n; i++) {
-                deallocate_tree(btree, reinterpret_cast<Node*>(ch[i]), static_cast<CountType>(depth + 1));
+                deallocate_tree(btree, reinterpret_cast<Node*>(internal_child(node, btree.node_bytes, btree.kp, i)), static_cast<CountType>(depth + 1));
             }
             os::deallocate(node);
         }
