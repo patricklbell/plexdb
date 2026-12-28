@@ -34,6 +34,7 @@ namespace plexdb::uring {
         TYPE_FILE_SYNC        = 0x8_u64 << 60,
         TYPE_ACCEPT_RETRY     = 0x9_u64 << 60,
         TYPE_CANCEL           = 0xA_u64 << 60,
+        TYPE_DELAY            = 0xB_u64 << 60,
 
         TYPE_MASK = 0xF_u64 << 60,
         DATA_MASK = ~TYPE_MASK
@@ -525,6 +526,9 @@ namespace plexdb::uring {
                                       }
                     };
                 } break;
+                case TYPE_DELAY: {
+                    return CQE{DelayEvent{.token = data}};
+                } break;
                 case TYPE_MASK: {
                 } break;
                 case DATA_MASK: {
@@ -723,6 +727,27 @@ namespace plexdb::uring {
         return true;
     }
 
+    DelayDuration delay_duration(U64 microseconds) {
+        static_assert(sizeof(DelayDuration) == sizeof(__kernel_timespec) && alignof(DelayDuration) == alignof(__kernel_timespec));
+        __kernel_timespec time = {.tv_sec = S64(microseconds / 1'000'000), .tv_nsec = S64(microseconds % 1'000'000 * 1000)};
+        DelayDuration     out;
+        os::memory_copy(&out, &time, sizeof(out));
+        return out;
+    }
+
+    bool sqe_push_delay(Ring& ring, const DelayDuration* duration, U64 token) {
+        assert_true(static_cast<bool>(ring), "invalid ring");
+        auto*         uring_ring = static_cast<io_uring*>(ring.ring_vptr);
+        io_uring_sqe* sqe        = get_sqe_or_submit(uring_ring);
+        if (sqe == nullptr) {
+            return false;
+        }
+        auto* time = reinterpret_cast<__kernel_timespec*>(const_cast<DelayDuration*>(duration));
+        io_uring_prep_timeout(sqe, time, 0, 0);
+        io_uring_sqe_set_data(sqe, (void*)encode_user_data(TYPE_DELAY, token));
+        return true;
+    }
+
     bool sqe_submit_non_blocking(Ring& ring) {
         assert_true(static_cast<bool>(ring), "invalid ring");
         auto* uring_ring = static_cast<io_uring*>(ring.ring_vptr);
@@ -862,6 +887,15 @@ namespace plexdb::uring {
     }
 
     bool sqe_push_file_sync([[maybe_unused]] Ring& ring, [[maybe_unused]] os::Handle file, [[maybe_unused]] U64 token) {
+        assert_true_always(false, "io_uring not available on this platform");
+        return false;
+    }
+
+    DelayDuration delay_duration([[maybe_unused]] U64 microseconds) {
+        return {};
+    }
+
+    bool sqe_push_delay([[maybe_unused]] Ring& ring, [[maybe_unused]] const DelayDuration* duration, [[maybe_unused]] U64 token) {
         assert_true_always(false, "io_uring not available on this platform");
         return false;
     }

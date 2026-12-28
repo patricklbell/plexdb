@@ -19,12 +19,18 @@ import plexdb.pager.wal;
 // writes each batch with one WAL commit.
 namespace plexdb::pager {
     export struct Config {
-        U64 page_size                    = 4_kb;  // of a new database; an existing one keeps its own
-        U64 checkpoint_interval          = 1000;  // committed write transactions between checkpoints
+        U64 page_size = 4_kb; // of a new database; an existing one keeps its own
+        // a checkpoint starts once the WAL holds this much, or after this many write transactions
+        // @note the WAL doubles when full, so just under a power of two leaves room for the batch that crosses it
+        U64 checkpoint_wal_bytes         = 48_mb;
+        U64 checkpoint_interval          = MAX_U64;
         U64 page_cache_pages             = 65536; // cached pages, excluding pinned ones
         U64 group_commit_max_batch_tx    = 256;   // writers wait for the next batch beyond this
         U64 group_commit_max_batch_bytes = 8_mb;
-        U64 wal_initial_bytes            = 4_mb; // preallocated on create; doubles whenever a batch does not fit
+        // how long a flush may wait for the writers the last one answered to commit again, relative
+        // to how long that flush took; 0 never waits
+        U64 group_commit_wait_percent = 25;
+        U64 wal_initial_bytes         = 4_mb; // preallocated on create; doubles whenever a batch does not fit
         // @note bounds the file I/O a checkpoint holds, so WAL writes are not queued behind it
         U64 checkpoint_max_writes_in_flight = 8;
         U64 checkpoint_max_write_bytes      = 32_kb; // adjacent pages are written together up to this
@@ -127,6 +133,15 @@ namespace plexdb::pager {
         coroutine::Job       flusher; // running while a batch is being written
         coroutine::WaitQueue durable_waiters;
         coroutine::WaitQueue space_waiters; // for room in the open batch
+        coroutine::WaitQueue arrivals;      // the flusher, for transactions to join the open batch
+
+        // set when a flush ends: how many transactions the open batch reaches if every writer just
+        // answered commits again, and until when to wait for them
+        U64 expected_tx     = 0;
+        S64 expect_until_us = 0;
+        // after waits that ran out, the next are skipped, twice as many each time in a row
+        U64 waits_expired = 0;
+        U64 waits_to_skip = 0;
     };
 
     // ========================================================================

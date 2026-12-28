@@ -50,21 +50,18 @@
   (fixed-width proxy compared first, full comparator on tie). Gated on the same benchmarks as
   the prefix-optimization item; only worth the two-path complexity if a workload shows one
   policy is not uniformly best.
-- Cache parsed statements: EXECUTE parses the prepared query again each time
-  (`prepared::reparse`), and unprepared queries are never cached
+- Cache parsed statements for unprepared queries, and bind values into a prepared statement
+  without copying it (`prepared::instantiate`)
 - Thread-per-shard: see `docs/multithreading-prep-plan.md`.
 - Pager commit pipeline:
     - flush failure poisons the pager instead of asserting on an I/O error
-    - `group_commit_max_wait_us` / `group_commit_min_batch_tx`, for IOPS-limited devices at low
-      concurrency (every µs of wait is added to every write's p50)
     - `commit_mode = sync | group | periodic`. Periodic acknowledges writers once their versions
       are published and flushes every `periodic_sync_ms` (readers then see unflushed data). That is
       Cassandra's default semantics and the only like-for-like comparison against it on a real
       disk; a crash loses up to `periodic_sync_ms` of acknowledged writes.
     - `max_retained_version_bytes`: cap the memory old versions pinned by long readers can hold;
       past it the oldest reader restarts on a fresh snapshot
-    - checkpoint by WAL size (`checkpoint_wal_bytes`) as well as by transaction count
-    - stats: flush, commit-wait and checkpoint durations
+    - grow the WAL off the commit path: `wal::grow` zero-fills and syncs inside a flush
 - CQL native protocol: v3/v4 responses are never LZ4-compressed (requests are decompressed).
 - CQL: server-side request timeouts (`read_request_timeout`, `write_request_timeout`). No request
   ever times out, so clients never see ReadTimeout or WriteTimeout.

@@ -1358,6 +1358,93 @@ PAGER_TEST_CASE("group commit: a writer returns once its batch is durable while 
     co_await close_test_pager(p);
 }
 
+PAGER_TEST_CASE("group commit: a flush waits for the writers the last one answered, up to its delay", "[plexdb.pager.group_commit]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    Pager    p;
+    // @note far longer than the test takes, so that only `elapsed` ends a wait
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64, .group_commit_wait_percent = 1'000'000'000});
+    auto pages = co_await gc_setup(p, 4);
+
+    GatedSync            gate{};
+    coroutine::WaitQueue elapsed;
+    U64                  delays = 0;
+    aio::FileIOContext   gated  = make_gated_sync_context(&gate);
+    gated.delay                 = aio::DelayFunctor{[&](U64) -> coroutine::Task<> {
+        delays++;
+        co_await coroutine::wait(elapsed);
+    }};
+    p.storage.io                = &gated;
+
+    // two groups form behind a flush: one writer in it, and one that missed it
+    coroutine::JobSet writers;
+    coroutine::spawn(writers, gc_write(&p, pages[0], 0x01));
+    co_await settle();
+    coroutine::spawn(writers, gc_write(&p, pages[1], 0x01));
+    co_await settle();
+    REQUIRE(gate.syncs == 1);
+    co_await open_gate(gate);
+    REQUIRE(writers.count == 1);
+    REQUIRE(delays == 1);
+    REQUIRE(gate.syncs == 1);
+
+    SECTION("the answered writer commits again and shares the sync") {
+        coroutine::spawn(writers, gc_write(&p, pages[2], 0x01));
+        co_await settle();
+        CHECK(writers.count == 0);
+        CHECK(gate.syncs == 2);
+        CHECK(coroutine::waiter_count(elapsed) == 0);
+    }
+    SECTION("the answered writer does not come back") {
+        coroutine::wake_all(elapsed);
+        co_await settle();
+        CHECK(writers.count == 0);
+        CHECK(gate.syncs == 2);
+        // a lone writer is all the next flush expects, so it does not wait
+        co_await gc_write(&p, pages[3], 0x01);
+        CHECK(delays == 1);
+        CHECK(gate.syncs == 3);
+
+        // one wait ran out, so the first of the next two chances to wait is skipped
+        for (U64 chance = 0; chance < 2; chance++) {
+            gate.closed = true;
+            coroutine::spawn(writers, gc_write(&p, pages[0], 0x02));
+            co_await settle();
+            coroutine::spawn(writers, gc_write(&p, pages[1], 0x02));
+            co_await settle();
+            co_await open_gate(gate);
+            CHECK(delays == 1 + chance);
+            CHECK(writers.count == chance);
+        }
+        coroutine::wake_all(elapsed);
+        co_await settle();
+        CHECK(writers.count == 0);
+    }
+
+    p.storage.io = &g_test_sync_file_io_ctx;
+    pager::validate(p);
+    co_await close_test_pager(p);
+}
+
+PAGER_TEST_CASE("a checkpoint starts once the WAL holds its limit", "[plexdb.pager.checkpoint]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    Pager    p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_wal_bytes = 20 * CACHE_TEST_PAGE_SIZE});
+    U64 page       = co_await cache_test_write(p, 0, 0x00);
+    U64 generation = p.storage.wals[p.storage.active].header.generation;
+
+    U64 writes = 0;
+    while (p.storage.wals[p.storage.active].header.generation == generation && writes < 100) {
+        co_await cache_test_write(p, page, U8(writes));
+        writes++;
+    }
+    CHECK(writes > 1);
+    CHECK(writes < 20);
+    CHECK(co_await cache_test_read(p, page, Via::ReadTx) == U8(writes - 1));
+    co_await close_test_pager(p);
+}
+
 PAGER_TEST_CASE("group commit: a writer that writes nothing waits for the batch it read", "[plexdb.pager.group_commit]") {
     os::File db{os::file_tmp()};
     os::File wal_f{os::file_tmp()};

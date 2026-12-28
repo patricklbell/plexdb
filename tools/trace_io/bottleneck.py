@@ -2,7 +2,7 @@
 
 usage: bottleneck.py <events.csv>     (tracy-csvexport -u -s '|')
 
-Splits the window between the first and last request into:
+Splits the time in which requests were active into:
   cpu         the thread is running
   disk wait   the thread sleeps, or blocks under --sync-io, while a file operation is in flight
   idle        the thread sleeps with no file operation in flight: it is waiting for clients
@@ -26,15 +26,17 @@ def union(spans):
     return out
 
 
-def overlap(xs, ys):
-    i = j = total = 0
+def intersect(xs, ys):
+    out, i, j = [], 0, 0
     while i < len(xs) and j < len(ys):
-        total += max(0, min(xs[i][1], ys[j][1]) - max(xs[i][0], ys[j][0]))
+        a, b = max(xs[i][0], ys[j][0]), min(xs[i][1], ys[j][1])
+        if a < b:
+            out.append([a, b])
         if xs[i][1] < ys[j][1]:
             i += 1
         else:
             j += 1
-    return total
+    return out
 
 
 def total(xs):
@@ -44,26 +46,27 @@ def total(xs):
 requests = ev["engine::execute"]
 if not requests:
     sys.exit("no requests in the trace")
-first, last = min(a for a, _ in requests), max(b for _, b in requests)
-clip = lambda spans: [(max(a, first), min(b, last)) for a, b in spans if b > first and a < last]
+# the load, without the pauses in which the client sets up or warms up
+PAUSE_NS = 20_000_000
+load = [[a, b - PAUSE_NS] for a, b in union([(a, b + PAUSE_NS) for a, b in requests])]
 
-wall = last - first
-asleep = union(clip(ev["loop::epoll_wait"]))
-io = union(clip([s for name in IO for s in ev[name]]))
+wall = total(load)
+asleep = intersect(union(ev["loop::epoll_wait"]), load)
+io = intersect(union([s for name in IO for s in ev[name]]), load)
 # an asynchronous backend submits when the loop blocks; a synchronous one never does
 blocking = not ev["loop::file_submit"]
 stopped = union(asleep + io) if blocking else asleep
-disk = overlap(stopped, io)
+disk = total(intersect(stopped, io))
 cpu = wall - total(stopped)
 idle = total(stopped) - disk
 
-print(f"window {wall / 1e9:.2f} s, {len(requests)} requests, {len(requests) / wall * 1e9:.0f}/s, "
+print(f"load {wall / 1e9:.2f} s, {len(requests)} requests, {len(requests) / wall * 1e9:.0f}/s, "
       f"{'synchronous' if blocking else 'asynchronous'} file I/O")
 for name, t in (("cpu", cpu), ("disk wait", disk), ("idle", idle)):
     print(f"  {name:10s} {t / wall * 100:5.1f}%  {t / len(requests) / 1e3:8.2f} us/request")
-print(f"  file operations in flight {total(io) / wall * 100:.1f}% of the window")
+print(f"  file operations in flight {total(io) / wall * 100:.1f}% of the time")
 for name in IO:
-    spans = clip(ev[name])
+    spans = [x for x in ev[name] if any(a <= x[0] < b for a, b in load)]
     if spans:
         d = sorted(b - a for a, b in spans)
         print(f"    {name:16s} n={len(d):7d}  per request {len(d) / len(requests):7.4f}  "

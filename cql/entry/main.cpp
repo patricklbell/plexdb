@@ -60,7 +60,14 @@ int main(int argc, char* argv[]) {
     );
     U64 checkpoint_interval_arg = argparse::add_option(
         arg_parser, "--checkpoint-interval", "-c",
-        "Maximum number of transactions held in-memory before writing to database", "1000"
+        "Maximum number of write transactions between checkpoints, whatever the WAL holds (default: no limit)", ""
+    );
+    U64 checkpoint_wal_bytes_arg = argparse::add_option(
+        arg_parser, "--checkpoint-wal-bytes", "", "Bytes of WAL that start a checkpoint", "50331648"
+    );
+    U64 group_commit_wait_arg = argparse::add_option(
+        arg_parser, "--group-commit-wait-percent", "",
+        "How long a commit may wait for others to share its WAL sync, as a percentage of the last sync's time (0: never)", "25"
     );
     U64 page_cache_pages_arg = argparse::add_option(
         arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536"
@@ -103,14 +110,13 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    String8                   db_path             = argparse::get_positional(args, db_path_arg);
-    U16                       port                = u16_from_str(argparse::get_option(args, port_arg));
-    U64                       checkpoint_interval = u64_from_str(argparse::get_option(args, checkpoint_interval_arg));
-    U64                       page_cache_pages    = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
-    bool                      no_uring            = argparse::has_flag(args, no_uring_arg);
-    bool                      sync_io             = argparse::has_flag(args, sync_io_arg);
-    U64                       wal_initial_bytes   = u64_from_str(argparse::get_option(args, wal_initial_bytes_arg));
-    Optional<os::IPv4Address> listen_address      = net::parse_ipv4(argparse::get_option(args, listen_address_arg));
+    String8                   db_path           = argparse::get_positional(args, db_path_arg);
+    U16                       port              = u16_from_str(argparse::get_option(args, port_arg));
+    U64                       page_cache_pages  = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
+    bool                      no_uring          = argparse::has_flag(args, no_uring_arg);
+    bool                      sync_io           = argparse::has_flag(args, sync_io_arg);
+    U64                       wal_initial_bytes = u64_from_str(argparse::get_option(args, wal_initial_bytes_arg));
+    Optional<os::IPv4Address> listen_address    = net::parse_ipv4(argparse::get_option(args, listen_address_arg));
     if (!listen_address) {
         println("Invalid listen address");
         return 1;
@@ -128,6 +134,8 @@ int main(int argc, char* argv[]) {
         String8 value = argparse::get_option(args, option_arg);
         return value.length > 0 ? Optional<U32>{u32_from_str(value)} : Optional<U32>{};
     };
+
+    Optional<U64> checkpoint_interval = opt_u64_option(checkpoint_interval_arg);
 
     uring::IOBudgetOverride network_budget_override{
         .buffer_size  = opt_u64_option(net_buffer_size_arg),
@@ -207,9 +215,11 @@ int main(int argc, char* argv[]) {
 
         Pager               pager;
         const pager::Config config{
-            .checkpoint_interval = checkpoint_interval,
-            .page_cache_pages    = page_cache_pages,
-            .wal_initial_bytes   = wal_initial_bytes,
+            .checkpoint_wal_bytes      = u64_from_str(argparse::get_option(args, checkpoint_wal_bytes_arg)),
+            .checkpoint_interval       = checkpoint_interval ? *checkpoint_interval : MAX_U64,
+            .page_cache_pages          = page_cache_pages,
+            .group_commit_wait_percent = u64_from_str(argparse::get_option(args, group_commit_wait_arg)),
+            .wal_initial_bytes         = wal_initial_bytes,
         };
         pager::PagerOptions pager_options{
             .db     = db_file,

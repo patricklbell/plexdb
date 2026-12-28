@@ -175,6 +175,9 @@ namespace plexdb::aio {
             coroutine::WaitQueue buf_waiters{};
             coroutine::Waker     sync_wakers[MAX_SYNC_SLOTS]{};
             U32                  next_sync_slot = 0;
+            uring::DelayDuration delay{};
+            coroutine::Waker     delay_waker{};
+            U64                  delay_token = 0; // of the latest delay
 
             U32 try_acquire_buf() {
                 U32 cur = next_free_buf;
@@ -274,6 +277,19 @@ namespace plexdb::aio {
             };
         }};
 
+        auto delay_fn = DelayFunctor{[state](U64 microseconds) -> coroutine::Task<> {
+            state->delay = uring::delay_duration(microseconds);
+            bool pushed  = uring::sqe_push_delay(*state->ring, &state->delay, ++state->delay_token);
+            assert_true_always(pushed, "failed to submit io_uring delay SQE");
+            co_await coroutine::Awaitable{
+                [s = state](coroutine::Waker w) { s->delay_waker = w; },
+                []() {},
+                [s = state]() {
+                    s->delay_waker = {};
+                }
+            };
+        }};
+
         EventConsumer consumer{
             .max_events = U64(buf_count) + MAX_SYNC_SLOTS,
             .on_unblock = OnUnblockFunctor{[state](const TArrayView<os::PollEvent>& events) {
@@ -308,6 +324,11 @@ namespace plexdb::aio {
                         } else if constexpr (SameAs<T, uring::FileSyncEvent>) {
                             os::check_io("file sync", ev.result, 0);
                             coroutine::wake(state->sync_wakers[U32(ev.token) % MAX_SYNC_SLOTS]);
+                        } else if constexpr (SameAs<T, uring::DelayEvent>) {
+                            // @note an earlier delay that was cancelled still completes
+                            if (ev.token == state->delay_token) {
+                                coroutine::wake(state->delay_waker);
+                            }
                         }
                     });
                 }
@@ -319,7 +340,7 @@ namespace plexdb::aio {
         };
 
         return {
-            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), os_file_resize(), os_file_size()},
+            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), os_file_resize(), os_file_size(), plexdb::move(delay_fn)},
             plexdb::move(consumer)
         };
     }

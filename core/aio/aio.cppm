@@ -100,6 +100,7 @@ export namespace plexdb::aio {
     // @note resize and size are synchronous: they change or read file metadata only
     using FileResizeFunctor = AutoFunctor<void(os::Handle, U64 byte_count)>;
     using FileSizeFunctor   = AutoFunctor<U64(os::Handle)>;
+    using DelayFunctor      = AutoFunctor<coroutine::Task<>(U64 microseconds)>;
 
     struct FileIOContext {
         FileReadFunctor   read;
@@ -107,6 +108,9 @@ export namespace plexdb::aio {
         FileSyncFunctor   sync;
         FileResizeFunctor resize; // zero-fills when growing
         FileSizeFunctor   size;
+        // @optional
+        // @note one at a time: cancel or await a delay before starting the next
+        DelayFunctor delay{};
     };
 
     coroutine::Task<> file_read(FileIOContext& ctx, os::Handle file, Rng1U64 rng, void* out);

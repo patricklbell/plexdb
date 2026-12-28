@@ -127,7 +127,11 @@ export namespace plexdb::uring {
     // completion of the cancellation issued by sqe_push_close
     struct CancelEvent {};
 
-    using CQE = TaggedUnion<RecvEvent, SendEvent, AcceptEvent, MultishotAcceptEvent, AcceptRetryEvent, CloseEvent, CancelEvent, FileReadEvent, FileWriteEvent, FileSyncEvent>;
+    struct DelayEvent {
+        U64 token;
+    };
+
+    using CQE = TaggedUnion<RecvEvent, SendEvent, AcceptEvent, MultishotAcceptEvent, AcceptRetryEvent, CloseEvent, CancelEvent, FileReadEvent, FileWriteEvent, FileSyncEvent, DelayEvent>;
 
     U32  cqe_get_size(const Ring& ring);
     CQE  cqe_top(Ring& ring);
@@ -156,6 +160,14 @@ export namespace plexdb::uring {
     bool sqe_push_file_read(Ring& ring, os::Handle file, U32 buffer_idx, U64 file_offset, U32 count, U64 token);
     bool sqe_push_file_write(Ring& ring, os::Handle file, U32 buffer_idx, U64 file_offset, U32 count, U64 token);
     bool sqe_push_file_sync(Ring& ring, os::Handle file, U64 token);
+
+    // completes as a DelayEvent once `duration` has passed
+    // @note read by the kernel at submission, so `duration` must stay valid until then
+    struct DelayDuration {
+        alignas(8) U8 bytes[16];
+    };
+    DelayDuration delay_duration(U64 microseconds);
+    bool          sqe_push_delay(Ring& ring, const DelayDuration* duration, U64 token);
 
     bool sqe_submit_non_blocking(Ring& ring);
 

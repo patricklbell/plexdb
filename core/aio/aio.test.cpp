@@ -18,6 +18,20 @@ namespace {
         co_await aio::file_write(ctx, file, rng, in.ptr);
         co_await aio::file_read(ctx, file, rng, out.ptr);
     }
+
+    // cancels a short delay, then waits out a longer one
+    coroutine::Task<> cancel_then_delay(aio::FileIOContext& ctx, os::Handle file, U64 short_us, U64 long_us, S64* took_us) {
+        U8 byte = 0;
+        {
+            coroutine::JobSet cancelled;
+            coroutine::spawn(cancelled, ctx.delay(short_us));
+            // @note suspends, so that the delay starts
+            co_await aio::file_read(ctx, file, Rng1U64{.start = 0, .end = 1}, &byte);
+        }
+        S64 start = os::monotonic_us();
+        co_await ctx.delay(long_us);
+        *took_us = os::monotonic_us() - start;
+    }
 }
 
 TEST_CASE("uring file reads and writes larger than one ring buffer are split across buffers", "[plexdb.aio]") {
@@ -51,4 +65,26 @@ TEST_CASE("uring file reads and writes larger than one ring buffer are split acr
         CHECK(os::memory_compare(in.ptr, out.ptr, in.length) == 0);
     }
     os::file_delete(path);
+}
+
+TEST_CASE("a cancelled uring delay does not end the next one", "[plexdb.aio]") {
+    if (!uring::get_ring_settings().available) {
+        SKIP("io_uring unavailable");
+    }
+    uring::Ring ring{os::zero_handle(), 8, 4096, 8};
+    if (!ring || os::is_zero_handle(ring.event_fd)) {
+        SKIP("could not create an io_uring ring");
+    }
+
+    threads::Scope sc = threads::scratch();
+    os::Poll       poll{};
+    auto [ctx, consumer] = aio::create_uring_async_file_io_context(&ring, *sc.arena, poll);
+    REQUIRE(ctx.delay);
+
+    os::File file{os::file_tmp()};
+    U8       byte = 1;
+    os::file_write(file, Rng1U64{.start = 0, .end = 1}, &byte);
+    S64 took_us = 0;
+    aio::run(poll, cancel_then_delay(ctx, file, 20'000, 60'000, &took_us), consumer);
+    CHECK(took_us >= 60'000);
 }
