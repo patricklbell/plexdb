@@ -82,7 +82,7 @@ export namespace plexdb {
             if (this != &other) {
                 clear(*this);
                 if (ptr) {
-                    os::deallocate(ptr);
+                    os::deallocate(ptr, capacity * sizeof(T));
                 }
 
                 ptr      = other.ptr;
@@ -99,7 +99,7 @@ export namespace plexdb {
         ~DynamicArray() {
             clear(*this);
             if (ptr) {
-                os::deallocate(ptr);
+                os::deallocate(ptr, capacity * sizeof(T));
                 ptr      = nullptr;
                 capacity = 0;
             }
@@ -180,7 +180,7 @@ export namespace plexdb {
             arr.ptr[i].~T();
         }
 
-        os::deallocate(arr.ptr);
+        os::deallocate(arr.ptr, arr.capacity * sizeof(T));
 
         arr.ptr      = new_ptr;
         arr.capacity = new_capacity;
@@ -1081,7 +1081,7 @@ export namespace plexdb {
         pop_front(deque.deque);
 
         node->~Node();
-        os::deallocate(node);
+        os::deallocate(node, sizeof(*node));
     }
 
     template<typename T>
@@ -1091,7 +1091,7 @@ export namespace plexdb {
         pop_back(deque.deque);
 
         node->~Node();
-        os::deallocate(node);
+        os::deallocate(node, sizeof(*node));
     }
 
     template<typename T>
@@ -1099,7 +1099,7 @@ export namespace plexdb {
         remove(deque.deque, node);
 
         node->~Node();
-        os::deallocate(node);
+        os::deallocate(node, sizeof(*node));
     }
 
     template<typename T>
@@ -1110,7 +1110,7 @@ export namespace plexdb {
             auto* next = node->next;
 
             node->~Node();
-            os::deallocate(node);
+            os::deallocate(node, sizeof(*node));
 
             node = next;
         }

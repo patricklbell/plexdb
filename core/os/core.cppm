@@ -32,6 +32,9 @@ export namespace plexdb::os {
     U8*  allocate(U64 bytes);
     U8*  allocate_zero(U64 bytes);
     void deallocate(void* ptr);
+    // `bytes` is the size `ptr` was allocated with, which saves the allocator from looking it up
+    // @note any other size may corrupt the heap
+    void deallocate(void* ptr, U64 bytes);
 
     void* memory_copy(void* dst, const void* src, U64 bytes) noexcept;
     void* memory_move(void* dst, const void* src, U64 bytes) noexcept;

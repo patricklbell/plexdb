@@ -19,6 +19,10 @@ module;
 #include <linux/fs.h>
 #include <sys/file.h>
 #endif
+#if CORE_ENABLE_TCMALLOC
+#include <gperftools/nallocx.h>
+#include <gperftools/tcmalloc.h>
+#endif
 
 module plexdb.os.core;
 
@@ -66,6 +70,17 @@ namespace plexdb::os {
         TracyFree(ptr);
         free(ptr);
     }
+#if CORE_ENABLE_TCMALLOC
+    void deallocate(void* ptr, U64 bytes) {
+        assert_true(ptr == nullptr || tc_malloc_size(ptr) == tc_nallocx(bytes, 0), "memory freed with a size it was not allocated with");
+        TracyFree(ptr);
+        tc_free_sized(ptr, bytes);
+    }
+#else
+    void deallocate(void* ptr, U64) {
+        deallocate(ptr);
+    }
+#endif
     U8* allocate_zero(U64 bytes) {
         // @perf
         U8* data = allocate(bytes);

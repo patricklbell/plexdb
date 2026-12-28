@@ -35,6 +35,8 @@ sudo setcap cap_ipc_lock+ep build/cql/plexdb_cql_server
 
 Enabling TLS support requires openssl-devel ≥ 3.0 with `-DPLEXDB_ENABLE_TLS=ON`.
 
+`-DPLEXDB_ENABLE_TCMALLOC=ON` downloads tcmalloc and allocates with it instead of the C library.
+
 ### Plugins
 
 See the README.md files under `plugins`.
