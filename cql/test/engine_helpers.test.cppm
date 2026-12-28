@@ -11,6 +11,8 @@ import plexdb.pager;
 import plexdb.test.pager_helpers;
 
 import cql.engine;
+import cql.language.statements;
+import cql.prepared;
 
 using namespace plexdb;
 
@@ -57,6 +59,11 @@ export namespace cql::test {
     CollectedRows select(Database& d, String8 cql, String8 user = "");
     // the rows `select` returns, joined by " | "
     AutoString8 select_text(Database& d, String8 cql, String8 user = "");
+
+    // prepares the statement, unless `cache` holds it, and runs it with `values`
+    engine::ExecutionResult run_prepared(Database& d, prepared::PreparedCache& cache, String8 cql, const DynamicArray<Term>& values, engine::RowSink sink);
+    // runs a statement that is already prepared, as a request does that found it in the cache
+    engine::ExecutionResult run_prepared(Database& d, const prepared::PreparedStatement& prepared, const DynamicArray<Term>& values, engine::RowSink sink);
 
     // creates the keyspace `ks`
     void create_keyspace(Database& d);

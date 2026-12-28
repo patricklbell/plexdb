@@ -193,6 +193,28 @@ namespace cql {
         });
     }
 
+    bool contains_element(const ColumnValue& collection, const ColumnValue& element, const type::Type& type, bool keys) {
+        auto matches = [&](const NestedColumnValue& held) {
+            return !type_matches_tag<Null>(element) && compare_typed_values(held.value, element, type) == 0;
+        };
+        return visit(collection, [&]<typename T>(const T& held) -> bool {
+            if constexpr (SameAs<T, DynamicArray<NestedColumnValue>> || SameAs<T, DynamicSet<NestedColumnValue>>) {
+                for (const auto& e : held) {
+                    if (matches(e)) {
+                        return true;
+                    }
+                }
+            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+                for (const auto& entry : held) {
+                    if (matches(keys ? entry.first : entry.second)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        });
+    }
+
     bool is_stored_as_null(const ColumnValue& value, const type::Type& type) {
         if (type_matches_tag<Null>(value)) {
             return true;

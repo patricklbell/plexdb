@@ -119,6 +119,7 @@ TEST_CASE("relations no clause supports are rejected", "[cql.engine][restriction
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int, c int, l list<int>, m map<text, int>, PRIMARY KEY (k, c));");
     CHECK(failure_of(d, "SELECT * FROM ks.t WHERE k = 1 AND c != 5;").message == "Unsupported \"!=\" relation: c != 5");
+    CHECK(failure_of(d, "SELECT * FROM ks.t WHERE k = 1 AND (c) != (5);").message == "Unsupported \"!=\" relation: (c) != 5");
     CHECK(failure_of(d, "SELECT * FROM ks.t WHERE token(k) != 5;").kind == engine::FailureKind::Invalid);
     CHECK(failure_of(d, "SELECT * FROM ks.t WHERE m['a'] != 5 ALLOW FILTERING;").message == "Unsupported \"!=\" relation: m['a'] != 5");
     CHECK(failure_of(d, "SELECT * FROM ks.t WHERE l[0] = 1 ALLOW FILTERING;").message == "Indexes on list entries (l[index] = value) are not currently supported.");

@@ -34,10 +34,8 @@ export namespace cql::engine {
 
         bool reverse_clustering = false;
 
-        // the index that finds the rows, by its column in the table and its kind, and the encoded
-        // value to look up
-        Optional<U64>     index_col_idx;
-        schema::IndexKind index_kind = schema::IndexKind::Values;
-        DynamicArray<U8>  index_key_prefix;
+        // the index that finds the rows, if any, and the encoded value to look up
+        const schema::Index* index = nullptr;
+        DynamicArray<U8>     index_key_prefix;
     };
 }

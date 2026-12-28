@@ -96,15 +96,15 @@ namespace cql::engine {
         });
     }
 
-    static void count_mutation(StoredBytes& bytes, const planner::MutationPlan& plan, const schema::Table& tbl) {
-        for (const DynamicArray<U8>& pk : plan.rows.partitions) {
-            for (const KeyBounds& ck : plan.rows.clustering) {
+    static void count_mutation(StoredBytes& bytes, const planner::BoundMutation& mutation, const schema::Table& tbl) {
+        for (const DynamicArray<U8>& pk : *mutation.locator.partitions) {
+            for (const KeyBounds& ck : mutation.locator.clustering) {
                 AutoString8 row = row_id(&tbl, pk, ck.begin);
                 count_once(bytes, row, pk.length + ck.begin.length);
-                if (!type_matches_tag<DynamicArray<planner::ColumnUpdate>>(plan.change)) {
+                if (!type_matches_tag<DynamicArray<planner::ColumnUpdate>>(mutation.change)) {
                     continue;
                 }
-                for (const planner::ColumnUpdate& update : get<DynamicArray<planner::ColumnUpdate>>(plan.change)) {
+                for (const planner::ColumnUpdate& update : get<DynamicArray<planner::ColumnUpdate>>(mutation.change)) {
                     U64 size = change_bytes(update, tbl.cols[update.col_idx].type);
                     if (type_matches_tag<planner::Assign>(update.change) || type_matches_tag<planner::ClearColumn>(update.change)) {
                         count_once(bytes, cell_id(row, update.col_idx), size);
@@ -116,21 +116,21 @@ namespace cql::engine {
         }
     }
 
-    U64 batch_bytes(const DynamicArray<PlannedWrite>& writes) {
+    U64 batch_bytes(const DynamicArray<BoundWrite>& writes) {
         StoredBytes bytes;
-        for (const PlannedWrite& write : writes) {
+        for (const BoundWrite& write : writes) {
             if (type_matches_tag<PartitionWrite>(write.change)) {
                 count_partition(bytes, get<PartitionWrite>(write.change), *write.table);
             } else {
-                count_mutation(bytes, get<planner::MutationPlan>(write.change), *write.table);
+                count_mutation(bytes, get<planner::BoundMutation>(write.change), *write.table);
             }
         }
         return bytes.total;
     }
 
-    AutoString8 batch_size_warning(const DynamicArray<PlannedWrite>& writes, U64 bytes) {
+    AutoString8 batch_size_warning(const DynamicArray<BoundWrite>& writes, U64 bytes) {
         DynamicArray<AutoString8> tables;
-        for (const PlannedWrite& write : writes) {
+        for (const BoundWrite& write : writes) {
             AutoString8 name = AutoString8(write.keyspace) + "." + write.table->name;
             if (!contains(tables, name)) {
                 push_back(tables, move(name));

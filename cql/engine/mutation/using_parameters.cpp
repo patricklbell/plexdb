@@ -2,17 +2,13 @@ module cql.engine.mutation.using_parameters;
 
 import plexdb.tagged_union;
 
+import cql.engine.plan.values;
+
 namespace cql::engine {
     constexpr S64 MAX_TTL_SECONDS = 20_s64 * 365_s64 * 24_s64 * 60_s64 * 60_s64;
 
-    // the parameter's value; empty when it is absent or bound to unset
-    static Optional<S64> parameter(const UsingParameters& params, UpdateParameter::Kind kind) {
-        for (const UpdateParameter& p : params) {
-            if (p.kind == kind && type_matches_tag<S64>(p.value)) {
-                return get<S64>(p.value);
-            }
-        }
-        return {};
+    static bool is_null_or_unset(const Evaluated& value) {
+        return is_null(value) || is_unset(value);
     }
 
     bool has_timestamp(const UsingParameters& params) {
@@ -24,33 +20,44 @@ namespace cql::engine {
         return false;
     }
 
-    Optional<AutoString8> parameters_error(const schema::Table& tbl, const UsingParameters& params) {
-        Optional<S64> seconds = parameter(params, UpdateParameter::Kind::TTL);
-        if (seconds && *seconds < 0) {
+    Expected<WriteParameters, AutoString8> bind_parameters(const UsingParameters& params, const EvalContext& ctx) {
+        WriteParameters bound;
+        for (const UpdateParameter& p : params) {
+            const bool is_ttl = p.kind == UpdateParameter::Kind::TTL;
+            // @note a null or unset TTL means none, not the table's default
+            if (is_ttl && type_matches_tag<BindMarker>(p.value) && is_null_or_unset(evaluate(Term{.value = get<BindMarker>(p.value)}, ctx))) {
+                bound.ttl_seconds = 0;
+                continue;
+            }
+            auto value = planner::bind_integer(p.value, is_ttl ? "[ttl]" : "[timestamp]", ctx);
+            if (!value) {
+                return Unexpected<AutoString8>{move(value.error())};
+            }
+            (is_ttl ? bound.ttl_seconds : bound.timestamp_us) = *value;
+        }
+        return bound;
+    }
+
+    Optional<AutoString8> parameters_error(const schema::Table& tbl, const WriteParameters& params) {
+        if (params.ttl_seconds && *params.ttl_seconds < 0) {
             return "A TTL must be greater or equal to 0"_as;
         }
-        if (seconds && *seconds > MAX_TTL_SECONDS) {
+        if (params.ttl_seconds && *params.ttl_seconds > MAX_TTL_SECONDS) {
             return "ttl is too large."_as;
         }
-        if (seconds && schema::has_counters(tbl)) {
+        if (params.ttl_seconds && schema::has_counters(tbl)) {
             return "Cannot provide custom TTL for counter updates"_as;
         }
-        if (schema::has_counters(tbl) && has_timestamp(params)) {
-            return "Cannot provide custom timestamp for counter updates"_as;
-        }
-        Optional<S64> timestamp = parameter(params, UpdateParameter::Kind::TIMESTAMP);
-        if (timestamp && *timestamp == cells::NO_TIMESTAMP) {
+        if (params.timestamp_us && *params.timestamp_us == cells::NO_TIMESTAMP) {
             return "Out of bound timestamp, must be greater than -9223372036854775808"_as;
         }
         return {};
     }
 
-    CellStamp cell_stamp(const UsingParameters& params, S64 default_ttl_ms, WriteTime time) {
-        Optional<S64> seconds   = parameter(params, UpdateParameter::Kind::TTL);
-        Optional<S64> timestamp = parameter(params, UpdateParameter::Kind::TIMESTAMP);
-        S64           ttl_ms    = seconds ? *seconds * 1000 : default_ttl_ms;
+    CellStamp cell_stamp(const WriteParameters& params, S64 default_ttl_ms, WriteTime time) {
+        S64 ttl_ms = params.ttl_seconds ? *params.ttl_seconds * 1000 : default_ttl_ms;
         return CellStamp{
-            .ts_us     = timestamp ? *timestamp : time.timestamp_us,
+            .ts_us     = params.timestamp_us ? *params.timestamp_us : time.timestamp_us,
             .now_ms    = time.now_ms,
             .expiry_ms = ttl_ms > 0 ? time.now_ms + ttl_ms : 0,
         };

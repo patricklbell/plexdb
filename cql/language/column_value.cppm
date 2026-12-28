@@ -26,6 +26,10 @@ export namespace cql {
     // sorted (key, value) entries.
     S32 compare_typed_values(const ColumnValue& a, const ColumnValue& b, const type::Type& type);
 
+    // whether a list, set or map holds `element`, for a map as a value or, with `keys`, as a key.
+    // `type` is the element's
+    bool contains_element(const ColumnValue& collection, const ColumnValue& element, const type::Type& type, bool keys);
+
     // whether a column of type `type` stores `value` as null: a null, or a non-frozen collection or
     // user type with no element or field, which holds no cell
     bool is_stored_as_null(const ColumnValue& value, const type::Type& type);

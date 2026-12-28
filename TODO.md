@@ -50,8 +50,7 @@
   (fixed-width proxy compared first, full comparator on tie). Gated on the same benchmarks as
   the prefix-optimization item; only worth the two-path complexity if a workload shows one
   policy is not uniformly best.
-- Cache parsed statements for unprepared queries, and bind values into a prepared statement
-  without copying it (`prepared::instantiate`)
+- Cache parsed statements and their plans for unprepared queries
 - Thread-per-shard: see `docs/multithreading-prep-plan.md`.
 - Pager commit pipeline:
     - flush failure poisons the pager instead of asserting on an I/O error

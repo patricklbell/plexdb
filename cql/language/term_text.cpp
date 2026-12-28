@@ -95,7 +95,7 @@ namespace cql {
     }
 
     AutoString8 term_text(const Term& term) {
-        AutoString8 text = term.bound ? "?"_as : unparenthesized_text(term);
+        AutoString8 text = unparenthesized_text(term);
         for (U8 i = 0; i < term.parentheses; i++) {
             text = "("_as + text + ")";
         }

@@ -22,23 +22,21 @@ export namespace cql::key {
     // @note clustering-key bytes are not memcmp-orderable; always compare via this.
     Ordering compare_clustering(const schema::Table& tbl, TArrayView<const U8, U16> a, TArrayView<const U8, U16> b);
 
-    DynamicArray<U8> encode_clustering(const schema::Table& tbl, TArrayView<const Evaluated, U64> clustering_vals);
-    DynamicArray<U8> encode_clustering_prefix(const schema::Table& tbl, TArrayView<const Evaluated, U64> vals);
+    // `values` holds the clustering columns in key order, only the first few for a prefix
+    DynamicArray<U8> encode_clustering(const schema::Table& tbl, TArrayView<const ColumnValue, U64> values);
+    DynamicArray<U8> encode_clustering_prefix(const schema::Table& tbl, TArrayView<const ColumnValue, U64> values);
 
     // @note index keys use the same self-delimiting encoding as clustering keys.
-    DynamicArray<U8> encode_index_prefix(const Evaluated& val, type::Basic dtype);
-    DynamicArray<U8> encode_index_prefix_from_cv(const ColumnValue& cv, type::Basic dtype);
-    DynamicArray<U8> encode_index_prefix(const Evaluated& val, const type::Type& type);
-    DynamicArray<U8> encode_index_prefix_from_cv(const ColumnValue& cv, const type::Type& type);
+    DynamicArray<U8> encode_index_prefix(const ColumnValue& value, const type::Type& type);
 
     // Prefix for `WHERE m[k] = v`: key component then value component.
-    DynamicArray<U8> encode_index_prefix_entries(const Evaluated& key_val, type::Basic key_dtype, const Evaluated& val_val, type::Basic val_dtype);
+    DynamicArray<U8> encode_index_prefix_entries(const ColumnValue& key, const type::Type& key_type, const ColumnValue& value, const type::Type& value_type);
 
     // Partition key: the token component, then the partition-key columns, so distinct keys
     // sharing a token stay distinct. Also the partition component of every index key.
     DynamicArray<U8> encode_partition_key(const schema::Table& tbl, TArrayView<const ColumnValue, U64> row_values);
-    // `evals` holds the partition-key columns in key order
-    DynamicArray<U8> encode_partition_key_from_evals(const schema::Table& tbl, TArrayView<const Evaluated, U64> evals);
+    // `key_values` holds only the partition-key columns, in key order
+    DynamicArray<U8> encode_partition_key_columns(const schema::Table& tbl, TArrayView<const ColumnValue, U64> key_values);
     // compares equal to every partition key with this token, so a first-greater-equal seek on
     // it finds the first of them
     DynamicArray<U8> encode_token_prefix(S64 token);
@@ -49,7 +47,6 @@ export namespace cql::key {
     U16 index_key_ck_start(const schema::Table& tbl, const schema::Index& idx, TArrayView<const U8, U16> key_view);
 
     S64 compute_partition_token(const schema::Table& tbl, TArrayView<const ColumnValue, U64> row_values);
-    S64 compute_partition_token_from_evals(const schema::Table& tbl, TArrayView<const Evaluated, U64> evals);
 
     // @note partial CK prefixes are legal; a component is only absent past the last one present.
     DynamicArray<ColumnValue> decode_clustering(const schema::Table& tbl, TArrayView<const U8, U16> key_bytes);

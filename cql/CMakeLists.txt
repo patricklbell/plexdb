@@ -82,6 +82,9 @@ target_sources(plexdb_cql
             engine/result.cppm
             engine/row_sink.cppm
             engine/plan/values.cppm
+            engine/plan/relations.cppm
+            engine/plan/insert_plan.cppm
+            engine/statement_plan.cppm
             engine/plan/where_checks.cppm
             engine/plan/row_locator.cppm
             engine/plan/selection.cppm
@@ -163,6 +166,9 @@ target_sources(plexdb_cql
         prepared/prepared.cpp
         engine/result.cpp
         engine/plan/values.cpp
+        engine/plan/relations.cpp
+        engine/plan/insert_plan.cpp
+        engine/statement_plan.cpp
         engine/plan/where_checks.cpp
         engine/plan/row_locator.cpp
         engine/plan/selection.cpp

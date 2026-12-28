@@ -16,10 +16,9 @@ using namespace cql::column_types;
 
 export namespace cql {
     struct EvalContext {
-        TArrayView<const Literal>                    positional_bindings{};
-        TArrayView<const Pair<AutoString8, Literal>> named_bindings{};
-        const schema::Table*                         table      = nullptr;
-        const ColumnValue*                           row_values = nullptr; // array of length table->cols.length
+        // the request's values, by the index of their marker
+        TArrayView<const Term> values{};
+        const schema::Table*   table = nullptr; // whose partition key token() hashes
         // where a function call that fails records its error, the first one only; the call itself
         // evaluates to null. Null: errors are not kept
         Optional<AutoString8>* call_error = nullptr;
@@ -43,11 +42,17 @@ export namespace cql {
     bool is_null(const Evaluated& value);
     bool is_unset(const Evaluated& value);
 
+    // the value bound to `term` when it is a marker, otherwise `term` itself
+    const Term& bound_term(const Term& term, const EvalContext& ctx);
+
+    // whether `term` has the same value in every request: it holds no marker and no function call
+    bool is_constant(const Term& term);
+    bool is_constant(const TermWithIdentifiers& twi);
+
+    // @note arithmetic and calls on an unset value are unset
     Evaluated evaluate(const Term& term, const EvalContext& ctx);
     Evaluated evaluate(const Term& term);
     Evaluated evaluate(const TermWithIdentifiers& twi, const EvalContext& ctx);
-
-    bool evaluate_where(TArrayView<const WhereClause::Relation> predicates, const EvalContext& ctx);
 
     // the error for an unset value, a null collection element or an unknown user type field inside
     // a tuple, user type or collection literal written as `type`; empty when there is none
@@ -58,5 +63,4 @@ export namespace cql {
     // its asserted type is not a basic type.
     Optional<type::Basic> outer_type_hint_basic(const Term& term);
     Optional<type::Basic> outer_type_hint_basic(const TermWithIdentifiers& twi);
-
 }

@@ -49,6 +49,7 @@ export namespace cql {
 
     struct BindMarker {
         AutoString8 identifier;
+        U32         index = 0; // among the statement's markers in query-text order, set by `cql.prepared`
     };
 
     // ========================================================================
@@ -64,8 +65,6 @@ export namespace cql {
         // how many pairs of parentheses enclose the term alone: `(x)` groups `x`, except where
         // a tuple is expected, where it is the tuple of `x`
         U8 parentheses = 0;
-        // a bound value, still named `?` in a column's name
-        bool bound = false;
     };
 
     struct TermWithIdentifiers {
@@ -178,6 +177,57 @@ export namespace cql {
         TaggedUnion<TOIUnaryMinus, TOIBinaryArithmetic> value;
     };
 
+    // whether `matches` holds for any term directly inside `term`, a Term or TermWithIdentifiers
+    template<typename T, typename Matches>
+    bool any_operand(const T& term, Matches&& matches) {
+        auto any = [&](const DynamicArray<Term>& terms) {
+            for (const Term& t : terms) {
+                if (matches(t)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto any_paired = [&](const auto& pairs) {
+            for (const auto& pair : pairs) {
+                if constexpr (SameAs<RemoveCVRef<decltype(pair.first)>, Term>) {
+                    if (matches(pair.first)) {
+                        return true;
+                    }
+                }
+                if (matches(pair.second)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        return visit(term.value, [&]<typename V>(const V& v) -> bool {
+            if constexpr (SameAs<V, ListOrVectorLiteral> || SameAs<V, TupleLiteral>) {
+                return any(v.elements);
+            } else if constexpr (SameAs<V, SetLiteral>) {
+                return any(v.keys);
+            } else if constexpr (SameAs<V, FunctionCall>) {
+                return any(v.arguments);
+            } else if constexpr (SameAs<V, MapLiteral>) {
+                return any_paired(v.key_values);
+            } else if constexpr (SameAs<V, UdtLiteral>) {
+                return any_paired(v.identifier_values);
+            } else if constexpr (SameAs<V, TypeHint>) {
+                return matches(v.operand);
+            } else if constexpr (SameAs<V, ArithmeticOperation> || SameAs<V, TOIArithmeticOperation>) {
+                return visit(v.value, [&]<typename O>(const O& operation) -> bool {
+                    if constexpr (SameAs<O, UnaryMinusArithmeticOperation> || SameAs<O, TOIUnaryMinus>) {
+                        return matches(operation.operand);
+                    } else {
+                        return matches(operation.lhs) || matches(operation.rhs);
+                    }
+                });
+            } else {
+                return false;
+            }
+        });
+    }
+
     // ========================================================================
     // common
     // ========================================================================
@@ -266,7 +316,7 @@ export namespace cql {
             DynamicArray<ColumnName> columns;
             Operator                 operator_;
             DynamicArray<Term>       values;
-            // `IN ?`: the values came from one bound list, so their number is not part of the query
+            // `IN ?`: the one value is a marker for the whole list
             bool values_bound_as_list = false;
         };
         struct TokenRelation {
@@ -286,10 +336,7 @@ export namespace cql {
         DynamicArray<Relation> relations;
     };
 
-    bool        is_inequality(Operator op);
-    bool        tuple_rhs_is_single_value(const WhereClause::TupleExpressionRelation& r);
-    bool        tuple_rhs_is_compatible(const WhereClause::TupleExpressionRelation& r);
-    const Term& tuple_value_at(const WhereClause::TupleExpressionRelation& r, U64 i);
+    bool is_inequality(Operator op);
 
     struct ColumnDefinition {
         ColumnName           name;

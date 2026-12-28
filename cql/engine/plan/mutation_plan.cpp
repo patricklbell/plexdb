@@ -2,26 +2,26 @@ module cql.engine.plan.mutation_plan;
 
 import plexdb.dynamic.tagged_union;
 
-import cql.engine.plan.values;
 import cql.engine.plan.where_checks;
 import cql.language.term_text;
 import cql.language.types;
 
 namespace cql::planner {
-    using Change = decltype(ColumnUpdate::change);
-    // Empty when the statement leaves the column unchanged, as an unset value does
-    using ChangeResult = Expected<Optional<Change>, AutoString8>;
+    using Kind         = PlannedUpdate::Kind;
+    using UpdateResult = Expected<PlannedUpdate, AutoString8>;
 
     static Unexpected<AutoString8> fail(AutoString8 message) {
         return Unexpected<AutoString8>{move(message)};
     }
 
-    static ChangeResult unchanged() {
-        return Optional<Change>{};
-    }
-
-    static ChangeResult change_to(Change change) {
-        return Optional<Change>{move(change)};
+    // `update` with `term` as its value
+    static UpdateResult with_value(PlannedUpdate update, const TermWithIdentifiers& term, AutoString8 name, type::Type type) {
+        auto value = plan_value(term, move(name), move(type));
+        if (!value) {
+            return fail(move(value.error()));
+        }
+        update.value = move(*value);
+        return update;
     }
 
     // ========================================================================
@@ -84,36 +84,17 @@ namespace cql::planner {
         return fail("UDT column "_as + col.name + " does not have a field named " + field);
     }
 
-    // the key of `col[index]`; empty when the key is unset
-    static Expected<Optional<ColumnValue>, AutoString8> element_key(
-        const SimpleSelection::Subscript& subscript, const schema::Column& col, const EvalContext& ctx
-    ) {
-        bool      is_list = type_matches_tag<type::List>(col.type.value);
-        Evaluated key     = evaluate(subscript.index, ctx);
-        if (is_unset(key)) {
-            return Optional<ColumnValue>{};
-        }
-        if (is_null(key)) {
-            return fail("Invalid null value for "_as + (is_list ? "list index" : "map key") + " of " + col.name);
-        }
-        type::Type type     = is_list ? type::create_basic(type::Basic::int_) : *type::contained_type(col.type, type_matches_tag<type::Map>(col.type.value));
-        auto       resolved = resolve_value(key, AutoString8(is_list ? "idx(" : "key(") + col.name + ")", type, ctx);
-        if (!resolved) {
-            return fail(move(resolved.error()));
-        }
-        return Optional<ColumnValue>{move(*resolved)};
-    }
-
-    static AutoString8 unset_element_key(const schema::Column& col) {
-        return "Invalid unset value for argument in call to subscript on "_as + col.name;
+    // the key of `col[index]`
+    static Expected<PlannedValue, AutoString8> plan_element_key(const SimpleSelection::Subscript& subscript, const schema::Column& col) {
+        bool       is_list = type_matches_tag<type::List>(col.type.value);
+        type::Type type    = is_list ? type::create_basic(type::Basic::int_) : *type::contained_type(col.type, type_matches_tag<type::Map>(col.type.value));
+        return plan_value(subscript.index, AutoString8(is_list ? "idx(" : "key(") + col.name + ")", move(type));
     }
 
     // ========================================================================
     // assignments
     // ========================================================================
-    static ChangeResult plan_field_assignment(
-        const AutoString8& field, const TermWithIdentifiers& value, const schema::Column& col, const EvalContext& ctx
-    ) {
+    static UpdateResult plan_field_assignment(U64 ci, const AutoString8& field, const TermWithIdentifiers& value, const schema::Column& col) {
         bool is_udt = type_matches_tag<type::UdtRef>(col.type.value);
         if (!is_udt || get<type::UdtRef>(col.type.value).frozen) {
             String8 kind = is_udt ? "frozen UDT" : "non-UDT";
@@ -127,20 +108,11 @@ namespace cql::planner {
         if (!position) {
             return fail(move(position.error()));
         }
-        Evaluated evaluated = evaluate(value, ctx);
-        if (is_unset(evaluated)) {
-            return unchanged();
-        }
-        auto resolved = resolve_value(evaluated, field, udt.field_types[*position], ctx);
-        if (!resolved) {
-            return fail(move(resolved.error()));
-        }
-        return change_to(SetField{.field = *position, .value = move(*resolved)});
+        return with_value(PlannedUpdate{.col_idx = ci, .kind = Kind::SetField, .field = *position}, value, field, udt.field_types[*position]);
     }
 
-    static ChangeResult plan_element_assignment(
-        const SimpleSelection::Subscript& subscript, const TermWithIdentifiers& value, const schema::Column& col,
-        const EvalContext& ctx
+    static UpdateResult plan_element_assignment(
+        U64 ci, const SimpleSelection::Subscript& subscript, const TermWithIdentifiers& value, const schema::Column& col
     ) {
         if (!type::is_collection(col.type)) {
             return fail("Element-based access is only supported on collection columns: "_as + col.name);
@@ -154,47 +126,26 @@ namespace cql::planner {
         if (names_column(value)) {
             return fail("Element-based assignment must not reference other columns: "_as + col.name);
         }
-        auto key = element_key(subscript, col, ctx);
+        auto key = plan_element_key(subscript, col);
         if (!key) {
             return fail(move(key.error()));
         }
-        if (!*key) {
-            return fail(unset_element_key(col));
-        }
-        Evaluated evaluated = evaluate(value, ctx);
-        if (is_unset(evaluated)) {
-            return unchanged();
-        }
-        auto resolved = resolve_value(evaluated, "value("_as + col.name + ")", *type::contained_type(col.type, false), ctx);
-        if (!resolved) {
-            return fail(move(resolved.error()));
-        }
-        return change_to(SetElement{.key = move(**key), .value = move(*resolved)});
+        return with_value(
+            PlannedUpdate{.col_idx = ci, .kind = Kind::SetElement, .key = move(*key)}, value, "value("_as + col.name + ")", *type::contained_type(col.type, false)
+        );
     }
 
     // `c = c + n` or `c = c - n`
-    static ChangeResult plan_counter_change(const Optional<CompoundForm>& form, const schema::Column& col, const EvalContext& ctx) {
+    static UpdateResult plan_counter_change(U64 ci, const Optional<CompoundForm>& form, const schema::Column& col) {
         if (!form || !form->col_on_left || (form->op != ArithmeticOperator::plus && form->op != ArithmeticOperator::minus)) {
             return fail("Invalid operation for counter column "_as + col.name);
         }
-        Evaluated evaluated = evaluate(*form->other, ctx);
-        if (is_unset(evaluated)) {
-            return unchanged();
-        }
-        if (is_null(evaluated)) {
-            return fail("Invalid null value for counter increment/decrement"_as);
-        }
-        auto amount = resolve_value(evaluated, col.name, type::create_basic(type::Basic::bigint), ctx);
-        if (!amount) {
-            return fail(move(amount.error()));
-        }
-        // @note counters wrap, so negating in unsigned arithmetic keeps the smallest amount defined
-        S64 n = get<S64>(*amount);
-        return change_to(AddToCounter{.amount = form->op == ArithmeticOperator::plus ? n : S64(0_u64 - U64(n))});
+        Kind kind = form->op == ArithmeticOperator::plus ? Kind::AddToCounter : Kind::SubtractFromCounter;
+        return with_value(PlannedUpdate{.col_idx = ci, .kind = kind}, *form->other, col.name, type::create_basic(type::Basic::bigint));
     }
 
     // `c = c + x`, `c = x + c` or `c = c - x` on a collection
-    static ChangeResult plan_collection_operation(const CompoundForm& form, const schema::Column& col, const EvalContext& ctx) {
+    static UpdateResult plan_collection_operation(U64 ci, const CompoundForm& form, const schema::Column& col) {
         if (!type::is_collection(col.type)) {
             return fail("Invalid operation for non counter column "_as + col.name);
         }
@@ -213,26 +164,18 @@ namespace cql::planner {
         if (adds && !form.col_on_left && !type_matches_tag<type::List>(col.type.value)) {
             return fail("Invalid operation ("_as + col.name + " = " + assigned_text(*form.other) + " + " + col.name + ") for non list column " + col.name);
         }
-        Evaluated evaluated = evaluate(*form.other, ctx);
-        if (is_unset(evaluated) || is_null(evaluated)) {
-            return unchanged();
-        }
         bool       removes_keys = removes && type_matches_tag<type::Map>(col.type.value);
         type::Type operand_type = removes_keys ? type::create_set(get<type::Map>(col.type.value).key) : col.type;
-        auto       elements     = resolve_value(evaluated, col.name, operand_type, ctx);
-        if (!elements) {
-            return fail(move(elements.error()));
-        }
+        Kind       kind         = Kind::Append;
         if (removes) {
-            return change_to(Remove{.elements = move(*elements)});
+            kind = Kind::Remove;
+        } else if (!form.col_on_left) {
+            kind = Kind::Prepend;
         }
-        if (!form.col_on_left) {
-            return change_to(Prepend{.elements = move(*elements)});
-        }
-        return change_to(Append{.elements = move(*elements)});
+        return with_value(PlannedUpdate{.col_idx = ci, .kind = kind}, *form.other, col.name, move(operand_type));
     }
 
-    static ChangeResult plan_assignment(const Update::Assignment& assignment, const schema::Column& col, const EvalContext& ctx) {
+    static UpdateResult plan_assignment(U64 ci, const Update::Assignment& assignment, const schema::Column& col) {
         if (col.key_kind != schema::KeyKind::None) {
             return fail("PRIMARY KEY part "_as + col.name + " found in SET part");
         }
@@ -240,44 +183,36 @@ namespace cql::planner {
             return fail(move(*error));
         }
         if (assignment.target.access) {
-            return visit(*assignment.target.access, [&](const auto& access) -> ChangeResult {
+            return visit(*assignment.target.access, [&](const auto& access) -> UpdateResult {
                 if constexpr (SameAs<RemoveCVRef<decltype(access)>, SimpleSelection::FieldAccess>) {
-                    return plan_field_assignment(access.field, assignment.value, col, ctx);
+                    return plan_field_assignment(ci, access.field, assignment.value, col);
                 } else {
-                    return plan_element_assignment(access, assignment.value, col, ctx);
+                    return plan_element_assignment(ci, access, assignment.value, col);
                 }
             });
         }
         Optional<CompoundForm> form = match_compound_form(assignment.value, col.name);
         if (type::is_counter(col.type)) {
-            return plan_counter_change(form, col, ctx);
+            return plan_counter_change(ci, form, col);
         }
         if (form) {
-            return plan_collection_operation(*form, col, ctx);
+            return plan_collection_operation(ci, *form, col);
         }
         if (names_column(assignment.value)) {
             return fail("Invalid operation for non counter column "_as + col.name);
         }
-        Evaluated evaluated = evaluate(assignment.value, ctx);
-        if (is_unset(evaluated)) {
-            return unchanged();
-        }
-        auto value = resolve_value(evaluated, col.name, col.type, ctx);
-        if (!value) {
-            return fail(move(value.error()));
-        }
-        return change_to(Assign{.value = move(*value)});
+        return with_value(PlannedUpdate{.col_idx = ci, .kind = Kind::Assign}, assignment.value, col.name, col.type);
     }
 
     // ========================================================================
     // deletions
     // ========================================================================
-    static ChangeResult plan_column_deletion(const SimpleSelection& selection, const schema::Column& col, const EvalContext& ctx) {
+    static UpdateResult plan_column_deletion(U64 ci, const SimpleSelection& selection, const schema::Column& col) {
         if (col.key_kind != schema::KeyKind::None) {
             return fail("Invalid deletion of primary key part "_as + col.name);
         }
         if (!selection.access) {
-            return change_to(ClearColumn{});
+            return PlannedUpdate{.col_idx = ci, .kind = Kind::ClearColumn};
         }
         if (type_matches_tag<SimpleSelection::FieldAccess>(*selection.access)) {
             if (!type_matches_tag<type::UdtRef>(col.type.value)) {
@@ -291,7 +226,7 @@ namespace cql::planner {
             if (!position) {
                 return fail(move(position.error()));
             }
-            return change_to(SetField{.field = *position, .value = Null{}});
+            return PlannedUpdate{.col_idx = ci, .kind = Kind::ClearField, .field = *position};
         }
         if (!type::is_collection(col.type)) {
             return fail("Element-based access is only supported on collection columns: "_as + col.name);
@@ -299,18 +234,11 @@ namespace cql::planner {
         if (!type::is_multi_cell(col.type)) {
             return fail("Invalid deletion operation for frozen collection column "_as + col.name);
         }
-        auto key = element_key(get<SimpleSelection::Subscript>(*selection.access), col, ctx);
+        auto key = plan_element_key(get<SimpleSelection::Subscript>(*selection.access), col);
         if (!key) {
             return fail(move(key.error()));
         }
-        if (*key) {
-            return change_to(RemoveElement{.key = move(**key)});
-        }
-        // @note as in Cassandra, an unset list index deletes nothing and an unset map key is an error
-        if (type_matches_tag<type::List>(col.type.value)) {
-            return unchanged();
-        }
-        return fail(unset_element_key(col));
+        return PlannedUpdate{.col_idx = ci, .kind = Kind::RemoveElement, .key = move(*key)};
     }
 
     // ========================================================================
@@ -330,21 +258,15 @@ namespace cql::planner {
         return false;
     }
 
-    static Expected<MutatedRows, AutoString8> plan_rows(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
-        if (Optional<AutoString8> error = mutation_where_error(where, tbl, ctx)) {
+    static Expected<RowPlan, AutoString8> plan_rows(const WhereClause& where, const schema::Table& tbl) {
+        if (Optional<AutoString8> error = mutation_where_error(where, tbl)) {
             return fail(move(*error));
         }
-        return mutated_rows(where, tbl, ctx);
-    }
-
-    // whether the statement names exact clustering keys, rather than a range of them
-    static bool names_rows(const MutatedRows& rows, const schema::Table& tbl) {
-        for (const engine::KeyBounds& range : rows.clustering) {
-            if (!range.is_equality) {
-                return !schema::has_clustering_keys(tbl);
-            }
+        auto relations = plan_relations(where, tbl);
+        if (!relations) {
+            return fail(move(relations.error()));
         }
-        return true;
+        return plan_mutated_rows(move(*relations), tbl);
     }
 
     // collections and user types merge several changes of one statement; any other column takes one
@@ -352,14 +274,14 @@ namespace cql::planner {
         return type::is_collection(col.type) || (type_matches_tag<type::UdtRef>(col.type.value) && type::is_multi_cell(col.type));
     }
 
-    Expected<MutationPlan, AutoString8> plan_update(const Update& stmt, const schema::Table& tbl, const EvalContext& ctx) {
-        auto rows = plan_rows(stmt.where, tbl, ctx);
+    Expected<MutationPlan, AutoString8> plan_update(const Update& stmt, const schema::Table& tbl) {
+        auto rows = plan_rows(stmt.where, tbl);
         if (!rows) {
             return fail(move(rows.error()));
         }
-        DynamicArray<ColumnUpdate> updates;
-        DynamicArray<bool>         assigned;
-        DynamicArray<bool>         assigned_whole;
+        DynamicArray<PlannedUpdate> updates;
+        DynamicArray<bool>          assigned;
+        DynamicArray<bool>          assigned_whole;
         resize(assigned, tbl.cols.length);
         resize(assigned_whole, tbl.cols.length);
         bool only_static = true;
@@ -371,22 +293,20 @@ namespace cql::planner {
             }
             const schema::Column& col = tbl.cols[*ci];
             only_static               = only_static && col.is_static;
-            auto change               = plan_assignment(assignment, col, ctx);
-            if (!change) {
-                return fail(move(change.error()));
+            auto update               = plan_assignment(*ci, assignment, col);
+            if (!update) {
+                return fail(move(update.error()));
             }
             // @note assigning the whole column leaves no meaning for another change to it
-            bool whole = *change && type_matches_tag<Assign>(**change);
+            bool whole = update->kind == Kind::Assign;
             if (assigned[*ci] && (whole || assigned_whole[*ci] || !takes_several_changes(col))) {
                 return fail("Multiple incompatible setting of column "_as + name);
             }
             assigned[*ci]       = true;
             assigned_whole[*ci] = whole;
-            if (*change) {
-                push_back(updates, ColumnUpdate{.col_idx = *ci, .change = move(**change)});
-            }
+            push_back(updates, move(*update));
         }
-        if (!only_static && !names_rows(*rows, tbl)) {
+        if (!only_static && !rows->names_rows) {
             return fail("Some clustering keys are missing: "_as + tbl.cols[tbl.clustering_key_col_indices[0]].name);
         }
         if (only_static && rows->restricts_clustering && !condition_reads_row(stmt.if_, tbl)) {
@@ -395,39 +315,151 @@ namespace cql::planner {
         return MutationPlan{.rows = move(*rows), .change = move(updates)};
     }
 
-    Expected<MutationPlan, AutoString8> plan_delete(const Delete& stmt, const schema::Table& tbl, const EvalContext& ctx) {
-        auto rows = plan_rows(stmt.where, tbl, ctx);
+    Expected<MutationPlan, AutoString8> plan_delete(const Delete& stmt, const schema::Table& tbl) {
+        auto rows = plan_rows(stmt.where, tbl);
         if (!rows) {
             return fail(move(rows.error()));
         }
         if (stmt.selections.length == 0) {
             return MutationPlan{.rows = move(*rows), .change = DeleteRows{}};
         }
-        DynamicArray<ColumnUpdate> updates;
-        bool                       only_static = true;
+        DynamicArray<PlannedUpdate> updates;
+        bool                        only_static = true;
         for (const auto& selection : stmt.selections) {
             Optional<U64> ci = schema::find_column(tbl, selection.column.identifier);
             if (!ci) {
                 return fail("Undefined column name "_as + selection.column.identifier);
             }
             only_static = only_static && tbl.cols[*ci].is_static;
-            auto change = plan_column_deletion(selection, tbl.cols[*ci], ctx);
-            if (!change) {
-                return fail(move(change.error()));
+            auto update = plan_column_deletion(*ci, selection, tbl.cols[*ci]);
+            if (!update) {
+                return fail(move(update.error()));
             }
-            if (*change) {
-                push_back(updates, ColumnUpdate{.col_idx = *ci, .change = move(**change)});
-            }
+            push_back(updates, move(*update));
         }
         if (only_static && rows->restricts_clustering && !condition_reads_row(stmt.if_, tbl)) {
             return fail("Invalid restrictions on clustering columns since the DELETE statement modifies only static columns"_as);
         }
-        if (!only_static && !names_rows(*rows, tbl)) {
+        if (!only_static && !rows->names_rows) {
             if (rows->restricts_clustering) {
                 return fail("Range deletions are not supported for specific columns"_as);
             }
             return fail("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to delete non static columns"_as);
         }
         return MutationPlan{.rows = move(*rows), .change = move(updates)};
+    }
+
+    // ========================================================================
+    // binding
+    // ========================================================================
+    using Change = decltype(ColumnUpdate::change);
+    // empty when the request leaves the column unchanged, as an unset value does
+    using ChangeResult = Expected<Optional<Change>, AutoString8>;
+
+    static bool is_absent(const ColumnValue& value) {
+        return type_matches_tag<Null>(value);
+    }
+
+    // empty when the key is unset
+    static Expected<Optional<ColumnValue>, AutoString8> bind_element_key(const PlannedValue& planned, const schema::Column& col, const EvalContext& ctx) {
+        auto key = bind_value(planned, ctx);
+        if (key && *key && is_absent(**key)) {
+            String8 kind = type_matches_tag<type::List>(col.type.value) ? "list index" : "map key";
+            return fail("Invalid null value for "_as + kind + " of " + col.name);
+        }
+        return key;
+    }
+
+    static Change change_to(const PlannedUpdate& update, ColumnValue value) {
+        switch (update.kind) {
+            case Kind::Append:
+                return Append{.elements = move(value)};
+            case Kind::Prepend:
+                return Prepend{.elements = move(value)};
+            case Kind::Remove:
+                return Remove{.elements = move(value)};
+            case Kind::SetField:
+                return SetField{.field = update.field, .value = move(value)};
+            // @note counters wrap, so negating in unsigned arithmetic keeps the smallest amount defined
+            case Kind::AddToCounter:
+                return AddToCounter{.amount = get<S64>(value)};
+            case Kind::SubtractFromCounter:
+                return AddToCounter{.amount = S64(0_u64 - U64(get<S64>(value)))};
+            default:
+                return Assign{.value = move(value)};
+        }
+    }
+
+    static ChangeResult bind_update(const PlannedUpdate& update, const schema::Column& col, const EvalContext& ctx) {
+        if (update.kind == Kind::ClearColumn) {
+            return Optional<Change>{ClearColumn{}};
+        }
+        if (update.kind == Kind::ClearField) {
+            return Optional<Change>{
+                SetField{.field = update.field, .value = Null{}}
+            };
+        }
+        Optional<ColumnValue> key;
+        if (update.key) {
+            auto bound = bind_element_key(*update.key, col, ctx);
+            if (!bound) {
+                return fail(move(bound.error()));
+            }
+            // @note as in Cassandra, removing an unset list index does nothing
+            if (!*bound && update.kind == Kind::RemoveElement && type_matches_tag<type::List>(col.type.value)) {
+                return Optional<Change>{};
+            }
+            if (!*bound) {
+                return fail("Invalid unset value for argument in call to subscript on "_as + col.name);
+            }
+            key = move(*bound);
+        }
+        if (update.kind == Kind::RemoveElement) {
+            return Optional<Change>{RemoveElement{.key = move(*key)}};
+        }
+        auto value = bind_value(*update.value, ctx);
+        if (!value) {
+            return fail(move(value.error()));
+        }
+        if (!*value) {
+            return Optional<Change>{};
+        }
+        if (update.kind == Kind::SetElement) {
+            return Optional<Change>{
+                SetElement{.key = move(*key), .value = move(**value)}
+            };
+        }
+        const bool is_counter = update.kind == Kind::AddToCounter || update.kind == Kind::SubtractFromCounter;
+        if (is_counter && is_absent(**value)) {
+            return fail("Invalid null value for counter increment/decrement"_as);
+        }
+        const bool is_operand = update.kind == Kind::Append || update.kind == Kind::Prepend || update.kind == Kind::Remove;
+        if (is_operand && is_absent(**value)) {
+            return Optional<Change>{};
+        }
+        return Optional<Change>{change_to(update, move(**value))};
+    }
+
+    Expected<BoundMutation, AutoString8> bind_mutation(const MutationPlan& plan, const schema::Table& tbl, const EvalContext& ctx) {
+        auto values = bind_relations(plan.rows.relations, tbl, ctx);
+        if (!values) {
+            return fail(move(values.error()));
+        }
+        BoundMutation bound{.locator = bind_locator(plan.rows, *values, tbl), .change = DeleteRows{}};
+        if (type_matches_tag<DeleteRows>(plan.change)) {
+            return bound;
+        }
+        DynamicArray<ColumnUpdate> updates;
+        for (const PlannedUpdate& update : get<DynamicArray<PlannedUpdate>>(plan.change)) {
+            auto change = bind_update(update, tbl.cols[update.col_idx], ctx);
+            if (!change) {
+                return fail(move(change.error()));
+            }
+            if (*change) {
+                push_back(updates, ColumnUpdate{.col_idx = update.col_idx, .change = move(**change)});
+            }
+        }
+        bound.change = move(updates);
+        return bound;
     }
 }

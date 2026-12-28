@@ -12,7 +12,6 @@ import plexdb.dynamic.tagged_union;
 import cql.column_types;
 import cql.language.column_value;
 import cql.engine.storage.io.evaluator;
-import cql.engine.storage.key;
 import cql.engine.execute.literal_widen;
 import cql.engine.execute.functions;
 import cql.engine.schema;
@@ -51,15 +50,6 @@ namespace cql {
         return result;
     }
 
-    // Look up a column by name and return its value as Evaluated.
-    static Evaluated lookup_column_value(const AutoString8& col_name, const EvalContext& ctx) {
-        if (!ctx.table || !ctx.row_values) {
-            return Evaluated{Literal{Null{}}};
-        }
-        Optional<U64> ci = schema::find_column(*ctx.table, col_name);
-        return ci ? Evaluated{ctx.row_values[*ci]} : Evaluated{Literal{Null{}}};
-    }
-
     template<typename T>
     static Optional<type::Basic> outer_type_hint_basic_impl(const T& term) {
         return visit(term.value, [](const auto& v) -> Optional<type::Basic> {
@@ -81,49 +71,40 @@ namespace cql {
     }
 
     // ========================================================================
-    // bind marker resolution
+    // bind markers
     // ========================================================================
-    static const Literal* lookup_positional_binding(const AutoString8& identifier, const EvalContext& ctx) {
-        if (identifier.length == 0) {
-            return nullptr;
+    const Term& bound_term(const Term& term, const EvalContext& ctx) {
+        if (!type_matches_tag<BindMarker>(term.value)) {
+            return term;
         }
-        if (identifier.c_str[0] == ':') {
-            return nullptr;
-        }
-        U64 index = 0;
-        for (U64 i = 0; i < identifier.length; i++) {
-            if (identifier.c_str[i] < '0' || identifier.c_str[i] > '9') {
-                return nullptr;
-            }
-            index = index * 10_u64 + static_cast<U64>(identifier.c_str[i] - '0');
-        }
-        if (index >= ctx.positional_bindings.length) {
-            return nullptr;
-        }
-        return &ctx.positional_bindings[index];
+        U32 index = get<BindMarker>(term.value).index;
+        assert_true(index < ctx.values.length, "a marker has a value in every request");
+        return ctx.values[index];
     }
 
-    static const Literal* lookup_named_binding(const AutoString8& identifier, const EvalContext& ctx) {
-        if (identifier.length == 0) {
-            return nullptr;
+    static bool holds_unset(const Term& term, const EvalContext& ctx) {
+        const Term& bound = bound_term(term, ctx);
+        return (type_matches_tag<Literal>(bound.value) && type_matches_tag<Unset>(get<Literal>(bound.value).value))
+            || any_operand(bound, [&](const Term& operand) { return holds_unset(operand, ctx); });
+    }
+
+    template<typename T>
+    static bool is_constant_term(const T& term) {
+        if (type_matches_tag<Literal>(term.value)) {
+            return get<Literal>(term.value).invalid == nullptr;
         }
-        AutoString8 key = identifier;
-        if (key.c_str[0] == ':') {
-            AutoString8 stripped{key.length - 1};
-            for (U64 i = 0; i < stripped.length; i++) {
-                stripped.c_str[i] = key.c_str[i + 1];
-            }
-            key = move(stripped);
+        if (type_matches_tag<BindMarker>(term.value) || type_matches_tag<FunctionCall>(term.value)) {
+            return false;
         }
-        to_lowercase_inplace(key);
-        for (U64 i = 0; i < ctx.named_bindings.length; i++) {
-            AutoString8 name = ctx.named_bindings[i].first;
-            to_lowercase_inplace(name);
-            if (name == key) {
-                return &ctx.named_bindings[i].second;
-            }
-        }
-        return nullptr;
+        return !any_operand(term, [](const auto& operand) { return !is_constant_term(operand); });
+    }
+
+    bool is_constant(const Term& term) {
+        return is_constant_term(term);
+    }
+
+    bool is_constant(const TermWithIdentifiers& twi) {
+        return is_constant_term(twi);
     }
 
     // ========================================================================
@@ -265,15 +246,8 @@ namespace cql {
             }
             return {v};
         } else if constexpr (SameAs<T, BindMarker>) {
-            if (const Literal* c = lookup_positional_binding(v.identifier, ctx)) {
-                return {*c};
-            }
-            if (const Literal* c = lookup_named_binding(v.identifier, ctx)) {
-                return {*c};
-            }
-            // @note markers are substituted before execution; an unbound one would silently read as null
-            assert_true(false, "unbound bind marker reached evaluation");
-            return Evaluated{Literal{Null{}}};
+            assert_true(v.index < ctx.values.length, "a marker has a value in every request");
+            return evaluate_term(ctx.values[v.index], ctx);
         } else if constexpr (SameAs<T, MapLiteral> || SameAs<T, SetLiteral> || SameAs<T, ListOrVectorLiteral> || SameAs<T, UdtLiteral> || SameAs<T, TupleLiteral>) {
             return {v};
         } else if constexpr (SameAs<T, FunctionCall>) {
@@ -301,10 +275,11 @@ namespace cql {
     }
 
     static Evaluated evaluate_term(const Term& term, const EvalContext& ctx) {
-        Evaluated out   = visit(term.value, [&](const auto& v) -> Evaluated {
+        Evaluated out = visit(term.value, [&](const auto& v) -> Evaluated {
             return evaluate_term_content(v, ctx);
         });
-        out.parentheses = term.parentheses;
+        // @note a bound value has no parentheses, whatever encloses its marker
+        out.parentheses = type_matches_tag<BindMarker>(term.value) ? U8(0) : term.parentheses;
         return out;
     }
 
@@ -370,6 +345,11 @@ namespace cql {
     }
 
     static Evaluated evaluate_function_call(const FunctionCall& call, const EvalContext& ctx) {
+        for (const Term& argument : call.arguments) {
+            if (holds_unset(argument, ctx)) {
+                return Evaluated{Literal{Unset{}}};
+            }
+        }
         AutoString8 name = AutoString8(call.identifier);
         to_lowercase_inplace(name);
         if (functions::is_from_json(name) && call.arguments.length == 1) {
@@ -386,7 +366,7 @@ namespace cql {
         Evaluated out   = visit(twi.value, [&](const auto& v) -> Evaluated {
             using T = Decay<decltype(v)>;
             if constexpr (SameAs<T, AutoString8>) {
-                return lookup_column_value(v, ctx);
+                return Evaluated{Literal{Null{}}}; // no statement reads a column here
             } else if constexpr (SameAs<T, TOIArithmeticOperation>) {
                 return visit(v.value, [&](const auto& arith_v) -> Evaluated {
                     using AT = Decay<decltype(arith_v)>;
@@ -403,7 +383,7 @@ namespace cql {
                 return evaluate_term_content(v, ctx);
             }
         });
-        out.parentheses = twi.parentheses;
+        out.parentheses = type_matches_tag<BindMarker>(twi.value) ? U8(0) : twi.parentheses;
         return out;
     }
 
@@ -494,243 +474,6 @@ namespace cql {
         return found;
     }
 
-    static S64 compare_evaluated(const Evaluated& lhs, const Evaluated& rhs, bool& comparable) {
-        comparable = true;
-        if (is_null(lhs) || is_null(rhs)) {
-            comparable = false;
-            return 0;
-        }
-
-        S64 l_int, r_int;
-        if (as_s64(lhs, l_int) && as_s64(rhs, r_int)) {
-            return l_int < r_int ? -1 : (l_int > r_int ? 1 : 0);
-        }
-
-        F64 l_flt, r_flt;
-        if (as_f64(lhs, l_flt) && as_f64(rhs, r_flt)) {
-            return l_flt < r_flt ? -1 : (l_flt > r_flt ? 1 : 0);
-        }
-
-        const AutoString8* ls = as_value<AutoString8>(lhs);
-        const AutoString8* rs = as_value<AutoString8>(rhs);
-        if (ls && rs) {
-            U64 min_len = ls->length < rs->length ? ls->length : rs->length;
-            for (U64 i = 0; i < min_len; i++) {
-                if (ls->c_str[i] != rs->c_str[i]) {
-                    return static_cast<U8>(ls->c_str[i]) < static_cast<U8>(rs->c_str[i]) ? -1 : 1;
-                }
-            }
-            return ls->length < rs->length ? -1 : (ls->length > rs->length ? 1 : 0);
-        }
-
-        const UUID* lu = as_value<UUID>(lhs);
-        const UUID* ru = as_value<UUID>(rhs);
-        if (lu && ru) {
-            for (U64 i = 0; i < UUID::length; i++) {
-                if (lu->value[i] != ru->value[i]) {
-                    return lu->value[i] < ru->value[i] ? -1 : 1;
-                }
-            }
-            return 0;
-        }
-
-        comparable = false;
-        return 0;
-    }
-
-    // @note IN and the operators on elements compare no single pair of values
-    static bool apply_operator(S64 cmp, Operator op) {
-        switch (op) {
-            case Operator::eq:
-                return cmp == 0;
-            case Operator::ne:
-                return cmp != 0;
-            case Operator::lt:
-                return cmp < 0;
-            case Operator::le:
-                return cmp <= 0;
-            case Operator::gt:
-                return cmp > 0;
-            case Operator::ge:
-                return cmp >= 0;
-            case Operator::in:
-            case Operator::contains:
-            case Operator::contains_key:
-            case Operator::is_not:
-            case Operator::like:
-                break;
-        }
-        assert_true(false, "operator does not compare two values");
-        return false;
-    }
-
-    // CONTAINS with the searched value resolved to the collection's element (or key) type
-    static bool evaluate_contains(
-        const ColumnValue& collection, const Evaluated& rhs, const type::Type& searched, bool match_keys,
-        const EvalContext& ctx
-    ) {
-        Optional<ColumnValue> wanted = io::resolve_evaluated(rhs, searched, ctx);
-        if (!wanted || type_matches_tag<Null>(*wanted)) {
-            return false;
-        }
-        auto matches = [&](const NestedColumnValue& e) {
-            return compare_typed_values(e.value, *wanted, searched) == 0;
-        };
-        return visit(collection, [&](const auto& col) -> bool {
-            using T = RemoveCVRef<decltype(col)>;
-            if constexpr (SameAs<T, DynamicArray<NestedColumnValue>> || SameAs<T, DynamicSet<NestedColumnValue>>) {
-                for (const auto& e : col) {
-                    if (matches(e)) {
-                        return true;
-                    }
-                }
-                return false;
-            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
-                for (const auto& kv : col) {
-                    if (matches(match_keys ? kv.first : kv.second)) {
-                        return true;
-                    }
-                }
-                return false;
-            } else {
-                return false;
-            }
-        });
-    }
-
-    // Composite (collection, tuple, UDT) columns: the right-hand side is materialized as the
-    // column's own type and compared with Cassandra's ordering.
-    static Optional<S32> compare_composite_relation(const ColumnValue& lhs, const Evaluated& rhs, const type::Type& col_type, const EvalContext& ctx) {
-        Optional<ColumnValue> rhs_cv = io::resolve_evaluated(rhs, col_type, ctx);
-        if (!rhs_cv || type_matches_tag<Null>(*rhs_cv)) {
-            return {};
-        }
-        return compare_typed_values(lhs, *rhs_cv, col_type);
-    }
-
-    // compares by the column's type, empty when the right-hand side does not resolve to it
-    // @note the untyped fallback misorders uuid, timeuuid, varint and decimal and cannot compare blobs
-    // @note duration is unordered, the result is only equal or not
-    static Optional<S32> compare_basic_relation(const ColumnValue& lhs, const Evaluated& rhs, type::Basic dtype) {
-        if (type_matches_tag<Null>(lhs)) {
-            return {};
-        }
-        Optional<ColumnValue> rhs_cv;
-        if (type_matches_tag<Literal>(rhs.value)) {
-            rhs_cv = io::resolve_literal_scalar(get<Literal>(rhs.value), type::Type{dtype});
-        } else if (type_matches_tag<ColumnValue>(rhs.value)) {
-            rhs_cv = get<ColumnValue>(rhs.value);
-        }
-        if (!rhs_cv.has_value() || type_matches_tag<Null>(*rhs_cv)) {
-            return {};
-        }
-        if (dtype == type::Basic::duration) {
-            return S32(!(get<Duration>(lhs) == get<Duration>(*rhs_cv)));
-        }
-        return compare_column_value(lhs, *rhs_cv, dtype);
-    }
-
-    static bool evaluate_column_relation(const WhereClause::ColumnExpressionRelation& cer, const EvalContext& ctx) {
-        Optional<U64> col_ci = ctx.table ? schema::find_column(*ctx.table, cer.column.identifier) : Optional<U64>{};
-        Evaluated     lhs    = (col_ci && ctx.row_values) ? Evaluated{ctx.row_values[*col_ci]} : Evaluated{Literal{Null{}}};
-
-        if (cer.operator_ == Operator::contains || cer.operator_ == Operator::contains_key) {
-            if (is_null(lhs)) {
-                return false;
-            }
-            Evaluated rhs = evaluate_term(cer.value, ctx);
-            if (is_null(rhs)) {
-                return false;
-            }
-            bool              match_keys = cer.operator_ == Operator::contains_key;
-            const type::Type* searched   = type::contained_type(ctx.table->cols[*col_ci].type, match_keys);
-            assert_true(searched != nullptr, "CONTAINS on a column that holds no elements");
-            return evaluate_contains(get<ColumnValue>(lhs.value), rhs, *searched, match_keys, ctx);
-        }
-
-        const bool composite_col = col_ci && !type_matches_tag<type::Basic>(ctx.table->cols[*col_ci].type.value);
-        if (composite_col && type_matches_tag<ColumnValue>(lhs.value) && type_matches_tag<Null>(get<ColumnValue>(lhs.value))) {
-            return false;
-        }
-
-        if (cer.operator_ == Operator::in) {
-            // Check membership: rhs is a TupleLiteral or ListOrVectorLiteral.
-            Evaluated rhs     = evaluate_term(cer.value, ctx);
-            bool      matched = visit(rhs.value, [&](const auto& list) -> bool {
-                using LT = RemoveCVRef<decltype(list)>;
-                if constexpr (SameAs<LT, TupleLiteral> || SameAs<LT, ListOrVectorLiteral>) {
-                    const bool typed = col_ci && type_matches_tag<ColumnValue>(lhs.value) && !type_matches_tag<Null>(get<ColumnValue>(lhs.value));
-                    for (const Term& elem : list.elements) {
-                        Evaluated elem_val = evaluate_term(elem, ctx);
-                        if (typed) {
-                            Optional<S32> c = compare_composite_relation(get<ColumnValue>(lhs.value), elem_val, ctx.table->cols[*col_ci].type, ctx);
-                            if (c && *c == 0) {
-                                return true;
-                            }
-                            if (c || composite_col) {
-                                continue;
-                            }
-                        }
-                        bool comparable;
-                        S64  cmp = compare_evaluated(lhs, elem_val, comparable);
-                        if (comparable && cmp == 0) {
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-                // Single bound value (e.g. IN ?)
-                bool comparable;
-                S64  cmp = compare_evaluated(lhs, rhs, comparable);
-                return comparable && cmp == 0;
-            });
-            return matched;
-        }
-
-        Evaluated rhs = evaluate_term(cer.value, ctx);
-
-        if (composite_col && type_matches_tag<ColumnValue>(lhs.value)) {
-            Optional<S32> c = compare_composite_relation(get<ColumnValue>(lhs.value), rhs, ctx.table->cols[*col_ci].type, ctx);
-            return c.has_value() && apply_operator(*c, cer.operator_);
-        }
-
-        if (type_matches_tag<ColumnValue>(lhs.value) && type_matches_tag<type::Basic>(ctx.table->cols[*col_ci].type.value)) {
-            if (Optional<S32> cmp = compare_basic_relation(get<ColumnValue>(lhs.value), rhs, get<type::Basic>(ctx.table->cols[*col_ci].type.value))) {
-                return apply_operator(*cmp, cer.operator_);
-            }
-        }
-
-        bool comparable;
-        S64  cmp = compare_evaluated(lhs, rhs, comparable);
-        if (!comparable) {
-            return false;
-        }
-        return apply_operator(cmp, cer.operator_);
-    }
-
-    // compares the named column of the current row with `rhs`, resolving `rhs` to the column's type
-    // when that type is a collection, tuple or UDT
-    static S64 compare_row_column(const AutoString8& col_name, const Evaluated& rhs, const EvalContext& ctx, bool& comparable) {
-        Optional<U64> ci = ctx.table ? schema::find_column(*ctx.table, col_name) : Optional<U64>{};
-        if (ci && ctx.row_values && !type_matches_tag<type::Basic>(ctx.table->cols[*ci].type.value)) {
-            const ColumnValue& cv = ctx.row_values[*ci];
-            if (type_matches_tag<Null>(cv)) {
-                comparable = false;
-                return 0;
-            }
-            Optional<S32> c = compare_composite_relation(cv, rhs, ctx.table->cols[*ci].type, ctx);
-            comparable      = c.has_value();
-            return c ? *c : 0;
-        }
-        if (ci && ctx.row_values) {
-            if (Optional<S32> c = compare_basic_relation(ctx.row_values[*ci], rhs, get<type::Basic>(ctx.table->cols[*ci].type.value))) {
-                comparable = true;
-                return *c;
-            }
-        }
-        return compare_evaluated(lookup_column_value(col_name, ctx), rhs, comparable);
-    }
-
     Optional<AutoString8> nested_literal_error(const Evaluated& value, const type::Type& type, const EvalContext& ctx) {
         const char* kind = "list";
         if (type_matches_tag<type::Vector>(type.value)) {
@@ -816,128 +559,5 @@ namespace cql {
             }
         }
         return {};
-    }
-
-    bool evaluate_where(TArrayView<const WhereClause::Relation> predicates, const EvalContext& ctx) {
-        for (U64 i = 0; i < predicates.length; i++) {
-            bool passes = visit(predicates[i].value, [&](const auto& value) -> bool {
-                using T = Decay<decltype(value)>;
-                if constexpr (SameAs<T, WhereClause::ColumnExpressionRelation>) {
-                    return evaluate_column_relation(value, ctx);
-                } else if constexpr (SameAs<T, WhereClause::TupleExpressionRelation>) {
-                    if (value.operator_ == Operator::in) {
-                        // (col1 [, col2]) IN ((v0a [, v0b]), (v1a [, v1b]))
-                        // Each value-tuple in value.values must be compared against row columns.
-                        for (const Term& val_term : value.values) {
-                            bool tuple_matches = visit(val_term.value, [&](const auto& v) -> bool {
-                                using VT = RemoveCVRef<decltype(v)>;
-                                if constexpr (SameAs<VT, TupleLiteral>) {
-                                    for (U64 ci = 0; ci < v.elements.length && ci < value.columns.length; ci++) {
-                                        bool comp = false;
-                                        if (compare_row_column(value.columns[ci].identifier, evaluate_term(v.elements[ci], ctx), ctx, comp) != 0 || !comp) {
-                                            return false;
-                                        }
-                                    }
-                                    return true;
-                                } else {
-                                    if (value.columns.length == 0) {
-                                        return false;
-                                    }
-                                    bool comp = false;
-                                    return compare_row_column(
-                                               value.columns[0].identifier, evaluate_term(val_term, ctx), ctx, comp
-                                           ) == 0
-                                        && comp;
-                                }
-                            });
-                            if (tuple_matches) {
-                                return true;
-                            }
-                        }
-                        return false;
-                    }
-                    if (!tuple_rhs_is_compatible(value)) {
-                        return true;
-                    }
-                    if (value.operator_ == Operator::eq) {
-                        for (U64 ci = 0; ci < value.columns.length; ci++) {
-                            bool comp = false;
-                            if (compare_row_column(value.columns[ci].identifier, evaluate_term(tuple_value_at(value, ci), ctx), ctx, comp) != 0 || !comp) {
-                                return false;
-                            }
-                        }
-                        return true;
-                    }
-                    if (is_inequality(value.operator_)) {
-                        for (U64 ci = 0; ci < value.columns.length; ci++) {
-                            bool comparable = false;
-                            S64  cmp        = compare_row_column(
-                                value.columns[ci].identifier, evaluate_term(tuple_value_at(value, ci), ctx), ctx,
-                                comparable
-                            );
-                            if (!comparable) {
-                                return false;
-                            }
-                            if (cmp == 0) {
-                                continue;
-                            }
-                            return apply_operator(cmp, value.operator_);
-                        }
-                        // all components equal: pass on le/ge, fail on lt/gt
-                        return value.operator_ == Operator::le || value.operator_ == Operator::ge;
-                    }
-                    return true;
-                } else if constexpr (SameAs<T, WhereClause::TokenRelation>) {
-                    if (!ctx.table || !ctx.row_values) {
-                        return true;
-                    }
-                    TArrayView<const ColumnValue, U64> row_view{ctx.row_values, ctx.table->cols.length};
-                    S64                                lhs_tok = key::compute_partition_token(*ctx.table, row_view);
-                    Evaluated                          lhs{Literal{lhs_tok}};
-                    Evaluated                          rhs        = evaluate_term(value.value, ctx);
-                    bool                               comparable = false;
-                    S64                                cmp        = compare_evaluated(lhs, rhs, comparable);
-                    if (!comparable) {
-                        return false;
-                    }
-                    return apply_operator(cmp, value.operator_);
-                } else if constexpr (SameAs<T, WhereClause::SubscriptedRelation>) {
-                    // Look up the map column, fetch m[k], compare to v.
-                    Evaluated map_eval = lookup_column_value(value.column.identifier, ctx);
-                    if (!type_matches_tag<ColumnValue>(map_eval.value)) {
-                        return false;
-                    }
-                    const ColumnValue& cv = get<ColumnValue>(map_eval.value);
-                    if (!type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv)) {
-                        return false;
-                    }
-                    const auto& dm       = get<DynamicMap<NestedColumnValue, NestedColumnValue>>(cv);
-                    Evaluated   key_eval = evaluate_term(value.subscript, ctx);
-                    Evaluated   rhs      = evaluate_term(value.value, ctx);
-                    for (auto it = dm.begin(); it != dm.end(); ++it) {
-                        const auto& entry     = *it;
-                        Evaluated   entry_key = Evaluated{ColumnValue{entry.first.value}};
-                        bool        key_comp  = false;
-                        if (compare_evaluated(entry_key, key_eval, key_comp) == 0 && key_comp) {
-                            Evaluated entry_val = Evaluated{ColumnValue{entry.second.value}};
-                            bool      cmp_ok    = false;
-                            S64       cmp       = compare_evaluated(entry_val, rhs, cmp_ok);
-                            if (!cmp_ok) {
-                                return false;
-                            }
-                            return apply_operator(cmp, value.operator_);
-                        }
-                    }
-                    return false;
-                } else {
-                    static_assert(!SameAs<T, T>, "missing WHERE relation type");
-                    return false;
-                }
-            });
-            if (!passes) {
-                return false;
-            }
-        }
-        return true;
     }
 }

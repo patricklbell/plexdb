@@ -46,7 +46,7 @@ namespace {
                 record(succeeded(co_await execute(database, "SELECT * FROM system_schema.tables;", discard_rows())));
             }
         }
-        record(type_matches_tag<prepared::Prepared>(prepared::prepare(cache, database, "SELECT v FROM ks.t WHERE k = ?;", "")));
+        record(type_matches_tag<prepared::PreparedHandle>(prepared::prepare(cache, database, "SELECT v FROM ks.t WHERE k = ?;", "")));
     }
 
     // One complete database, with its own file, pager, schema and event loop.

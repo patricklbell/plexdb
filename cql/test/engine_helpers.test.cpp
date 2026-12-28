@@ -97,7 +97,7 @@ namespace cql::test {
         if (!parsed.statement) {
             co_return engine::Failure{.kind = engine::FailureKind::SyntaxError, .message = AutoString8("cannot parse: ") + cql};
         }
-        co_return co_await engine::execute(database, *parsed.statement, "", sink, options);
+        co_return co_await engine::execute(database, {.statement = &*parsed.statement}, "", sink, options);
     }
 
     bool succeeded(const engine::ExecutionResult& result) {
@@ -106,6 +106,18 @@ namespace cql::test {
 
     engine::ExecutionResult run(Database& d, String8 cql, engine::RowSink sink, String8 user) {
         return run_test_task(execute(d.database, cql, sink, {.timestamp_us = {}, .user = user.length > 0 ? Optional<String8>{user} : Optional<String8>{}, .page = {}}));
+    }
+
+    engine::ExecutionResult run_prepared(Database& d, const prepared::PreparedStatement& prepared, const DynamicArray<Term>& values, engine::RowSink sink) {
+        return run_test_task(engine::execute(d.database, {.statement = &prepared.statement, .plan = &prepared.plan, .values = values}, "", sink));
+    }
+
+    engine::ExecutionResult run_prepared(Database& d, prepared::PreparedCache& cache, String8 cql, const DynamicArray<Term>& values, engine::RowSink sink) {
+        prepared::PrepareResult prepared = prepared::prepare(cache, d.database, cql, "");
+        if (type_matches_tag<engine::Failure>(prepared)) {
+            return move(get<engine::Failure>(prepared));
+        }
+        return run_prepared(d, *get<prepared::PreparedHandle>(prepared), values, sink);
     }
 
     engine::ExecutionResult run_page(Database& d, String8 cql, engine::PageRequest page, engine::RowSink sink) {

@@ -4,12 +4,6 @@ Known structural problems: the places where simple changes touch many sites, whe
 collected in one struct, or where the code no longer meets `AGENTS.md`. Each entry says what is
 wrong, where, and the direction of the fix. Delete an entry once it is fixed.
 
-## CQL engine
-
-### Statements are copied and re-planned on every EXECUTE
-`prepared::instantiate` copies the parsed statement for each EXECUTE and BATCH child, and the
-engine plans it again. Store a bound plan in `PreparedStatement` instead.
-
 ## Process
 
 ### Broken and no-op commits on `master`

@@ -17,7 +17,100 @@ namespace cql::engine {
     }
 
     // ========================================================================
-    // resolving
+    // planning
+    // ========================================================================
+    static Optional<Failure> plan_field(PlannedCondition& condition, String8 field, const schema::Column& col) {
+        if (!type_matches_tag<type::UdtRef>(col.type.value)) {
+            return invalid("Invalid field selection: "_as + col.name + " is not a user type");
+        }
+        const type::UDT& udt = *get<type::UdtRef>(col.type.value).udt;
+        for (U64 i = 0; i < udt.field_names.length; i++) {
+            if (udt.field_names[i] == field) {
+                condition.part = ResolvedCondition::Field{i};
+                condition.type = udt.field_types[i];
+                return {};
+            }
+        }
+        return invalid("Unknown field "_as + field + " in user type " + udt.name);
+    }
+
+    static Optional<Failure> plan_element(PlannedCondition& condition, const Term& index, const schema::Column& col) {
+        bool is_list = type_matches_tag<type::List>(col.type.value);
+        if (!is_list && !type_matches_tag<type::Map>(col.type.value)) {
+            return invalid("Invalid element access syntax for non-collection column "_as + col.name);
+        }
+        condition.part = PlannedCondition::Element{
+            .key      = &index,
+            .key_type = is_list ? type::create_basic(type::Basic::int_) : *type::contained_type(col.type, true),
+        };
+        condition.type = *type::contained_type(col.type, false);
+        return {};
+    }
+
+    static Optional<Failure> plan_contains(PlannedCondition& condition, const schema::Column& col) {
+        bool keys = condition.op == Operator::contains_key;
+        if (!type_matches_tag<ResolvedCondition::WholeColumn>(condition.part)) {
+            return Failure{.kind = FailureKind::SyntaxError, .message = "CONTAINS cannot apply to an element of "_as + col.name};
+        }
+        if (keys && !type_matches_tag<type::Map>(col.type.value)) {
+            return invalid("Cannot use CONTAINS KEY on non-map column "_as + col.name);
+        }
+        if (!type::is_collection(col.type)) {
+            return invalid("Cannot use CONTAINS on non-collection column "_as + col.name);
+        }
+        condition.type = *type::contained_type(col.type, keys);
+        return {};
+    }
+
+    static Expected<PlannedCondition, Failure> plan_condition(const schema::Table& tbl, const Condition& cond) {
+        Optional<U64> ci = schema::find_column(tbl, cond.selection.column.identifier);
+        if (!ci) {
+            return fail("Undefined column name "_as + cond.selection.column.identifier);
+        }
+        const schema::Column& col = tbl.cols[*ci];
+        if (col.key_kind != schema::KeyKind::None) {
+            return fail("PRIMARY KEY column '"_as + col.name + "' cannot have IF conditions");
+        }
+        if (cond.op == Operator::is_not || cond.op == Operator::like) {
+            return fail_syntax(AutoString8(operator_text(cond.op)) + " is not supported in conditions");
+        }
+
+        PlannedCondition  condition{.col_idx = *ci, .op = cond.op, .part = ResolvedCondition::WholeColumn{}, .type = col.type, .value = &cond.value};
+        Optional<Failure> failure;
+        if (cond.selection.access && type_matches_tag<SimpleSelection::FieldAccess>(*cond.selection.access)) {
+            failure = plan_field(condition, get<SimpleSelection::FieldAccess>(*cond.selection.access).field, col);
+        } else if (cond.selection.access) {
+            failure = plan_element(condition, get<SimpleSelection::Subscript>(*cond.selection.access).index, col);
+        }
+        if (!failure && (cond.op == Operator::contains || cond.op == Operator::contains_key)) {
+            failure = plan_contains(condition, col);
+        }
+        if (failure) {
+            return Unexpected<Failure>{move(*failure)};
+        }
+        if (is_inequality(cond.op) && type::contains_duration(condition.type)) {
+            return fail("Slice conditions ( "_as + operator_text(cond.op) + " ) are not supported on durations");
+        }
+        return condition;
+    }
+
+    Expected<CheckPlan, Failure> plan_check(const IfClause& clause, const schema::Table& tbl) {
+        if (type_matches_tag<IfExists>(clause)) {
+            return CheckPlan{IfRowExists{}};
+        }
+        IfAllHoldPlan conditions;
+        for (const Condition& condition : get<IfConditions>(clause).conditions) {
+            auto planned = plan_condition(tbl, condition);
+            if (!planned) {
+                return Unexpected<Failure>{move(planned.error())};
+            }
+            push_back(conditions, move(*planned));
+        }
+        return CheckPlan{move(conditions)};
+    }
+
+    // ========================================================================
+    // binding
     // ========================================================================
     // @note null fields of a tuple or user type are allowed
     static bool has_null_element(const ColumnValue& value, const type::Type& type) {
@@ -91,99 +184,44 @@ namespace cql::engine {
         return fail("Invalid IN condition on column "_as + col.name);
     }
 
-    static Optional<Failure> resolve_field(ResolvedCondition& condition, String8 field, const schema::Column& col) {
-        if (!type_matches_tag<type::UdtRef>(col.type.value)) {
-            return invalid("Invalid field selection: "_as + col.name + " is not a user type");
-        }
-        const type::UDT& udt = *get<type::UdtRef>(col.type.value).udt;
-        for (U64 i = 0; i < udt.field_names.length; i++) {
-            if (udt.field_names[i] == field) {
-                condition.part = ResolvedCondition::Field{i};
-                condition.type = udt.field_types[i];
-                return {};
-            }
-        }
-        return invalid("Unknown field "_as + field + " in user type " + udt.name);
-    }
-
-    static Optional<Failure> resolve_element(
-        ResolvedCondition& condition, const Term& index, const schema::Column& col, const EvalContext& ctx
-    ) {
-        bool is_list = type_matches_tag<type::List>(col.type.value);
-        if (!is_list && !type_matches_tag<type::Map>(col.type.value)) {
-            return invalid("Invalid element access syntax for non-collection column "_as + col.name);
-        }
-        Evaluated key = evaluate(index, ctx);
+    static Expected<ResolvedCondition::Element, Failure> bind_element(const PlannedCondition::Element& element, const schema::Column& col, const EvalContext& ctx) {
+        Evaluated key = evaluate(*element.key, ctx);
         if (is_unset(key)) {
-            return invalid("Invalid 'unset' value in condition"_as);
+            return fail("Invalid 'unset' value in condition"_as);
         }
         if (is_null(key)) {
-            return invalid("Invalid null value for "_as + (is_list ? "list index" : "map key"));
+            bool is_list = type_matches_tag<type::List>(col.type.value);
+            return fail("Invalid null value for "_as + (is_list ? "list index" : "map key"));
         }
-        type::Type            key_type = is_list ? type::create_basic(type::Basic::int_) : *type::contained_type(col.type, true);
-        Optional<ColumnValue> resolved = io::resolve_evaluated(key, key_type, ctx);
+        Optional<ColumnValue> resolved = io::resolve_evaluated(key, element.key_type, ctx);
         if (!resolved) {
-            return invalid("Invalid element key for column "_as + col.name);
+            return fail("Invalid element key for column "_as + col.name);
         }
-        condition.part = ResolvedCondition::Element{.key = move(*resolved), .key_type = move(key_type)};
-        condition.type = *type::contained_type(col.type, false);
-        return {};
+        return ResolvedCondition::Element{.key = move(*resolved), .key_type = element.key_type};
     }
 
-    static Optional<Failure> resolve_contains(ResolvedCondition& condition, const schema::Column& col) {
-        bool keys = condition.op == Operator::contains_key;
-        if (!type_matches_tag<ResolvedCondition::WholeColumn>(condition.part)) {
-            return Failure{.kind = FailureKind::SyntaxError, .message = "CONTAINS cannot apply to an element of "_as + col.name};
-        }
-        if (keys && !type_matches_tag<type::Map>(col.type.value)) {
-            return invalid("Cannot use CONTAINS KEY on non-map column "_as + col.name);
-        }
-        if (!type::is_collection(col.type)) {
-            return invalid("Cannot use CONTAINS on non-collection column "_as + col.name);
-        }
-        condition.type = *type::contained_type(col.type, keys);
-        return {};
-    }
-
-    static Expected<ResolvedCondition, Failure> resolve_condition(const schema::Table& tbl, const Condition& cond, const EvalContext& ctx) {
-        Optional<U64> ci = schema::find_column(tbl, cond.selection.column.identifier);
-        if (!ci) {
-            return fail("Undefined column name "_as + cond.selection.column.identifier);
-        }
-        const schema::Column& col = tbl.cols[*ci];
-        if (col.key_kind != schema::KeyKind::None) {
-            return fail("PRIMARY KEY column '"_as + col.name + "' cannot have IF conditions");
-        }
-        if (cond.op == Operator::is_not || cond.op == Operator::like) {
-            return fail_syntax(AutoString8(operator_text(cond.op)) + " is not supported in conditions");
-        }
-
-        ResolvedCondition condition{.col_idx = *ci, .op = cond.op, .part = ResolvedCondition::WholeColumn{}, .type = col.type, .values = {}};
-        Optional<Failure> failure;
-        if (cond.selection.access && type_matches_tag<SimpleSelection::FieldAccess>(*cond.selection.access)) {
-            failure = resolve_field(condition, get<SimpleSelection::FieldAccess>(*cond.selection.access).field, col);
-        } else if (cond.selection.access) {
-            failure = resolve_element(condition, get<SimpleSelection::Subscript>(*cond.selection.access).index, col, ctx);
-        }
-        if (!failure && (cond.op == Operator::contains || cond.op == Operator::contains_key)) {
-            failure = resolve_contains(condition, col);
-        }
-        if (failure) {
-            return Unexpected<Failure>{move(*failure)};
-        }
-        if (is_inequality(cond.op) && type::contains_duration(condition.type)) {
-            return fail("Slice conditions ( "_as + operator_text(cond.op) + " ) are not supported on durations");
+    static Expected<ResolvedCondition, Failure> bind_condition(const PlannedCondition& planned, const schema::Table& tbl, const EvalContext& ctx) {
+        const schema::Column& col = tbl.cols[planned.col_idx];
+        ResolvedCondition     condition{.col_idx = planned.col_idx, .op = planned.op, .part = ResolvedCondition::WholeColumn{}, .type = planned.type, .values = {}};
+        if (type_matches_tag<PlannedCondition::Element>(planned.part)) {
+            auto element = bind_element(get<PlannedCondition::Element>(planned.part), col, ctx);
+            if (!element) {
+                return Unexpected<Failure>{move(element.error())};
+            }
+            condition.part = move(*element);
+        } else if (type_matches_tag<ResolvedCondition::Field>(planned.part)) {
+            condition.part = get<ResolvedCondition::Field>(planned.part);
         }
 
         DynamicArray<Evaluated> values;
-        if (cond.op == Operator::in) {
-            auto listed = in_condition_values(cond.value, col, ctx);
+        if (planned.op == Operator::in) {
+            auto listed = in_condition_values(*planned.value, col, ctx);
             if (!listed) {
                 return Unexpected<Failure>{move(listed.error())};
             }
             values = move(*listed);
         } else {
-            push_back(values, evaluate(cond.value, ctx));
+            push_back(values, evaluate(*planned.value, ctx));
         }
         for (const Evaluated& value : values) {
             auto resolved = resolve_compared_value(value, condition, col, ctx);
@@ -195,19 +233,22 @@ namespace cql::engine {
         return condition;
     }
 
-    Expected<RowCheck, Failure> resolve_check(const IfClause& clause, const schema::Table& tbl, const EvalContext& ctx) {
-        if (type_matches_tag<IfExists>(clause)) {
-            return RowCheck{IfRowExists{}};
-        }
-        IfAllHold conditions;
-        for (const Condition& condition : get<IfConditions>(clause).conditions) {
-            auto resolved = resolve_condition(tbl, condition, ctx);
-            if (!resolved) {
-                return Unexpected<Failure>{move(resolved.error())};
+    Expected<RowCheck, Failure> bind_check(const CheckPlan& plan, const schema::Table& tbl, const EvalContext& ctx) {
+        return visit(plan, [&]<typename T>(const T& check) -> Expected<RowCheck, Failure> {
+            if constexpr (SameAs<T, IfAllHoldPlan>) {
+                IfAllHold conditions;
+                for (const PlannedCondition& condition : check) {
+                    auto bound = bind_condition(condition, tbl, ctx);
+                    if (!bound) {
+                        return Unexpected<Failure>{move(bound.error())};
+                    }
+                    push_back(conditions, move(*bound));
+                }
+                return RowCheck{move(conditions)};
+            } else {
+                return RowCheck{check};
             }
-            push_back(conditions, move(*resolved));
-        }
-        return RowCheck{move(conditions)};
+        });
     }
 
     // ========================================================================
