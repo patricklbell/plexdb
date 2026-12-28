@@ -28,16 +28,21 @@ namespace plexdb::aio {
 
     coroutine::Task<> file_read(FileIOContext& ctx, os::Handle file, Rng1U64 rng, void* dst) {
         assert_true(ctx.read && ctx.sync, "Invalid io ctx for read");
+        ZoneScopedNC("io::file_read", 0x40A0C0);
+        ZoneValue(rng.end - rng.start);
         co_await ctx.read(file, rng, dst);
     }
 
     coroutine::Task<> file_write(FileIOContext& ctx, os::Handle file, Rng1U64 rng, const void* src) {
         assert_true(ctx.write && ctx.sync, "Invalid io ctx for write");
+        ZoneScopedNC("io::file_write", 0x4080C0);
+        ZoneValue(rng.end - rng.start);
         co_await ctx.write(file, rng, src);
     }
 
     coroutine::Task<> file_sync(FileIOContext& ctx, os::Handle file) {
         assert_true(!!ctx.sync, "Invalid io ctx for sync");
+        ZoneScopedNC("io::file_sync", 0x4040C0);
         co_await ctx.sync(file);
     }
 

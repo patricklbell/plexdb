@@ -9,6 +9,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
 import plexdb.coroutine;
+import plexdb.plugin;
 import xxhash;
 
 import plexdb.pager.types;
@@ -16,6 +17,11 @@ import plexdb.pager.types;
 namespace plexdb::wal {
     static constexpr U64 ZERO_FILL_BYTES    = 1_mb;
     static constexpr U64 PROBE_CHUNK_BLOCKS = 256;
+
+    static plugin::Producer wal_producer{"otlp.db.wal"};
+    static plugin::Stat     stat_write_us{&wal_producer, "write.duration_us"};
+    static plugin::Stat     stat_write_bytes{&wal_producer, "write.bytes"};
+    static plugin::Stat     stat_sync_us{&wal_producer, "sync.duration_us"};
 
     static U64 header_blocks(U64 page_size, U64 frame_count) {
         return (sizeof(RecordHeader) + frame_count * sizeof(Descriptor) + page_size - 1) / page_size;
@@ -307,11 +313,15 @@ namespace plexdb::wal {
         UniquePtr<U8> record{os::allocate(bytes)};
         os::memory_zero(record.ptr, hb * page_size);
         auto* descriptors = reinterpret_cast<Descriptor*>(record.ptr + sizeof(RecordHeader));
-        for (U64 i = 0; i < n; i++) {
-            U64 page_idx = page_writes[i].page_idx;
-            U8* data     = record.ptr + (hb + i) * page_size;
-            os::memory_copy(data, page_writes[i].data, page_size);
-            descriptors[i] = Descriptor{.page_idx = page_idx, .checksum = frame_checksum(wal.header.salt, block + hb + i, page_idx, data, page_size)};
+        {
+            ZoneScopedN("wal::encode");
+            ZoneValue(n);
+            for (U64 i = 0; i < n; i++) {
+                U64 page_idx = page_writes[i].page_idx;
+                U8* data     = record.ptr + (hb + i) * page_size;
+                os::memory_copy(data, page_writes[i].data, page_size);
+                descriptors[i] = Descriptor{.page_idx = page_idx, .checksum = frame_checksum(wal.header.salt, block + hb + i, page_idx, data, page_size)};
+            }
         }
         RecordHeader rh{
             .salt        = wal.header.salt,
@@ -325,7 +335,10 @@ namespace plexdb::wal {
         rh.checksum = record_checksum(block, rh, descriptors);
         os::memory_copy(record.ptr, &rh, sizeof(RecordHeader));
 
+        S64 write_start = os::monotonic_us();
         co_await aio::file_write(ctx, wal.file, Rng1U64{.start = block * page_size, .end = block * page_size + bytes}, record.ptr);
+        plugin::stat(stat_write_us, os::monotonic_us() - write_start);
+        plugin::stat(stat_write_bytes, bytes);
 
         for (U64 i = 0; i < n; i++) {
             insert(wal.pending, descriptors[i].page_idx, FrameRef{.block = block + hb + i, .checksum = descriptors[i].checksum});
@@ -345,7 +358,10 @@ namespace plexdb::wal {
     coroutine::Task<> commit(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> page_writes) {
         assert_true(page_writes.length > 0, "wal::commit: nothing to commit");
         co_await write_record(wal, ctx, page_writes, true);
+        S64 sync_start = os::monotonic_us();
         co_await aio::file_sync(ctx, wal.file);
+        plugin::stat(stat_sync_us, os::monotonic_us() - sync_start);
+        ZoneScopedN("wal::index");
         wal.group_seq = wal.next_seq;
         for (auto& pair : wal.pending) {
             insert(wal.wal_index, pair.first, pair.second);

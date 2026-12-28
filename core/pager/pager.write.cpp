@@ -13,13 +13,16 @@ import plexdb.coroutine;
 
 namespace plexdb::pager {
     static plugin::Stat stat_tx_rolled_back{&pager_producer, "transaction.rolled_back", plugin::StatType::Counter};
+    static plugin::Stat stat_lock_wait_us{&pager_producer, "transaction.lock_wait_us"}; // contended acquisitions only
     static plugin::Stat stat_commit_coalesced{&pager_producer, "commit.coalesced_pages", plugin::StatType::Counter};
 
     coroutine::Task<> lock_writer(WriteState& writer, const Watermarks& marks) {
         if (!coroutine::try_lock(writer.lock)) {
             ZoneScopedNC("pager::tx_lock_wait", 0xC04040);
             TracyPlot("pager.tx_waiters", S64(coroutine::waiter_count(writer.lock.waiters) + 1));
+            S64 wait_start = os::monotonic_us();
             co_await coroutine::lock(writer.lock);
+            plugin::stat(stat_lock_wait_us, os::monotonic_us() - wait_start);
         }
         writer.generation++;
         writer.saved_extent = writer.extent;

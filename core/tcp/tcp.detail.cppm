@@ -1,6 +1,7 @@
 module;
 #include <plexdb/macros/macros.h>
 #include <coroutine>
+#include <plexdb/support/tracy/tracy.hpp>
 
 export module plexdb.tcp.detail;
 
@@ -227,6 +228,7 @@ export namespace plexdb::tcp {
                     if (!aio::has_event_for(events, in_s->ring.event_fd)) {
                         return;
                     }
+                    ZoneScopedN("loop::net_cqes");
 
                     bool has_new_events = uring::ring_drain_event_fd(in_s->ring);
                     if (!has_new_events) {
@@ -313,6 +315,7 @@ export namespace plexdb::tcp {
             .on_block = aio::OnBlockFunctor{[in_s]() {
                 retire_closed(in_s->client_to_connection, in_s->closed);
                 close_finished(*in_s);
+                ZoneScopedN("loop::net_submit");
                 uring::sqe_submit_non_blocking(in_s->ring);
             }}
         };

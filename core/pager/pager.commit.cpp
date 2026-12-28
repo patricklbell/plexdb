@@ -7,6 +7,7 @@ module plexdb.pager;
 import :internal;
 
 import plexdb.base;
+import plexdb.os;
 import plexdb.plugin;
 import plexdb.coroutine;
 import plexdb.pager.wal;
@@ -18,6 +19,7 @@ namespace plexdb::pager {
     static plugin::Stat stat_wal_bytes{&pager_producer, "wal.bytes"};               // the active WAL file's size
     static plugin::Stat stat_commit_batch_tx{&pager_producer, "commit.batch_tx"};
     static plugin::Stat stat_commit_batch_pages{&pager_producer, "commit.batch_pages"};
+    static plugin::Stat stat_commit_wait_us{&pager_producer, "commit.wait_us"}; // from joining a batch to it being durable
 
     // @note woken for every batch: waiters for a later one wait again
     coroutine::Task<> wait_durable(CommitQueue& commits, const Watermarks& marks, U64 seq) {
@@ -53,6 +55,7 @@ namespace plexdb::pager {
             {
                 ZoneScopedNC("wal::commit (write,fsync)", 0x4040C0);
                 ZoneValue(writes.length);
+                ZoneValue(batch.tx_count);
                 co_await wal::commit(wal, *storage.io, TArrayView<const wal::PageWrite>{writes.ptr, writes.length});
             }
             plugin::stat(stat_wal_bytes, wal.capacity_blocks * wal.header.page_size);
@@ -119,7 +122,12 @@ namespace plexdb::pager {
         if (!coroutine::running(commits.flusher)) {
             coroutine::start(commits.flusher, flush_loop(pager));
         }
-        co_await wait_durable(commits, pager.marks, seq);
+        S64 wait_start = os::monotonic_us();
+        {
+            ZoneScopedNC("pager::commit_wait", 0xC04040);
+            co_await wait_durable(commits, pager.marks, seq);
+        }
+        plugin::stat(stat_commit_wait_us, os::monotonic_us() - wait_start);
 
         plugin::stat(stat_tx_committed, 1);
         co_return seq;

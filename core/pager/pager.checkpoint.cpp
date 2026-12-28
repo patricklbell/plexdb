@@ -20,6 +20,8 @@ import plexdb.pager.types;
 // the file I/O queue stays mostly free for WAL writes.
 namespace plexdb::pager {
     static plugin::Stat stat_checkpoint{&pager_producer, "checkpoint.executed", plugin::StatType::Counter};
+    static plugin::Stat stat_checkpoint_us{&pager_producer, "checkpoint.duration_us"};
+    static plugin::Stat stat_checkpoint_pages{&pager_producer, "checkpoint.pages"};
 
     struct CheckpointPage {
         U64           page_idx;
@@ -93,6 +95,7 @@ namespace plexdb::pager {
         Wal&             wal       = storage.wals[segment];
         U64              page_size = storage.page_size;
         U64              snap      = state.snap;
+        S64              started   = os::monotonic_us();
 
         // @note heap, not scratch: other transactions run while this suspends
         DynamicArray<CheckpointPage> pages;
@@ -147,6 +150,8 @@ namespace plexdb::pager {
         state.in_progress        = false;
         pager.marks.checkpointed = snap;
         plugin::stat(stat_checkpoint, 1);
+        plugin::stat(stat_checkpoint_us, os::monotonic_us() - started);
+        plugin::stat(stat_checkpoint_pages, pages.length);
         coroutine::wake_all(state.done_waiters);
     }
 

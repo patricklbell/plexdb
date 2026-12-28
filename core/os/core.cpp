@@ -183,7 +183,7 @@ namespace plexdb::os {
         check_io("file write", result_of(write(handle_to_fd(file), in, size_t(count))), count);
     }
     void file_sync(Handle file) {
-        check_io("file sync", result_of(fsync(handle_to_fd(file))), 0);
+        check_io("file sync", result_of(fdatasync(handle_to_fd(file))), 0);
     }
     bool file_try_lock(Handle file) {
         return ::flock(handle_to_fd(file), LOCK_EX | LOCK_NB) == 0;
