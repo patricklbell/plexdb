@@ -2,7 +2,6 @@
 
 Prefix compression and separator truncation are in the top-level `TODO.md`, with their tradeoffs.
 
-- [ ] Store children beside their keys in varlen internal nodes
 - [ ] Keep the header out of a page of its own
 - [ ] Overflow pages for huge keys
 - [ ] Duplicate-key deduplication

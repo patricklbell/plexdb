@@ -28,9 +28,7 @@ export namespace plexdb::btree {
         if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
             return page.count >= page.capacity;
         } else {
-            // leaf_page for varlen KP always returns SlottedLeafPage<true,true>
-            U16 needed = static_cast<U16>(sizeof(SlotEntry<true, true>) + next_key_bytes + next_val_bytes);
-            return free_bytes(page) < needed;
+            return free_bytes(page) < entry_bytes(next_key_bytes, next_val_bytes);
         }
     }
 
@@ -40,16 +38,7 @@ export namespace plexdb::btree {
         if constexpr (KP::is_fixed_size) {
             return page.count >= page.capacity;
         } else {
-            // @perf O(n): sums key lengths to compute compacted free space; insert_key
-            // compacts on demand so fragmented free_space() underestimates actual space.
-            const auto* slots           = page.slots();
-            U16         total_key_bytes = 0;
-            for (CountType i = 0; i < page.count; i++) {
-                total_key_bytes += slots[i].key_len;
-            }
-            U16 compacted_free = static_cast<U16>(page.usable_capacity() - total_key_bytes - page.slot_end);
-            U16 needed         = static_cast<U16>(sizeof(InternalSlotEntry) + next_key_bytes);
-            return compacted_free < needed;
+            return free_bytes(page) < entry_bytes(next_key_bytes, sizeof(NodeRef));
         }
     }
 
@@ -74,7 +63,7 @@ export namespace plexdb::btree {
         if constexpr (KP::is_fixed_size) {
             return static_cast<U32>(used_bytes(page)) * 2 < capacity_bytes(page);
         } else {
-            U16 reserve   = static_cast<U16>(sizeof(InternalSlotEntry) + max_key_bytes);
+            U16 reserve   = entry_bytes(max_key_bytes, sizeof(NodeRef));
             U16 cap       = capacity_bytes(page);
             U16 threshold = max(cap, reserve) - reserve;
             return static_cast<U32>(used_bytes(page)) * 2 < threshold;
@@ -91,25 +80,8 @@ export namespace plexdb::btree {
         if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
             return static_cast<CountType>((node->key_count + 1) / 2);
         } else {
-            // @perf O(n): scans all entries to find byte-balanced split point
-            auto      page = leaf_page(node, node_size, kp, vp);
-            U16       half = static_cast<U16>(used_bytes(page) / 2);
-            U16       acc  = 0;
-            CountType ret  = 0;
-            for (CountType i = 0; i < page.count; i++) {
-                acc += static_cast<U16>(key_at(page, i).length + value_at(page, i).length + sizeof(LeafSlotEntry));
-                if (acc >= half) {
-                    ret = static_cast<CountType>(i + 1);
-                    break;
-                }
-            }
-            if (ret == 0) {
-                ret = static_cast<CountType>(page.count / 2);
-            }
-            if (ret >= page.count) {
-                ret = static_cast<CountType>(page.count - 1);
-            }
-            return ret;
+            auto page = leaf_page(node, node_size, kp, vp);
+            return max(min(balanced_split(page), static_cast<CountType>(page.count - 1)), CountType(1));
         }
     }
 
@@ -119,31 +91,11 @@ export namespace plexdb::btree {
         if constexpr (KP::is_fixed_size) {
             return static_cast<CountType>((node->key_count + 1) / 2);
         } else {
-            // @perf O(n): two passes over slots to compute actual used bytes and split point
-            auto        page            = internal_page(node, node_size, kp);
-            const auto* slots           = page.slots();
-            U16         total_key_bytes = 0;
-            for (CountType i = 0; i < page.count; i++) {
-                total_key_bytes += slots[i].key_len;
-            }
-            U16       actual_used = static_cast<U16>(page.slot_end + total_key_bytes);
-            U16       half        = static_cast<U16>(actual_used / 2);
-            U16       acc         = 0;
-            CountType ret         = 0;
-            for (CountType i = 0; i < page.count; i++) {
-                acc += static_cast<U16>(slots[i].key_len + sizeof(InternalSlotEntry));
-                if (acc >= half) {
-                    ret = static_cast<CountType>(i + 1);
-                    break;
-                }
-            }
-            if (ret == 0) {
-                ret = static_cast<CountType>(page.count / 2);
-            }
-            // @note the key at ret - 1 moves up as the separator, so each half keeps a key only
-            // when 2 <= ret < count
+            auto page = internal_page(node, node_size, kp);
+            // @note the last key of the first half moves up as the separator, so each half keeps a key only
+            // when 2 <= index < count
             assert_true(page.count >= 3, "split_index_internal: an internal node needs 3 keys to split");
-            return min(max(ret, CountType(2)), static_cast<CountType>(page.count - 1));
+            return min(max(balanced_split(page), CountType(2)), static_cast<CountType>(page.count - 1));
         }
     }
 
@@ -200,19 +152,12 @@ export namespace plexdb::btree {
                 keys<KT>(parent)[node_idx - 1] = keys<KT>(left)[left->key_count - 1];
                 left->key_count--;
             } else {
-                auto      parent_page = internal_page(parent, ns, kp);
-                auto      left_page   = internal_page(left, ns, kp);
-                auto      node_page   = internal_page(node, ns, kp);
-                CountType ll          = static_cast<CountType>(left->key_count - 1);
-                auto      sep         = key_at(parent_page, static_cast<CountType>(node_idx - 1));
-                auto      lk          = key_at(left_page, ll);
-                NodeRef   lc          = child_at(left_page, left->key_count);
-                assert_true(insert_key(node_page, 0, sep), "transfer_from_left: insert_key failed — target internal node unexpectedly full");
-                insert_child(node_page, 0, lc);
-                node->key_count = node_page.count;
-                replace_key(parent_page, static_cast<CountType>(node_idx - 1), lk);
-                remove(left_page, ll);
-                left->key_count = left_page.count;
+                CountType ll  = static_cast<CountType>(left->key_count - 1);
+                CountType sep = static_cast<CountType>(node_idx - 1);
+                internal_insert_entry(node, ns, kp, 0, internal_get_key_bytes(parent, ns, kp, sep), internal_child(node, ns, kp, 0));
+                internal_set_first_child(node, ns, kp, internal_child(left, ns, kp, left->key_count));
+                internal_set_sep(parent, ns, kp, sep, internal_get_key_bytes(left, ns, kp, ll));
+                internal_truncate(left, ns, kp, ll);
             }
         }
 
@@ -255,17 +200,11 @@ export namespace plexdb::btree {
                 os::memory_shift_down(view_shift_up(keys<KT>(right)));
                 right->key_count--;
             } else {
-                auto    parent_page = internal_page(parent, ns, kp);
-                auto    right_page  = internal_page(right, ns, kp);
-                auto    node_page   = internal_page(node, ns, kp);
-                auto    sep         = key_at(parent_page, node_idx);
-                auto    rk          = key_at(right_page, 0);
-                NodeRef rc          = child_at(right_page, 0);
-                assert_true(insert_key(node_page, node_page.count, sep), "transfer_from_right: insert_key failed — target internal node unexpectedly full");
-                insert_child(node_page, node_page.count, rc);
-                node->key_count = node_page.count;
-                replace_key(parent_page, node_idx, rk);
-                remove_front(right_page);
+                auto right_page = internal_page(right, ns, kp);
+                internal_insert_entry(node, ns, kp, node->key_count, internal_get_key_bytes(parent, ns, kp, node_idx), internal_child(right, ns, kp, 0));
+                internal_set_sep(parent, ns, kp, node_idx, key_at(right_page, 0));
+                internal_set_first_child(right, ns, kp, internal_child(right, ns, kp, 1));
+                remove(right_page, 0);
                 right->key_count = right_page.count;
             }
         }
@@ -309,32 +248,22 @@ export namespace plexdb::btree {
             os::memory_shift_down(view_shift_up(children(parent, ns, ks), static_cast<CountType>(b_idx + 1)));
             parent->key_count--;
         } else {
+            auto parent_page = internal_page(parent, ns, kp);
             if (!is_leaf) {
-                auto a_page      = internal_page(a, ns, kp);
-                auto b_page      = internal_page(b, ns, kp);
-                auto parent_page = internal_page(parent, ns, kp);
-                auto ps          = key_at(parent_page, a_idx);
-                assert_true(insert_key(a_page, a_page.count, ps), "merge: insert_key (separator) failed — merged node unexpectedly full");
-                insert_child(a_page, a_page.count, child_at(b_page, 0));
+                internal_insert_entry(a, ns, kp, a->key_count, key_at(parent_page, a_idx), internal_child(b, ns, kp, 0));
                 for (CountType i = 0; i < b->key_count; i++) {
-                    assert_true(insert_key(a_page, a_page.count, key_at(b_page, i)), "merge: insert_key (b key) failed — merged node unexpectedly full");
-                    insert_child(a_page, a_page.count, child_at(b_page, static_cast<CountType>(i + 1)));
+                    internal_insert_entry(a, ns, kp, a->key_count, internal_get_key_bytes(b, ns, kp, i), internal_child(b, ns, kp, static_cast<CountType>(i + 1)));
                 }
-                a->key_count = a_page.count;
-                assert_true(a->key_count >= 1, "merge: merged internal node has 0 keys — at least separator must be present");
-                remove(parent_page, a_idx);
-                parent->key_count = parent_page.count;
             } else {
-                auto a_page      = leaf_page(a, ns, kp, vp);
-                auto b_page      = leaf_page(b, ns, kp, vp);
-                auto parent_page = internal_page(parent, ns, kp);
+                auto a_page = leaf_page(a, ns, kp, vp);
+                auto b_page = leaf_page(b, ns, kp, vp);
                 for (CountType i = 0; i < b->key_count; i++) {
                     assert_true(insert(a_page, a_page.count, key_at(b_page, i), value_at(b_page, i)), "merge: insert (leaf) failed — merged leaf unexpectedly full");
                 }
                 a->key_count = a_page.count;
-                remove(parent_page, a_idx);
-                parent->key_count = parent_page.count;
             }
+            remove(parent_page, a_idx);
+            parent->key_count = parent_page.count;
         }
 
         assert_true(parent->key_count == pre_parent_count - 1, "merge must remove exactly one entry from the parent");
@@ -350,7 +279,7 @@ export namespace plexdb::btree {
     coroutine::Task<void> insert_child_to_right(BT& t, U32 ns, Node* parent, CountType idx, TArrayView<const U8, U16> key_bytes, NodeRef child_ref, Node* child) {
         auto kp = key_policy(t);
         internal_insert_entry(parent, ns, kp, idx, key_bytes, child_ref);
-        NodeRef prev_ref = internal_children(parent, ns, kp)[idx];
+        NodeRef prev_ref = internal_child(parent, ns, kp, idx);
         Node*   prev     = co_await update_node(t, prev_ref);
         child->next      = prev->next;
         child->prev      = prev_ref;
@@ -365,7 +294,7 @@ export namespace plexdb::btree {
     coroutine::Task<void> split_child(BT& t, U32 ns, KP kp, VP vp, Node* parent, CountType child_idx, bool is_child_leaf) {
         ZoneScopedN("btree::split");
 
-        NodeRef   left_ref  = internal_children(parent, ns, kp)[child_idx];
+        NodeRef   left_ref  = internal_child(parent, ns, kp, child_idx);
         Node*     left      = co_await update_node(t, left_ref);
         CountType pre_count = left->key_count;
 
@@ -377,84 +306,71 @@ export namespace plexdb::btree {
         }
         Node* right = co_await update_node(t, right_ref);
 
-        TArrayView<const U8, U16> sep_key_bytes;
+        // @note the separator is copied to the parent before the left half drops it
+        CountType left_count;
         if (is_child_leaf) {
-            CountType m   = split_index_leaf(left, ns, kp, vp);
-            sep_key_bytes = leaf_get_key_bytes(left, ns, kp, vp, m);
-            leaf_copy_suffix(left, right, ns, kp, vp, m);
-            left->key_count = m;
-            assert_true(left->key_count >= 1, "split_child: leaf left half has 0 keys after split");
-            assert_true(right->key_count >= 1, "split_child: leaf right half has 0 keys after split");
+            left_count = split_index_leaf(left, ns, kp, vp);
+            leaf_copy_suffix(left, right, ns, kp, vp, left_count);
+            co_await insert_child_to_right(t, ns, parent, child_idx, leaf_get_key_bytes(right, ns, kp, vp, 0), right_ref, right);
+            leaf_truncate(left, ns, kp, vp, left_count);
             assert_true(static_cast<CountType>(left->key_count + right->key_count) == pre_count, "split_child: leaf split must preserve the total key count");
-        } else {
-            CountType m = split_index_internal(left, ns, kp);
-            assert_true(m >= 2, "split_child: split_index_internal returned < 2, would leave internal left half empty");
-            assert_true(m < left->key_count, "split_child: split_index_internal returned left->key_count, would leave right half empty");
-            sep_key_bytes = internal_get_key_bytes(left, ns, kp, static_cast<CountType>(m - 1));
-            internal_copy_suffix(left, right, ns, kp, m);
-            left->key_count = static_cast<CountType>(m - 1);
-            assert_true(left->key_count >= 1, "split_child: internal left half has 0 keys after split");
-            assert_true(right->key_count >= 1, "split_child: internal right half has 0 keys after copy");
-            assert_true(static_cast<CountType>(left->key_count + right->key_count + 1) == pre_count, "split_child: internal split must preserve the total key count (separator extracted)");
-        }
-
-        if (is_child_leaf) {
             assert_sorted_leaf(left, ns, kp, vp);
             assert_sorted_leaf(right, ns, kp, vp);
         } else {
+            CountType first_right = split_index_internal(left, ns, kp);
+            left_count            = static_cast<CountType>(first_right - 1);
+            internal_copy_suffix(left, right, ns, kp, first_right);
+            co_await insert_child_to_right(t, ns, parent, child_idx, internal_get_key_bytes(left, ns, kp, left_count), right_ref, right);
+            internal_truncate(left, ns, kp, left_count);
+            assert_true(static_cast<CountType>(left->key_count + right->key_count + 1) == pre_count, "split_child: internal split must preserve the total key count (separator extracted)");
             assert_sorted_internal(left, ns, kp);
             assert_sorted_internal(right, ns, kp);
         }
-
-        co_await insert_child_to_right(t, ns, parent, child_idx, sep_key_bytes, right_ref, right);
+        assert_true(left->key_count >= 1, "split_child: left half has no keys");
+        assert_true(right->key_count >= 1, "split_child: right half has no keys");
     }
 
-    template<BTree BT, KeyPolicy KP, ValuePolicy VP>
-    coroutine::Task<bool> insert_recursive(BT& t, const Header& h, U32 ns, KP kp, VP vp, NodeRef n_ref, CountType depth, BTreeKeyType<BT> key, TArrayView<const U8, U16> value) {
-        assert_true(depth <= h.depth, "insert_recursive: depth must not exceed tree depth");
+    // Walks to the leaf for `key` and splits each node on the way that has no room for one more
+    // entry: `key` with a value of `value_bytes` in the leaf, the tree's longest key elsewhere.
+    template<BTree BT>
+    coroutine::Task<NodeRef> split_path(BT& t, BTreeKeyType<BT> key, U16 value_bytes) {
+        auto kp        = key_policy(t);
+        auto vp        = value_policy(t);
+        U32  ns        = node_size(t);
+        U16  key_bytes = stored_key_size(kp, key);
 
-        if (depth == h.depth) {
-            Node*     n      = co_await update_node(t, n_ref);
-            CountType idx    = leaf_bsearch_geq(n, ns, kp, vp, key);
-            bool      is_new = leaf_upsert(n, ns, kp, vp, idx, key, value);
-            assert_sorted_leaf(n, ns, kp, vp);
-            if (is_new) {
-                auto& hw = *(co_await update_header(t));
-                hw.size++;
-                hw.max_key_bytes = max(hw.max_key_bytes, stored_key_size(kp, key));
-            }
-            co_return is_new;
+        const auto& h             = *(co_await read_header(t));
+        U16         max_key_bytes = max(h.max_key_bytes, key_bytes);
+        auto        is_full       = [&](const Node* n, bool is_leaf) {
+            return is_leaf ? is_leaf_full(n, ns, kp, vp, key_bytes, value_bytes) : is_internal_full(n, ns, kp, max_key_bytes);
+        };
+
+        const Node* root = co_await read_node(t, h.root);
+        if (is_full(root, h.depth == 0)) {
+            NodeRef new_root_ref = co_await create_internal(t);
+            Node*   new_root     = co_await update_node(t, new_root_ref);
+            internal_set_first_child(new_root, ns, kp, h.root);
+            co_await split_child(t, ns, kp, vp, new_root, 0, h.depth == 0);
+            auto& hw = *(co_await update_header(t));
+            hw.root  = new_root_ref;
+            hw.depth++;
         }
 
-        bool is_child_leaf = (depth + 1 == h.depth);
-        U16  key_bytes     = stored_key_size(kp, key);
-        U16  val_bytes     = static_cast<U16>(value.length);
-
-        NodeRef child_ref;
-        {
-            const Node* n         = co_await read_node(t, n_ref);
-            CountType   child_idx = internal_bsearch_gt(n, ns, kp, key);
-            child_ref             = internal_children(n, ns, kp)[child_idx];
-            const Node* child     = co_await read_node(t, child_ref);
-
-            bool child_full = is_child_leaf
-                                ? is_leaf_full(child, ns, kp, vp, key_bytes, val_bytes)
-                                : is_internal_full(child, ns, kp, max(h.max_key_bytes, key_bytes));
-
-            if (child_full) {
-                co_await split_child(t, ns, kp, vp, co_await update_node(t, n_ref), child_idx, is_child_leaf);
-                // Re-read parent to find correct child after split
-                const Node* n2       = co_await read_node(t, n_ref);
-                auto        sep      = internal_get_key(n2, ns, kp, child_idx);
-                bool        go_right = compare_key(kp, key, sep) != Ordering::Less;
-                if (go_right) {
-                    child_idx = static_cast<CountType>(child_idx + 1);
-                }
-                child_ref = internal_children(n2, ns, kp)[child_idx];
+        const auto& tree  = *(co_await read_header(t));
+        NodeRef     n_ref = tree.root;
+        for (U64 depth = 1; depth <= tree.depth; depth++) {
+            const Node* n       = co_await read_node(t, n_ref);
+            CountType   idx     = internal_bsearch_gt(n, ns, kp, key);
+            NodeRef     child   = internal_child(n, ns, kp, idx);
+            bool        is_leaf = depth == tree.depth;
+            if (is_full(co_await read_node(t, child), is_leaf)) {
+                co_await split_child(t, ns, kp, vp, co_await update_node(t, n_ref), idx, is_leaf);
+                n     = co_await read_node(t, n_ref);
+                child = internal_child(n, ns, kp, internal_bsearch_gt(n, ns, kp, key));
             }
+            n_ref = child;
         }
-
-        co_return co_await insert_recursive(t, h, ns, kp, vp, child_ref, static_cast<CountType>(depth + 1), key, value);
+        co_return n_ref;
     }
 
     template<BTree BT>
@@ -462,31 +378,17 @@ export namespace plexdb::btree {
         ZoneScopedN("btree::insert");
         auto kp = key_policy(t);
         auto vp = value_policy(t);
+        U32  ns = node_size(t);
 
-        U32 ns        = node_size(t);
-        U16 key_bytes = stored_key_size(kp, key);
-        U16 val_bytes = static_cast<U16>(value.length);
-
-        {
-            const auto& h0           = *(co_await read_header(t));
-            bool        is_root_leaf = h0.depth == 0;
-            const Node* root         = co_await read_node(t, h0.root);
-            bool        root_full    = is_root_leaf
-                                         ? is_leaf_full(root, ns, kp, vp, key_bytes, val_bytes)
-                                         : is_internal_full(root, ns, kp, max(h0.max_key_bytes, key_bytes));
-            if (root_full) {
-                NodeRef new_root_ref                   = co_await create_internal(t);
-                Node*   new_root                       = co_await update_node(t, new_root_ref);
-                internal_children(new_root, ns, kp)[0] = h0.root;
-                co_await split_child(t, ns, kp, vp, new_root, 0, is_root_leaf);
-                auto& hw = *(co_await update_header(t));
-                hw.root  = new_root_ref;
-                hw.depth++;
-            }
+        Node* leaf   = co_await update_node(t, co_await split_path(t, key, value.length));
+        bool  is_new = leaf_upsert(leaf, ns, kp, vp, leaf_bsearch_geq(leaf, ns, kp, vp, key), key, value);
+        assert_sorted_leaf(leaf, ns, kp, vp);
+        if (is_new) {
+            auto& h = *(co_await update_header(t));
+            h.size++;
+            h.max_key_bytes = max(h.max_key_bytes, stored_key_size(kp, key));
         }
-        // @note re-read header after potential root split so insert_recursive uses the updated root/depth
-        const auto& h = *(co_await read_header(t));
-        co_return co_await insert_recursive(t, h, ns, kp, vp, h.root, 0, key, value);
+        co_return is_new;
     }
 
     template<bool Mutable>
@@ -513,7 +415,7 @@ export namespace plexdb::btree {
         for (CountType depth = 0; depth < h.depth; depth++) {
             const Node* n   = co_await read_node(t, n_ref);
             CountType   idx = internal_bsearch_gt(n, ns, kp, key);
-            n_ref           = internal_children(n, ns, kp)[idx];
+            n_ref           = internal_child(n, ns, kp, idx);
         }
 
         if constexpr (Mutable) {
@@ -550,23 +452,31 @@ export namespace plexdb::btree {
         const auto& h  = *(co_await read_header(t));
         U32         ns = node_size(t);
 
+        // @note rebalancing may replace a separator with a longer one, so when a node on the path has
+        // no room for the longest, the path is split and walked again
         Stack<RemoveStackItem> stack{};
-        Arena                  stack_arena{sizeof(decltype(stack)::Node) * h.depth};
+        Arena                  stack_arena{sizeof(decltype(stack)::Node) * (h.depth + 1)};
         NodeRef                node_ref = h.root;
-        for (CountType depth = 0; depth < h.depth; depth++) {
-            const Node* node = co_await read_node(t, node_ref);
-            assert_true(node->key_count >= 1, "remove_impl: internal node has key_count=0 — btree is corrupt");
-            CountType idx = internal_bsearch_gt(node, ns, kp, key);
-            push_front(stack_arena, stack, RemoveStackItem{node_ref, idx});
-            node_ref = internal_children(node, ns, kp)[idx];
-        }
-
-        CountType idx;
-        {
-            const Node* node = co_await read_node(t, node_ref);
-            idx              = leaf_bsearch_geq(node, ns, kp, vp, key);
-            if (!leaf_key_eq(node, ns, kp, vp, idx, key)) {
+        CountType              idx      = 0;
+        for (bool has_room = false; !has_room;) {
+            has_room = true;
+            stack    = {};
+            node_ref = h.root;
+            for (U64 depth = 0; depth < h.depth; depth++) {
+                const Node* node = co_await read_node(t, node_ref);
+                assert_true(node->key_count >= 1, "remove_impl: internal node has key_count=0 — btree is corrupt");
+                has_room = has_room && (BTreeKP<BT>::is_fixed_size || !is_internal_full(node, ns, kp, h.max_key_bytes));
+                idx      = internal_bsearch_gt(node, ns, kp, key);
+                push_front(stack_arena, stack, RemoveStackItem{node_ref, idx});
+                node_ref = internal_child(node, ns, kp, idx);
+            }
+            const Node* leaf = co_await read_node(t, node_ref);
+            idx              = leaf_bsearch_geq(leaf, ns, kp, vp, key);
+            if (!leaf_key_eq(leaf, ns, kp, vp, idx, key)) {
                 co_return false;
+            }
+            if (!has_room) {
+                co_await split_path(t, key, 0);
             }
         }
 
@@ -587,7 +497,7 @@ export namespace plexdb::btree {
                 if (node->key_count != 0 || h.depth == 0) {
                     break;
                 }
-                NodeRef new_root = internal_children(node, ns, kp)[0];
+                NodeRef new_root = internal_child(node, ns, kp, 0);
                 co_await delete_node(t, node_ref);
                 auto& hw = *(co_await update_header(t));
                 hw.root  = new_root;
@@ -603,7 +513,7 @@ export namespace plexdb::btree {
             Node*      parent     = co_await update_node(t, parent_ref);
 
             NodeRef left_ref = (item_idx > 0)
-                                 ? internal_children(parent, ns, kp)[item_idx - 1]
+                                 ? internal_child(parent, ns, kp, static_cast<CountType>(item_idx - 1))
                                  : 0;
             Node*   left     = nullptr;
             if (left_ref != 0) {
@@ -620,7 +530,7 @@ export namespace plexdb::btree {
             }
 
             NodeRef right_ref = (item_idx < parent->key_count)
-                                  ? internal_children(parent, ns, kp)[item_idx + 1]
+                                  ? internal_child(parent, ns, kp, static_cast<CountType>(item_idx + 1))
                                   : 0;
             Node*   right     = nullptr;
             if (right_ref != 0) {
@@ -660,7 +570,7 @@ export namespace plexdb::btree {
 
         Node* n_root = co_await update_node(t, h.root);
         if (h.depth > 0) {
-            NodeRef curr_ref = internal_children(n_root, ns, kp)[0];
+            NodeRef curr_ref = internal_child(n_root, ns, kp, 0);
             for (CountType depth = 1; depth <= h.depth; depth++) {
                 const Node* curr = co_await read_node(t, curr_ref);
                 if (curr->prev == 0) {
@@ -671,7 +581,7 @@ export namespace plexdb::btree {
                         curr     = co_await read_node(t, curr_ref);
                     }
                     if (depth != h.depth) {
-                        NodeRef right_most = internal_children(curr, ns, kp)[curr->key_count];
+                        NodeRef right_most = internal_child(curr, ns, kp, curr->key_count);
                         co_await delete_node(t, curr_ref);
                         curr_ref = right_most;
                     } else {
@@ -686,7 +596,7 @@ export namespace plexdb::btree {
                         curr     = co_await read_node(t, curr_ref);
                     }
                     if (depth != h.depth) {
-                        NodeRef left_most = internal_children(curr, ns, kp)[0];
+                        NodeRef left_most = internal_child(curr, ns, kp, 0);
                         co_await delete_node(t, curr_ref);
                         curr_ref = left_most;
                     } else {
@@ -728,7 +638,7 @@ export namespace plexdb::btree {
         for (CountType depth = 0; depth < h.depth; depth++) {
             const Node* n = co_await read_node(t, n_ref);
             assert_true(n->key_count > 0, "internal node must have at least one key");
-            n_ref = internal_children(n, ns, kp)[0];
+            n_ref = internal_child(n, ns, kp, 0);
         }
 
         const Node* n = co_await read_node(t, n_ref);
@@ -818,7 +728,7 @@ export namespace plexdb::btree {
         for (CountType depth = 0; depth < h.depth; depth++) {
             const Node* n = co_await read_node(t, n_ref);
             assert_true(n->key_count > 0, "internal node must have at least one key");
-            n_ref = internal_children(n, ns, kp)[n->key_count];
+            n_ref = internal_child(n, ns, kp, n->key_count);
         }
 
         const Node* n = co_await read_node(t, n_ref);
@@ -852,7 +762,7 @@ export namespace plexdb::btree {
         for (CountType depth = 0; depth < h.depth; depth++) {
             const Node* n   = co_await read_node(t, n_ref);
             CountType   idx = descend_left ? internal_bsearch_geq(n, ns, kp, key) : internal_bsearch_gt(n, ns, kp, key);
-            n_ref           = internal_children(n, ns, kp)[idx];
+            n_ref           = internal_child(n, ns, kp, idx);
         }
 
         const Node* n     = co_await read_node(t, n_ref);

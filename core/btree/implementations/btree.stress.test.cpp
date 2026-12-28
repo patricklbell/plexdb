@@ -1,4 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 #include <algorithm>
 #include <map>
 #include <vector>
@@ -237,4 +239,60 @@ PAGER_TEST_CASE("btree stress", "[plexdb.btree.stress]") {
             co_await close_test_pager(pager);
         }
     }
+}
+
+// Mostly short keys with a few of the largest size, so replacing a separator often grows it a lot.
+PAGER_TEST_CASE("a tree whose keys and values have very different sizes stays intact", "[plexdb.btree.stress]") {
+    using Bytes = std::vector<U8>;
+    U64 seed    = GENERATE(range(U64(1), U64(41)));
+    U32 node    = GENERATE(256, 512, 1024);
+    CAPTURE(seed, node);
+
+    constexpr U16 max_value = 16;
+    const U16     max_key   = max_varlen_key_bytes(node, max_value);
+    Rng           rng{0x9e3779b97f4a7c15ull * seed + node};
+    auto          view = [](const Bytes& b) {
+        return TArrayView<const U8, U16>{const_cast<U8*>(b.data()), static_cast<U16>(b.size())};
+    };
+    auto bytes_of = [&](U64 length) {
+        Bytes bytes(length);
+        for (U8& b : bytes) {
+            b = static_cast<U8>(rng.next() >> 32);
+        }
+        return bytes;
+    };
+
+    BTreeInMemory<VarlenKeyPolicy<>, VarlenValuePolicy<>> t(VarlenKeyPolicy<>{}, VarlenValuePolicy<>{}, node);
+    std::map<Bytes, Bytes>                                oracle;
+    for (int step = 0; step < 3000; step++) {
+        // grows, then shrinks, then grows again
+        bool grow = (step / 1000) % 2 == 0;
+        if (oracle.empty() || rng.below(10) < (grow ? 7u : 3u)) {
+            Bytes key   = bytes_of(rng.below(8) == 0 ? max_key : 3 + rng.below(6));
+            Bytes value = bytes_of(rng.below(max_value + 1));
+            co_await insert(t, view(key), view(value));
+            oracle[key] = value;
+        } else {
+            auto it = oracle.begin();
+            std::advance(it, rng.below(oracle.size()));
+            REQUIRE(co_await remove(t, view(it->first)));
+            oracle.erase(it);
+        }
+    }
+
+    REQUIRE(co_await size(t) == oracle.size());
+    for (const auto& [key, value] : oracle) {
+        U8  buf[max_value];
+        U16 length = 0;
+        REQUIRE(co_await find(t, view(key), buf, sizeof(buf), &length));
+        REQUIRE(Bytes(buf, buf + length) == value);
+    }
+    auto expected = oracle.begin();
+    for (auto it = co_await begin<U8>(t); it != end<U8>(t); co_await it.advance()) {
+        REQUIRE(expected != oracle.end());
+        auto key = it.key();
+        REQUIRE(Bytes(key.ptr, key.ptr + key.length) == expected->first);
+        ++expected;
+    }
+    REQUIRE(expected == oracle.end());
 }

@@ -34,7 +34,7 @@ TEST_CASE("a key longer than the storage holds is rejected instead of stored", "
     }
 
     SECTION("index entries, written or backfilled") {
-        AutoString8 medium = AutoString8('z', 300);
+        AutoString8 medium = AutoString8('z', 900);
         exec(d, statement("INSERT INTO ks.t (a, b, v) VALUES ('", small, "', '", small, "', 'short');"));
         exec(d, statement("INSERT INTO ks.t (a, b, v) VALUES ('", small, "', 'c', '", medium, "');"));
         CHECK(starts_with(failure_of(d, "CREATE INDEX ON ks.t (v);").message, "Cannot index value of size"));

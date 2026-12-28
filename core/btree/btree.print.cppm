@@ -51,10 +51,9 @@ namespace plexdb {
         AutoString8 res = prepend + String8(end ? " └" : " ├");
         res += node_to_str<decltype(kp), decltype(vp), T>(node, ns, kp, vp, depth == h.depth) + "\n";
         if (depth < h.depth) {
-            const NodeRef* cs          = internal_children(node, ns, kp);
-            CountType      child_count = static_cast<CountType>(node->key_count + 1);
+            CountType child_count = static_cast<CountType>(node->key_count + 1);
             for (CountType i = 0; i < child_count; i++) {
-                const Node* child = co_await read_node(t, cs[i]);
+                const Node* child = co_await read_node(t, internal_child(node, ns, kp, i));
                 res += co_await btree_to_str_recursive<T>(
                     t, child, depth + 1,
                     prepend + (end ? "   " : " | "),
