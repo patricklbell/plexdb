@@ -313,7 +313,7 @@ namespace cql::codec {
 
     ColumnValue decode_body(const U8* p, U64 len, type::Basic b) {
         U64 width = fixed_width(b);
-        assert_true(width == 0 || len == width, "fixed-width value has the wrong length");
+        assert_true_always(width == 0 || len == width, "fixed-width value has the wrong length");
         switch (b) {
             case type::Basic::boolean:
                 return ColumnValue{U8(p[0] != 0)};
@@ -354,7 +354,7 @@ namespace cql::codec {
                 return ColumnValue{v};
             }
             case type::Basic::inet: {
-                assert_true(len == 4 || len == 16, "inet value is neither 4 nor 16 bytes");
+                assert_true_always(len == 4 || len == 16, "inet value is neither 4 nor 16 bytes");
                 Inet v{};
                 v.is_v6 = len == 16;
                 os::memory_copy(v.is_v6 ? &v.v6[0] : &v.v4[0], p, len);
@@ -363,7 +363,7 @@ namespace cql::codec {
             case type::Basic::varint:
                 return ColumnValue{decode_varint(p, len)};
             case type::Basic::decimal: {
-                assert_true(len >= 4, "decimal value is missing its scale");
+                assert_true_always(len >= 4, "decimal value is missing its scale");
                 return ColumnValue{
                     Decimal{.scale = load_be<S32>(p), .unscaled = decode_varint(p + 4, len - 4)}
                 };
@@ -385,32 +385,31 @@ namespace cql::codec {
         return ColumnValue{Null{}};
     }
 
-    ColumnValue decode_value(const U8*& p, const U8* end, const type::Type& t) {
-        assert_true(U64(end - p) >= LENGTH_PREFIX_BYTES, "truncated value length");
-        S32 len = load_be<S32>(p);
-        p += LENGTH_PREFIX_BYTES;
-        if (len < 0) {
+    template<typename T>
+    static T take_be(ByteReader& r) {
+        return host_to_big_endian(take<T>(r));
+    }
+
+    ColumnValue take_value(ByteReader& r, const type::Type& t) {
+        S32 length = take_be<S32>(r);
+        if (length < 0) {
             return ColumnValue{Null{}};
         }
-        assert_true(U64(end - p) >= U64(len), "truncated value");
-        ColumnValue v = decode_body(p, U64(len), t);
-        p += len;
-        return v;
+        TArrayView<const U8> body = take_bytes(r, U64(length));
+        return decode_body(body.ptr, body.length, t);
     }
 
-    static S32 decode_count(const U8*& p, const U8* end) {
-        assert_true(U64(end - p) >= 4, "truncated collection count");
-        S32 n = load_be<S32>(p);
-        p += 4;
-        assert_true(n >= 0, "negative collection count");
-        return n;
+    static U32 take_count(ByteReader& r) {
+        S32 count = take_be<S32>(r);
+        assert_true_always(count >= 0, "negative collection count");
+        return U32(count);
     }
 
-    static DynamicArray<NestedColumnValue> decode_fields(const U8* p, const U8* end, const type::Type* field_types, U64 field_count) {
+    static DynamicArray<NestedColumnValue> take_fields(ByteReader& r, const type::Type* field_types, U64 field_count) {
         DynamicArray<NestedColumnValue> fields;
-        while (p < end) {
-            assert_true(fields.length < field_count, "tuple or UDT value has more fields than its type");
-            push_back(fields, NestedColumnValue{decode_value(p, end, field_types[fields.length])});
+        while (remaining(r) > 0) {
+            assert_true_always(fields.length < field_count, "tuple or UDT value has more fields than its type");
+            push_back(fields, NestedColumnValue{take_value(r, field_types[fields.length])});
         }
         while (fields.length < field_count) {
             push_back(fields, NestedColumnValue{ColumnValue{Null{}}});
@@ -419,36 +418,36 @@ namespace cql::codec {
     }
 
     ColumnValue decode_body(const U8* p, U64 len, const type::Type& t) {
-        const U8* end = p + len;
+        ByteReader r = reader_of({p, len});
         return visit(t.value, [&](const auto& tv) -> ColumnValue {
             using T = RemoveCVRef<decltype(tv)>;
             if constexpr (SameAs<T, type::Basic>) {
                 return decode_body(p, len, tv);
             } else if constexpr (SameAs<T, type::List>) {
-                S32                             n = decode_count(p, end);
+                U32                             n = take_count(r);
                 DynamicArray<NestedColumnValue> out;
-                for (S32 i = 0; i < n; i++) {
-                    push_back(out, NestedColumnValue{decode_value(p, end, tv.element)});
+                for (U32 i = 0; i < n; i++) {
+                    push_back(out, NestedColumnValue{take_value(r, tv.element)});
                 }
-                assert_true(p == end, "list value has trailing bytes");
+                assert_true(remaining(r) == 0, "list value has trailing bytes");
                 return ColumnValue{move(out)};
             } else if constexpr (SameAs<T, type::Set>) {
-                S32                           n = decode_count(p, end);
+                U32                           n = take_count(r);
                 DynamicSet<NestedColumnValue> out{};
-                for (S32 i = 0; i < n; i++) {
-                    insert(out, NestedColumnValue{decode_value(p, end, tv.key)});
+                for (U32 i = 0; i < n; i++) {
+                    insert(out, NestedColumnValue{take_value(r, tv.key)});
                 }
-                assert_true(p == end, "set value has trailing bytes");
+                assert_true(remaining(r) == 0, "set value has trailing bytes");
                 return ColumnValue{move(out)};
             } else if constexpr (SameAs<T, type::Map>) {
-                S32                                              n = decode_count(p, end);
+                U32                                              n = take_count(r);
                 DynamicMap<NestedColumnValue, NestedColumnValue> out{};
-                for (S32 i = 0; i < n; i++) {
-                    NestedColumnValue k{decode_value(p, end, tv.key)};
-                    NestedColumnValue v{decode_value(p, end, tv.value)};
+                for (U32 i = 0; i < n; i++) {
+                    NestedColumnValue k{take_value(r, tv.key)};
+                    NestedColumnValue v{take_value(r, tv.value)};
                     insert(out, move(k), move(v));
                 }
-                assert_true(p == end, "map value has trailing bytes");
+                assert_true(remaining(r) == 0, "map value has trailing bytes");
                 return ColumnValue{move(out)};
             } else if constexpr (SameAs<T, type::Vector>) {
                 U64                             width = vector_element_width(tv.element);
@@ -456,19 +455,18 @@ namespace cql::codec {
                 for (U64 i = 0; i < tv.count; i++) {
                     U64 element_len = width;
                     if (width == 0) {
-                        bool ok = vint::try_read_unsigned(p, end, element_len);
-                        assert_true(ok, "truncated vector element length");
+                        bool ok = vint::try_read_unsigned(r.ptr, r.end, element_len);
+                        assert_true_always(ok, "truncated vector element length");
                     }
-                    assert_true(U64(end - p) >= element_len, "truncated vector element");
-                    push_back(out, NestedColumnValue{decode_body(p, element_len, tv.element)});
-                    p += element_len;
+                    TArrayView<const U8> element = take_bytes(r, element_len);
+                    push_back(out, NestedColumnValue{decode_body(element.ptr, element.length, tv.element)});
                 }
-                assert_true(p == end, "vector value has trailing bytes");
+                assert_true(remaining(r) == 0, "vector value has trailing bytes");
                 return ColumnValue{move(out)};
             } else if constexpr (SameAs<T, type::Tuple>) {
-                return ColumnValue{decode_fields(p, end, tv.elements.ptr, tv.elements.length)};
+                return ColumnValue{take_fields(r, tv.elements.ptr, tv.elements.length)};
             } else if constexpr (SameAs<T, type::UdtRef>) {
-                return ColumnValue{decode_fields(p, end, tv.udt->field_types.ptr, tv.udt->field_types.length)};
+                return ColumnValue{take_fields(r, tv.udt->field_types.ptr, tv.udt->field_types.length)};
             } else {
                 static_assert(!SameAs<T, T>, "missing body decoding");
             }

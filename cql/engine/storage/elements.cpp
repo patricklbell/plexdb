@@ -223,7 +223,7 @@ namespace cql::cells {
         U32                  path_length = take<U32>(r);
         TArrayView<const U8> path        = take_bytes(r, path_length);
         CellHeader           cell        = take_cell_header(r);
-        return {.path = path, .cell = cell, .value = codec::decode_value(r.ptr, r.end, element_type(type, path.ptr))};
+        return {.path = path, .cell = cell, .value = codec::take_value(r, element_type(type, path.ptr))};
     }
 
     Elements decode_elements(ByteReader stored, const type::Type& type) {
