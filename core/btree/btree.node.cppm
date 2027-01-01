@@ -1,7 +1,6 @@
 export module plexdb.btree.node;
 
 import plexdb.base;
-import plexdb.arena;
 import plexdb.os;
 
 import plexdb.btree.types;
@@ -9,451 +8,193 @@ import plexdb.btree.policy;
 import plexdb.btree.slots;
 
 export namespace plexdb::btree {
+    // the longest key and value stored in a node, longer ones go to overflow pages
+    struct CellLimits {
+        U16 key;
+        U16 value;
+    };
+
+    // @note an entry takes at most a quarter of a node, so either half of a full node has room for
+    // one more
+    template<KeyPolicy KP, ValuePolicy VP>
+    constexpr CellLimits cell_limits(U32 node_size, KP, VP) noexcept {
+        constexpr U32 leaf_overhead     = sizeof(Slot);
+        constexpr U32 internal_overhead = sizeof(Slot) + sizeof(NodeRef);
+
+        U32 leaf     = max(static_cast<U32>((node_size - sizeof(Node)) / 4), leaf_overhead) - leaf_overhead;
+        U32 internal = max(static_cast<U32>((node_size - sizeof(Node) - sizeof(NodeRef)) / 4), internal_overhead) - internal_overhead;
+        U32 key, value;
+        if constexpr (KP::is_fixed_size) {
+            key   = KP::key_stride;
+            value = max(leaf, key) - key;
+        } else if constexpr (VP::is_fixed_size) {
+            value = VP::value_stride;
+            key   = min(internal, max(leaf, value) - value);
+        } else {
+            value = leaf / 2;
+            key   = min(internal, leaf - value);
+        }
+        constexpr U32 longest = NumericLimits<U16>::max();
+        return {.key = U16(min(key, longest)), .value = U16(min(value, longest))};
+    }
+
+    // whether the nodes of a tree can hold its entries, or references to them
+    template<KeyPolicy KP, ValuePolicy VP>
+    constexpr bool is_node_size_valid(U32 node_size, KP kp, VP vp) noexcept {
+        if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
+            return true;
+        } else {
+            CellLimits limits = cell_limits(node_size, kp, vp);
+            return (KP::is_fixed_size || limits.key >= sizeof(NodeRef)) && (VP::is_fixed_size || limits.value >= sizeof(NodeRef));
+        }
+    }
+
     inline CountType max_keys_internal(U32 node_size, U16 key_stride) noexcept {
         assert_true(node_size >= sizeof(Node) + key_stride + 2 * sizeof(NodeRef), "enough bytes for at least one key in internal node");
-        U64 count = min(
-            static_cast<U64>((node_size - sizeof(Node) - sizeof(NodeRef)) / (key_stride + sizeof(NodeRef))),
-            static_cast<U64>(NumericLimits<CountType>::max())
-        );
-        return static_cast<CountType>(count);
+        U64 count = (node_size - sizeof(Node) - sizeof(NodeRef)) / (key_stride + sizeof(NodeRef));
+        return static_cast<CountType>(min(count, static_cast<U64>(NumericLimits<CountType>::max())));
     }
 
-    inline CountType max_keys_leaf(U32 node_size, U16 key_stride, U16 val_stride) noexcept {
-        assert_true(node_size >= sizeof(Node) + key_stride + val_stride, "enough bytes for at least one key in leaf node");
-        U64 count = min(
-            static_cast<U64>((node_size - sizeof(Node)) / (key_stride + val_stride)),
-            static_cast<U64>(NumericLimits<CountType>::max())
-        );
-        return static_cast<CountType>(count);
+    inline CountType max_keys_leaf(U32 node_size, U16 key_stride, U16 value_stride) noexcept {
+        assert_true(node_size >= sizeof(Node) + key_stride + value_stride, "enough bytes for at least one key in leaf node");
+        U64 count = (node_size - sizeof(Node)) / (U32(key_stride) + value_stride);
+        return static_cast<CountType>(min(count, static_cast<U64>(NumericLimits<CountType>::max())));
     }
 
-    template<typename T>
-    T* keys_raw(Node* node) noexcept {
-        return reinterpret_cast<T*>(reinterpret_cast<U8*>(node) + sizeof(Node));
-    }
-    template<typename T>
-    const T* keys_raw(const Node* node) noexcept {
-        return reinterpret_cast<const T*>(reinterpret_cast<const U8*>(node) + sizeof(Node));
+    // ========================================================================
+    // pages
+    // ========================================================================
+    inline U8* node_data(const Node* node) noexcept {
+        return const_cast<U8*>(reinterpret_cast<const U8*>(node)) + sizeof(Node);
     }
 
-    inline NodeRef* children_raw(Node* node, U32 node_size, U16 key_stride) noexcept {
-        CountType mk = max_keys_internal(node_size, key_stride);
-        return reinterpret_cast<NodeRef*>(reinterpret_cast<U8*>(node) + sizeof(Node) + mk * key_stride);
-    }
-    inline const NodeRef* children_raw(const Node* node, U32 node_size, U16 key_stride) noexcept {
-        CountType mk = max_keys_internal(node_size, key_stride);
-        return reinterpret_cast<const NodeRef*>(reinterpret_cast<const U8*>(node) + sizeof(Node) + mk * key_stride);
-    }
-
-    inline U8* values_raw(Node* node, U32 node_size, U16 key_stride, U16 val_stride) noexcept {
-        CountType mk = max_keys_leaf(node_size, key_stride, val_stride);
-        return reinterpret_cast<U8*>(node) + sizeof(Node) + mk * key_stride;
-    }
-    inline const U8* values_raw(const Node* node, U32 node_size, U16 key_stride, U16 val_stride) noexcept {
-        CountType mk = max_keys_leaf(node_size, key_stride, val_stride);
-        return reinterpret_cast<const U8*>(node) + sizeof(Node) + mk * key_stride;
-    }
-
-    template<typename T>
-    TArrayView<T, CountType> keys(Node* node) noexcept {
-        return {keys_raw<T>(node), node->key_count};
-    }
-    template<typename T>
-    TArrayView<const T, CountType> keys(const Node* node) noexcept {
-        return {keys_raw<T>(node), node->key_count};
-    }
-
-    inline TArrayView<NodeRef, CountType> children(Node* node, U32 node_size, U16 key_stride) noexcept {
-        return {children_raw(node, node_size, key_stride), static_cast<CountType>(node->key_count + 1)};
-    }
-    inline TArrayView<const NodeRef, CountType> children(const Node* node, U32 node_size, U16 key_stride) noexcept {
-        return {children_raw(node, node_size, key_stride), static_cast<CountType>(node->key_count + 1)};
-    }
-
-    inline ArrayView<CountType, U16, U8> values(Node* node, U32 node_size, U16 key_stride, U16 val_stride) noexcept {
-        return ArrayView{values_raw(node, node_size, key_stride, val_stride), val_stride, node->key_count};
-    }
-    inline ArrayView<CountType, U16, const U8> values(const Node* node, U32 node_size, U16 key_stride, U16 val_stride) noexcept {
-        return ArrayView{values_raw(node, node_size, key_stride, val_stride), val_stride, node->key_count};
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-        requires(KP::is_fixed_size && VP::is_fixed_size)
-    FixedLeafSlots leaf_page(Node* node, U32 node_size, KP, VP) noexcept {
-        CountType cap = max_keys_leaf(node_size, KP::key_stride, VP::value_stride);
-        return FixedLeafSlots{
-            .base       = reinterpret_cast<U8*>(node) + sizeof(Node),
-            .count      = node->key_count,
-            .capacity   = cap,
-            .key_stride = KP::key_stride,
-            .val_stride = VP::value_stride,
-        };
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-        requires(KP::is_fixed_size && VP::is_fixed_size)
-    FixedLeafSlots leaf_page(const Node* node, U32 node_size, KP kp, VP vp) noexcept {
-        return leaf_page(const_cast<Node*>(node), node_size, kp, vp);
-    }
-
-    template<KeyPolicy KP>
-        requires KP::is_fixed_size
-    FixedInternalSlots internal_page(Node* node, U32 node_size, KP) noexcept {
-        CountType cap = max_keys_internal(node_size, KP::key_stride);
-        return FixedInternalSlots{
-            .base       = reinterpret_cast<U8*>(node) + sizeof(Node),
-            .count      = node->key_count,
-            .capacity   = cap,
-            .key_stride = KP::key_stride,
-        };
-    }
-
-    template<KeyPolicy KP>
-        requires KP::is_fixed_size
-    FixedInternalSlots internal_page(const Node* node, U32 node_size, KP kp) noexcept {
-        return internal_page(const_cast<Node*>(node), node_size, kp);
-    }
-
-    // the slotted page of a node with varlen keys, after `reserved_bytes` at its start
-    inline SlottedPage slotted_page(const Node* node, U32 node_size, U16 reserved_bytes) noexcept {
-        U16 header_bytes = static_cast<U16>(sizeof(Node) + reserved_bytes);
+    // the slotted page of a node, after `reserved_bytes` at its start
+    inline SlottedPage slotted_page(const Node* node, U32 node_size, U16 reserved_bytes, CellLimits limits) noexcept {
+        U32 header_bytes = static_cast<U32>(sizeof(Node)) + reserved_bytes;
         assert_true(node_size > header_bytes && node_size - header_bytes <= NumericLimits<U16>::max(), "the node size does not suit 16-bit offsets");
         return {
-            .base      = const_cast<U8*>(reinterpret_cast<const U8*>(node)) + header_bytes,
-            .count     = node->key_count,
-            .page_size = static_cast<U16>(node_size - header_bytes),
+            .base        = node_data(node) + reserved_bytes,
+            .count       = const_cast<Node*>(node)->key_count,
+            .page_size   = static_cast<U16>(node_size - header_bytes),
+            .key_limit   = limits.key,
+            .value_limit = limits.value,
         };
     }
 
     template<KeyPolicy KP, ValuePolicy VP>
-        requires(!KP::is_fixed_size)
-    SlottedPage leaf_page(const Node* node, U32 node_size, KP, VP) noexcept {
-        return slotted_page(node, node_size, 0);
+    auto leaf_page(const Node* node, U32 node_size, KP kp, VP vp) noexcept {
+        if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
+            return FixedLeafSlots{
+                .base         = node_data(node),
+                .count        = const_cast<Node*>(node)->key_count,
+                .capacity     = max_keys_leaf(node_size, KP::key_stride, VP::value_stride),
+                .key_stride   = KP::key_stride,
+                .value_stride = VP::value_stride,
+            };
+        } else {
+            return slotted_page(node, node_size, 0, cell_limits(node_size, kp, vp));
+        }
     }
 
     // An internal node with varlen keys starts with its first child. The value of each entry is the
     // child right of its key.
-    template<KeyPolicy KP>
-        requires(!KP::is_fixed_size)
-    SlottedPage internal_page(const Node* node, U32 node_size, KP) noexcept {
-        return slotted_page(node, node_size, sizeof(NodeRef));
-    }
-
-    inline TArrayView<const U8, U16> child_bytes(const NodeRef& child) noexcept {
-        return {reinterpret_cast<const U8*>(&child), sizeof(NodeRef)};
-    }
-
-    // largest varlen key which leaves room to split: 4 entries fit in either kind of node
-    inline U16 max_varlen_key_bytes(U32 node_size, U16 max_value_bytes) noexcept {
-        U64 internal_key = (node_size - sizeof(Node) - sizeof(NodeRef)) / 4 - entry_bytes(0, sizeof(NodeRef));
-        U64 leaf_entry   = (node_size - sizeof(Node)) / 4;
-        U64 leaf_key     = max(leaf_entry, U64(entry_bytes(0, max_value_bytes))) - entry_bytes(0, max_value_bytes);
-        return static_cast<U16>(min(min(internal_key, leaf_key), U64(NumericLimits<U16>::max())));
-    }
-
-    // whether a node that holds the entry can always be split
     template<KeyPolicy KP, ValuePolicy VP>
-    bool is_entry_size_valid(U32 node_size, KP, VP, U16 key_bytes, U16 value_bytes) noexcept {
-        if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
-            return true;
-        } else {
-            return entry_bytes(0, value_bytes) <= (node_size - sizeof(Node)) / 4 && key_bytes <= max_varlen_key_bytes(node_size, value_bytes);
-        }
-    }
-
-    template<BinarySearchPolicy Policy, KeyPolicy KP, ValuePolicy VP>
-    CountType leaf_bsearch(const Node* node, U32 ns, KP kp, VP vp, typename KP::key_type key) noexcept {
+    auto internal_page(const Node* node, U32 node_size, KP kp, VP vp) noexcept {
         if constexpr (KP::is_fixed_size) {
-            return binary_search<Policy>(keys<typename KP::key_type>(node).cbegin(), node->key_count, key);
+            return FixedInternalSlots{
+                .base       = node_data(node),
+                .count      = const_cast<Node*>(node)->key_count,
+                .capacity   = max_keys_internal(node_size, KP::key_stride),
+                .key_stride = KP::key_stride,
+            };
         } else {
-            auto      page = leaf_page(node, ns, kp, vp);
-            CountType lo = 0, hi = page.count;
-            while (lo < hi) {
-                CountType mid  = static_cast<CountType>((lo + hi) / 2);
-                auto      k    = key_at(page, mid);
-                auto      kval = read_key(kp, k.ptr, k.length);
-                auto      ord  = compare_key(kp, kval, key);
-                if constexpr (Policy == BinarySearchPolicy::GreaterEqual) {
-                    if (ord == Ordering::Less) {
-                        lo = static_cast<CountType>(mid + 1);
-                    } else {
-                        hi = mid;
-                    }
-                } else {
-                    if (ord != Ordering::Greater) {
-                        lo = static_cast<CountType>(mid + 1);
-                    } else {
-                        hi = mid;
-                    }
-                }
-            }
-            return lo;
+            CellLimits limits = {.key = cell_limits(node_size, kp, vp).key, .value = sizeof(NodeRef)};
+            return slotted_page(node, node_size, sizeof(NodeRef), limits);
         }
     }
 
+    // calls `fn` with the page of a leaf or of an internal node
+    template<KeyPolicy KP, ValuePolicy VP>
+    decltype(auto) with_page(const Node* node, U32 node_size, KP kp, VP vp, bool is_leaf, auto&& fn) {
+        if (is_leaf) {
+            return fn(leaf_page(node, node_size, kp, vp));
+        }
+        return fn(internal_page(node, node_size, kp, vp));
+    }
+
+    // ========================================================================
+    // children
+    // ========================================================================
+    inline NodeRef* first_child_ptr(const FixedInternalSlots& page) noexcept {
+        return child_ptr(page, 0);
+    }
+    inline NodeRef* first_child_ptr(const SlottedPage& page) noexcept {
+        return reinterpret_cast<NodeRef*>(page.base) - 1;
+    }
+
+    NodeRef child_at(const auto& page, CountType i) noexcept {
+        return i == 0 ? *first_child_ptr(page) : os::memory_cast<NodeRef>(cell_at(page, static_cast<CountType>(i - 1)).value);
+    }
+
+    template<KeyPolicy KP, ValuePolicy VP>
+    NodeRef internal_child(const Node* node, U32 node_size, KP kp, VP vp, CountType i) noexcept {
+        return child_at(internal_page(node, node_size, kp, vp), i);
+    }
+
+    // ========================================================================
+    // overflow
+    // ========================================================================
+    inline bool has_overflow_key(const SlottedPage& p, const Cell& cell) noexcept {
+        return cell.key_length > p.key_limit;
+    }
+    inline bool has_overflow_value(const SlottedPage& p, const Cell& cell) noexcept {
+        return cell.value_length > p.value_limit;
+    }
+    inline bool has_overflow_key(const auto&, const Cell&) noexcept {
+        return false;
+    }
+    inline bool has_overflow_value(const auto&, const Cell&) noexcept {
+        return false;
+    }
+
+    // Overflow pages are linked by Node::next and hold bytes after the node header.
+    inline U32 overflow_page_bytes(U32 node_size) noexcept {
+        return node_size - static_cast<U32>(sizeof(Node));
+    }
+
+    // ========================================================================
+    // search
+    // ========================================================================
+    // the positions a binary search has left
+    struct SearchRange {
+        CountType lo;
+        CountType hi;
+    };
+
+    inline CountType middle(SearchRange r) noexcept {
+        return static_cast<CountType>(r.lo + (r.hi - r.lo) / 2);
+    }
+
+    template<BinarySearchPolicy Policy>
+    void narrow(SearchRange& r, CountType mid, Ordering mid_to_key) noexcept {
+        constexpr Ordering edge = Policy == BinarySearchPolicy::GreaterEqual ? Ordering::Less : Ordering::Equal;
+        if (mid_to_key == Ordering::Less || mid_to_key == edge) {
+            r.lo = static_cast<CountType>(mid + 1);
+        } else {
+            r.hi = mid;
+        }
+    }
+
+    // Searches until one position is left, or until the middle key is in overflow pages.
     template<BinarySearchPolicy Policy, KeyPolicy KP>
-    CountType internal_bsearch(const Node* node, U32 ns, KP kp, typename KP::key_type key) noexcept {
-        if constexpr (KP::is_fixed_size) {
-            return binary_search<Policy>(keys<typename KP::key_type>(node).cbegin(), node->key_count, key);
-        } else {
-            auto      page = internal_page(node, ns, kp);
-            CountType lo = 0, hi = page.count;
-            while (lo < hi) {
-                CountType mid  = static_cast<CountType>((lo + hi) / 2);
-                auto      k    = key_at(page, mid);
-                auto      kval = read_key(kp, k.ptr, k.length);
-                auto      ord  = compare_key(kp, kval, key);
-                if constexpr (Policy == BinarySearchPolicy::GreaterEqual) {
-                    if (ord == Ordering::Less) {
-                        lo = static_cast<CountType>(mid + 1);
-                    } else {
-                        hi = mid;
-                    }
-                } else {
-                    if (ord != Ordering::Greater) {
-                        lo = static_cast<CountType>(mid + 1);
-                    } else {
-                        hi = mid;
-                    }
-                }
+    void search_page(const auto& page, const KP& kp, typename KP::key_type key, SearchRange& r) noexcept {
+        while (r.lo < r.hi) {
+            CountType mid  = middle(r);
+            Cell      cell = cell_at(page, mid);
+            if (has_overflow_key(page, cell)) {
+                return;
             }
-            return lo;
+            narrow<Policy>(r, mid, compare_key(kp, read_key(kp, cell.key, cell.key_length), key));
         }
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    CountType leaf_bsearch_geq(const Node* node, U32 ns, KP kp, VP vp, typename KP::key_type key) noexcept {
-        return leaf_bsearch<BinarySearchPolicy::GreaterEqual>(node, ns, kp, vp, key);
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    CountType leaf_bsearch_gt(const Node* node, U32 ns, KP kp, VP vp, typename KP::key_type key) noexcept {
-        return leaf_bsearch<BinarySearchPolicy::Greater>(node, ns, kp, vp, key);
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    CountType leaf_bsearch_leq(const Node* node, U32 ns, KP kp, VP vp, typename KP::key_type key) noexcept {
-        auto idx = leaf_bsearch<BinarySearchPolicy::Greater>(node, ns, kp, vp, key);
-        return idx == 0 ? node->key_count : static_cast<CountType>(idx - 1);
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    CountType leaf_bsearch_lt(const Node* node, U32 ns, KP kp, VP vp, typename KP::key_type key) noexcept {
-        auto idx = leaf_bsearch<BinarySearchPolicy::GreaterEqual>(node, ns, kp, vp, key);
-        return idx == 0 ? node->key_count : static_cast<CountType>(idx - 1);
-    }
-
-    template<KeyPolicy KP>
-    CountType internal_bsearch_gt(const Node* node, U32 ns, KP kp, typename KP::key_type key) noexcept {
-        return internal_bsearch<BinarySearchPolicy::Greater>(node, ns, kp, key);
-    }
-
-    template<KeyPolicy KP>
-    CountType internal_bsearch_geq(const Node* node, U32 ns, KP kp, typename KP::key_type key) noexcept {
-        return internal_bsearch<BinarySearchPolicy::GreaterEqual>(node, ns, kp, key);
-    }
-
-    template<KeyPolicy KP>
-    NodeRef internal_child(const Node* node, U32 ns, KP kp, CountType i) noexcept {
-        if constexpr (KP::is_fixed_size) {
-            return children_raw(node, ns, KP::key_stride)[i];
-        } else if (i == 0) {
-            return *keys_raw<NodeRef>(node);
-        } else {
-            return os::memory_cast<NodeRef>(value_at(internal_page(node, ns, kp), static_cast<CountType>(i - 1)).ptr);
-        }
-    }
-
-    template<KeyPolicy KP>
-    void internal_set_first_child(Node* node, U32 ns, KP, NodeRef child) noexcept {
-        if constexpr (KP::is_fixed_size) {
-            children_raw(node, ns, KP::key_stride)[0] = child;
-        } else {
-            *keys_raw<NodeRef>(node) = child;
-        }
-    }
-
-    template<KeyPolicy KP>
-    typename KP::key_type internal_get_key(const Node* node, U32 ns, KP kp, CountType i) noexcept {
-        if constexpr (KP::is_fixed_size) {
-            return keys<typename KP::key_type>(node)[i];
-        } else {
-            auto page = internal_page(node, ns, kp);
-            auto k    = key_at(page, i);
-            return read_key(kp, k.ptr, k.length);
-        }
-    }
-
-    // @note `key_bytes` must not point into the node
-    template<KeyPolicy KP>
-    void internal_set_sep(Node* node, U32 ns, KP kp, CountType i, TArrayView<const U8, U16> key_bytes) {
-        auto page = internal_page(node, ns, kp);
-        if constexpr (KP::is_fixed_size) {
-            replace_key(page, i, key_bytes);
-        } else {
-            NodeRef child = internal_child(node, ns, kp, static_cast<CountType>(i + 1));
-            remove(page, i);
-            insert(page, i, key_bytes, child_bytes(child));
-        }
-    }
-
-    // inserts a key and the child to its right
-    template<KeyPolicy KP>
-    void internal_insert_entry(Node* node, U32 ns, KP kp, CountType idx, TArrayView<const U8, U16> key_bytes, NodeRef right_child) {
-        auto page = internal_page(node, ns, kp);
-        if constexpr (KP::is_fixed_size) {
-            insert_key(page, idx, key_bytes);
-            insert_child(page, idx + 1, right_child);
-            node->key_count++;
-        } else {
-            insert(page, idx, key_bytes, child_bytes(right_child));
-            node->key_count = page.count;
-        }
-    }
-
-    template<KeyPolicy KP>
-    void internal_copy_suffix(const Node* src, Node* dst, U32 ns, KP kp, CountType from) noexcept {
-        auto sp = internal_page(src, ns, kp);
-        auto dp = internal_page(dst, ns, kp);
-        copy_suffix_to(sp, from, dp);
-        if constexpr (!KP::is_fixed_size) {
-            internal_set_first_child(dst, ns, kp, internal_child(src, ns, kp, from));
-        }
-        dst->key_count = dp.count;
-    }
-
-    // keeps the first `count` keys and the children around them
-    template<KeyPolicy KP>
-    void internal_truncate(Node* node, U32 ns, KP kp, CountType count) noexcept {
-        if constexpr (!KP::is_fixed_size) {
-            auto page = internal_page(node, ns, kp);
-            truncate(page, count);
-        }
-        node->key_count = count;
-    }
-
-    template<KeyPolicy KP>
-    TArrayView<const U8, U16> internal_get_key_bytes(const Node* node, U32 ns, KP kp, CountType i) noexcept {
-        auto page = internal_page(node, ns, kp);
-        return key_at(page, i);
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    bool leaf_key_eq(const Node* node, U32 ns, KP kp, VP vp, CountType idx, typename KP::key_type key) noexcept {
-        if constexpr (KP::is_fixed_size) {
-            return idx < node->key_count && keys<typename KP::key_type>(node)[idx] == key;
-        } else {
-            if (idx >= node->key_count) {
-                return false;
-            }
-            auto page = leaf_page(node, ns, kp, vp);
-            auto k    = key_at(page, idx);
-            auto kval = read_key(kp, k.ptr, k.length);
-            return compare_key(kp, kval, key) == Ordering::Equal;
-        }
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    TArrayView<const U8, U16> leaf_get_key_bytes(const Node* node, U32 ns, KP kp, VP vp, CountType idx) noexcept {
-        if constexpr (KP::is_fixed_size) {
-            return {reinterpret_cast<const U8*>(keys_raw<typename KP::key_type>(node)) + idx * KP::key_stride, KP::key_stride};
-        } else {
-            auto page = leaf_page(node, ns, kp, vp);
-            return key_at(page, idx);
-        }
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    TArrayView<U8, U16> leaf_value_mut(Node* node, U32 ns, KP kp, VP vp, CountType idx) noexcept {
-        if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
-            return {values_raw(node, ns, KP::key_stride, VP::value_stride) + idx * VP::value_stride, VP::value_stride};
-        } else {
-            auto page = leaf_page(node, ns, kp, vp);
-            return value_at(page, idx);
-        }
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    TArrayView<const U8, U16> leaf_value_const(const Node* node, U32 ns, KP kp, VP vp, CountType idx) noexcept {
-        if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
-            return {values_raw(node, ns, KP::key_stride, VP::value_stride) + idx * VP::value_stride, VP::value_stride};
-        } else {
-            auto page = leaf_page(node, ns, kp, vp);
-            return value_at(page, idx);
-        }
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    bool leaf_upsert(Node* node, U32 ns, KP kp, VP vp, CountType idx, typename KP::key_type key, TArrayView<const U8, U16> val_bytes) {
-        if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
-            using KT         = typename KP::key_type;
-            constexpr U16 ks = KP::key_stride;
-            constexpr U16 vs = VP::value_stride;
-            if (idx < node->key_count && keys<KT>(node)[idx] == key) {
-                write_value(vp, values_raw(node, ns, ks, vs) + idx * vs, val_bytes);
-                return false;
-            }
-            assert_true_always(node->key_count < max_keys_leaf(ns, ks, vs), "the leaf has no room for the entry");
-            if (idx < node->key_count) {
-                os::memory_shift_up(view_shift_up(keys<KT>(node), idx));
-                os::memory_shift_up(view_shift_up(values(node, ns, ks, vs), idx));
-            }
-            node->key_count++;
-            keys<KT>(node)[idx] = key;
-            write_value(vp, values_raw(node, ns, ks, vs) + idx * vs, val_bytes);
-            return true;
-        } else {
-            auto page        = leaf_page(node, ns, kp, vp);
-            U16  value_bytes = stored_value_size(vp, val_bytes);
-            if (idx < page.count) {
-                auto k    = key_at(page, idx);
-                auto kval = read_key(kp, k.ptr, k.length);
-                if (compare_key(kp, kval, key) == Ordering::Equal) {
-                    if (value_at(page, idx).length != value_bytes) {
-                        remove(page, idx);
-                        insert_key(page, idx, key, value_bytes);
-                    }
-                    write_value(vp, value_at(page, idx).ptr, val_bytes);
-                    return false;
-                }
-            }
-            write_value(vp, insert_key(page, idx, key, value_bytes).ptr, val_bytes);
-            node->key_count = page.count;
-            return true;
-        }
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    void leaf_remove(Node* node, U32 ns, KP kp, VP vp, CountType idx) noexcept {
-        if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
-            using KT         = typename KP::key_type;
-            constexpr U16 ks = KP::key_stride;
-            U16           vs = VP::value_stride;
-            os::memory_shift_down(view_shift_up(keys<KT>(node), static_cast<CountType>(idx + 1)));
-            os::memory_shift_down(view_shift_up(values(node, ns, ks, vs), static_cast<CountType>(idx + 1)));
-            node->key_count--;
-        } else {
-            auto page = leaf_page(node, ns, kp, vp);
-            remove(page, idx);
-            node->key_count = page.count;
-        }
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    void leaf_copy_suffix(const Node* src, Node* dst, U32 ns, KP kp, VP vp, CountType from) noexcept {
-        auto sp = leaf_page(src, ns, kp, vp);
-        auto dp = leaf_page(dst, ns, kp, vp);
-        copy_suffix_to(sp, from, dp);
-        dst->key_count = dp.count;
-    }
-
-    // keeps the first `count` entries
-    template<KeyPolicy KP, ValuePolicy VP>
-    void leaf_truncate(Node* node, U32 ns, KP kp, VP vp, CountType count) noexcept {
-        if constexpr (!KP::is_fixed_size) {
-            auto page = leaf_page(node, ns, kp, vp);
-            truncate(page, count);
-        }
-        node->key_count = count;
     }
 }

@@ -10,6 +10,7 @@ import plexdb.coroutine;
 import plexdb.btree;
 import plexdb.btree.algorithm;
 import plexdb.btree.node;
+import plexdb.btree.slots;
 import plexdb.btree.types;
 import plexdb.btree.constraint;
 
@@ -20,21 +21,21 @@ namespace plexdb {
     AutoString8 node_to_str(const Node* node, U32 ns, KP kp, VP vp, bool is_leaf) {
         AutoString8 res = "["_as;
         for (CountType i = 0; i < node->key_count; i++) {
-            if constexpr (KP::is_fixed_size) {
-                res += to_str(keys<typename KP::key_type>(node)[i]);
-            } else {
-                auto kb = is_leaf
-                            ? leaf_get_key_bytes(node, ns, kp, vp, i)
-                            : internal_get_key_bytes(node, ns, kp, i);
-                res += to_str(String8{const_cast<U8*>(kb.ptr), kb.length});
-            }
-
-            if (is_leaf) {
-                auto vb = leaf_value_const(node, ns, kp, vp, i);
-                T    value;
-                os::memory_copy(&value, vb.ptr, sizeof(T));
-                res += ": " + to_str(value);
-            }
+            with_page(node, ns, kp, vp, is_leaf, [&](auto page) {
+                Cell cell = cell_at(page, i);
+                if constexpr (KP::is_fixed_size) {
+                    res += to_str(read_key(kp, cell.key, cell.key_length));
+                } else if (has_overflow_key(page, cell)) {
+                    res += "overflow"_as;
+                } else {
+                    res += to_str(String8{const_cast<U8*>(cell.key), cell.key_length});
+                }
+                if (is_leaf && !has_overflow_value(page, cell)) {
+                    T value;
+                    os::memory_copy(&value, cell.value, sizeof(T));
+                    res += ": " + to_str(value);
+                }
+            });
 
             res += ((i == node->key_count - 1) ? "" : ", ");
         }
@@ -53,7 +54,7 @@ namespace plexdb {
         if (depth < h.depth) {
             CountType child_count = static_cast<CountType>(node->key_count + 1);
             for (CountType i = 0; i < child_count; i++) {
-                const Node* child = co_await read_node(t, internal_child(node, ns, kp, i));
+                const Node* child = co_await read_node(t, internal_child(node, ns, kp, vp, i));
                 res += co_await btree_to_str_recursive<T>(
                     t, child, depth + 1,
                     prepend + (end ? "   " : " | "),

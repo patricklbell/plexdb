@@ -466,37 +466,24 @@ static coroutine::Task<bool> asserts(auto operation) {
     co_return false;
 }
 
-PAGER_TEST_CASE("an entry has to leave room to split its node", "[plexdb.btree.in-memory][size]") {
-    constexpr U32 node_size = 256;
-    BTreeInMemory t(VarlenKeyPolicy<>{}, VarlenValuePolicy<>{}, node_size);
+PAGER_TEST_CASE("nodes too small to hold four entries assert", "[plexdb.btree.in-memory][size]") {
+    BTreeInMemory   t(VarlenKeyPolicy<>{}, FixedValuePolicy<8>{}, 96u);
+    std::vector<U8> bytes(8, 1);
+    REQUIRE(co_await asserts([&] { return insert(t, view(bytes), view(bytes)); }));
+    REQUIRE(co_await size(t) == 0);
+}
 
-    U16 value_bytes = GENERATE(0, 1, 16);
-    U16 max_key     = max_varlen_key_bytes(node_size, value_bytes);
-    CAPTURE(value_bytes, max_key);
-    std::vector<U8> value(value_bytes, 7);
+PAGER_TEST_CASE("a key and value of the longest length are stored whole", "[plexdb.btree.in-memory][size]") {
+    BTreeInMemory   t(VarlenKeyPolicy<>{}, VarlenValuePolicy<>{}, 4096u);
+    std::vector<U8> key(NumericLimits<U16>::max(), 1);
+    std::vector<U8> value(NumericLimits<U16>::max(), 2);
+    co_await insert(t, view(key), view(value));
 
-    SECTION("the longest key is stored") {
-        for (U8 i = 0; i < 50; i++) {
-            co_await insert(t, view(std::vector<U8>(max_key, i)), view(value));
-        }
-        REQUIRE(co_await size(t) == 50);
-        for (U8 i = 0; i < 50; i++) {
-            REQUIRE(co_await remove(t, view(std::vector<U8>(max_key, i))));
-        }
-    }
-
-    SECTION("a longer key asserts and leaves the tree as it was") {
-        std::vector<U8> key(max_key + 1, 1);
-        REQUIRE(co_await asserts([&] { return insert(t, view(key), view(value)); }));
-        REQUIRE(co_await size(t) == 0);
-    }
-
-    SECTION("a value near the 16-bit limit asserts") {
-        std::vector<U8> key(1, 1);
-        std::vector<U8> huge(NumericLimits<U16>::max(), 1);
-        REQUIRE(co_await asserts([&] { return insert(t, view(key), view(huge)); }));
-        REQUIRE(co_await size(t) == 0);
-    }
+    std::vector<U8> out(value.size());
+    REQUIRE(co_await find(t, view(key), out.data(), U16(out.size())));
+    REQUIRE(out == value);
+    key.back() = 2;
+    REQUIRE(!co_await find(t, view(key), out.data(), U16(out.size())));
 }
 
 PAGER_TEST_CASE("overwriting a value keeps the entries beside it", "[plexdb.btree.in-memory][size]") {
@@ -530,7 +517,7 @@ PAGER_TEST_CASE("overwriting a value keeps the entries beside it", "[plexdb.btre
         }
 
         SECTION("insert replaces a value of any length") {
-            std::vector<U8> other(GENERATE(0, 3, 5, 40), 9);
+            std::vector<U8> other(GENERATE(0, 3, 5, 40, 60), 9);
             co_await insert(t, view(keys[1]), view(other));
             REQUIRE(co_await size(t) == 3);
             REQUIRE(co_await is_stored(keys[1], other));
