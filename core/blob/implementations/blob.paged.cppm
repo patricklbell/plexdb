@@ -64,6 +64,7 @@ export namespace plexdb::blob {
         U64                  size_bytes = 0;
         TArrayView<U64, U64> header_pages;
         TArrayView<U64, U64> data_pages;
+        U64                  page_capacity = 0; // pages allocated at data_pages.ptr, for both views
 
         BlobDynamicPaged() = default;
         BlobDynamicPaged(BlobDynamicPaged&& other);

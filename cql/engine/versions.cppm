@@ -96,7 +96,7 @@ export namespace cql::engine {
     Pin<T>::~Pin() {
         if (version != nullptr && version->pins.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             version->~Version<T>();
-            os::deallocate(version);
+            os::deallocate(version, sizeof(*version));
         }
     }
 

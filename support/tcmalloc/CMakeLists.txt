@@ -1,10 +1,25 @@
 include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/options.cmake)
 
-# @note linking tcmalloc replaces malloc and operator new in the whole process
+# =============================================================================
+# tcmalloc
+#   The installed library, else its release built from source.
+# @note linking it replaces malloc and operator new in the whole process
+# =============================================================================
 add_library(plexdb_support_tcmalloc INTERFACE)
 add_library(plexdb::support::tcmalloc ALIAS plexdb_support_tcmalloc)
 
-if(PLEXDB_ENABLE_TCMALLOC)
+if(NOT PLEXDB_ENABLE_TCMALLOC)
+  return()
+endif()
+
+if(NOT PLEXDB_BUILD_TCMALLOC)
+  include(FindPkgConfig)
+  pkg_check_modules(libtcmalloc QUIET IMPORTED_TARGET GLOBAL libtcmalloc_minimal>=2.15)
+endif()
+
+if(TARGET PkgConfig::libtcmalloc)
+  target_link_libraries(plexdb_support_tcmalloc INTERFACE PkgConfig::libtcmalloc)
+else()
   # @note without this its options go to the cache, where they also apply to our targets
   set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
   set(BUILD_SHARED_LIBS OFF)

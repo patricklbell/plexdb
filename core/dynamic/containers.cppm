@@ -171,8 +171,7 @@ export namespace plexdb {
             return;
         }
 
-        Size bytes   = new_capacity * sizeof(T);
-        T*   new_ptr = reinterpret_cast<T*>(os::allocate(bytes));
+        T* new_ptr = reinterpret_cast<T*>(os::allocate(new_capacity * sizeof(T)));
 
         // move-construct into new memory
         for (Size i = 0; i < arr.length; ++i) {
@@ -893,24 +892,27 @@ export namespace plexdb {
     // ========================================================================
     template<typename T>
     struct UniquePtr {
-        T* ptr = nullptr;
+        T*  ptr        = nullptr;
+        U64 byte_count = 0;
 
         UniquePtr() = default;
-        explicit UniquePtr(T* p)
-            : ptr(p) {
+        // @precondition `ptr` was allocated with `byte_count`
+        explicit UniquePtr(T* ptr, U64 byte_count)
+            : ptr(ptr)
+            , byte_count(byte_count) {
         }
         UniquePtr(UniquePtr&& other) noexcept
-            : ptr(other.ptr) {
-            other.ptr = nullptr;
+            : ptr(exchange(other.ptr, nullptr))
+            , byte_count(exchange(other.byte_count, 0)) {
         }
         UniquePtr& operator=(UniquePtr&& other) noexcept {
             if (this != &other) {
                 if (ptr) {
                     ptr->~T();
-                    os::deallocate(ptr);
+                    os::deallocate(ptr, byte_count);
                 }
-                ptr       = other.ptr;
-                other.ptr = nullptr;
+                ptr        = exchange(other.ptr, nullptr);
+                byte_count = exchange(other.byte_count, 0);
             }
             return *this;
         }
@@ -919,7 +921,7 @@ export namespace plexdb {
         ~UniquePtr() {
             if (ptr) {
                 ptr->~T();
-                os::deallocate(ptr);
+                os::deallocate(ptr, byte_count);
             }
         }
 

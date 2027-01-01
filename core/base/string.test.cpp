@@ -230,3 +230,22 @@ TEST_CASE("find gives the first position of a substring", "[plexdb.string]") {
     CHECK_FALSE(find(String8("a"), String8("ab")));
     CHECK(contains(String8("abc"), String8("c")));
 }
+
+TEST_CASE("resized string keeps its text and terminator", "[plexdb.string]") {
+    AutoString8 str{"hello world"};
+
+    resize(str, 5);
+    CHECK(str == "hello");
+    CHECK(str.c_str[5] == '\0');
+
+    push_back(str, '!');
+    append(str, " bye"_as);
+    CHECK(str == "hello! bye");
+
+    resize(str, 0);
+    CHECK(str == "");
+    CHECK(str.c_str[0] == '\0');
+
+    str += "again";
+    CHECK(str == "again");
+}

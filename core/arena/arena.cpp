@@ -26,12 +26,12 @@ namespace plexdb::arena {
         // @note assumes free pages are only marked on bottom
         for (ArenaPage *x = arena->free_stack, *prev = nullptr; x != nullptr && x != arena; x = prev) {
             prev = x->prev;
-            os::deallocate(x);
+            os::deallocate(x, x->page_size + HEADER_SIZE);
         }
 
         for (ArenaPage *x = arena, *prev = nullptr; x != nullptr; x = prev) {
             prev = x->prev;
-            os::deallocate(x);
+            os::deallocate(x, x->page_size + HEADER_SIZE);
         }
     }
 
@@ -106,7 +106,7 @@ namespace plexdb::arena {
         // free pages if needed @note assumes free pages are only marked on bottom
         while (offset < current->base_offset + HEADER_SIZE) {
             (*page)->current = (*page)->current->prev;
-            os::deallocate(current);
+            os::deallocate(current, current->page_size + HEADER_SIZE);
             current = (*page)->current;
         }
         assert_true(!(offset > current->base_offset && offset < current->base_offset + HEADER_SIZE), "offset is in header portion");

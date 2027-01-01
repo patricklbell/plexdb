@@ -265,8 +265,7 @@ namespace cql::parsers {
                             ++src; // skip escaped quote
                         }
                     }
-                    result.length    = wi;
-                    result.c_str[wi] = '\0';
+                    resize(result, wi);
                     return result;
                 }
             );

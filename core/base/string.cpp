@@ -159,7 +159,7 @@ namespace plexdb {
 
     AutoString8::~AutoString8() {
         if (this->c_str) {
-            os::deallocate(this->c_str);
+            os::deallocate(this->c_str, this->length + 1);
         }
     }
     AutoString8::AutoString8(const AutoString8& other)
@@ -187,7 +187,7 @@ namespace plexdb {
         char* new_c_str  = reinterpret_cast<char*>(os::allocate(new_length + 1));
 
         os::memory_copy(new_c_str, this->c_str, this->length);
-        os::deallocate(this->c_str);
+        os::deallocate(this->c_str, this->length + 1);
         os::memory_copy(new_c_str + this->length, rhs.data, rhs.length);
 
         this->c_str               = new_c_str;
@@ -230,18 +230,13 @@ namespace plexdb {
     }
 
     void resize(AutoString8& str, U64 length) {
-        if (length < str.length) {
-            str.length        = length;
-            str.c_str[length] = '\0';
-            return;
-        }
         if (length == str.length) {
             return;
         }
 
         char* new_c_str = reinterpret_cast<char*>(os::allocate(length + 1));
-        os::memory_copy(new_c_str, str.c_str, str.length);
-        os::deallocate(str.c_str);
+        os::memory_copy(new_c_str, str.c_str, min(length, str.length));
+        os::deallocate(str.c_str, str.length + 1);
         str.c_str         = new_c_str;
         str.length        = length;
         str.c_str[length] = '\0';
@@ -250,7 +245,7 @@ namespace plexdb {
     void push_back(AutoString8& str, const char& c) {
         char* new_c_str = reinterpret_cast<char*>(os::allocate(str.length + 2));
         os::memory_copy(new_c_str, str.c_str, str.length);
-        os::deallocate(str.c_str);
+        os::deallocate(str.c_str, str.length + 1);
 
         str.c_str             = new_c_str;
         str.c_str[str.length] = c;
@@ -269,7 +264,7 @@ namespace plexdb {
 
         new_c_str[str.length + append_len] = '\0';
 
-        os::deallocate(str.c_str);
+        os::deallocate(str.c_str, str.length + 1);
         str.c_str = new_c_str;
         str.length += append_len;
     }

@@ -85,6 +85,7 @@ export namespace plexdb {
     // the bytes [from, to) of `str`, which the result points into
     String8 slice(String8 str, U64 from, U64 to);
 
+    // @invariant `c_str` is null or allocated with exactly `length + 1` bytes
     struct AutoString8 {
         char* c_str;
         U64   length;

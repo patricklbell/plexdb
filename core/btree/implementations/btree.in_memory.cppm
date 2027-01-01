@@ -54,14 +54,14 @@ namespace plexdb::btree {
     template<KeyPolicy KP, ValuePolicy VP>
     void deallocate_tree(BTreeInMemory<KP, VP>& btree, Node* node, CountType depth) {
         if (depth == btree.header.depth) {
-            os::deallocate(node);
+            os::deallocate(node, btree.node_bytes);
         } else {
             NodeRef*  ch = internal_children(node, btree.node_bytes, btree.kp);
             CountType n  = static_cast<CountType>(node->key_count + 1);
             for (CountType i = 0; i < n; i++) {
                 deallocate_tree(btree, reinterpret_cast<Node*>(ch[i]), static_cast<CountType>(depth + 1));
             }
-            os::deallocate(node);
+            os::deallocate(node, btree.node_bytes);
         }
     }
 }

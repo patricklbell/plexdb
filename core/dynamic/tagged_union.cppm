@@ -33,7 +33,7 @@ export namespace plexdb {
         void destroy() noexcept {
             if (ptr != nullptr) {
                 destroy_impl(index, IndexSequenceFor<Types...>{});
-                os::deallocate(ptr);
+                os::deallocate(ptr, max(sizeof(Types)...));
                 ptr   = nullptr;
                 index = invalid_index;
             }
@@ -252,9 +252,8 @@ export namespace plexdb {
             return m;
         }();
 
-        // Not constexpr: DTs may be incomplete at class instantiation time.
-        // sizeof(DTs) is only evaluated when this function is called.
-        static size_t dynamic_allocation_size() noexcept {
+        // @note a function since DTs may be incomplete when the class is instantiated
+        static constexpr size_t dynamic_allocation_size() noexcept {
             size_t m = 1;
             ((m = sizeof(DTs) > m ? sizeof(DTs) : m), ...);
             return m;
@@ -285,7 +284,7 @@ export namespace plexdb {
             if (index != invalid_index) {
                 destroy_impl(index, IndexSequenceFor<STs..., DTs...>{});
                 if (ptr != nullptr) {
-                    os::deallocate(ptr);
+                    os::deallocate(ptr, dynamic_allocation_size());
                     ptr = nullptr;
                 }
                 index = invalid_index;
@@ -331,7 +330,7 @@ export namespace plexdb {
                 } else {
                     destroy_impl(index, IndexSequenceFor<STs..., DTs...>{});
                     if (ptr != nullptr) {
-                        os::deallocate(ptr);
+                        os::deallocate(ptr, dynamic_allocation_size());
                         ptr = nullptr;
                     }
                     new (&storage) T(*reinterpret_cast<const T*>(&other.storage));
@@ -367,7 +366,7 @@ export namespace plexdb {
                 } else {
                     destroy_impl(index, IndexSequenceFor<STs..., DTs...>{});
                     if (ptr != nullptr) {
-                        os::deallocate(ptr);
+                        os::deallocate(ptr, dynamic_allocation_size());
                         ptr = nullptr;
                     }
                     new (&storage) T(move(*reinterpret_cast<T*>(&other.storage)));
@@ -381,7 +380,7 @@ export namespace plexdb {
                     // Steal the allocation; must invalidate other since its ptr becomes null.
                     destroy_impl(index, IndexSequenceFor<STs..., DTs...>{});
                     if (ptr != nullptr) {
-                        os::deallocate(ptr);
+                        os::deallocate(ptr, dynamic_allocation_size());
                         ptr = nullptr;
                     }
                     ptr         = other.ptr;

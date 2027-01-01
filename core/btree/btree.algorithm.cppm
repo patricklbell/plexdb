@@ -736,7 +736,7 @@ export namespace plexdb::btree {
 
         Impl it{};
         it.node_size = ns;
-        it.leaf_buf  = UniquePtr<U8>{os::allocate(ns)};
+        it.leaf_buf  = UniquePtr<U8>{os::allocate(ns), ns};
         os::memory_copy(it.leaf_buf.ptr, n, ns);
         it.leaf = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
         it.ref  = n_ref;
@@ -826,7 +826,7 @@ export namespace plexdb::btree {
 
         Impl it{};
         it.node_size = ns;
-        it.leaf_buf  = UniquePtr<U8>{os::allocate(ns)};
+        it.leaf_buf  = UniquePtr<U8>{os::allocate(ns), ns};
         os::memory_copy(it.leaf_buf.ptr, n, ns);
         it.leaf = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
         it.ref  = n_ref;
@@ -859,7 +859,7 @@ export namespace plexdb::btree {
         auto        mk_it = [&](const Node* src, NodeRef ref, CountType i) {
             Impl it{};
             it.node_size = ns;
-            it.leaf_buf  = UniquePtr<U8>{os::allocate(ns)};
+            it.leaf_buf  = UniquePtr<U8>{os::allocate(ns), ns};
             os::memory_copy(it.leaf_buf.ptr, src, ns);
             it.leaf = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
             it.ref  = ref;
