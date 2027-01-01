@@ -14,14 +14,6 @@ The server must be built with `-DPLEXDB_ENABLE_PLUGINS=ON`, as release builds ar
 plugin in `/usr/lib64/plexdb/plugins` and the DEB in `/usr/lib/plexdb/plugins`. The exporter starts, and
 prints its endpoint, on the server's first event.
 
-Linux ignores `LD_PRELOAD` when a user other than root runs a program that has file capabilities, and the
-packages give `plexdb_cql_server` `cap_ipc_lock`. Remove it to use the plugin, and raise `RLIMIT_MEMLOCK`
-instead to keep io_uring:
-
-```sh
-sudo setcap -r /usr/bin/plexdb_cql_server
-```
-
 ## Configuration
 
 | Variable | Default | Description |

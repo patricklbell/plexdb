@@ -7,7 +7,6 @@ module;
 #endif
 #include <liburing.h>
 #include <sys/socket.h>
-#include <sys/mman.h>
 #include <sys/eventfd.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -66,15 +65,7 @@ namespace plexdb::uring {
         return mutex;
     }
 
-    // Hard safety ceiling/floor for a single ring's registered-buffer footprint,
-    // applied unconditionally regardless of measured RLIMIT_MEMLOCK/total_memory — a
-    // generous or "unlimited" memlock limit must never translate into an unbounded
-    // mlock request (registering tens of GB of buffers can pin enough physical
-    // memory to bring the host down). Starting values follow common io_uring/reactor
-    // practice (e.g. Seastar/ScyllaDB shard-local buffer pools, liburing benchmark
-    // defaults): dozens-to-a-few-hundred in-flight buffers of tens of KB each is
-    // enough to keep a NIC/NVMe queue full without registering more than a few MB of
-    // locked memory per ring. Tune with tools, not by hand.
+    // hard limits for a single ring, whatever is asked for
     constexpr U64 MIN_RING_BUFFER_SIZE  = 4_kb;
     constexpr U64 MAX_RING_BUFFER_SIZE  = 64_kb;
     constexpr U32 MIN_RING_BUFFER_COUNT = 8;
@@ -82,84 +73,28 @@ namespace plexdb::uring {
     constexpr U32 MIN_RING_QUEUE_DEPTH  = 8;
     constexpr U32 MAX_RING_QUEUE_DEPTH  = 256;
 
-    // @todo tune from real workload data (or compute dynamically): larger buffers take fewer
-    // operations per transfer, but pin more memory
-    constexpr U64 FILE_RING_BUFFER_PAGE_MULTIPLIER = 8;
-
-    struct ClampedRingSize {
-        U64  buffer_size;
-        U32  buffer_count;
-        U32  queue_depth;
-        bool ok;
-    };
-
-    static ClampedRingSize clamp_ring_size(
-        U64 available_bytes, U32 available_buffer_count_cap, U32 available_queue_depth,
-        U64 page_size, U64 wanted_buffer_size, U32 wanted_buffer_count, U32 wanted_queue_depth
-    ) {
-        // @note buffer_size must be page-aligned for io_uring_register_buffers mlock accounting
-        U64 buffer_size = align_down(
-            min(max(wanted_buffer_size, MIN_RING_BUFFER_SIZE), MAX_RING_BUFFER_SIZE),
-            max(page_size, 1_u64)
-        );
-        if (buffer_size == 0) {
-            return {.buffer_size = 0, .buffer_count = 0, .queue_depth = 0, .ok = false};
-        }
-
-        U32 wanted_count_clamped = min(max(wanted_buffer_count, MIN_RING_BUFFER_COUNT), MAX_RING_BUFFER_COUNT);
-        U32 buffer_count         = U32(min(
-            U64(wanted_count_clamped),
-            min(available_bytes / buffer_size, U64(available_buffer_count_cap))
-        ));
-
-        U32 queue_depth = min(max(wanted_queue_depth, MIN_RING_QUEUE_DEPTH), min(MAX_RING_QUEUE_DEPTH, available_queue_depth));
-
-        bool ok = buffer_count >= MIN_RING_BUFFER_COUNT && queue_depth >= MIN_RING_QUEUE_DEPTH;
-        return {
-            .buffer_size  = buffer_size,
-            .buffer_count = ok ? buffer_count : 0,
-            .queue_depth  = ok ? queue_depth : 0,
-            .ok           = ok,
-        };
+    static U32 clamp_queue_depth(U32 wanted, U32 available) {
+        return min(max(wanted, MIN_RING_QUEUE_DEPTH), min(MAX_RING_QUEUE_DEPTH, available));
     }
 
-    // @warn re-run after allocations, since a ring being constructed or destroyed changes global budget
+    // @warn re-run after a ring is constructed or destroyed, which changes the global budget
     static bool ring_settings_available(const RingSettings* settings) {
         return os::get_kernel_features()->io_uring.supported
             && settings->available_ring_count > 0
-            && clamp_ring_size(
-                   settings->available_buffer_bytes, settings->available_buffer_count,
-                   settings->available_queue_depth, os::get_system_info()->page_size,
-                   MIN_RING_BUFFER_SIZE, MIN_RING_BUFFER_COUNT, MIN_RING_QUEUE_DEPTH
-            )
-                   .ok;
+            && settings->available_queue_depth >= MIN_RING_QUEUE_DEPTH;
     }
 
     static RingSettings read_ring_settings() {
-        {
-            // @note reserve 64KB for io_uring ring structures (SQ/CQ rings, kernel overhead)
-            constexpr U64 IO_URING_OVERHEAD_BYTES = 64_kb;
-            U64           mlock_limit             = os::get_system_info()->mlock_limit;
-            U64           usable_mlock            = max(mlock_limit, IO_URING_OVERHEAD_BYTES) - IO_URING_OVERHEAD_BYTES;
-
-            RingSettings ring_settings = {
-                .available             = false,
-                .available_queue_depth = min(
-                    os::get_kernel_features()->io_uring.max_sq_entries,
-                    os::get_kernel_features()->io_uring.max_cq_entries
-                ),
-                .available_buffer_bytes = min(
-                    usable_mlock,
-                    os::get_system_info()->total_memory
-                ),
-                // @note assumes we register an iovec for each buffer
-                .available_buffer_count = os::get_kernel_features()->io_uring.max_iovecs,
-                .available_ring_count   = os::get_system_info()->vma_limit,
-            };
-
-            ring_settings.available = ring_settings_available(&ring_settings);
-            return ring_settings;
-        }
+        RingSettings ring_settings = {
+            .available             = false,
+            .available_queue_depth = min(
+                os::get_kernel_features()->io_uring.max_sq_entries,
+                os::get_kernel_features()->io_uring.max_cq_entries
+            ),
+            .available_ring_count = os::get_system_info()->vma_limit,
+        };
+        ring_settings.available = ring_settings_available(&ring_settings);
+        return ring_settings;
     }
 
     // @note callers that read or change the budget hold ring_settings_mutex()
@@ -177,49 +112,28 @@ namespace plexdb::uring {
         return copy;
     }
 
-    // @note network rings use provided (unpinned) buffers: bounded by the hard
-    // MIN/MAX ring limits only, not by the mlock budget
     NetworkIOBudget compute_network_io_budget(IOBudgetOverride ring_override) {
-        RingSettings  snapshot = get_ring_settings();
-        RingSettings* settings = &snapshot;
-        auto*         kf       = os::get_kernel_features();
-        if (!kf->io_uring.supported || settings->available_ring_count == 0) {
+        RingSettings settings = get_ring_settings();
+        if (!settings.available) {
             return NetworkIOBudget{.queue_depth = 0, .buffer_size = 0, .buffer_count = 0};
         }
 
-        U32 max_sq_entries = min(kf->io_uring.max_sq_entries, kf->io_uring.max_cq_entries);
-
-        U64 wanted_buffer_size  = ring_override.buffer_size ? *ring_override.buffer_size : 64_kb;
-        U32 wanted_buffer_count = ring_override.buffer_count ? *ring_override.buffer_count : 256;
-        U32 wanted_queue_depth  = ring_override.queue_depth ? *ring_override.queue_depth : (max_sq_entries > 0 ? max_sq_entries / 2 : 32);
-
-        ClampedRingSize clamped = clamp_ring_size(
-            MAX_U64, MAX_RING_BUFFER_COUNT, settings->available_queue_depth,
-            os::get_system_info()->page_size, wanted_buffer_size, wanted_buffer_count, wanted_queue_depth
-        );
-
-        // provided buffer rings require a power of two entry count
-        U32 buffer_count = clamped.buffer_count == 0 ? 0 : U32(1_u64 << (63 - bit_count_leading_zeros(clamped.buffer_count)));
-        return NetworkIOBudget{.queue_depth = clamped.queue_depth, .buffer_size = clamped.buffer_size, .buffer_count = buffer_count};
+        U64 wanted_buffer_size  = ring_override.buffer_size ? *ring_override.buffer_size : MAX_RING_BUFFER_SIZE;
+        U32 wanted_buffer_count = ring_override.buffer_count ? *ring_override.buffer_count : MAX_RING_BUFFER_COUNT;
+        U32 wanted_queue_depth  = ring_override.queue_depth ? *ring_override.queue_depth : MAX_RING_QUEUE_DEPTH;
+        U32 buffer_count        = min(max(wanted_buffer_count, MIN_RING_BUFFER_COUNT), MAX_RING_BUFFER_COUNT);
+        return NetworkIOBudget{
+            .queue_depth = clamp_queue_depth(wanted_queue_depth, settings.available_queue_depth),
+            .buffer_size = min(max(wanted_buffer_size, MIN_RING_BUFFER_SIZE), MAX_RING_BUFFER_SIZE),
+            // provided buffer rings require a power of two entry count
+            .buffer_count = U32(1_u64 << (63 - bit_count_leading_zeros(U64(buffer_count)))),
+        };
     }
 
-    FileIOBudget compute_file_io_budget(U64 page_size, IOBudgetOverride ring_override) {
-        RingSettings  snapshot = get_ring_settings();
-        RingSettings* settings = &snapshot;
-        if (!settings->available) {
-            return FileIOBudget{.queue_depth = 0, .buffer_size = 0, .buffer_count = 0};
-        }
-
-        U64 wanted_buffer_size  = ring_override.buffer_size ? *ring_override.buffer_size : page_size * FILE_RING_BUFFER_PAGE_MULTIPLIER;
-        U32 wanted_buffer_count = ring_override.buffer_count ? *ring_override.buffer_count : MAX_RING_BUFFER_COUNT;
-        U32 wanted_queue_depth  = ring_override.queue_depth ? *ring_override.queue_depth : os::get_system_info()->disk_queue_depth;
-
-        ClampedRingSize clamped = clamp_ring_size(
-            settings->available_buffer_bytes, settings->available_buffer_count, settings->available_queue_depth,
-            page_size, wanted_buffer_size, wanted_buffer_count, wanted_queue_depth
-        );
-
-        return FileIOBudget{.queue_depth = clamped.queue_depth, .buffer_size = clamped.buffer_size, .buffer_count = clamped.buffer_count};
+    U32 compute_file_queue_depth(Optional<U32> queue_depth_override) {
+        RingSettings settings = get_ring_settings();
+        U32          wanted   = queue_depth_override ? *queue_depth_override : MAX_RING_QUEUE_DEPTH;
+        return settings.available ? clamp_queue_depth(wanted, settings.available_queue_depth) : 0;
     }
 
 #if CORE_ENABLE_IO_URING
@@ -235,98 +149,89 @@ namespace plexdb::uring {
     // ring
     // ========================================================================
 
-    Ring::Ring(os::Handle server, U32 queue_depth, U64 buffer_size, U32 buffer_count, RingBuffers kind)
+    static bool init_ring(Ring& ring, U32 queue_depth) {
+        ring.ring_vptr = os::allocate_zero(sizeof(io_uring));
+        if (ring.ring_vptr == nullptr) {
+            return false;
+        }
+        io_uring_params params = {};
+        if (io_uring_queue_init_params(queue_depth, static_cast<io_uring*>(ring.ring_vptr), &params) < 0) {
+            os::deallocate(ring.ring_vptr, sizeof(io_uring));
+            ring.ring_vptr = nullptr;
+            return false;
+        }
+        ring.queue_depth = params.sq_entries;
+        return true;
+    }
+
+    static void register_event_fd(Ring& ring) {
+        int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (efd < 0) {
+            return;
+        }
+        if (io_uring_register_eventfd(static_cast<io_uring*>(ring.ring_vptr), efd) == 0) {
+            ring.event_fd = fd_to_handle(efd);
+        } else {
+            ::close(efd);
+        }
+    }
+
+    static void change_ring_count(S32 change) {
+        os::Handle mutex = ring_settings_mutex();
+        os::mutex_lock(mutex);
+        RingSettings* settings = get_ring_settings_internal();
+        settings->available_ring_count += U32(change);
+        settings->available = ring_settings_available(settings);
+        os::mutex_unlock(mutex);
+    }
+
+    Ring::Ring(U32 queue_depth) {
+        if (!init_ring(*this, queue_depth)) {
+            return;
+        }
+        register_event_fd(*this);
+        change_ring_count(-1);
+    }
+
+    Ring::Ring(os::Handle server, U32 queue_depth, U64 buffer_size, U32 buffer_count)
         : server(server)
         , buffer_size(buffer_size)
-        , buffer_count(buffer_count)
-        , buffer_kind(kind) {
+        , buffer_count(buffer_count) {
         assert_true(buffer_size > 0, "zero buffer size");
-        assert_true(buffer_count > 0, "zero buffer count");
-        assert_true(kind != RingBuffers::Provided || bit_count(buffer_count) == 1, "provided buffer ring needs a power of two buffer count");
-        assert_true(kind != RingBuffers::Provided || buffer_count <= MAX_U16 + 1_u64, "provided buffer ids are 16 bit");
+        assert_true(bit_count(buffer_count) == 1, "provided buffer ring needs a power of two buffer count");
+        assert_true(buffer_count <= MAX_U16 + 1_u64, "provided buffer ids are 16 bit");
 
-        // must be page-aligned for io_uring_register_buffers
         U64 page_size = os::get_system_info()->page_size;
         if (posix_memalign((void**)&this->buffers, page_size, buffer_size * buffer_count) != 0) {
             this->buffers = nullptr;
             return;
         }
+        if (!init_ring(*this, queue_depth)) {
+            ::free(this->buffers);
+            this->buffers = nullptr;
+            return;
+        }
 
-        auto fail = [this](io_uring* ring) {
-            if (ring != nullptr) {
-                io_uring_queue_exit(ring);
-            }
-            os::deallocate(this->iovecs_vptr, sizeof(iovec) * this->buffer_count);
+        auto*              ring = static_cast<io_uring*>(this->ring_vptr);
+        int                err  = 0;
+        io_uring_buf_ring* br   = io_uring_setup_buf_ring(ring, buffer_count, RECV_BUFFER_GROUP, 0, &err);
+        if (br == nullptr) {
+            io_uring_queue_exit(ring);
             os::deallocate(this->ring_vptr, sizeof(io_uring));
             ::free(this->buffers);
-            this->iovecs_vptr = nullptr;
-            this->ring_vptr   = nullptr;
-            this->buffers     = nullptr;
-        };
-
-        this->ring_vptr = os::allocate_zero(sizeof(io_uring));
-        if (this->ring_vptr == nullptr) {
-            fail(nullptr);
+            this->ring_vptr = nullptr;
+            this->buffers   = nullptr;
             return;
         }
-        auto* ring = static_cast<io_uring*>(this->ring_vptr);
-
-        io_uring_params params = {};
-        if (io_uring_queue_init_params(queue_depth, ring, &params) < 0) {
-            fail(nullptr);
-            return;
+        int mask = io_uring_buf_ring_mask(buffer_count);
+        for (U32 i = 0; i < buffer_count; i++) {
+            io_uring_buf_ring_add(br, this->buffers + U64(i) * buffer_size, U32(buffer_size), U16(i), mask, int(i));
         }
+        io_uring_buf_ring_advance(br, int(buffer_count));
+        this->buf_ring_vptr = br;
 
-        if (kind == RingBuffers::Registered) {
-            this->iovecs_vptr = os::allocate(sizeof(iovec) * buffer_count);
-            if (this->iovecs_vptr == nullptr) {
-                fail(ring);
-                return;
-            }
-            auto* iovecs = static_cast<iovec*>(this->iovecs_vptr);
-            for (U32 i = 0; i < buffer_count; i++) {
-                iovecs[i].iov_base = this->buffers + i * buffer_size;
-                iovecs[i].iov_len  = buffer_size;
-            }
-
-            madvise(this->buffers, buffer_size * buffer_count, MADV_WILLNEED);
-            if (io_uring_register_buffers(ring, iovecs, buffer_count) < 0) {
-                fail(ring);
-                return;
-            }
-        } else {
-            int                err = 0;
-            io_uring_buf_ring* br  = io_uring_setup_buf_ring(ring, buffer_count, RECV_BUFFER_GROUP, 0, &err);
-            if (br == nullptr) {
-                fail(ring);
-                return;
-            }
-            int mask = io_uring_buf_ring_mask(buffer_count);
-            for (U32 i = 0; i < buffer_count; i++) {
-                io_uring_buf_ring_add(br, this->buffers + U64(i) * buffer_size, U32(buffer_size), U16(i), mask, int(i));
-            }
-            io_uring_buf_ring_advance(br, int(buffer_count));
-            this->buf_ring_vptr = br;
-        }
-
-        int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (efd >= 0) {
-            if (io_uring_register_eventfd(ring, efd) == 0) {
-                this->event_fd = fd_to_handle(efd);
-            } else {
-                ::close(efd);
-            }
-        }
-
-        os::Handle mutex = ring_settings_mutex();
-        os::mutex_lock(mutex);
-        RingSettings* settings = get_ring_settings_internal();
-        if (kind == RingBuffers::Registered) {
-            settings->available_buffer_bytes -= buffer_size * buffer_count;
-        }
-        settings->available_ring_count -= 1;
-        settings->available = ring_settings_available(settings);
-        os::mutex_unlock(mutex);
+        register_event_fd(*this);
+        change_ring_count(-1);
     }
 
     Ring::~Ring() {
@@ -341,44 +246,30 @@ namespace plexdb::uring {
             this->event_fd = os::zero_handle();
         }
 
-        if (this->buffer_kind == RingBuffers::Registered) {
-            int err = io_uring_unregister_buffers(ring);
-            assert_true_always(err == 0, "io_uring_unregister_buffers failed");
-        } else {
+        if (this->buf_ring_vptr != nullptr) {
             int err = io_uring_free_buf_ring(ring, static_cast<io_uring_buf_ring*>(this->buf_ring_vptr), this->buffer_count, RECV_BUFFER_GROUP);
             assert_true_always(err == 0, "io_uring_free_buf_ring failed");
         }
         io_uring_queue_exit(ring);
 
         os::deallocate(this->ring_vptr, sizeof(io_uring));
-        os::deallocate(this->iovecs_vptr, sizeof(iovec) * this->buffer_count);
         ::free(this->buffers);
         this->ring_vptr     = nullptr;
-        this->iovecs_vptr   = nullptr;
         this->buf_ring_vptr = nullptr;
         this->buffers       = nullptr;
 
-        os::Handle mutex = ring_settings_mutex();
-        os::mutex_lock(mutex);
-        RingSettings* settings = get_ring_settings_internal();
-        if (this->buffer_kind == RingBuffers::Registered) {
-            settings->available_buffer_bytes += this->buffer_size * this->buffer_count;
-        }
-        settings->available_ring_count += 1;
-        settings->available = ring_settings_available(settings);
-        os::mutex_unlock(mutex);
+        change_ring_count(1);
     }
 
     Ring::Ring(Ring&& other) noexcept
         : server(exchange(other.server, os::zero_handle()))
         , event_fd(exchange(other.event_fd, os::zero_handle()))
         , ring_vptr(exchange(other.ring_vptr, nullptr))
+        , queue_depth(exchange(other.queue_depth, 0_u32))
         , buffers(exchange(other.buffers, nullptr))
-        , iovecs_vptr(exchange(other.iovecs_vptr, nullptr))
         , buf_ring_vptr(exchange(other.buf_ring_vptr, nullptr))
         , buffer_size(exchange(other.buffer_size, 0_u64))
-        , buffer_count(exchange(other.buffer_count, 0_u32))
-        , buffer_kind(other.buffer_kind) {
+        , buffer_count(exchange(other.buffer_count, 0_u32)) {
     }
 
     Ring& Ring::operator=(Ring&& other) noexcept {
@@ -388,11 +279,10 @@ namespace plexdb::uring {
             this->event_fd      = exchange(other.event_fd, os::zero_handle());
             this->ring_vptr     = exchange(other.ring_vptr, nullptr);
             this->buffers       = exchange(other.buffers, nullptr);
-            this->iovecs_vptr   = exchange(other.iovecs_vptr, nullptr);
+            this->queue_depth   = exchange(other.queue_depth, 0_u32);
             this->buf_ring_vptr = exchange(other.buf_ring_vptr, nullptr);
             this->buffer_size   = exchange(other.buffer_size, 0_u64);
             this->buffer_count  = exchange(other.buffer_count, 0_u32);
-            this->buffer_kind   = other.buffer_kind;
         }
         return *this;
     }
@@ -504,18 +394,16 @@ namespace plexdb::uring {
                 case TYPE_FILE_READ: {
                     return CQE{
                         FileReadEvent{
-                                      .result     = os::to_file_result(result),
-                                      .buffer_idx = static_cast<U32>(data & 0xFFFFFFFF),
-                                      .token      = data >> 32,
+                                      .result = os::to_file_result(result),
+                                      .token  = data,
                                       }
                     };
                 } break;
                 case TYPE_FILE_WRITE: {
                     return CQE{
                         FileWriteEvent{
-                                       .result     = os::to_file_result(result),
-                                       .buffer_idx = static_cast<U32>(data & 0xFFFFFFFF),
-                                       .token      = data >> 32,
+                                       .result = os::to_file_result(result),
+                                       .token  = data,
                                        }
                     };
                 } break;
@@ -548,7 +436,7 @@ namespace plexdb::uring {
     }
 
     void recv_buffer_recycle(Ring& ring, U32 buffer_id) {
-        assert_true(ring.buffer_kind == RingBuffers::Provided, "not a provided buffer ring");
+        assert_true(ring.buf_ring_vptr != nullptr, "not a provided buffer ring");
         assert_true(buffer_id < ring.buffer_count, "invalid provided buffer id");
         auto* br = static_cast<io_uring_buf_ring*>(ring.buf_ring_vptr);
         io_uring_buf_ring_add(br, ring.buffers + U64(buffer_id) * ring.buffer_size, U32(ring.buffer_size), U16(buffer_id), io_uring_buf_ring_mask(ring.buffer_count), 0);
@@ -647,7 +535,7 @@ namespace plexdb::uring {
 
     bool sqe_push_recv(Ring& ring, os::Handle client, U64 token) {
         assert_true(static_cast<bool>(ring), "invalid ring");
-        assert_true(ring.buffer_kind == RingBuffers::Provided, "recv needs a provided buffer ring");
+        assert_true(ring.buf_ring_vptr != nullptr, "recv needs a provided buffer ring");
         assert_true(token == (token & DATA_MASK), "recv token overflows user data");
         auto*         uring_ring = static_cast<io_uring*>(ring.ring_vptr);
         io_uring_sqe* sqe        = get_sqe_or_submit(uring_ring);
@@ -676,39 +564,25 @@ namespace plexdb::uring {
         return true;
     }
 
-    bool sqe_push_file_read(Ring& ring, os::Handle file, U32 buffer_idx, U64 file_offset, U32 count, U64 token) {
+    bool sqe_push_file_read(Ring& ring, os::Handle file, void* dst, U64 file_offset, U32 count, U64 token) {
         assert_true(static_cast<bool>(ring), "invalid ring");
-        assert_true(buffer_idx < ring.buffer_count, "buffer_idx out of range");
-        auto*         uring_ring = static_cast<io_uring*>(ring.ring_vptr);
-        io_uring_sqe* sqe        = get_sqe_or_submit(uring_ring);
+        io_uring_sqe* sqe = get_sqe_or_submit(static_cast<io_uring*>(ring.ring_vptr));
         if (sqe == nullptr) {
             return false;
         }
-
-        int file_fd   = handle_to_fd(file);
-        U64 user_data = encode_user_data(TYPE_FILE_READ, (token << 32) | U64(buffer_idx));
-
-        auto* iovecs = static_cast<iovec*>(ring.iovecs_vptr);
-        io_uring_prep_read_fixed(sqe, file_fd, iovecs[buffer_idx].iov_base, count, file_offset, buffer_idx);
-        io_uring_sqe_set_data(sqe, (void*)user_data);
+        io_uring_prep_read(sqe, handle_to_fd(file), dst, count, file_offset);
+        io_uring_sqe_set_data(sqe, (void*)encode_user_data(TYPE_FILE_READ, token));
         return true;
     }
 
-    bool sqe_push_file_write(Ring& ring, os::Handle file, U32 buffer_idx, U64 file_offset, U32 count, U64 token) {
+    bool sqe_push_file_write(Ring& ring, os::Handle file, const void* src, U64 file_offset, U32 count, U64 token) {
         assert_true(static_cast<bool>(ring), "invalid ring");
-        assert_true(buffer_idx < ring.buffer_count, "buffer_idx out of range");
-        auto*         uring_ring = static_cast<io_uring*>(ring.ring_vptr);
-        io_uring_sqe* sqe        = get_sqe_or_submit(uring_ring);
+        io_uring_sqe* sqe = get_sqe_or_submit(static_cast<io_uring*>(ring.ring_vptr));
         if (sqe == nullptr) {
             return false;
         }
-
-        int file_fd   = handle_to_fd(file);
-        U64 user_data = encode_user_data(TYPE_FILE_WRITE, (token << 32) | U64(buffer_idx));
-
-        auto* iovecs = static_cast<iovec*>(ring.iovecs_vptr);
-        io_uring_prep_write_fixed(sqe, file_fd, iovecs[buffer_idx].iov_base, count, file_offset, buffer_idx);
-        io_uring_sqe_set_data(sqe, (void*)user_data);
+        io_uring_prep_write(sqe, handle_to_fd(file), src, count, file_offset);
+        io_uring_sqe_set_data(sqe, (void*)encode_user_data(TYPE_FILE_WRITE, token));
         return true;
     }
 
@@ -783,11 +657,13 @@ namespace plexdb::uring {
     // ring
     // ========================================================================
 
-    Ring::Ring(os::Handle server, [[maybe_unused]] U32 queue_depth, U64 buffer_size, U32 buffer_count, RingBuffers kind)
+    Ring::Ring([[maybe_unused]] U32 queue_depth) {
+    }
+
+    Ring::Ring(os::Handle server, [[maybe_unused]] U32 queue_depth, U64 buffer_size, U32 buffer_count)
         : server(server)
         , buffer_size(buffer_size)
-        , buffer_count(buffer_count)
-        , buffer_kind(kind) {
+        , buffer_count(buffer_count) {
     }
 
     Ring::~Ring() {
@@ -797,8 +673,7 @@ namespace plexdb::uring {
         : server(exchange(other.server, os::zero_handle()))
         , event_fd(exchange(other.event_fd, os::zero_handle()))
         , buffer_size(exchange(other.buffer_size, 0_u64))
-        , buffer_count(exchange(other.buffer_count, 0_u32))
-        , buffer_kind(other.buffer_kind) {
+        , buffer_count(exchange(other.buffer_count, 0_u32)) {
     }
 
     Ring& Ring::operator=(Ring&& other) noexcept {
@@ -807,7 +682,6 @@ namespace plexdb::uring {
             this->event_fd     = exchange(other.event_fd, os::zero_handle());
             this->buffer_size  = exchange(other.buffer_size, 0_u64);
             this->buffer_count = exchange(other.buffer_count, 0_u32);
-            this->buffer_kind  = other.buffer_kind;
         }
         return *this;
     }
@@ -877,12 +751,12 @@ namespace plexdb::uring {
         return false;
     }
 
-    bool sqe_push_file_read([[maybe_unused]] Ring& ring, [[maybe_unused]] os::Handle file, [[maybe_unused]] U32 buffer_idx, [[maybe_unused]] U64 file_offset, [[maybe_unused]] U32 count, [[maybe_unused]] U64 token) {
+    bool sqe_push_file_read([[maybe_unused]] Ring& ring, [[maybe_unused]] os::Handle file, [[maybe_unused]] void* dst, [[maybe_unused]] U64 file_offset, [[maybe_unused]] U32 count, [[maybe_unused]] U64 token) {
         assert_true_always(false, "io_uring not available on this platform");
         return false;
     }
 
-    bool sqe_push_file_write([[maybe_unused]] Ring& ring, [[maybe_unused]] os::Handle file, [[maybe_unused]] U32 buffer_idx, [[maybe_unused]] U64 file_offset, [[maybe_unused]] U32 count, [[maybe_unused]] U64 token) {
+    bool sqe_push_file_write([[maybe_unused]] Ring& ring, [[maybe_unused]] os::Handle file, [[maybe_unused]] const void* src, [[maybe_unused]] U64 file_offset, [[maybe_unused]] U32 count, [[maybe_unused]] U64 token) {
         assert_true_always(false, "io_uring not available on this platform");
         return false;
     }

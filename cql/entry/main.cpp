@@ -46,7 +46,7 @@ struct Options {
     AutoString8             tls_key;
     pager::Config           pager;
     uring::IOBudgetOverride network_budget;
-    uring::IOBudgetOverride file_budget;
+    Optional<U32>           file_queue_depth;
 };
 
 // the options, or the code to exit with after printing help or an error
@@ -54,7 +54,7 @@ static Expected<Options, int> parse_options(int argc, char* argv[]);
 static void                   assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number);
 static void                   crash_handler(os::Signal signal);
 static void                   signal_handler(os::Signal);
-static aio::FileIOContext     create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, EventLoop& loop, bool sync_io, uring::IOBudgetOverride file_budget_override = {});
+static aio::FileIOContext     create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, EventLoop& loop, bool sync_io, Optional<U32> file_queue_depth = {});
 
 int main(int argc, char* argv[]) {
     plexdb::threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
@@ -101,7 +101,7 @@ int main(int argc, char* argv[]) {
     {
         threads::Scope                           scratch = threads::scratch();
         TaggedUnion<uring::Ring, os::AIOContext> file_io_resource;
-        aio::FileIOContext                       file_io_ctx = create_file_io_context(file_io_resource, *scratch.arena, loop, options->sync_io, options->file_budget);
+        aio::FileIOContext                       file_io_ctx = create_file_io_context(file_io_resource, *scratch.arena, loop, options->sync_io, options->file_queue_depth);
 
         os::File db_file{os::file_open(options->db_path)};
         if (!db_file) {
@@ -228,12 +228,10 @@ static Expected<Options, int> parse_options(int argc, char* argv[]) {
     );
     U64 tls_key_arg = argparse::add_option(arg_parser, "--tls-key", "", "PEM file with the certificate's private key", "");
 
-    U64 net_buffer_size_arg   = argparse::add_option(arg_parser, "--net-buffer-size", "", "Override io_uring network ring buffer size in bytes");
-    U64 net_buffer_count_arg  = argparse::add_option(arg_parser, "--net-buffer-count", "", "Override io_uring network ring buffer count");
-    U64 net_queue_depth_arg   = argparse::add_option(arg_parser, "--net-queue-depth", "", "Override io_uring network ring queue depth");
-    U64 file_buffer_size_arg  = argparse::add_option(arg_parser, "--file-buffer-size", "", "Override io_uring file ring buffer size in bytes");
-    U64 file_buffer_count_arg = argparse::add_option(arg_parser, "--file-buffer-count", "", "Override io_uring file ring buffer count");
-    U64 file_queue_depth_arg  = argparse::add_option(arg_parser, "--file-queue-depth", "", "Override io_uring file ring queue depth");
+    U64 net_buffer_size_arg  = argparse::add_option(arg_parser, "--net-buffer-size", "", "Override io_uring network ring buffer size in bytes");
+    U64 net_buffer_count_arg = argparse::add_option(arg_parser, "--net-buffer-count", "", "Override io_uring network ring buffer count");
+    U64 net_queue_depth_arg  = argparse::add_option(arg_parser, "--net-queue-depth", "", "Override io_uring network ring queue depth");
+    U64 file_queue_depth_arg = argparse::add_option(arg_parser, "--file-queue-depth", "", "Override io_uring file ring queue depth");
 
     auto args = argparse::parse(arg_parser, argc, argv);
     if (args.help_requested) {
@@ -293,11 +291,7 @@ static Expected<Options, int> parse_options(int argc, char* argv[]) {
                                     .buffer_count = optional_u32(net_buffer_count_arg),
                                     .queue_depth  = optional_u32(net_queue_depth_arg),
                                     },
-        .file_budget = {
-                                    .buffer_size  = optional_u64(file_buffer_size_arg),
-                                    .buffer_count = optional_u32(file_buffer_count_arg),
-                                    .queue_depth  = optional_u32(file_queue_depth_arg),
-                                    },
+        .file_queue_depth = optional_u32(file_queue_depth_arg),
     };
 }
 
@@ -333,22 +327,19 @@ static void signal_handler(os::Signal) {
     os::signal_notify_safe(g_signal_notifier);
 }
 
-static aio::FileIOContext create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, EventLoop& loop, bool sync_io, uring::IOBudgetOverride file_budget_override) {
+static aio::FileIOContext create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, EventLoop& loop, bool sync_io, Optional<U32> file_queue_depth) {
     if (sync_io) {
         println("file I/O: synchronous");
         return aio::create_sync_file_io_context();
     }
 
-    if (uring::get_ring_settings().available) {
-        U64                 page_size = os::get_system_info()->page_size;
-        uring::FileIOBudget budget    = uring::compute_file_io_budget(page_size, file_budget_override);
-        if (budget.buffer_count > 0 && budget.buffer_size > 0) {
-            uring::Ring ring{os::zero_handle(), budget.queue_depth, budget.buffer_size, budget.buffer_count};
-            if (ring && !os::is_zero_handle(ring.event_fd)) {
-                resource = plexdb::move(ring);
-                println("file I/O: io_uring, ", to_str(budget.buffer_count), " buffers of ", to_str(budget.buffer_size), " bytes");
-                return aio::create_uring_async_file_io_context(&get<uring::Ring>(resource), arena, loop);
-            }
+    U32 queue_depth = uring::compute_file_queue_depth(file_queue_depth);
+    if (queue_depth > 0) {
+        uring::Ring ring{queue_depth};
+        if (ring && !os::is_zero_handle(ring.event_fd)) {
+            resource = plexdb::move(ring);
+            println("file I/O: io_uring, up to ", to_str(get<uring::Ring>(resource).queue_depth), " operations at a time");
+            return aio::create_uring_async_file_io_context(&get<uring::Ring>(resource), arena, loop);
         }
     }
 
