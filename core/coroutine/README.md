@@ -20,8 +20,9 @@ Three properties need the machinery in `base.cppm`:
 - **Wakes are deferred.** `wake` queues a coroutine on the thread's scheduler rather than resuming
   it on the waker's stack. Otherwise a woken coroutine could free the object that woke it, change
   state in the middle of the waker's step, or nest resumes until the stack overflows.
-- **Destroying a task cancels it.** A suspended frame can be destroyed at any time, for example when
-  a connection closes. Its place in a queue (`Waiter`) lives in the frame and unlinks itself. If it
+- **A suspended task can be destroyed.** `dangerously_cancel` does so, and is only for a task that owns
+  nothing, such as a timer: code after the await it is suspended at never runs. Anything else is told to
+  stop and then joined, as a closed connection's `receive` and `send` fail and its handler returns. Its place in a queue (`Waiter`) lives in the frame and unlinks itself. If it
   had been woken but had not yet run, it passes the wake on so another waiter gets it.
 - **Profiles and stacks stay readable.** A coroutine can suspend halfway through a Tracy zone, so
   `fiber.cppm` tells Tracy which coroutine is running. Debug builds also link each frame to its

@@ -71,6 +71,9 @@ export namespace plexdb::aio {
                 }
             };
             (on_block(consumers), ...);
+            if (coroutine::has_ready()) {
+                return true;
+            }
 
             events_view.cap = 0;
             {

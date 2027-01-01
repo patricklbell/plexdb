@@ -80,7 +80,7 @@ namespace plexdb::pager {
         while (!expired && commits.answered.return_us.length < target && !open_batch_full(commits, config, storage.page_size)) {
             co_await coroutine::wait(commits.arrivals);
         }
-        coroutine::cancel_all(timer);
+        coroutine::dangerously_cancel_all(timer);
     }
 
     static bool checkpoint_due(const CheckpointState& checkpoint, const Config& config, const Wal& wal) {

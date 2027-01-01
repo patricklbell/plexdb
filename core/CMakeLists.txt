@@ -162,6 +162,7 @@ target_sources(plexdb_core
         pager/pager.wal.cpp
         plugin/plugin.cpp
         tcp/tcp.types.cpp
+        tcp/tcp.cpp
         tcp/tcp.detail.cpp
         threads/threads.cpp
 )

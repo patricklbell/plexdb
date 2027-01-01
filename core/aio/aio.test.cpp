@@ -53,6 +53,7 @@ namespace {
             coroutine::spawn(cancelled, ctx.delay(short_us));
             // @note suspends, so that the delay starts
             co_await aio::file_read(ctx, file, Rng1U64{.start = 0, .end = 1}, &byte);
+            coroutine::dangerously_cancel_all(cancelled);
         }
         S64 start = os::monotonic_us();
         co_await ctx.delay(long_us);

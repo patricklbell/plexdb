@@ -167,7 +167,7 @@ namespace {
         coroutine::Job read;
         coroutine::start(read, aio::file_read(ctx, file, {.start = 0, .end = BYTES}, bytes));
         co_await settle();
-        coroutine::cancel(read);
+        coroutine::dangerously_cancel(read);
         for (;;) {
             co_await aio::file_sync(ctx, file);
         }
