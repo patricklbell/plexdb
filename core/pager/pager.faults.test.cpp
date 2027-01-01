@@ -4,16 +4,6 @@
 
 #include <coroutine>
 
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#include <sanitizer/lsan_interface.h>
-#define IGNORE_LEAKS_IN_SCOPE() __lsan::ScopedDisabler ignore_leaks
-#endif
-#endif
-#ifndef IGNORE_LEAKS_IN_SCOPE
-#define IGNORE_LEAKS_IN_SCOPE() (void)0
-#endif
-
 import plexdb.base;
 import plexdb.aio;
 import plexdb.coroutine;
@@ -22,6 +12,7 @@ import plexdb.pager;
 import plexdb.pager.types;
 import plexdb.dynamic.containers;
 import plexdb.test.pager_helpers;
+import plexdb.test.os_faults;
 import plexdb.test.random;
 import plexdb.test.sim_disk;
 import plexdb.test.sim_io;
@@ -459,14 +450,13 @@ TEST_CASE("an operation that fails stops the process before it answers a commit"
         failed.io.results = [id = op.id](const SimOp& other) {
             return other.id == id ? os::FileResult{.error = os::FileError::Device} : complete_result(other);
         };
-        {
-            // a stopped pager is never closed
-            IGNORE_LEAKS_IN_SCOPE();
+        AutoString8 ending = in_child_process([&]() {
             run_life(failed, failed_disk, w, Promise{}, 0);
-        }
+            bool early = failed.commits.length > 0 && newest_acked(failed) > promise_at(life, Promise{}, at).acked;
+            return early ? "answered a commit that could be lost"_as : failed.problem;
+        });
         INFO(describe(disk, op).c_str);
-        CHECK(contains(failed.problem, "failed: the storage device failed"));
-        CHECK((failed.commits.length == 0 || newest_acked(failed) <= promise_at(life, Promise{}, at).acked));
+        CHECK(contains(ending, "failed: the storage device failed"));
     }
 }
 

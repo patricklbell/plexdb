@@ -17,6 +17,11 @@ export {
         ~FileSizeLimit();
     };
 
+    // what `body` returns in a copy of this process, or the first assert that fails and stops it
+    // @note what it leaves running ends with the copy
+    // @precondition no other thread runs
+    AutoString8 in_child_process(const AutoFunctor<AutoString8()>& body);
+
     enum class SystemCall {
         FileSync,
         AioSubmit,

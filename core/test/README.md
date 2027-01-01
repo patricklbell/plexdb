@@ -31,6 +31,7 @@ What keeps it honest:
 | a situation that many workloads reach | `[random_directed]`: random workloads, failures aimed at the situation, and a check that it came up | `MOMENTS` in the same file |
 | combinations nobody listed | `[random]` | the same file |
 | an I/O backend | `with_backend` | `core/aio/aio.test.cpp` |
+| that something stops the process | `in_child_process`: nothing it leaves running outlives the child | `core/aio/aio.faults.test.cpp` |
 
 A failing random test prints its seed, its workload and the operations around the failure:
 
