@@ -141,7 +141,9 @@ namespace cql::native {
             U8(body_len >> 24), U8(body_len >> 16), U8(body_len >> 8), U8(body_len)
         };
 
-        log::native_info(fmt("TX frame: op=%02x(%s) stream=%d body_len=%u", f.op, (const char*)op_codes_to_str(f.op), (int)f.stream, body_len));
+        if (log::listening()) {
+            log::native_info(fmt("TX frame: op=%02x(%s) stream=%d body_len=%u", f.op, (const char*)op_codes_to_str(f.op), (int)f.stream, body_len));
+        }
 
         DynamicArray<U8> env{};
         resize(env, V4_FRAME_HEADER_BYTE_COUNT + body_len);

@@ -34,20 +34,11 @@ export namespace cql::engine {
     // the one token of the ring, which the node owns whole
     inline constexpr char NODE_TOKEN[] = "0";
 
-    // Hands out write timestamps, in microseconds, each greater than the last: with one writer at a
-    // time, timestamp order is commit order.
-    struct MonotonicTimestampClock {
-        S64 last_us = 0;
-    };
-
-    S64 next_timestamp(MonotonicTimestampClock& clock);
-
     struct Database {
         Pager*                     pager = nullptr;
         Versions<schema::Schema>   schemas;
         Versions<auth::Principals> roles;
         LocalNode                  node;
-        MonotonicTimestampClock    timestamp_clock;
         RecentTraces               traces;
         aio::Worker*               worker = nullptr; // hashes passwords; without one the event loop does
     };

@@ -1,6 +1,7 @@
 export module cql.engine.plan.mutation_plan;
 
 export import cql.engine.plan.row_locator;
+export import cql.engine.plan.values;
 
 import plexdb.base;
 import plexdb.dynamic.containers;
@@ -52,16 +53,46 @@ export namespace cql::planner {
         TaggedUnion<Assign, ClearColumn, AddToCounter, Append, Prepend, Remove, SetElement, RemoveElement, SetField> change;
     };
 
+    // unbound ColumnUpdate
+    struct PlannedUpdate {
+        enum class Kind : U8 {
+            Assign,
+            ClearColumn,
+            AddToCounter,
+            SubtractFromCounter,
+            Append,
+            Prepend,
+            Remove,
+            SetElement,
+            RemoveElement,
+            SetField,
+            ClearField,
+        };
+        U64                    col_idx;
+        Kind                   kind;
+        U64                    field = 0;
+        Optional<PlannedValue> key   = {};
+        Optional<PlannedValue> value = {};
+    };
+
     struct DeleteRows {};
 
     // what an UPDATE or DELETE does to each of `rows`
     struct MutationPlan {
-        MutatedRows                                         rows;
+        RowPlan                                              rows;
+        TaggedUnion<DynamicArray<PlannedUpdate>, DeleteRows> change;
+    };
+
+    Expected<MutationPlan, AutoString8> plan_update(const Update& stmt, const schema::Table& tbl);
+    Expected<MutationPlan, AutoString8> plan_delete(const Delete& stmt, const schema::Table& tbl);
+
+    // bound mutation
+    struct BoundMutation {
+        engine::RowLocator                                  locator; // partitions are fixed
         TaggedUnion<DynamicArray<ColumnUpdate>, DeleteRows> change;
     };
 
-    Expected<MutationPlan, AutoString8> plan_update(const Update& stmt, const schema::Table& tbl, const EvalContext& ctx);
-    Expected<MutationPlan, AutoString8> plan_delete(const Delete& stmt, const schema::Table& tbl, const EvalContext& ctx);
+    Expected<BoundMutation, AutoString8> bind_mutation(const MutationPlan& plan, const schema::Table& tbl, const EvalContext& ctx);
 
     // `c OP x` or `x OP c`, where `c` is the assigned column and `x` names no column
     struct CompoundForm {

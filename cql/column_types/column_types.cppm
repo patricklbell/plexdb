@@ -191,8 +191,8 @@ export namespace cql::column_types {
         ColumnValueBasicTypes,
         TypeList<
             DynamicArray<NestedColumnValue>,
-            DynamicSet<NestedColumnValue>,
-            DynamicMap<NestedColumnValue, NestedColumnValue>>,
+            DynamicTaggedSet<NestedColumnValue>,
+            DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>,
         TypeList<Null, Empty>>;
     using ColumnValue = ExpandTaggedUnion<ColumnValueTypes>;
 

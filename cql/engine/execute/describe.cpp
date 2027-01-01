@@ -21,7 +21,7 @@ using namespace cql::column_types;
 namespace cql::engine {
     namespace ss = schema::builtin::system_schema;
 
-    using Map = DynamicMap<NestedColumnValue, NestedColumnValue>;
+    using Map = DynamicTaggedMap<NestedColumnValue, NestedColumnValue>;
 
     // ========================================================================
     // names

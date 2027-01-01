@@ -34,7 +34,7 @@ namespace {
         DynamicArray<U8> key = key::encode_token_prefix(token);
         U64              at  = key.length;
         AutoString8      value{String8(reinterpret_cast<const char*>(text.data()), text.size())};
-        DynamicArray<U8> component = key::encode_index_prefix_from_cv(ColumnValue{value}, type::Basic::text);
+        DynamicArray<U8> component = key::encode_index_prefix(ColumnValue{value}, type::Type{type::Basic::text});
         resize(key, at + component.length);
         os::memory_copy(key.ptr + at, component.ptr, component.length);
         return key;

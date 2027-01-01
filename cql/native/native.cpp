@@ -28,8 +28,8 @@ namespace cql::native {
     // ========================================================================
     // connection state
     // ========================================================================
-    // @note requests and event sends run in the server's task set and may outlive the connection's
-    // coroutine, which tcp cancels when the socket closes. The state is freed once the coroutine
+    // @note requests and event sends run in the server's task set, and event sends may outlive the
+    // connection's coroutine. The state is freed once the coroutine
     // has ended and neither is running.
     struct ConnectionState {
         Connection                transport;
@@ -52,7 +52,7 @@ namespace cql::native {
 
     // Counts one task that uses the state.
     // @note pass it as a task parameter: it is counted when the task is created and released with
-    // the task's frame, even when the task is cancelled before it starts
+    // the task's frame
     struct ConnectionUse {
         ConnectionState* c = nullptr;
         U64 ConnectionState::* counter;
@@ -250,7 +250,9 @@ namespace cql::native {
         ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
         SchemaChangeSubscribers& subscribers, RequestTasks& tasks, TArrayView<const U8> envelope
     ) {
-        log::native_info(fmt("RX frame: op=%02x(%s) version=%d stream=%d body_len=%llu", envelope.ptr[4], (const char*)op_codes_to_str(envelope.ptr[4]), (int)(envelope.ptr[0] & 0x7Fu), (int)read_be_s16(envelope.ptr + 2), (unsigned long long)(envelope.length - V4_FRAME_HEADER_BYTE_COUNT)));
+        if (log::listening()) {
+            log::native_info(fmt("RX frame: op=%02x(%s) version=%d stream=%d body_len=%llu", envelope.ptr[4], (const char*)op_codes_to_str(envelope.ptr[4]), (int)(envelope.ptr[0] & 0x7Fu), (int)read_be_s16(envelope.ptr + 2), (unsigned long long)(envelope.length - V4_FRAME_HEADER_BYTE_COUNT)));
+        }
         if (!runs_concurrently(c.session, envelope.ptr[4])) {
             while (c.requests > 0) {
                 co_await coroutine::wait(c.requests_changed);
@@ -369,7 +371,7 @@ namespace cql::native {
         }
     }
 
-    // Ends the connection's use of its state, including when tcp cancels the coroutine.
+    // Ends the connection's use of its state.
     struct ConnectionClose {
         ConnectionState*         c;
         SchemaChangeSubscribers* subscribers;
@@ -391,6 +393,11 @@ namespace cql::native {
             free_if_unused(c);
         }
     };
+
+    coroutine::Task<void> serve_until(tcp::TcpServer& server, RequestTasks& requests, coroutine::Event& stop) {
+        co_await tcp::serve_until(server, stop);
+        co_await coroutine::join_all(requests);
+    }
 
     coroutine::Task<void> create_login_roles(engine::Database& database, const ServerConfig& config) {
         for (const AuthCredential& credential : config.credentials) {

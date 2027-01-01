@@ -7,12 +7,14 @@ export import cql.engine.database;
 export import cql.engine.result;
 export import cql.engine.row_sink;
 export import cql.engine.execute.paging;
+export import cql.engine.statement_plan;
 export import cql.engine.tracing;
 
 import cql.language.statements;
 
 import plexdb.base;
 import plexdb.coroutine;
+import plexdb.dynamic.containers;
 
 using namespace plexdb;
 
@@ -24,9 +26,23 @@ export namespace cql::engine {
         PageRequest       page = {};
     };
 
+    // statement and its bound values
+    struct BoundStatement {
+        const Statement* statement;
+        // planned at execution when missing or made for another schema
+        const StatementPlan*   plan = nullptr;
+        TArrayView<const Term> values{};
+    };
+
     // @note USE returns the new keyspace in KeyspaceSet
     coroutine::Task<ExecutionResult> execute(
-        Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options = {}
+        Database& database, BoundStatement bound, String8 keyspace, RowSink sink, RequestOptions options = {}
+    );
+
+    // INSERT, UPDATE and DELETE only
+    coroutine::Task<ExecutionResult> execute_batch(
+        Database& database, Batch::Kind kind, DynamicArray<BoundStatement> statements, String8 keyspace, RowSink sink,
+        RequestOptions options = {}
     );
 
     // whether `role` may log in with `password`

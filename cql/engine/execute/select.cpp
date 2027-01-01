@@ -19,7 +19,6 @@ import cql.engine.storage.row_iterator;
 import cql.engine.storage.key;
 import cql.engine.storage.partition_tree;
 import cql.engine.storage.locator;
-import cql.engine.execute.name_resolution;
 import cql.engine.plan.select_plan;
 import cql.engine.execute.arithmetic;
 import cql.engine.execute.functions;
@@ -30,6 +29,7 @@ import cql.engine.storage.rows;
 import cql.engine.execute.generated_tables;
 import cql.engine.storage.clustering_compare;
 import cql.engine.storage.row_store;
+import cql.language.statements;
 import cql.language.types;
 
 using namespace cql::column_types;
@@ -71,27 +71,28 @@ namespace cql::engine {
     };
 
     struct SelectPipeline {
-        const schema::Table*       table;
-        const planner::SelectPlan* plan;
-        EvalContext                ctx;
-        SelectOutput               output;
-        bool                       reads_values; // false when rows are only counted
-        DynamicArray<U8>           uses;         // per table column; see `slot_uses`
-        bool                       reads_static; // whether any of them is in the static blob
-        U64                        limit;        // rows (or groups) this page may still return under LIMIT
-        U64                        per_partition_limit;
-        U64                        page_size;
-        S64                        now_unix_ms;
-        RowSink                    sink;
-        U64                        accepted        = 0;
-        Optional<Failure>          error           = {};
-        DynamicArray<ColumnValue>  projected       = {};
-        DynamicArray<ResultValue>  streamed        = {};
-        DynamicArray<SortedRow>    sorted          = {};
-        Group                      group           = {};
-        DynamicArray<ColumnValue>  partition       = {}; // the partition key of the last row (or group) counted
-        U64                        partition_count = 0;
-        U64                        in_position     = 0; // the IN-list position of the partition being read
+        const schema::Table*           table;
+        const planner::SelectPlan*     plan;
+        const planner::BoundSelect*    bound;
+        const planner::ProjectionPlan* projection;
+        SelectOutput                   output;
+        bool                           reads_values; // false when rows are only counted
+        DynamicArray<U8>               uses;         // per table column; see `slot_uses`
+        bool                           reads_static; // whether any of them is in the static blob
+        U64                            limit;        // rows or groups left under LIMIT
+        U64                            per_partition_limit;
+        U64                            page_size;
+        S64                            now_unix_ms;
+        RowSink                        sink;
+        U64                            accepted        = 0;
+        Optional<Failure>              error           = {};
+        DynamicArray<ColumnValue>      projected       = {};
+        DynamicArray<ResultValue>      streamed        = {};
+        DynamicArray<SortedRow>        sorted          = {};
+        Group                          group           = {};
+        DynamicArray<ColumnValue>      partition       = {}; // of the last row or group counted
+        U64                            partition_count = 0;
+        U64                            in_position     = 0; // position in the partition key IN list
         // set when the page is full and rows may remain; `resume` is then where the next page starts
         bool       page_full = false;
         PageCursor resume    = {};
@@ -100,7 +101,7 @@ namespace cql::engine {
     // What the SELECT uses of each column, as SlotUse bits. A streamed output that is only a column
     // is sent as it is stored, so its value is decoded only if something else uses it.
     // @note nodes form trees: an output is not an operand of another node
-    static DynamicArray<U8> slot_uses(const schema::Table& tbl, const planner::SelectPlan& plan, bool limits_partitions, SelectOutput output) {
+    static DynamicArray<U8> slot_uses(const schema::Table& tbl, const planner::SelectPlan& plan, const planner::ProjectionPlan& projection, bool limits_partitions, SelectOutput output) {
         DynamicArray<U8> uses;
         resize(uses, tbl.cols.length);
         auto want = [&](const DynamicArray<U64>& slots) {
@@ -108,34 +109,18 @@ namespace cql::engine {
                 uses[slot] |= SLOT_VALUE;
             }
         };
-        auto want_named = [&](const ColumnName& column) {
-            if (Optional<U64> slot = schema::find_column(tbl, column.identifier)) {
-                uses[*slot] |= SLOT_VALUE;
-            }
-        };
-        for (U64 i = 0; i < plan.projection.nodes.length; i++) {
-            const auto& node = plan.projection.nodes[i];
+        for (U64 i = 0; i < projection.nodes.length; i++) {
+            const auto& node = projection.nodes[i];
             if (type_matches_tag<planner::SelectNode::Column>(node.value)) {
                 U64  slot  = get<planner::SelectNode::Column>(node.value).col_idx;
-                bool plain = output == SelectOutput::Stream && !type::is_multi_cell(tbl.cols[slot].type) && contains(plan.projection.outputs, U32(i));
+                bool plain = output == SelectOutput::Stream && !type::is_multi_cell(tbl.cols[slot].type) && contains(projection.outputs, U32(i));
                 uses[slot] |= plain ? SLOT_BODY : SLOT_VALUE;
             } else if (type_matches_tag<planner::SelectNode::CellMeta>(node.value)) {
                 uses[get<planner::SelectNode::CellMeta>(node.value).col_idx] |= SLOT_VALUE;
             }
         }
-        for (const auto& predicate : plan.predicates) {
-            visit(predicate.value, [&](const auto& relation) {
-                using T = RemoveCVRef<decltype(relation)>;
-                if constexpr (SameAs<T, WhereClause::TokenRelation>) {
-                    want(tbl.partition_key_col_indices);
-                } else if constexpr (SameAs<T, WhereClause::TupleExpressionRelation>) {
-                    for (const ColumnName& column : relation.columns) {
-                        want_named(column);
-                    }
-                } else {
-                    want_named(relation.column);
-                }
-            });
+        for (U64 filter : plan.rows.filters) {
+            want(plan.rows.relations[filter].columns);
         }
         want(plan.group_by);
         if (limits_partitions) {
@@ -167,7 +152,7 @@ namespace cql::engine {
             return (!bounds(from) || compare_typed_values(key, *from, key_type) >= 0) && (!bounds(to) || compare_typed_values(key, *to, key_type) <= 0);
         };
         if (is_map) {
-            const auto& map = get<DynamicMap<NestedColumnValue, NestedColumnValue>>(collection);
+            const auto& map = get<DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>(collection);
             if (!e.slice) {
                 for (const auto* entry : sorted_map_entries(map, key_type)) {
                     if (compare_typed_values(entry->first.value, *from, key_type) == 0) {
@@ -176,7 +161,7 @@ namespace cql::engine {
                 }
                 return Null{};
             }
-            DynamicMap<NestedColumnValue, NestedColumnValue> out{};
+            DynamicTaggedMap<NestedColumnValue, NestedColumnValue> out{};
             for (const auto* entry : sorted_map_entries(map, key_type)) {
                 if (in_range(entry->first.value)) {
                     insert(out, entry->first, entry->second);
@@ -184,7 +169,7 @@ namespace cql::engine {
             }
             return length(out) == 0 ? ColumnValue{Null{}} : ColumnValue{move(out)};
         }
-        const auto& set = get<DynamicSet<NestedColumnValue>>(collection);
+        const auto& set = get<DynamicTaggedSet<NestedColumnValue>>(collection);
         if (!e.slice) {
             for (const auto* element : sorted_set_elements(set, key_type)) {
                 if (compare_typed_values(element->value, *from, key_type) == 0) {
@@ -193,7 +178,7 @@ namespace cql::engine {
             }
             return Null{};
         }
-        DynamicSet<NestedColumnValue> out{};
+        DynamicTaggedSet<NestedColumnValue> out{};
         for (const auto* element : sorted_set_elements(set, key_type)) {
             if (in_range(element->value)) {
                 insert(out, *element);
@@ -219,7 +204,7 @@ namespace cql::engine {
     }
 
     static ColumnValue evaluate_node(SelectPipeline& p, U32 index, const cells::Row& row) {
-        const planner::SelectNode& node = p.plan->projection.nodes[index];
+        const planner::SelectNode& node = p.projection->nodes[index];
         return visit(node.value, [&](const auto& n) -> ColumnValue {
             using NT = RemoveCVRef<decltype(n)>;
             if constexpr (SameAs<NT, planner::SelectNode::Column>) {
@@ -267,7 +252,7 @@ namespace cql::engine {
                 if (!n.slice && type_matches_tag<Null>(from)) {
                     return Null{};
                 }
-                return element_of(base, p.plan->projection.nodes[n.base].type, n, n.from ? &from : nullptr, n.to ? &to : nullptr);
+                return element_of(base, p.projection->nodes[n.base].type, n, n.from ? &from : nullptr, n.to ? &to : nullptr);
             } else if constexpr (SameAs<NT, planner::SelectNode::Tuple>) {
                 DynamicArray<NestedColumnValue> elements;
                 for (U32 element : n.elements) {
@@ -292,7 +277,7 @@ namespace cql::engine {
     }
 
     static void project_row(SelectPipeline& p, const cells::Row& row, DynamicArray<ColumnValue>& out) {
-        const auto& outputs = p.plan->projection.outputs;
+        const auto& outputs = p.projection->outputs;
         resize(out, outputs.length);
         for (U64 i = 0; i < outputs.length; i++) {
             out[i] = evaluate_node(p, outputs[i], row);
@@ -301,11 +286,11 @@ namespace cql::engine {
 
     // sends a row without copying the values of outputs that are only a column
     static void stream_row(SelectPipeline& p, const StoredRow& stored) {
-        const auto& outputs = p.plan->projection.outputs;
+        const auto& outputs = p.projection->outputs;
         resize(p.projected, outputs.length);
         resize(p.streamed, outputs.length);
         for (U64 i = 0; i < outputs.length; i++) {
-            const auto& node = p.plan->projection.nodes[outputs[i]];
+            const auto& node = p.projection->nodes[outputs[i]];
             if (!type_matches_tag<planner::SelectNode::Column>(node.value)) {
                 p.projected[i] = evaluate_node(p, outputs[i], stored.row);
                 p.streamed[i]  = {.value = &p.projected[i]};
@@ -319,13 +304,13 @@ namespace cql::engine {
     }
 
     static bool passes_filter(const SelectPipeline& p, const cells::Row& row) {
-        if (p.plan->predicates.length == 0) {
-            return true;
+        const planner::RowPlan& rows = p.plan->rows;
+        for (U64 filter : rows.filters) {
+            if (!planner::passes(rows.relations[filter], p.bound->values[filter], *p.table, row.values)) {
+                return false;
+            }
         }
-        EvalContext ctx = p.ctx;
-        ctx.table       = p.table;
-        ctx.row_values  = row.values.ptr;
-        return evaluate_where(p.plan->predicates, ctx);
+        return true;
     }
 
     static bool same_values(
@@ -371,7 +356,7 @@ namespace cql::engine {
 
     static void reset_group(SelectPipeline& p) {
         clear(p.group.states);
-        resize(p.group.states, U64(p.plan->projection.aggregate_slots));
+        resize(p.group.states, U64(p.projection->aggregate_slots));
     }
 
     // sends the open group's row; false once the pipeline wants no more rows
@@ -385,14 +370,14 @@ namespace cql::engine {
     }
 
     static void aggregate_row(SelectPipeline& p, const cells::Row& row) {
-        for (const auto& node : p.plan->projection.nodes) {
+        for (const auto& node : p.projection->nodes) {
             if (!type_matches_tag<planner::SelectNode::AggregateCall>(node.value)) {
                 continue;
             }
             const auto& call = get<planner::SelectNode::AggregateCall>(node.value);
             ColumnValue arg  = call.arg ? evaluate_node(p, *call.arg, row) : ColumnValue{Null{}};
             functions::aggregate_add(
-                call.kind, call.arg ? p.plan->projection.nodes[*call.arg].type : node.type, p.group.states[call.slot],
+                call.kind, call.arg ? p.projection->nodes[*call.arg].type : node.type, p.group.states[call.slot],
                 arg
             );
         }
@@ -449,7 +434,7 @@ namespace cql::engine {
     static Ordering compare_sorted(
         const SelectPipeline& p, const DynamicArray<U8>& x_ck, U64 x_in, const DynamicArray<U8>& y_ck, U64 y_in
     ) {
-        bool     reverse = p.plan->locator.reverse_clustering;
+        bool     reverse = p.bound->locator.reverse_clustering;
         Ordering ord     = Ordering::Equal;
         // a partition's static row alone has no clustering key, which orders first
         if (x_ck.length == 0 && y_ck.length == 0) {
@@ -773,9 +758,9 @@ namespace cql::engine {
         DynamicArray<Keyed> keyed;
         reserve(keyed, rows.length);
         for (U64 i = 0; i < rows.length; i++) {
-            DynamicArray<Evaluated> clustering;
+            DynamicArray<ColumnValue> clustering;
             for (U64 ci : tbl.clustering_key_col_indices) {
-                push_back(clustering, Evaluated{rows[i][ci]});
+                push_back(clustering, rows[i][ci]);
             }
             push_back(keyed, Keyed{
                                  .partition  = key::encode_partition_key(tbl, {rows[i].ptr, rows[i].length}),
@@ -843,23 +828,6 @@ namespace cql::engine {
     }
 
     // ========================================================================
-    // result columns
-    // ========================================================================
-    // one column per output, labelled by its clause's alias when it has one
-    static DynamicArray<ResultColumn> result_columns(const Select& stmt, const planner::ProjectionPlan& projection) {
-        DynamicArray<ResultColumn> columns;
-        reserve(columns, projection.outputs.length);
-        for (U64 i = 0; i < projection.outputs.length; i++) {
-            bool has_alias = i < stmt.select.clauses.length && stmt.select.clauses[i].as.has_value();
-            push_back(columns, ResultColumn{
-                                   .name = has_alias ? AutoString8(*stmt.select.clauses[i].as) : projection.labels[i],
-                                   .type = projection.nodes[projection.outputs[i]].type,
-                               });
-        }
-        return columns;
-    }
-
-    // ========================================================================
     // statement
     // ========================================================================
     // SELECT JSON: each row as one text column, an object keyed by the selection's names
@@ -920,81 +888,48 @@ namespace cql::engine {
         return false;
     }
 
-    Optional<ResultMetadata> describe_select(const schema::Schema& schema, const Select& stmt, String8 current_keyspace) {
-        ResolvedTable resolved = resolve_table(schema, stmt.from, current_keyspace, Access::Read);
-        if (resolved.failure) {
+    Optional<ResultMetadata> result_metadata(const planner::SelectPlan& plan) {
+        if (!plan.projection) {
             return {};
         }
-        auto projection = planner::plan_projection(stmt.select, *resolved.table, EvalContext{});
-        if (!projection) {
-            return {};
-        }
-        ResultMetadata metadata{.keyspace = AutoString8(resolved.keyspace_name), .table = AutoString8(stmt.from.table_name), .columns = {}};
-        if (stmt.json) {
+        ResultMetadata metadata{.keyspace = plan.keyspace->name, .table = plan.table->name, .columns = {}};
+        if (plan.statement->json) {
             push_back(metadata.columns, JsonRows{}.json_column);
         } else {
-            metadata.columns = result_columns(stmt, *projection);
+            metadata.columns = plan.projection->columns;
         }
         return metadata;
     }
 
     coroutine::Task<ExecutionResult> execute_select(
         const LocalNode& node, const RecentTraces& traces, const schema::Schema& schema, pager::ReadHandle tx,
-        const Select& stmt, EvalContext ctx, String8 current_keyspace, RowSink sink, PageRequest page
+        const planner::SelectPlan& plan, EvalContext ctx, RowSink sink, PageRequest page
     ) {
         ZoneScopedN("engine::select");
-        ResolvedTable resolved = resolve_table(schema, stmt.from, current_keyspace, Access::Read);
-        if (resolved.failure) {
-            co_return move(*resolved.failure);
-        }
-        String8        ks_name = resolved.keyspace_name;
-        schema::Table* tbl     = resolved.table;
+        const Select&  stmt = *plan.statement;
+        schema::Table* tbl  = plan.table;
 
         JsonRows json_rows{.inner = sink};
         if (stmt.json) {
             sink = RowSink{.context = &json_rows, .begin = json_begin, .row = json_row, .warn = json_warn};
         }
-        U64 limit = MAX_U64;
-        if (type_matches_tag<S64>(stmt.limit.value)) {
-            if (get<S64>(stmt.limit.value) <= 0) {
-                co_return Failure{.kind = FailureKind::Invalid, .message = AutoString8("LIMIT must be strictly positive")};
-            }
-            limit = U64(get<S64>(stmt.limit.value));
+        auto bound = planner::bind_select(plan, ctx);
+        if (!bound) {
+            co_return invalid(move(bound.error()));
         }
-        U64 per_partition_limit = MAX_U64;
-        if (type_matches_tag<S64>(stmt.per_partition_limit.value)) {
-            if (get<S64>(stmt.per_partition_limit.value) <= 0) {
-                co_return Failure{.kind = FailureKind::Invalid, .message = "PER PARTITION LIMIT must be strictly positive"_as};
-            }
-            per_partition_limit = U64(get<S64>(stmt.per_partition_limit.value));
-        }
-
-        auto planned = planner::plan_select(stmt, *tbl, ctx);
-        if (!planned) {
-            co_return invalid(move(planned.error()));
-        }
-        const planner::SelectPlan& plan = *planned;
-        if (per_partition_limit != MAX_U64 && stmt.distinct) {
-            co_return Failure{.kind = FailureKind::Invalid, .message = "PER PARTITION LIMIT is not allowed with SELECT DISTINCT queries"_as};
-        }
-        if (per_partition_limit != MAX_U64 && plan.projection.is_aggregate && plan.group_by.length == 0) {
-            co_return Failure{.kind = FailureKind::Invalid, .message = "PER PARTITION LIMIT is not allowed with aggregate queries."_as};
-        }
-        const schema::Index* index = nullptr;
-        if (plan.locator.index_col_idx) {
-            index = schema::find_index(*tbl, *plan.locator.index_col_idx, plan.locator.index_kind);
-            if (index == nullptr) {
-                co_return server_error("secondary index not found");
-            }
-        }
-        SelectOutput output = SelectOutput::Stream;
-        if (plan.projection.is_aggregate || plan.group_by.length > 0) {
+        const RowLocator&              locator             = bound->locator;
+        const planner::ProjectionPlan& projection          = plan.projection ? *plan.projection : bound->projection;
+        const schema::Index*           index               = locator.index;
+        const U64                      limit               = bound->limit;
+        const U64                      per_partition_limit = bound->per_partition_limit;
+        SelectOutput                   output              = SelectOutput::Stream;
+        if (projection.is_aggregate || plan.group_by.length > 0) {
             output = SelectOutput::Aggregate;
-        } else if (stmt.order_by && plan.locator.partitions && plan.locator.partitions->length > 1 && index == nullptr) {
+        } else if (stmt.order_by && locator.partitions && locator.partitions->length > 1 && index == nullptr) {
             output = SelectOutput::Sorted;
         }
-        bool counts_rows_only = output == SelectOutput::Aggregate && plan.group_by.length == 0 && per_partition_limit == MAX_U64 && plan.predicates.length == 0;
-        for (const auto& n : plan.projection.nodes) {
+        bool counts_rows_only = output == SelectOutput::Aggregate && plan.group_by.length == 0 && per_partition_limit == MAX_U64 && plan.rows.filters.length == 0;
+        for (const auto& n : projection.nodes) {
             using Call = planner::SelectNode::AggregateCall;
             counts_rows_only &= type_matches_tag<Call>(n.value) && get<Call>(n.value).kind == functions::Aggregate::CountRows;
         }
@@ -1009,22 +944,22 @@ namespace cql::engine {
         Optional<PagingState> state;
         if (page.state.length > 0) {
             state = decode_paging_state(page.state);
-            if (!state || !cursor_fits(state->cursor, source, plan.locator) || state->returned >= limit) {
+            if (!state || !cursor_fits(state->cursor, source, locator) || state->returned >= limit) {
                 co_return invalid_paging_state();
             }
         }
 
-        DynamicArray<ResultColumn> columns = result_columns(stmt, plan.projection);
         sink.begin(sink.context, ResultSpec{
-                                     .keyspace = ks_name, .table = stmt.from.table_name, .columns = {columns.ptr, columns.length}
+                                     .keyspace = plan.keyspace->name, .table = tbl->name, .columns = {projection.columns.ptr, projection.columns.length}
         });
 
-        DynamicArray<U8> uses         = slot_uses(*tbl, plan, per_partition_limit != MAX_U64, output);
+        DynamicArray<U8> uses         = slot_uses(*tbl, plan, projection, per_partition_limit != MAX_U64, output);
         bool             reads_static = uses_static_blob(*tbl, uses);
         SelectPipeline   p{
               .table               = tbl,
               .plan                = &plan,
-              .ctx                 = ctx,
+              .bound               = &*bound,
+              .projection          = &projection,
               .output              = output,
               .reads_values        = !counts_rows_only,
               .uses                = move(uses),
@@ -1047,11 +982,11 @@ namespace cql::engine {
         bool              distinct = stmt.distinct;
         StoredRow         row;
         if (tbl->generated) {
-            scan_generated(generate_rows(node, traces, schema, *tbl), plan.locator, distinct, cursor, p, row);
+            scan_generated(generate_rows(node, traces, schema, *tbl), locator, distinct, cursor, p, row);
         } else if (index != nullptr) {
-            co_await scan_index(tx, tbl, *index, plan.locator, cursor, p, row);
+            co_await scan_index(tx, tbl, *index, locator, cursor, p, row);
         } else {
-            co_await scan_table(tx, tbl, plan.locator, distinct, cursor, p, row);
+            co_await scan_table(tx, tbl, locator, distinct, cursor, p, row);
         }
         U64 count = finish(p, state && source == PageCursor::Source::Sorted ? &state->cursor : nullptr);
         if (p.error) {
@@ -1061,12 +996,8 @@ namespace cql::engine {
         if (p.page_full) {
             PagingState next{.returned = (state ? state->returned : 0) + count, .partition_count = 0, .counted_partition = {}, .cursor = move(p.resume)};
             if (per_partition_limit != MAX_U64 && p.partition.length > 0) {
-                DynamicArray<Evaluated> pk;
-                for (ColumnValue& v : p.partition) {
-                    push_back(pk, Evaluated{move(v)});
-                }
                 next.partition_count   = p.partition_count;
-                next.counted_partition = key::encode_partition_key_from_evals(*tbl, {pk.ptr, pk.length});
+                next.counted_partition = key::encode_partition_key_columns(*tbl, p.partition);
             }
             rows.paging_state = encode_paging_state(next);
         }

@@ -418,10 +418,10 @@ namespace cql::native {
         rows.count_pos += encoded.length;
     }
 
-    void append_result_prepared(Frame& f, U64 id, const prepared::PreparedStatement& statement) {
+    void append_result_prepared(Frame& f, const prepared::PreparedStatement& statement) {
         const U8 version = f.conn->version;
         append_be_s32(f, result_codes::PREPARED);
-        append_id_bytes(f, id);
+        append_id_bytes(f, statement.id);
 
         if (version >= 5) {
             append_id_bytes(f, statement.result_metadata_id);
