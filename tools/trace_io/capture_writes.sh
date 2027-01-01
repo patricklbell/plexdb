@@ -1,21 +1,13 @@
 #!/bin/bash
-# Trace a small durable write workload: plexdb on a real filesystem under tracy-capture, driven by
-# cassandra-stress, while sampling the block device and per-thread CPU (user vs kernel).
-#
-# usage: tools/trace_io/durable_write.sh <build_dir> <out_dir> <db_dir> [server flags...]
-#   db_dir           must be on the storage under test (not tmpfs); it is wiped
-#   env TRACY_TOOLS  dir with tracy-capture and tracy-csvexport matching the build's tracy
-#   env DEV          block device backing db_dir (default: derived from db_dir)
-#   env OPS THREADS  cassandra-stress op count / client threads (default 20000 / 2)
-#   env STRESS       cassandra-stress command (default: write)
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 BUILD=$(realpath "$1"); OUT=$(realpath -m "$2"); DBDIR=$(realpath -m "$3"); shift 3
 : "${TRACY_TOOLS:?set TRACY_TOOLS}"
 OPS=${OPS:-20000}; THREADS=${THREADS:-2}; STRESS=${STRESS:-write}
 PORT=${PORT:-19042}; TPORT=${TRACY_PORT:-18086}
+uv sync --quiet --project "$HERE" --inexact
+SAMPLER="$HERE/.venv/bin/trace-io"
 rm -rf "$OUT" "$DBDIR"; mkdir -p "$OUT" "$DBDIR"
-# NOCOW=1: btrfs nodatacow for the db dir (no data CoW, checksums or compression; still durable)
 [ -n "${NOCOW:-}" ] && chattr +C "$DBDIR"
 [ "$(stat -f -c %T "$DBDIR")" = tmpfs ] && { echo "db_dir is on tmpfs: not durable" >&2; exit 1; }
 SRC=$(findmnt -n -o SOURCE -T "$DBDIR" | sed 's/\[.*//')
@@ -31,7 +23,7 @@ SP=$!
 CP=$!
 for _ in $(seq 100); do grep -q listening "$OUT/server.log" && break; sleep 0.1; done
 
-python3 "$HERE/disk_sample.py" "$DEV" "$OUT/disk.csv" 500 &
+"$SAMPLER" disk-sample "$DEV" "$OUT/disk.csv" &
 DSP=$!
 ( while kill -0 $SP 2>/dev/null; do echo "T $(date +%s%N)"; "$HERE/thread_cpu.sh" $SP; sleep 0.5; done ) > "$OUT/threads.txt" 2>/dev/null &
 TCP=$!

@@ -1,0 +1,17 @@
+[project]
+name = "trace_io"
+version = "0.1.0"
+description = "Capture and explain where plexdb spends time on file I/O"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+load = ["cassandra-driver>=3.29"]
+
+[project.scripts]
+trace-io = "trace_io.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
