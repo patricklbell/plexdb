@@ -66,8 +66,7 @@ page of each table and index, and the record slot of each column. Its key is
 
 The built-in keyspaces and tables are generated from `cql/codegen/builtin.json`, with
 Cassandra's table ids. Their roots are found through the directory entries `cql.storage`, `cql.format`
-(the stored layout, `schema::SCHEMA_FORMAT_VERSION`), `cql.timestamp` (a limit above every write
-timestamp handed out, where a restarted server continues) and `cql.builtin` (a hash of the built-in
+(the stored layout, `schema::SCHEMA_FORMAT_VERSION`) and `cql.builtin` (a hash of the built-in
 spec; when it changes the built-in rows are rewritten on open).
 
 A built-in table is either *stored* (a B-tree, like any user table) or *generated*

@@ -39,6 +39,7 @@ namespace plexdb::wal {
         x.add(&h.database_id, sizeof(h.database_id));
         x.add(&h.salt, sizeof(h.salt));
         x.add(&h.generation, sizeof(h.generation));
+        x.add(&h.timestamp, sizeof(h.timestamp));
         return x.hash();
     }
 
@@ -55,6 +56,7 @@ namespace plexdb::wal {
         x.add(&rh.group_seq, sizeof(rh.group_seq));
         x.add(&rh.frame_count, sizeof(rh.frame_count));
         x.add(&rh.flags, sizeof(rh.flags));
+        x.add(&rh.timestamp, sizeof(rh.timestamp));
         x.add(descriptors, rh.frame_count * sizeof(Descriptor));
         return x.hash();
     }
@@ -188,6 +190,7 @@ namespace plexdb::wal {
             .database_id = database_id,
             .salt        = next_salt(wal.file.u64[0]),
             .generation  = generation,
+            .timestamp   = 0,
             .checksum    = 0,
         };
         wal.header.checksum = header_checksum(wal.header);
@@ -239,6 +242,7 @@ namespace plexdb::wal {
         wal.header          = copies[slot];
         wal.header_slot     = slot;
         wal.capacity_blocks = file_bytes / page_size;
+        wal.timestamp       = wal.header.timestamp;
         begin_generation(wal);
 
         DynamicArray<U8> buf;
@@ -274,6 +278,7 @@ namespace plexdb::wal {
                 committed_block = block;
                 committed_seq   = seq;
                 committed_count = frames;
+                wal.timestamp   = max(wal.timestamp, rh.timestamp);
             }
         }
         clear(wal.pending);
@@ -300,7 +305,7 @@ namespace plexdb::wal {
         co_await grow_to(wal, ctx, target);
     }
 
-    static coroutine::Task<> write_record(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> page_writes, bool commit) {
+    static coroutine::Task<> write_record(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> page_writes, bool commit, S64 timestamp) {
         assert_true(!os::is_zero_handle(wal.file), "wal: writing frames requires valid file handle");
         U64 page_size = wal.header.page_size;
         U64 n         = page_writes.length;
@@ -330,6 +335,7 @@ namespace plexdb::wal {
             .group_seq   = wal.group_seq,
             .frame_count = n,
             .flags       = commit ? RECORD_FLAG_COMMIT : 0,
+            .timestamp   = timestamp,
             .checksum    = 0,
         };
         rh.checksum = record_checksum(block, rh, descriptors);
@@ -352,17 +358,18 @@ namespace plexdb::wal {
         if (page_writes.length == 0) {
             co_return;
         }
-        co_await write_record(wal, ctx, page_writes, false);
+        co_await write_record(wal, ctx, page_writes, false, 0);
     }
 
-    coroutine::Task<> commit(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> page_writes) {
+    coroutine::Task<> commit(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> page_writes, S64 timestamp) {
         assert_true(page_writes.length > 0, "wal::commit: nothing to commit");
-        co_await write_record(wal, ctx, page_writes, true);
+        co_await write_record(wal, ctx, page_writes, true, timestamp);
         S64 sync_start = os::monotonic_us();
         co_await aio::file_sync(ctx, wal.file);
         plugin::stat(stat_sync_us, os::monotonic_us() - sync_start);
         ZoneScopedN("wal::index");
         wal.group_seq = wal.next_seq;
+        wal.timestamp = max(wal.timestamp, timestamp);
         for (auto& pair : wal.pending) {
             insert(wal.wal_index, pair.first, pair.second);
         }
@@ -378,12 +385,14 @@ namespace plexdb::wal {
         assert_true_always(frame_checksum(salt, ref.block, page_idx, data_out, page_size) == ref.checksum, "WAL frame checksum mismatch: a committed frame was damaged after it was written");
     }
 
-    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx, U64 generation) {
+    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx, U64 generation, S64 timestamp) {
         assert_true(!os::is_zero_handle(wal.file), "wal::reset requires valid file handle");
         assert_true(generation > wal.header.generation, "wal::reset: generations only increase");
         U64 used_blocks       = wal.end_block;
         wal.header.salt       = next_salt(wal.header.salt);
         wal.header.generation = generation;
+        wal.header.timestamp  = timestamp;
+        wal.timestamp         = timestamp;
         wal.header.checksum   = header_checksum(wal.header);
         co_await write_header_slot(wal, ctx, wal.header_slot ^ 1);
         begin_generation(wal);

@@ -223,13 +223,13 @@ int main(int argc, char* argv[]) {
         };
         aio::Worker      worker{io_poll};
         engine::Database database{
-            .pager           = &pager,
-            .schemas         = {},
-            .roles           = {},
-            .node            = {.address = *listen_address, .native_port = port},
-            .timestamp_clock = {},
-            .traces          = {},
-            .worker          = &worker,
+            .pager   = &pager,
+            .schemas = {},
+            .roles   = {},
+            .node    = {.address = *listen_address, .native_port = port},
+
+            .traces = {},
+            .worker = &worker,
         };
         prepared::PreparedCache prepared_statements;
 

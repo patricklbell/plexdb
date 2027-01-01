@@ -111,6 +111,7 @@ namespace plexdb::pager {
         U64                                base_seq     = 0; // newest commit at begin
         U64                                extent       = 0; // pages, as the transaction sees it
         U64                                saved_extent = 0; // restored on rollback
+        S64                                timestamp    = 0; // newest handed out, also before a restart; written with every commit
         DynamicTaggedMap<U64, PrivatePage> pages;
     };
 

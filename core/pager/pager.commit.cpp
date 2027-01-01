@@ -119,7 +119,7 @@ namespace plexdb::pager {
             {
                 ZoneScopedNC("wal::commit (write,fsync)", 0x4040C0);
                 ZoneValue(writes.length);
-                co_await wal::commit(wal, *storage.io, TArrayView<const wal::PageWrite>{writes.ptr, writes.length});
+                co_await wal::commit(wal, *storage.io, TArrayView<const wal::PageWrite>{writes.ptr, writes.length}, pager.writer.timestamp);
             }
             plugin::stat(stat_wal_bytes, wal.capacity_blocks * wal.header.page_size);
 

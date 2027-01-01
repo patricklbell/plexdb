@@ -456,7 +456,7 @@ PAGER_TEST_CASE("committed WAL replays after abrupt process exit", "[plexdb.page
         wal::PageWrite frame_write[1] = {
             {.page_idx = pidx, .data = buf.ptr}
         };
-        co_await wal::commit(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1});
+        co_await wal::commit(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1}, 0);
 
         os::process_exit(0);
     }
@@ -605,7 +605,7 @@ PAGER_TEST_CASE("SIGKILL after commit triggers WAL recovery", "[plexdb.pager.wal
         wal::PageWrite frame_write[1] = {
             {.page_idx = pidx, .data = buf.ptr}
         };
-        co_await wal::commit(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1});
+        co_await wal::commit(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1}, 0);
 
         os::signal_notify_safe(notifier);
         os::process_pause();
@@ -706,7 +706,7 @@ namespace {
         wal::PageWrite tx[1] = {
             {.page_idx = page_idx, .data = page}
         };
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx, 1});
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx, 1}, 0);
     }
 
     coroutine::Task<wal::LoadResult> wal_test_load(os::Handle wal_f, Wal& w) {
@@ -768,8 +768,8 @@ PAGER_TEST_CASE("WAL recovery replays committed transactions up to a torn frame"
         wal::PageWrite tx2[1] = {
             {.page_idx = pages.b, .data = page_b}
         };
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1});
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx2, 1});
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1}, 0);
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx2, 1}, 0);
     }
 
     SECTION("intact WAL replays both transactions") {
@@ -804,7 +804,7 @@ PAGER_TEST_CASE("WAL frames appended before a commit become durable with it", "[
             {.page_idx = pages.b, .data = page_b}
         };
         co_await wal::append_frames(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{first, 1});
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{last, 1});
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{last, 1}, 0);
     }
 
     co_await wal_test_require(db, wal_f, pages, 0xA2, 0xB2);
@@ -822,8 +822,8 @@ PAGER_TEST_CASE("WAL reset discards committed frames", "[plexdb.pager.wal]") {
         wal::PageWrite tx1[1] = {
             {.page_idx = pages.a, .data = page_a}
         };
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1});
-        co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1);
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1}, 0);
+        co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1, 0);
     }
 
     co_await wal_test_require(db, wal_f, pages, 0x0A, 0x0B);
@@ -901,7 +901,7 @@ PAGER_TEST_CASE("WAL header copies survive a torn reset and report a damaged cur
     {
         Wal w = co_await create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
         co_await wal_test_commit(w, 1, 0xA1);
-        co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1);
+        co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1, 0);
         REQUIRE(w.header_slot == 1);
     }
 
@@ -976,14 +976,14 @@ PAGER_TEST_CASE("WAL shrinks at a reset once a generation used little of what a 
     REQUIRE(file_blocks() == 128);
 
     // the burst's own generation used most of it: kept
-    co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1);
+    co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1, 0);
     REQUIRE(file_blocks() == 128);
 
     // a quiet generation uses 2 + 2 * 5 = 12 blocks: back to the smallest doubling holding 24
     for (U64 i = 0; i < 5; i++) {
         co_await wal_test_commit(w, 1, U8(i));
     }
-    co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1);
+    co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1, 0);
     REQUIRE(file_blocks() == 32);
     REQUIRE(w.capacity_blocks == 32);
 
@@ -2115,7 +2115,7 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
 
             auto reload_wal_index = [&]() {
                 clear(pager.storage.wals[pager.storage.active].wal_index);
-                run_test_task(wal::commit(pager.storage.wals[pager.storage.active], g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes.data(), n}));
+                run_test_task(wal::commit(pager.storage.wals[pager.storage.active], g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes.data(), n}, 0));
             };
 
             // Sequential one-write-at-a-time checkpoint, for comparison against
@@ -2130,7 +2130,7 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
                 }
                 os::file_resize_zero(pager.storage.db, pager.writer.extent * page_size);
                 co_await aio::file_sync(ctx, pager.storage.db);
-                co_await wal::reset(pager.storage.wals[pager.storage.active], ctx, pager.storage.wals[pager.storage.active].header.generation + 1);
+                co_await wal::reset(pager.storage.wals[pager.storage.active], ctx, pager.storage.wals[pager.storage.active].header.generation + 1, 0);
                 clear(pager.storage.wals[pager.storage.active].wal_index);
             };
 
@@ -2185,7 +2185,7 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
         {                 .page_idx = 6,  .data = page3},
         {.page_idx = pager::EXTENT_PAGE, .data = extent},
     };
-    co_await wal::commit(pager.storage.wals[pager.storage.active], storage.ctx, TArrayView<const wal::PageWrite>{writes, 4});
+    co_await wal::commit(pager.storage.wals[pager.storage.active], storage.ctx, TArrayView<const wal::PageWrite>{writes, 4}, 0);
     // @note pager.versions.pages stays empty, so every entry is uncached and
     // checkpoint must read them back from the WAL under concurrency.
 

@@ -96,13 +96,15 @@ namespace {
     // ========================================================================
     // states a life may find, oldest first, and the oldest acknowledged
     struct Promise {
-        DynamicArray<Stamps> states = {Stamps{}};
-        U64                  acked  = 0;
+        DynamicArray<Stamps> states    = {Stamps{}};
+        U64                  acked     = 0;
+        S64                  timestamp = 0; // of that one
     };
 
     struct Commit {
         Stamps stamps;
-        U64    acked_at = MAX_U64; // event count when acknowledged
+        U64    acked_at  = MAX_U64; // event count when acknowledged
+        S64    timestamp = 0;
     };
 
     struct Life {
@@ -163,7 +165,7 @@ namespace {
             co_await pager::abort(move(tx));
         } else if (end > 1) {
             U64 n = life->commits.length;
-            push_back(life->commits, Commit{.stamps = stamps});
+            push_back(life->commits, Commit{.stamps = stamps, .timestamp = pager::next_timestamp(tx)});
             co_await pager::commit(move(tx));
             life->commits[n].acked_at = life->io.history.events.length;
         }
@@ -230,13 +232,14 @@ namespace {
             known |= promise->states[n] == found;
         }
         assert_true_always(known, "recovery lost an answered commit, or left a state no commit did");
+        assert_true_always(p.writer.timestamp >= promise->timestamp, "recovery forgot the timestamp of an answered commit");
         for (const Stamps& state : promise->states) {
             for (U64 stamp : state) {
                 life->last_stamp = max(life->last_stamp, stamp);
             }
         }
         life->opened_at = life->io.history.events.length;
-        push_back(life->commits, Commit{.stamps = found, .acked_at = life->opened_at});
+        push_back(life->commits, Commit{.stamps = found, .acked_at = life->opened_at, .timestamp = p.writer.timestamp});
 
         if (w.writers > 0) {
             if (!has_slots) {
@@ -292,7 +295,8 @@ namespace {
         for (U64 n = 0; n < life.commits.length; n++) {
             push_back(promise.states, life.commits[n].stamps);
             if (life.commits[n].acked_at <= at) {
-                promise.acked = n;
+                promise.acked     = n;
+                promise.timestamp = life.commits[n].timestamp;
             }
         }
         return promise;
@@ -327,7 +331,7 @@ namespace {
 
     // a life on `left`, then one after power loss at each of its events; returns the error, or empty
     AutoString8 check_recovery(const SimDisk& left, const Workload& w, const Promise& promise, U64 depth, bool through_recovery, DynamicTaggedSet<U64>& seen) {
-        U64 key = hash_of(left) ^ hash(promise.acked * 2 + U64(through_recovery)) ^ hash(depth);
+        U64 key = hash_of(left) ^ hash(promise.acked * 2 + U64(through_recovery)) ^ hash(depth) ^ hash(~U64(promise.timestamp));
         if (!try_insert(seen, key)) {
             return {};
         }

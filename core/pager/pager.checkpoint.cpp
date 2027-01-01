@@ -146,7 +146,7 @@ namespace plexdb::pager {
         while (storage.reads_in_flight[segment] > 0) {
             co_await coroutine::wait(storage.read_waiters);
         }
-        co_await wal::reset(wal, *storage.io, next_generation(storage));
+        co_await wal::reset(wal, *storage.io, next_generation(storage), pager.writer.timestamp);
 
         state.in_progress        = false;
         pager.marks.checkpointed = snap;
