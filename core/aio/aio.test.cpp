@@ -6,6 +6,7 @@
 import plexdb.base;
 import plexdb.coroutine;
 import plexdb.os;
+import plexdb.os.uring;
 import plexdb.aio;
 import plexdb.dynamic.containers;
 import plexdb.test.io_backends;
@@ -114,6 +115,14 @@ TEST_CASE("file reads and writes larger than one operation are whole", "[plexdb.
     if (!ran) {
         SKIP("unavailable");
     }
+}
+
+TEST_CASE("an io_uring file ring runs enough operations at once to keep an SSD busy", "[plexdb.aio][directed]") {
+    if (!uring::get_ring_settings().available) {
+        SKIP("unavailable");
+    }
+    uring::Ring ring{uring::compute_file_queue_depth()};
+    CHECK(ring.queue_depth >= 128);
 }
 
 TEST_CASE("more syncs than the queue holds all complete", "[plexdb.aio][directed]") {
