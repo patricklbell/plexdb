@@ -61,6 +61,17 @@
 - CQL native protocol: v3/v4 responses are never LZ4-compressed (requests are decompressed).
 - CQL: server-side request timeouts (`read_request_timeout`, `write_request_timeout`). No request
   ever times out, so clients never see ReadTimeout or WriteTimeout.
+- CQL: let a client read a large result as of one moment (an extension to Cassandra's semantics).
+  Each page reads the newest data, so only a result that fits in one page is consistent.
+    - Opt in per query, e.g. through the protocol's custom payload, so drivers and other queries
+      behave as before.
+    - Either keep the snapshot open between pages, or stream the result from one snapshot as the
+      client takes it. Streaming needs no state between requests, but does not fit the
+      protocol's one response per request.
+    - A client may never ask for the next page: limit the snapshot's age and the memory its old
+      versions hold (`max_retained_version_bytes`), and fail the next page with a clear error once it
+      is gone. Never continue on a newer snapshot.
+    - Snapshots do not survive a restart, so a paging state must name the one it belongs to.
 - Avoid storing pager pointer per btree/blob
 - avoid allocation in iterator
 - COMPACT STORAGE: deprecated Cassandra 2.x wire format; currently accepted and ignored
