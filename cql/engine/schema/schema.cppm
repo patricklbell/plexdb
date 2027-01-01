@@ -145,9 +145,9 @@ export namespace cql::schema {
 
     // A keyspace's user-defined types. Column types point at their `udt`.
     struct UserTypes {
-        AutoString8                     keyspace;
-        DynamicDeque<UserType>          types; // stable addresses
-        DynamicMap<String8, type::UDT*> by_name;
+        AutoString8                           keyspace;
+        DynamicDeque<UserType>                types; // stable addresses
+        DynamicTaggedMap<String8, type::UDT*> by_name;
     };
 
     constexpr U16 NOT_BUILTIN = MAX_U16;
@@ -183,31 +183,31 @@ export namespace cql::schema {
         DynamicArray<U64>                                      static_col_indices;  // sorted alphabetically by name
         DynamicArray<U64>                                      regular_col_indices; // sorted alphabetically by name
         // Cassandra SELECT * ordering: partition, clustering, static (alphabetical), regular (alphabetical).
-        DynamicArray<U64>        select_star_col_indices;
-        DynamicArray<Index>      indexes;
-        DynamicMap<String8, U64> cols_by_name;
-        DynamicMap<String8, U64> indexes_by_name;
-        U64                      partition_page = 0;
-        U64                      deletions_page = 0;
-        TableOptions             options;
-        Shared<UserTypes>        types;
+        DynamicArray<U64>              select_star_col_indices;
+        DynamicArray<Index>            indexes;
+        DynamicTaggedMap<String8, U64> cols_by_name;
+        DynamicTaggedMap<String8, U64> indexes_by_name;
+        U64                            partition_page = 0;
+        U64                            deletions_page = 0;
+        TableOptions                   options;
+        Shared<UserTypes>              types;
     };
 
     struct Keyspace {
-        AutoString8                 name;
-        bool                        builtin    = false;
-        bool                        is_virtual = false;
-        SharedList<Table>           tbls;
-        DynamicMap<String8, Table*> tbls_by_name;
-        Shared<UserTypes>           types;
-        ReplicationClass            replication_class  = ReplicationClass::Unknown;
-        U64                         replication_factor = 0;
-        bool                        do_durable_writes  = false;
+        AutoString8                       name;
+        bool                              builtin    = false;
+        bool                              is_virtual = false;
+        SharedList<Table>                 tbls;
+        DynamicTaggedMap<String8, Table*> tbls_by_name;
+        Shared<UserTypes>                 types;
+        ReplicationClass                  replication_class  = ReplicationClass::Unknown;
+        U64                               replication_factor = 0;
+        bool                              do_durable_writes  = false;
     };
 
     struct Schema {
-        SharedList<Keyspace>           keyspaces;
-        DynamicMap<String8, Keyspace*> keyspaces_by_name;
+        SharedList<Keyspace>                 keyspaces;
+        DynamicTaggedMap<String8, Keyspace*> keyspaces_by_name;
         // @note in-memory schema epoch: monotonic counter bumped on every publish.
         U64 version = 0;
         // Changes with the stored schema; reported as Cassandra's schema version.

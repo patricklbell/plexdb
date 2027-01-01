@@ -5,6 +5,7 @@ import plexdb.expected;
 import plexdb.tagged_union;
 
 import cql.column_types;
+import cql.engine.execute.evaluator;
 import cql.engine.plan.values;
 import cql.language.term_text;
 import cql.language.types;
@@ -28,71 +29,6 @@ namespace cql::planner {
 
     static AutoString8 undefined_column(const ColumnName& name) {
         return "Undefined column name "_as + name.identifier;
-    }
-
-    // ========================================================================
-    // unset values
-    //   Unset leaves a column unchanged where one is assigned, so it means nothing in a condition
-    // ========================================================================
-    static bool contains_unset(const Term& term, const EvalContext& ctx);
-
-    static bool contains_unset(const DynamicArray<Term>& terms, const EvalContext& ctx) {
-        for (const Term& term : terms) {
-            if (contains_unset(term, ctx)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    static bool contains_unset(const Term& term, const EvalContext& ctx) {
-        return visit(term.value, [&](const auto& v) -> bool {
-            using T = RemoveCVRef<decltype(v)>;
-            if constexpr (SameAs<T, BindMarker> || SameAs<T, Literal>) {
-                return is_unset(evaluate(term, ctx));
-            } else if constexpr (SameAs<T, ListOrVectorLiteral> || SameAs<T, TupleLiteral>) {
-                return contains_unset(v.elements, ctx);
-            } else if constexpr (SameAs<T, SetLiteral>) {
-                return contains_unset(v.keys, ctx);
-            } else if constexpr (SameAs<T, MapLiteral>) {
-                for (const auto& entry : v.key_values) {
-                    if (contains_unset(entry.first, ctx) || contains_unset(entry.second, ctx)) {
-                        return true;
-                    }
-                }
-                return false;
-            } else if constexpr (SameAs<T, FunctionCall>) {
-                return contains_unset(v.arguments, ctx);
-            } else {
-                return false;
-            }
-        });
-    }
-
-    static Optional<AutoString8> unset_error(const WhereClause::Relation& relation, const schema::Table& tbl, const EvalContext& ctx) {
-        bool unset = visit(relation.value, [&](const auto& r) -> bool {
-            using T = RemoveCVRef<decltype(r)>;
-            if constexpr (SameAs<T, TupleRelation>) {
-                return contains_unset(r.values, ctx);
-            } else if constexpr (SameAs<T, SubscriptRelation>) {
-                return contains_unset(r.subscript, ctx) || contains_unset(r.value, ctx);
-            } else {
-                return contains_unset(r.value, ctx);
-            }
-        });
-        if (!unset) {
-            return {};
-        }
-        if (type_matches_tag<ColumnRelation>(relation.value)) {
-            const auto&   r  = get<ColumnRelation>(relation.value);
-            Optional<U64> ci = schema::find_column(tbl, r.column.identifier);
-            if (ci && r.operator_ != Operator::in) {
-                if (Optional<AutoString8> error = nested_literal_error(evaluate(r.value, ctx), tbl.cols[*ci].type, ctx)) {
-                    return error;
-                }
-            }
-        }
-        return "Invalid unset value in where clause"_as;
     }
 
     // ========================================================================
@@ -163,14 +99,6 @@ namespace cql::planner {
     // ========================================================================
     // single relations
     // ========================================================================
-    static Optional<AutoString8> compared_value_error(const Evaluated& value, const schema::Column& col, const EvalContext& ctx) {
-        auto resolved = resolve_value(value, col.name, col.type, ctx);
-        if (!resolved) {
-            return move(resolved.error());
-        }
-        return col.key_kind != schema::KeyKind::None ? key_value_error(col, *resolved) : Optional<AutoString8>{};
-    }
-
     static Optional<AutoString8> operator_error(Operator op, const schema::Column& col) {
         switch (op) {
             case Operator::is_not:
@@ -190,46 +118,28 @@ namespace cql::planner {
         return {};
     }
 
+    static bool compares_values(Operator op) {
+        return op == Operator::eq || op == Operator::in || is_inequality(op);
+    }
+
+    static AutoString8 joined_names(const DynamicArray<ColumnName>& columns) {
+        DynamicArray<AutoString8> names;
+        for (const ColumnName& column : columns) {
+            push_back(names, column.identifier);
+        }
+        return join(names, ", ");
+    }
+
     static AutoString8 inequality_unsupported(AutoString8 left, const Term& right) {
         return "Unsupported \"!=\" relation: "_as + left + " != " + term_text(right);
     }
 
-    static Optional<AutoString8> relation_error(const ColumnRelation& r, const schema::Table& tbl, const EvalContext& ctx) {
+    static Optional<AutoString8> relation_error(const ColumnRelation& r, const schema::Table& tbl) {
         const schema::Column& col = tbl.cols[*schema::find_column(tbl, r.column.identifier)];
-        if (r.operator_ == Operator::ne) {
-            return inequality_unsupported(col.name, r.value);
-        }
-        if (Optional<AutoString8> error = operator_error(r.operator_, col)) {
-            return error;
-        }
-        Evaluated value = evaluate(r.value, ctx);
-        if (r.operator_ == Operator::contains || r.operator_ == Operator::contains_key) {
-            auto element = resolve_value(value, col.name, *type::contained_type(col.type, r.operator_ == Operator::contains_key), ctx);
-            return element ? Optional<AutoString8>{} : move(element.error());
-        }
-        if (r.operator_ != Operator::in) {
-            return compared_value_error(value, col, ctx);
-        }
-        const DynamicArray<Term>* elements = nullptr;
-        if (type_matches_tag<TupleLiteral>(value.value)) {
-            elements = &get<TupleLiteral>(value.value).elements;
-        } else if (type_matches_tag<ListOrVectorLiteral>(value.value)) {
-            elements = &get<ListOrVectorLiteral>(value.value).elements;
-        }
-        for (U64 i = 0; elements != nullptr && i < elements->length; i++) {
-            Evaluated element = evaluate((*elements)[i], ctx);
-            // @note a null in an IN list matches nothing
-            if (is_null(element)) {
-                continue;
-            }
-            if (Optional<AutoString8> error = compared_value_error(element, col, ctx)) {
-                return error;
-            }
-        }
-        return {};
+        return r.operator_ == Operator::ne ? Optional<AutoString8>{inequality_unsupported(col.name, r.value)} : operator_error(r.operator_, col);
     }
 
-    static Optional<AutoString8> relation_error(const TupleRelation& r, const schema::Table& tbl, const EvalContext& ctx) {
+    static Optional<AutoString8> relation_error(const TupleRelation& r, const schema::Table& tbl) {
         Optional<U64> previous;
         for (const ColumnName& column : r.columns) {
             U64 position = *key_position(tbl, tbl.clustering_key_col_indices, column.identifier);
@@ -238,51 +148,18 @@ namespace cql::planner {
             }
             previous = position;
         }
-        auto element_error = [&](const Term& term, U64 i) {
-            return compared_value_error(evaluate(term, ctx), tbl.cols[*schema::find_column(tbl, r.columns[i].identifier)], ctx);
-        };
-        auto length_error = [&](U64 length) {
-            return "Expected "_as + to_str(r.columns.length) + " elements in value tuple, but got " + to_str(length);
-        };
-        if (r.operator_ != Operator::in) {
-            if (!tuple_rhs_is_compatible(r)) {
-                bool tuple = r.values.length == 1 && type_matches_tag<TupleLiteral>(r.values[0].value);
-                return length_error(tuple ? get<TupleLiteral>(r.values[0].value).elements.length : r.values.length);
-            }
-            for (U64 i = 0; i < r.columns.length; i++) {
-                if (Optional<AutoString8> error = element_error(tuple_value_at(r, i), i)) {
-                    return error;
-                }
-            }
-            return {};
+        if (r.operator_ == Operator::ne) {
+            return inequality_unsupported("("_as + joined_names(r.columns) + ")", r.values.length == 1 ? r.values[0] : Term{.value = TupleLiteral{.elements = r.values}});
         }
-        for (const Term& value : r.values) {
-            if (!type_matches_tag<TupleLiteral>(value.value)) {
-                if (Optional<AutoString8> error = r.columns.length == 1 ? element_error(value, 0) : length_error(1)) {
-                    return error;
-                }
-                continue;
-            }
-            const DynamicArray<Term>& elements = get<TupleLiteral>(value.value).elements;
-            if (elements.length != r.columns.length) {
-                return length_error(elements.length);
-            }
-            for (U64 i = 0; i < elements.length; i++) {
-                if (Optional<AutoString8> error = element_error(elements[i], i)) {
-                    return error;
-                }
-            }
-        }
-        return {};
+        return compares_values(r.operator_) ? Optional<AutoString8>{} : AutoString8(operator_text(r.operator_)) + " cannot be used for Multi-column relations";
     }
 
     // the right side of a token relation: a bigint, or token(...) of a value for each partition
     // key column
-    static Optional<AutoString8> token_value_error(const Term& value, const schema::Table& tbl, const EvalContext& ctx) {
+    static Optional<AutoString8> token_value_error(const Term& value, const schema::Table& tbl) {
         const DynamicArray<U64>& key = tbl.partition_key_col_indices;
         if (!type_matches_tag<FunctionCall>(value.value) || get<FunctionCall>(value.value).identifier != "token") {
-            auto resolved = resolve_value(evaluate(value, ctx), "partition key token", type::create_basic(type::Basic::bigint), ctx);
-            return resolved ? Optional<AutoString8>{} : move(resolved.error());
+            return {};
         }
         const DynamicArray<Term>& arguments = get<FunctionCall>(value.value).arguments;
         if (arguments.length != key.length) {
@@ -290,7 +167,7 @@ namespace cql::planner {
         }
         for (U64 i = 0; i < key.length; i++) {
             const type::Type& type = tbl.cols[key[i]].type;
-            if (!resolve_value(evaluate(arguments[i], ctx), "token", type, ctx)) {
+            if (is_constant(arguments[i]) && !plan_value(arguments[i], "token"_as, type)) {
                 return "Type error: "_as + term_text(arguments[i]) + " cannot be passed as argument " + to_str(i) + " of function system.token of type " + to_str(type);
             }
         }
@@ -298,7 +175,7 @@ namespace cql::planner {
     }
 
     // token(...) names every partition key column, in order
-    static Optional<AutoString8> relation_error(const TokenRelation& r, const schema::Table& tbl, const EvalContext& ctx) {
+    static Optional<AutoString8> relation_error(const TokenRelation& r, const schema::Table& tbl) {
         const DynamicArray<U64>& key      = tbl.partition_key_col_indices;
         bool                     in_order = r.columns.length == key.length;
         for (U64 i = 0; i < r.columns.length; i++) {
@@ -309,7 +186,7 @@ namespace cql::planner {
             in_order = in_order && *position == i;
         }
         if (in_order) {
-            return r.operator_ == Operator::ne ? Optional<AutoString8>{inequality_unsupported("token()"_as, r.value)} : token_value_error(r.value, tbl, ctx);
+            return r.operator_ == Operator::ne ? Optional<AutoString8>{inequality_unsupported("token()"_as, r.value)} : token_value_error(r.value, tbl);
         }
         if (r.columns.length != key.length) {
             return "The token() function must be applied to all partition key components or none of them"_as;
@@ -321,7 +198,7 @@ namespace cql::planner {
         return "The token function arguments must be in the partition key order: "_as + names;
     }
 
-    static Optional<AutoString8> relation_error(const SubscriptRelation& r, const schema::Table& tbl, const EvalContext& ctx) {
+    static Optional<AutoString8> relation_error(const SubscriptRelation& r, const schema::Table& tbl) {
         const schema::Column& col = tbl.cols[*schema::find_column(tbl, r.column.identifier)];
         if (type_matches_tag<type::List>(col.type.value)) {
             return "Indexes on list entries (l[index] = value) are not currently supported."_as;
@@ -332,17 +209,10 @@ namespace cql::planner {
         if (r.operator_ == Operator::ne) {
             return inequality_unsupported(AutoString8(col.name) + "[" + term_text(r.subscript) + "]", r.value);
         }
-        const auto& map = get<type::Map>(col.type.value);
-        if (map.frozen) {
+        if (get<type::Map>(col.type.value).frozen) {
             return "Map-entry equality predicates on frozen map column "_as + col.name + " are not supported";
         }
-        if (auto key = resolve_value(evaluate(r.subscript, ctx), "key("_as + col.name + ")", map.key, ctx); !key) {
-            return move(key.error());
-        }
-        if (auto value = resolve_value(evaluate(r.value, ctx), "value("_as + col.name + ")", map.value, ctx); !value) {
-            return move(value.error());
-        }
-        return {};
+        return compares_values(r.operator_) ? Optional<AutoString8>{} : AutoString8(operator_text(r.operator_)) + " cannot be used for map entries";
     }
 
     static Optional<AutoString8> unknown_column_error(const WhereClause::Relation& relation, const schema::Table& tbl) {
@@ -365,43 +235,7 @@ namespace cql::planner {
         });
     }
 
-    static U64 listed_values(const WhereClause::Relation& relation, const schema::Table& tbl, const EvalContext& ctx) {
-        if (type_matches_tag<TupleRelation>(relation.value)) {
-            const auto& r = get<TupleRelation>(relation.value);
-            return r.operator_ == Operator::in ? r.values.length : 1;
-        }
-        if (!type_matches_tag<ColumnRelation>(relation.value)) {
-            return 1;
-        }
-        const auto& r = get<ColumnRelation>(relation.value);
-        if (r.operator_ != Operator::in || tbl.cols[*schema::find_column(tbl, r.column.identifier)].key_kind == schema::KeyKind::None) {
-            return 1;
-        }
-        Evaluated list = evaluate(r.value, ctx);
-        if (type_matches_tag<TupleLiteral>(list.value)) {
-            return get<TupleLiteral>(list.value).elements.length;
-        }
-        return type_matches_tag<ListOrVectorLiteral>(list.value) ? get<ListOrVectorLiteral>(list.value).elements.length : 0;
-    }
-
-    // @note every combination of the values of a primary key's IN lists is looked up
-    static Optional<AutoString8> combinations_error(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
-        U64 combinations = 1;
-        for (const auto& relation : where.relations) {
-            combinations *= max(listed_values(relation, tbl, ctx), U64(1));
-            if (combinations > MAX_IN_COMBINATIONS) {
-                return "The IN restrictions on the primary key select more than "_as + to_str(MAX_IN_COMBINATIONS) + " combinations of values";
-            }
-        }
-        return {};
-    }
-
-    static Optional<AutoString8> where_error(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
-        for (const auto& relation : where.relations) {
-            if (auto error = unset_error(relation, tbl, ctx)) {
-                return error;
-            }
-        }
+    static Optional<AutoString8> where_error(const WhereClause& where, const schema::Table& tbl) {
         for (const auto& relation : where.relations) {
             if (auto error = unknown_column_error(relation, tbl)) {
                 return error;
@@ -412,13 +246,13 @@ namespace cql::planner {
         }
         for (const auto& relation : where.relations) {
             Optional<AutoString8> error = visit(relation.value, [&](const auto& r) {
-                return relation_error(r, tbl, ctx);
+                return relation_error(r, tbl);
             });
             if (error) {
                 return error;
             }
         }
-        return combinations_error(where, tbl, ctx);
+        return {};
     }
 
     // ========================================================================
@@ -441,11 +275,11 @@ namespace cql::planner {
         return true;
     }
 
-    Optional<AutoString8> select_where_error(const Select& stmt, const schema::Table& tbl, const EvalContext& ctx) {
+    Optional<AutoString8> select_where_error(const Select& stmt, const schema::Table& tbl) {
         if (!stmt.where) {
             return {};
         }
-        if (auto error = where_error(*stmt.where, tbl, ctx)) {
+        if (auto error = where_error(*stmt.where, tbl)) {
             return error;
         }
         for (const auto& relation : stmt.where->relations) {
@@ -454,9 +288,6 @@ namespace cql::planner {
             }
             const auto&           r   = get<ColumnRelation>(relation.value);
             const schema::Column& col = tbl.cols[*schema::find_column(tbl, r.column.identifier)];
-            if (type::is_counter(col.type) && is_null(evaluate(r.value, ctx))) {
-                return "Invalid null value for counter increment/decrement"_as;
-            }
             // @note durations have no order, inside a collection, tuple or user type as well
             if (is_inequality(r.operator_) && type::contains_duration(col.type)) {
                 return "Slice restrictions are not supported on duration columns"_as;
@@ -468,8 +299,8 @@ namespace cql::planner {
         return {};
     }
 
-    Optional<AutoString8> mutation_where_error(const WhereClause& where, const schema::Table& tbl, const EvalContext& ctx) {
-        if (auto error = where_error(where, tbl, ctx)) {
+    Optional<AutoString8> mutation_where_error(const WhereClause& where, const schema::Table& tbl) {
+        if (auto error = where_error(where, tbl)) {
             return error;
         }
         for (const auto& relation : where.relations) {

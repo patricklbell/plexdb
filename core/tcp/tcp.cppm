@@ -1,3 +1,6 @@
+module;
+#include <coroutine>
+
 export module plexdb.tcp;
 
 import plexdb.os;
@@ -5,6 +8,7 @@ import plexdb.os.uring;
 import plexdb.aio;
 import plexdb.base;
 import plexdb.arena;
+import plexdb.coroutine;
 import plexdb.plugin;
 import plexdb.tagged_union;
 
@@ -42,6 +46,11 @@ export namespace plexdb::tcp {
             stats    = &get<SocketListenerState>(state).stats;
         }
     };
+
+    // serves until `stop`, then refuses new clients, fails every connection's receives and sends, and
+    // returns once their handlers have
+    // @precondition runs in an event loop with the server's consumer
+    coroutine::Task<> serve_until(TcpServer& server, coroutine::Event& stop);
 
     // @note relies on copy elision
     TcpServer create_tcp_server(

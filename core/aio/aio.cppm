@@ -71,6 +71,9 @@ export namespace plexdb::aio {
                 }
             };
             (on_block(consumers), ...);
+            if (coroutine::has_ready()) {
+                return true;
+            }
 
             events_view.cap = 0;
             {
@@ -94,26 +97,27 @@ export namespace plexdb::aio {
     // ========================================================================
     // File I/O
     // ========================================================================
+    // @invariant one that fails or is cut short stops the process as it completes (os::check_io)
     using FileReadFunctor  = AutoFunctor<coroutine::Task<>(os::Handle, Rng1U64 rng, void* out)>;
     using FileWriteFunctor = AutoFunctor<coroutine::Task<>(os::Handle, Rng1U64 rng, const void* in)>;
     using FileSyncFunctor  = AutoFunctor<coroutine::Task<>(os::Handle)>;
-    // @note resize and size are synchronous: they change or read file metadata only
-    using FileResizeFunctor = AutoFunctor<void(os::Handle, U64 byte_count)>;
-    using FileSizeFunctor   = AutoFunctor<U64(os::Handle)>;
+    using DelayFunctor     = AutoFunctor<coroutine::Task<>(U64 microseconds)>;
 
     struct FileIOContext {
-        FileReadFunctor   read;
-        FileWriteFunctor  write;
-        FileSyncFunctor   sync;
-        FileResizeFunctor resize; // zero-fills when growing
-        FileSizeFunctor   size;
+        FileReadFunctor  read;
+        FileWriteFunctor write;
+        FileSyncFunctor  sync;
+        // @optional
+        // @note at most one pending
+        DelayFunctor delay;
+
+        // @note no defaults: a backend that lacks an operation does not compile
+        FileIOContext(FileReadFunctor read, FileWriteFunctor write, FileSyncFunctor sync, DelayFunctor delay);
     };
 
     coroutine::Task<> file_read(FileIOContext& ctx, os::Handle file, Rng1U64 rng, void* out);
     coroutine::Task<> file_write(FileIOContext& ctx, os::Handle file, Rng1U64 rng, const void* in);
     coroutine::Task<> file_sync(FileIOContext& ctx, os::Handle file);
-    void              file_resize(FileIOContext& ctx, os::Handle file, U64 byte_count);
-    U64               file_size(FileIOContext& ctx, os::Handle file);
 
     Pair<FileIOContext, EventConsumer> create_aio_async_file_io_context(os::AIOContext* aio_ctx, arena::Arena& arena, os::Poll& poll);
     Pair<FileIOContext, EventConsumer> create_uring_async_file_io_context(uring::Ring* ring, arena::Arena& arena, os::Poll& poll);

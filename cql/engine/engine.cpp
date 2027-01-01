@@ -4,6 +4,7 @@ module;
 module cql.engine;
 
 import plexdb.aio.worker;
+import plexdb.expected;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.pager.types;
@@ -20,6 +21,7 @@ import cql.engine.execute.evaluator;
 import cql.engine.execute.name_resolution;
 import cql.engine.execute.select;
 import cql.engine.mutation;
+import cql.engine.mutation.using_parameters;
 import cql.engine.schema;
 import cql.engine.schema.store;
 import cql.language;
@@ -119,44 +121,101 @@ namespace cql::engine {
         }
     }
 
-    template<typename T>
-    static coroutine::Task<ExecutionResult> execute_read(
-        Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options
+    // the statement's plan if made for `schema`, otherwise a new one in `replanned`
+    static Expected<const StatementPlan*, Failure> current_plan(
+        const BoundStatement& bound, const schema::Schema& schema, String8 keyspace, Optional<StatementPlan>& replanned
     ) {
-        ReadSnapshot snapshot = co_await begin_read(database);
-        if (Optional<Failure> failure = authorize(snapshot, statement, keyspace, options.user)) {
-            co_return move(*failure);
+        if (bound.plan != nullptr && bound.plan->schema_version == schema.version) {
+            return bound.plan;
         }
-        const T&              stmt   = get<T>(statement.value);
-        const schema::Schema& schema = snapshot.schema.version->value;
-        if constexpr (SameAs<T, Describe>) {
-            co_return co_await execute_describe(database.node, schema, snapshot.tx.handle, stmt, keyspace, sink);
-        } else {
-            co_return co_await execute_select(
-                database.node, database.traces, schema, snapshot.tx.handle, stmt, EvalContext{}, keyspace, sink,
-                options.page
-            );
+        auto plan = plan_statement(schema, *bound.statement, keyspace);
+        if (!plan) {
+            return Unexpected<Failure>{move(plan.error())};
         }
+        replanned = move(*plan);
+        return &*replanned;
     }
 
-    template<typename T>
-    static coroutine::Task<ExecutionResult> execute_write(
-        Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options
+    static coroutine::Task<ExecutionResult> execute_read(
+        Database& database, BoundStatement bound, String8 keyspace, RowSink sink, RequestOptions options
+    ) {
+        ReadSnapshot snapshot = co_await begin_read(database);
+        if (Optional<Failure> failure = authorize(snapshot, *bound.statement, keyspace, options.user)) {
+            co_return move(*failure);
+        }
+        const schema::Schema& schema = snapshot.schema.version->value;
+        if (type_matches_tag<Describe>(bound.statement->value)) {
+            co_return co_await execute_describe(database.node, schema, snapshot.tx.handle, get<Describe>(bound.statement->value), keyspace, sink);
+        }
+        Optional<StatementPlan> replanned;
+        auto                    plan = current_plan(bound, schema, keyspace, replanned);
+        if (!plan) {
+            co_return move(plan.error());
+        }
+        co_return co_await execute_select(
+            database.node, database.traces, schema, snapshot.tx.handle, get<planner::SelectPlan>((*plan)->value),
+            EvalContext{.values = bound.values}, sink, options.page
+        );
+    }
+
+    // without `kind`, runs the only statement
+    static coroutine::Task<ExecutionResult> run_writes(
+        const schema::Schema& schema, pager::WriteHandle tx, Optional<Batch::Kind> kind,
+        TArrayView<const BoundStatement> statements, String8 keyspace, EvalContext ctx, WriteTime time, RowSink sink
+    ) {
+        DynamicArray<Optional<StatementPlan>> replanned;
+        DynamicArray<BatchedWrite>            batched;
+        resize(replanned, statements.length);
+        for (U64 i = 0; i < statements.length; i++) {
+            const BoundStatement& bound = statements.ptr[i];
+            auto                  plan  = current_plan(bound, schema, keyspace, replanned[i]);
+            if (!plan) {
+                co_return move(plan.error());
+            }
+            const auto& planned = (*plan)->value;
+            if (type_matches_tag<WritePlan>(planned)) {
+                push_back(batched, BatchedWrite{.plan = &get<WritePlan>(planned), .values = bound.values});
+            } else if (!kind && type_matches_tag<DynamicArray<WritePlan>>(planned)) {
+                for (const WritePlan& write : get<DynamicArray<WritePlan>>(planned)) {
+                    push_back(batched, BatchedWrite{.plan = &write, .values = bound.values});
+                }
+            } else {
+                co_return invalid("BATCH children must be INSERT, UPDATE, or DELETE"_as);
+            }
+        }
+        if (kind) {
+            const UsingParameters none;
+            co_return co_await execute_batch(tx, *kind, none, batched, ctx, time, sink);
+        }
+        const BoundStatement& bound = statements.ptr[0];
+        ctx.values                  = bound.values;
+        if (type_matches_tag<Batch>(bound.statement->value)) {
+            const Batch& batch = get<Batch>(bound.statement->value);
+            co_return co_await execute_batch(tx, batch.kind, batch.using_parameters, batched, ctx, time, sink);
+        }
+        co_return co_await execute_write(tx, *batched[0].plan, ctx, time, sink);
+    }
+
+    static coroutine::Task<ExecutionResult> execute_writes(
+        Database& database, Optional<Batch::Kind> kind, TArrayView<const BoundStatement> statements, String8 keyspace,
+        RowSink sink, RequestOptions options
     ) {
         WriteSnapshot snapshot = co_await begin_write(database);
-        if (Optional<Failure> failure = authorize(snapshot, statement, keyspace, options.user)) {
-            co_await pager::abort(move(snapshot.tx));
-            co_return move(*failure);
+        for (const BoundStatement& bound : statements) {
+            if (Optional<Failure> failure = authorize(snapshot, *bound.statement, keyspace, options.user)) {
+                co_await pager::abort(move(snapshot.tx));
+                co_return move(*failure);
+            }
         }
         // @note taken once the transaction begins, so server timestamps follow commit order
         WriteTime time{
-            .timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.timestamp_clock),
+            .timestamp_us = options.timestamp_us ? *options.timestamp_us : pager::next_timestamp(snapshot.tx),
             .now_ms       = S64(os::unix_ms_now()),
         };
         Optional<AutoString8> call_error;
-        ExecutionResult       result = co_await execute_mutation(
-            snapshot.schema.version->value, snapshot.tx.handle, EvalContext{.call_error = &call_error}, time, keyspace,
-            sink, get<T>(statement.value)
+        ExecutionResult       result = co_await run_writes(
+            snapshot.schema.version->value, snapshot.tx.handle, kind, statements, keyspace,
+            EvalContext{.call_error = &call_error}, time, sink
         );
         if (call_error && !type_matches_tag<Failure>(result)) {
             result = Failure{.kind = FailureKind::Invalid, .message = move(*call_error)};
@@ -211,7 +270,7 @@ namespace cql::engine {
         const schema::Schema&  current = snapshot.schema.version->value;
         pager::WriteHandle     tx      = snapshot.tx.handle;
         schema::store::Changes changes;
-        WriteTime              time{.timestamp_us = next_timestamp(database.timestamp_clock), .now_ms = S64(os::unix_ms_now())};
+        WriteTime              time{.timestamp_us = pager::next_timestamp(snapshot.tx), .now_ms = S64(os::unix_ms_now())};
         ExecutionResult        result = co_await execute_ddl(current, tx, time, keyspace, changes, stmt);
         if (type_matches_tag<Failure>(result)) {
             co_await pager::abort(move(snapshot.tx));
@@ -286,16 +345,23 @@ namespace cql::engine {
         }
     }
 
-    coroutine::Task<ExecutionResult> execute(Database& database, const Statement& statement, String8 keyspace, RowSink sink, RequestOptions options) {
-        co_return co_await visit(statement.value, [&database, &statement, keyspace, sink, options]<typename T>(const T& stmt) -> coroutine::Task<ExecutionResult> {
+    coroutine::Task<ExecutionResult> execute_batch(
+        Database& database, Batch::Kind kind, DynamicArray<BoundStatement> statements, String8 keyspace, RowSink sink, RequestOptions options
+    ) {
+        co_return co_await execute_writes(database, kind, {statements.ptr, statements.length}, keyspace, sink, options);
+    }
+
+    coroutine::Task<ExecutionResult> execute(Database& database, BoundStatement bound, String8 keyspace, RowSink sink, RequestOptions options) {
+        const Statement& statement = *bound.statement;
+        co_return co_await visit(statement.value, [&database, &bound, &statement, keyspace, sink, options]<typename T>(const T& stmt) -> coroutine::Task<ExecutionResult> {
             constexpr StatementAccess access = access_of<T>();
             if constexpr (access == StatementAccess::Session) {
                 SchemaPin schema = pin_durable(database);
                 co_return execute_use(schema.version->value, stmt);
             } else if constexpr (access == StatementAccess::Read) {
-                co_return co_await execute_read<T>(database, statement, keyspace, sink, options);
+                co_return co_await execute_read(database, bound, keyspace, sink, options);
             } else if constexpr (access == StatementAccess::Write) {
-                co_return co_await execute_write<T>(database, statement, keyspace, sink, options);
+                co_return co_await execute_writes(database, {}, {&bound, 1}, keyspace, sink, options);
             } else if constexpr (access == StatementAccess::SchemaChange) {
                 co_return co_await execute_schema_change<T>(database, statement, keyspace, options);
             } else {

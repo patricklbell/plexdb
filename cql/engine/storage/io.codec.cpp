@@ -126,9 +126,9 @@ namespace cql::io {
                 return false;
             } else if constexpr (SameAs<T, DynamicArray<NestedColumnValue>>) {
                 return type_matches_tag<type::List>(cdtype.value) || type_matches_tag<type::Vector>(cdtype.value) || type_matches_tag<type::Tuple>(cdtype.value) || type_matches_tag<type::UdtRef>(cdtype.value);
-            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedSet<NestedColumnValue>>) {
                 return type_matches_tag<type::Set>(cdtype.value);
-            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>) {
                 return type_matches_tag<type::Map>(cdtype.value);
             } else if constexpr (SameAs<T, Null>) {
                 return true;

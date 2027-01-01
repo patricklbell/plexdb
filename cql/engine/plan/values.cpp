@@ -5,7 +5,6 @@ import plexdb.tagged_union;
 
 import cql.engine.storage.io;
 import cql.language.column_value;
-import cql.language.statements;
 import cql.language.term_text;
 
 namespace cql::planner {
@@ -48,6 +47,60 @@ namespace cql::planner {
             return Unexpected<AutoString8>{"Invalid vector literal for "_as + name + " of type " + to_str(type)};
         }
         return Unexpected<AutoString8>{"Invalid value"_as + receiver};
+    }
+
+    static Expected<PlannedValue, AutoString8> plan_term(const auto& term, AutoString8 name, type::Type type) {
+        if (!is_constant(term)) {
+            return PlannedValue{.name = move(name), .type = move(type), .source = &term};
+        }
+        auto value = resolve_value(evaluate(term, EvalContext{}), name, type, EvalContext{});
+        if (!value) {
+            return Unexpected<AutoString8>{move(value.error())};
+        }
+        return PlannedValue{.name = move(name), .type = move(type), .source = move(*value)};
+    }
+
+    Expected<PlannedValue, AutoString8> plan_value(const Term& term, AutoString8 name, type::Type type) {
+        return plan_term(term, move(name), move(type));
+    }
+
+    Expected<PlannedValue, AutoString8> plan_value(const TermWithIdentifiers& term, AutoString8 name, type::Type type) {
+        return plan_term(term, move(name), move(type));
+    }
+
+    Expected<Optional<ColumnValue>, AutoString8> bind_value(const PlannedValue& value, const EvalContext& ctx) {
+        return visit(value.source, [&]<typename T>(const T& source) -> Expected<Optional<ColumnValue>, AutoString8> {
+            if constexpr (SameAs<T, ColumnValue>) {
+                return Optional<ColumnValue>{source};
+            } else {
+                Evaluated evaluated = evaluate(*source, ctx);
+                if (is_unset(evaluated)) {
+                    return Optional<ColumnValue>{};
+                }
+                auto resolved = resolve_value(evaluated, value.name, value.type, ctx);
+                if (!resolved) {
+                    return Unexpected<AutoString8>{move(resolved.error())};
+                }
+                return Optional<ColumnValue>{move(*resolved)};
+            }
+        });
+    }
+
+    Expected<Optional<S64>, AutoString8> bind_integer(const TaggedUnion<S64, BindMarker>& value, String8 name, const EvalContext& ctx) {
+        if (type_matches_tag<S64>(value)) {
+            return Optional<S64>{get<S64>(value)};
+        }
+        if (!type_matches_tag<BindMarker>(value)) {
+            return Optional<S64>{};
+        }
+        Evaluated bound = evaluate(Term{.value = get<BindMarker>(value)}, ctx);
+        if (is_unset(bound)) {
+            return Optional<S64>{};
+        }
+        if (!type_matches_tag<Literal>(bound.value) || !type_matches_tag<S64>(get<Literal>(bound.value).value)) {
+            return Unexpected<AutoString8>{"Invalid null value of "_as + name};
+        }
+        return Optional<S64>{get<S64>(get<Literal>(bound.value).value)};
     }
 
     Optional<AutoString8> type_hint_error(Optional<type::Basic> hint, const schema::Column& col) {

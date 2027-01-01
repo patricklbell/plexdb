@@ -25,21 +25,6 @@ namespace cql::key {
         io::write_column_value(out, cv, type);
     }
 
-    static void append_component(DynamicArray<U8>& out, const ColumnValue& cv, type::Basic dtype) {
-        append_component(out, cv, type::Type{dtype});
-    }
-
-    // @note bind markers are substituted before execution, so a literal needs no bindings to resolve
-    static ColumnValue eval_to_cv(const Evaluated& eval, const type::Type& type) {
-        Optional<ColumnValue> resolved = io::resolve_evaluated(eval, type, EvalContext{});
-        assert_true(resolved.has_value(), "key value does not resolve to its column type");
-        return move(*resolved);
-    }
-
-    static ColumnValue eval_to_cv(const Evaluated& eval, type::Basic dtype) {
-        return eval_to_cv(eval, type::Type{dtype});
-    }
-
     template<typename ComponentFn>
     static S64 hash_partition_components(ComponentFn&& emit_components) {
         token::Murmur3State state{};
@@ -55,70 +40,66 @@ namespace cql::key {
         return schema::make_clustering_key_policy(tbl).comparator(a, b);
     }
 
-    DynamicArray<U8> encode_clustering_prefix(const schema::Table& tbl, TArrayView<const Evaluated, U64> vals) {
-        assert_true(vals.length <= tbl.clustering_key_col_indices.length, "prefix length exceeds clustering key column count");
+    DynamicArray<U8> encode_clustering_prefix(const schema::Table& tbl, TArrayView<const ColumnValue, U64> values) {
+        assert_true(values.length <= tbl.clustering_key_col_indices.length, "prefix length exceeds clustering key column count");
         DynamicArray<U8> out;
-        for (U64 i = 0; i < vals.length; i++) {
-            U64                   col_idx = tbl.clustering_key_col_indices[i];
-            const schema::Column& col     = tbl.cols[col_idx];
-            append_component(out, eval_to_cv(vals[i], col.type), col.type);
+        for (U64 i = 0; i < values.length; i++) {
+            append_component(out, values[i], tbl.cols[tbl.clustering_key_col_indices[i]].type);
         }
         return out;
     }
 
-    DynamicArray<U8> encode_clustering(const schema::Table& tbl, TArrayView<const Evaluated, U64> clustering_vals) {
-        assert_true(clustering_vals.length == tbl.clustering_key_col_indices.length, "clustering val count must match clustering key column count");
-        return encode_clustering_prefix(tbl, clustering_vals);
+    DynamicArray<U8> encode_clustering(const schema::Table& tbl, TArrayView<const ColumnValue, U64> values) {
+        assert_true(values.length == tbl.clustering_key_col_indices.length, "clustering value count must match clustering key column count");
+        return encode_clustering_prefix(tbl, values);
     }
 
-    DynamicArray<U8> encode_index_prefix_from_cv(const ColumnValue& cv, type::Basic dtype) {
+    DynamicArray<U8> encode_index_prefix(const ColumnValue& value, const type::Type& type) {
         DynamicArray<U8> out;
-        append_component(out, cv, dtype);
+        append_component(out, value, type);
         return out;
     }
 
-    DynamicArray<U8> encode_index_prefix(const Evaluated& val, type::Basic dtype) {
-        return encode_index_prefix_from_cv(eval_to_cv(val, dtype), dtype);
-    }
-
-    DynamicArray<U8> encode_index_prefix_from_cv(const ColumnValue& cv, const type::Type& type) {
-        DynamicArray<U8> out;
-        append_component(out, cv, type);
+    DynamicArray<U8> encode_index_prefix_entries(const ColumnValue& key, const type::Type& key_type, const ColumnValue& value, const type::Type& value_type) {
+        DynamicArray<U8> out = encode_index_prefix(key, key_type);
+        append_component(out, value, value_type);
         return out;
     }
 
-    DynamicArray<U8> encode_index_prefix(const Evaluated& val, const type::Type& type) {
-        return encode_index_prefix_from_cv(eval_to_cv(val, type), type);
+    // `value_at`: value by position in the key
+    static S64 partition_token(const schema::Table& tbl, auto&& value_at) {
+        bool composite = tbl.partition_key_col_indices.length > 1;
+        return hash_partition_components([&](io::Writer w) {
+            for (U64 i = 0; i < tbl.partition_key_col_indices.length; i++) {
+                token::write_component(w, value_at(i), tbl.cols[tbl.partition_key_col_indices[i]].type, composite);
+            }
+        });
     }
 
-    DynamicArray<U8> encode_index_prefix_entries(const Evaluated& key_val, type::Basic key_dtype, const Evaluated& val_val, type::Basic val_dtype) {
-        DynamicArray<U8> out;
-        append_component(out, eval_to_cv(key_val, key_dtype), key_dtype);
-        append_component(out, eval_to_cv(val_val, val_dtype), val_dtype);
+    static DynamicArray<U8> encode_partition_key_with(const schema::Table& tbl, auto&& value_at) {
+        DynamicArray<U8> out = encode_token_prefix(partition_token(tbl, value_at));
+        for (U64 i = 0; i < tbl.partition_key_col_indices.length; i++) {
+            append_component(out, value_at(i), tbl.cols[tbl.partition_key_col_indices[i]].type);
+        }
         return out;
+    }
+
+    S64 compute_partition_token(const schema::Table& tbl, TArrayView<const ColumnValue, U64> row_values) {
+        return partition_token(tbl, [&](U64 i) -> const ColumnValue& { return row_values[tbl.partition_key_col_indices[i]]; });
     }
 
     DynamicArray<U8> encode_partition_key(const schema::Table& tbl, TArrayView<const ColumnValue, U64> row_values) {
-        DynamicArray<U8> out = encode_token_prefix(compute_partition_token(tbl, row_values));
-        for (U64 pk_ci : tbl.partition_key_col_indices) {
-            assert_true(pk_ci < row_values.length, "partition column index out of range");
-            append_component(out, row_values[pk_ci], tbl.cols[pk_ci].type);
-        }
-        return out;
+        return encode_partition_key_with(tbl, [&](U64 i) -> const ColumnValue& { return row_values[tbl.partition_key_col_indices[i]]; });
     }
 
-    DynamicArray<U8> encode_partition_key_from_evals(const schema::Table& tbl, TArrayView<const Evaluated, U64> evals) {
-        DynamicArray<U8> out = encode_token_prefix(compute_partition_token_from_evals(tbl, evals));
-        for (U64 i = 0; i < evals.length; i++) {
-            const type::Type& type = tbl.cols[tbl.partition_key_col_indices[i]].type;
-            append_component(out, eval_to_cv(evals[i], type), type);
-        }
-        return out;
+    DynamicArray<U8> encode_partition_key_columns(const schema::Table& tbl, TArrayView<const ColumnValue, U64> key_values) {
+        assert_true(key_values.length == tbl.partition_key_col_indices.length, "a partition key has a value for each of its columns");
+        return encode_partition_key_with(tbl, [&](U64 i) -> const ColumnValue& { return key_values[i]; });
     }
 
     DynamicArray<U8> encode_token_prefix(S64 token) {
         DynamicArray<U8> out;
-        append_component(out, ColumnValue{token}, type::Basic::bigint);
+        append_component(out, ColumnValue{token}, type::create_basic(type::Basic::bigint));
         return out;
     }
 
@@ -141,27 +122,6 @@ namespace cql::key {
             pos = U16(pos + codec::stored_size(key_view.ptr + pos, idx.key_specs[i].type));
         }
         return pos;
-    }
-
-    S64 compute_partition_token(const schema::Table& tbl, TArrayView<const ColumnValue, U64> row_values) {
-        bool composite = tbl.partition_key_col_indices.length > 1;
-        return hash_partition_components([&](io::Writer w) {
-            for (U64 pk_ci : tbl.partition_key_col_indices) {
-                assert_true(pk_ci < row_values.length, "partition column index out of range");
-                token::write_component(w, row_values[pk_ci], tbl.cols[pk_ci].type, composite);
-            }
-        });
-    }
-
-    S64 compute_partition_token_from_evals(const schema::Table& tbl, TArrayView<const Evaluated, U64> evals) {
-        assert_true(evals.length == tbl.partition_key_col_indices.length, "token(...) arity must match partition key column count");
-        bool composite = tbl.partition_key_col_indices.length > 1;
-        return hash_partition_components([&](io::Writer w) {
-            for (U64 i = 0; i < evals.length; i++) {
-                const type::Type& type = tbl.cols[tbl.partition_key_col_indices[i]].type;
-                token::write_component(w, eval_to_cv(evals[i], type), type, composite);
-            }
-        });
     }
 
     static DynamicArray<ColumnValue> decode_components(const schema::Table& tbl, const DynamicArray<U64>& col_indices, TArrayView<const U8, U16> key_bytes, U16 pos) {

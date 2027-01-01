@@ -9,21 +9,17 @@ using namespace plexdb;
 using namespace cql;
 using namespace cql::column_types;
 
-// @note DynamicSet/DynamicMap (core/dynamic/containers.cppm) are hash-bucketed with
-// load-triggered rehashing, so two instances holding identical elements can have different
-// slots.length and therefore iterate in different orders. NestedColumnValue equality/hash for the
-// Set/Map arms must not depend on that iteration order.
-TEST_CASE("NestedColumnValue set equality and hash are independent of bucket layout", "[cql.language.column_value]") {
-    DynamicSet<NestedColumnValue> a{};
+// @note sets and maps iterate in insertion order
+TEST_CASE("NestedColumnValue set equality and hash are independent of insertion order", "[cql.language.column_value]") {
+    DynamicTaggedSet<NestedColumnValue> a{};
     insert(a, NestedColumnValue{ColumnValue{S64(1)}});
     insert(a, NestedColumnValue{ColumnValue{S64(2)}});
     insert(a, NestedColumnValue{ColumnValue{S64(3)}});
 
-    DynamicSet<NestedColumnValue> b{};
+    DynamicTaggedSet<NestedColumnValue> b{};
     insert(b, NestedColumnValue{ColumnValue{S64(3)}});
     insert(b, NestedColumnValue{ColumnValue{S64(1)}});
     insert(b, NestedColumnValue{ColumnValue{S64(2)}});
-    rehash(b, 17_u64); // force a different bucket layout than a's default slot count
 
     NestedColumnValue va{ColumnValue{move(a)}};
     NestedColumnValue vb{ColumnValue{move(b)}};
@@ -32,15 +28,14 @@ TEST_CASE("NestedColumnValue set equality and hash are independent of bucket lay
     REQUIRE(hash(va) == hash(vb));
 }
 
-TEST_CASE("NestedColumnValue map equality and hash are independent of bucket layout", "[cql.language.column_value]") {
-    DynamicMap<NestedColumnValue, NestedColumnValue> a{};
+TEST_CASE("NestedColumnValue map equality and hash are independent of insertion order", "[cql.language.column_value]") {
+    DynamicTaggedMap<NestedColumnValue, NestedColumnValue> a{};
     insert(a, NestedColumnValue{ColumnValue{AutoString8("k1")}}, NestedColumnValue{ColumnValue{S64(1)}});
     insert(a, NestedColumnValue{ColumnValue{AutoString8("k2")}}, NestedColumnValue{ColumnValue{S64(2)}});
 
-    DynamicMap<NestedColumnValue, NestedColumnValue> b{};
+    DynamicTaggedMap<NestedColumnValue, NestedColumnValue> b{};
     insert(b, NestedColumnValue{ColumnValue{AutoString8("k2")}}, NestedColumnValue{ColumnValue{S64(2)}});
     insert(b, NestedColumnValue{ColumnValue{AutoString8("k1")}}, NestedColumnValue{ColumnValue{S64(1)}});
-    rehash(b, 23_u64);
 
     NestedColumnValue va{ColumnValue{move(a)}};
     NestedColumnValue vb{ColumnValue{move(b)}};
@@ -49,15 +44,14 @@ TEST_CASE("NestedColumnValue map equality and hash are independent of bucket lay
     REQUIRE(hash(va) == hash(vb));
 }
 
-TEST_CASE("NestedColumnValue set inequality still detected across bucket layouts", "[cql.language.column_value]") {
-    DynamicSet<NestedColumnValue> a{};
+TEST_CASE("NestedColumnValue set inequality still detected across insertion orders", "[cql.language.column_value]") {
+    DynamicTaggedSet<NestedColumnValue> a{};
     insert(a, NestedColumnValue{ColumnValue{S64(1)}});
     insert(a, NestedColumnValue{ColumnValue{S64(2)}});
 
-    DynamicSet<NestedColumnValue> b{};
-    insert(b, NestedColumnValue{ColumnValue{S64(1)}});
+    DynamicTaggedSet<NestedColumnValue> b{};
     insert(b, NestedColumnValue{ColumnValue{S64(3)}});
-    rehash(b, 17_u64);
+    insert(b, NestedColumnValue{ColumnValue{S64(1)}});
 
     NestedColumnValue va{ColumnValue{move(a)}};
     NestedColumnValue vb{ColumnValue{move(b)}};
