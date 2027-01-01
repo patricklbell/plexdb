@@ -304,3 +304,29 @@ TEST_CASE("a deleted counter does not come back", "[cql.engine][timestamps]") {
     exec(d, "UPDATE ks.c SET n = n + 1 WHERE k = 1 AND c = 0;");
     CHECK(select_text(d, "SELECT n FROM ks.c;") == "1");
 }
+
+TEST_CASE("server timestamps grow across a restart, even with the clock set back", "[cql.engine][timestamps]") {
+    constexpr S64 HOUR_US = 3'600'000'000;
+    Database      d;
+    create(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
+    d.storage.io.now_us += HOUR_US;
+
+    SECTION("after a write") {
+    }
+    SECTION("after the write that first needed a new limit failed") {
+        failure_of(d, "INSERT INTO ks.missing (k) VALUES (1);");
+        failure_of(d, "BEGIN BATCH INSERT INTO ks.t (k, v) VALUES (1, 1); INSERT INTO ks.missing (k) VALUES (2); APPLY BATCH;");
+    }
+    SECTION("after a write with a client's timestamp") {
+        exec(d, "INSERT INTO ks.t (k, v) VALUES (2, 2) USING TIMESTAMP 5;");
+    }
+
+    for (S64 v = 1; v <= 3; v++) {
+        exec(d, AutoString8("INSERT INTO ks.t (k, v) VALUES (1, ") + plexdb::to_str(v) + ");");
+        CHECK(select_text(d, "SELECT v FROM ks.t WHERE k = 1;") == plexdb::to_str(v));
+        d.storage.io.now_us -= HOUR_US / 4;
+        reopen(d);
+    }
+    exec(d, "DELETE FROM ks.t WHERE k = 1;");
+    CHECK(select_text(d, "SELECT v FROM ks.t WHERE k = 1;") == "");
+}

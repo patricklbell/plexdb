@@ -287,7 +287,7 @@ export namespace plexdb {
 
     template<typename T, U64 N>
     T& push_back(CappedArray<T, N>& array, const T& value) {
-        assert_true(array.cap < N, "array is full");
+        assert_true_always(array.cap < N, "array is full");
 
         array.values[array.cap] = value;
         array.cap++;
@@ -296,7 +296,7 @@ export namespace plexdb {
 
     template<typename T, U64 N, typename... Args>
     T& emplace_back(CappedArray<T, N>& array, Args&&... args) {
-        assert_true(array.cap < N, "array is full");
+        assert_true_always(array.cap < N, "array is full");
 
         array.values[array.cap] = T(forward<Args>(args)...);
         array.cap++;
@@ -800,10 +800,11 @@ export namespace plexdb {
         return it == map.end() ? nullptr : &it->second;
     }
 
-    // @note the key must not already be present
+    // @precondition the key is not present
     template<typename K, typename V, U64 C>
-    V& insert(MapFixedChained<K, V, C>& map, const K& key) {
-        assert_true(map.free_head != map.NONE, "fixed chained map is full");
+    V* insert(MapFixedChained<K, V, C>& map, const K& key) {
+        assert_true(find(map, key) == nullptr, "key is already present");
+        assert_true_always(map.free_head != map.NONE, "fixed chained map is full");
         U32   idx     = map.free_head;
         auto& node    = map.nodes[idx];
         map.free_head = node.next;
@@ -812,13 +813,18 @@ export namespace plexdb {
         node.next         = map.heads[bucket];
         map.heads[bucket] = idx;
         map.length++;
-        return node.pair.emplace(key, V{}).second;
+        return &node.pair.emplace(key, V{}).second;
     }
 
     template<typename K, typename V, U64 C>
-    V& find_or_insert(MapFixedChained<K, V, C>& map, const K& key) {
+    V* try_insert(MapFixedChained<K, V, C>& map, const K& key) {
+        return find(map, key) != nullptr ? nullptr : insert(map, key);
+    }
+
+    template<typename K, typename V, U64 C>
+    V* find_or_insert(MapFixedChained<K, V, C>& map, const K& key) {
         V* value = find(map, key);
-        return value != nullptr ? *value : insert(map, key);
+        return value != nullptr ? value : insert(map, key);
     }
 
     template<typename K, typename V, U64 C>
@@ -848,7 +854,64 @@ export namespace plexdb {
 
     template<typename K, typename V, U64 C>
     void remove(MapFixedChained<K, V, C>& map, const K& key) {
-        assert_true(try_remove(map, key), "attempting to remove key which is not present");
+        [[maybe_unused]] bool removed = try_remove(map, key);
+        assert_true(removed, "attempting to remove key which is not present");
+    }
+
+    // ========================================================================
+    // tagged index
+    //   Open addressed hashes of entries the caller stores. Keys are compared only when tags match.
+    //   @precondition `cell_count` is a power of two, entry positions are below capacity()
+    // ========================================================================
+    struct TaggedCell {
+        static constexpr U32 NONE = MAX_U32;
+
+        U32 tag      = 0;
+        U32 position = NONE;
+    };
+
+    struct TaggedIndex {
+        TaggedCell* cells;
+        U64         cell_count;
+    };
+
+    U64 capacity(const TaggedIndex& index);
+
+    // `matches` takes an entry's position
+    template<typename Matches>
+    TaggedCell* find(const TaggedIndex& index, U64 hash, Matches matches);
+    TaggedCell* insert(TaggedIndex& index, U64 hash, U64 position);
+    void        remove(TaggedIndex& index, TaggedCell* cell);
+    void        clear(TaggedIndex& index);
+}
+
+namespace plexdb::detail {
+    // @note the top bits pick the cell: low bits may be all that differs
+    constexpr U32 tag_of(U64 hash) {
+        return U32((hash * 0x9E3779B97F4A7C15_u64) >> 32);
+    }
+
+    constexpr U64 home_of(U32 tag, U64 cell_count) {
+        return (U64(tag) * cell_count) >> 32;
+    }
+}
+
+export namespace plexdb {
+    template<typename Matches>
+    TaggedCell* find(const TaggedIndex& index, U64 hash, Matches matches) {
+        if (index.cell_count == 0) {
+            return nullptr;
+        }
+        U32 tag = detail::tag_of(hash);
+        for (U64 i = detail::home_of(tag, index.cell_count);; i = (i + 1) & (index.cell_count - 1)) {
+            TaggedCell& cell = index.cells[i];
+            if (cell.position == TaggedCell::NONE) {
+                return nullptr;
+            }
+            if (cell.tag == tag && matches(cell.position)) {
+                return &cell;
+            }
+        }
     }
 
     // ========================================================================
@@ -859,7 +922,8 @@ export namespace plexdb {
     struct OccupancyArray {
         Array<T, element_count> array;
 
-        static constexpr U64 mask_count = ceil_div(element_count, 8_u64 * sizeof(O));
+        static constexpr U64 mask_bits  = 8 * sizeof(O);
+        static constexpr U64 mask_count = ceil_div(element_count, mask_bits);
         Array<O, mask_count> occupancy  = {0};
 
         // ====================================================================
@@ -871,40 +935,51 @@ export namespace plexdb {
     };
 
     template<typename T, U64 element_count, typename O, typename I>
-    constexpr bool is_occupied(OccupancyArray<T, element_count, O>& oarr, I i) {
-        U64 bitset_idx = i / oarr.mask_count;
-        U64 bitset_bit = i % oarr.mask_count;
-        return bool{(oarr.occupancy[bitset_idx] >> bitset_bit) & O{1}};
+    constexpr bool is_occupied(const OccupancyArray<T, element_count, O>& oarr, I i) {
+        return ((oarr.occupancy[i / oarr.mask_bits] >> (i % oarr.mask_bits)) & 1) != 0;
     }
 
     template<typename T, U64 element_count, typename O, typename I>
     constexpr void set_occupied(OccupancyArray<T, element_count, O>& oarr, I i, bool value) {
-        U64 bitset_idx             = i / oarr.mask_count;
-        U64 bitset_bit             = i % oarr.mask_count;
-        O   set_mask               = O{value ? 1 : 0} << bitset_bit;
-        oarr.occupancy[bitset_idx] = (oarr.occupancy[bitset_idx] & ~set_mask) | set_mask;
+        O&  mask = oarr.occupancy[i / oarr.mask_bits];
+        U64 bit  = i % oarr.mask_bits;
+        mask     = O((mask & ~(O(1) << bit)) | (O(value) << bit));
     }
 
     template<typename T, U64 element_count, typename O, typename I>
-    constexpr void insert(OccupancyArray<T, element_count, O>& oarr, I i, T value) {
-        oarr.array[i] = value;
+    constexpr T* insert(OccupancyArray<T, element_count, O>& oarr, I i, T value) {
+        oarr.array[i] = move(value);
         set_occupied(oarr, i, true);
+        return &oarr.array[i];
+    }
+
+    template<typename T, U64 element_count, typename O, typename I>
+    constexpr T* try_insert(OccupancyArray<T, element_count, O>& oarr, I i, T value) {
+        return is_occupied(oarr, i) ? nullptr : insert(oarr, i, move(value));
+    }
+
+    template<typename T, U64 element_count, typename O, typename I>
+    constexpr bool try_remove(OccupancyArray<T, element_count, O>& oarr, I i) {
+        bool occupied = is_occupied(oarr, i);
+        set_occupied(oarr, i, false);
+        return occupied;
     }
 
     template<typename T, U64 element_count, typename O, typename I>
     constexpr void remove(OccupancyArray<T, element_count, O>& oarr, I i) {
+        assert_true(is_occupied(oarr, i), "removing an empty slot");
         set_occupied(oarr, i, false);
     }
 
     template<typename T, U64 element_count, typename O, typename I>
     constexpr T& get(OccupancyArray<T, element_count, O>& oarr, I i) {
-        assert_true(is_occupied(oarr, i));
+        assert_true(is_occupied(oarr, i), "slot is empty");
         return oarr.array[i];
     }
 
     template<typename T, U64 element_count, typename O, typename I>
     constexpr const T& get(const OccupancyArray<T, element_count, O>& oarr, I i) {
-        assert_true(is_occupied(oarr, i));
+        assert_true(is_occupied(oarr, i), "slot is empty");
         return oarr.array[i];
     }
 
@@ -1022,7 +1097,7 @@ export namespace plexdb {
         return nullptr;
     }
     template<typename K, typename V, U64 C, K S>
-    V& insert(MapFixedSentinel<K, V, C, S>& map, const K& key) {
+    V* insert(MapFixedSentinel<K, V, C, S>& map, const K& key) {
         assert_true(key != map.sentinel, "cannot insert sentinel into map");
 
         U64 slot_idx     = hash(key) % C;
@@ -1032,22 +1107,24 @@ export namespace plexdb {
             auto& kv = map.key_values[slot_idx];
             if (kv.first == map.sentinel) {
                 kv.first = key;
-                return kv.second;
+                return &kv.second;
             }
+            assert_true(!(kv.first == key), "key is already present");
 
             slot_idx = (slot_idx + 1) % C;
         }
 
-        assert_true(false, "fixed sentinel map is full");
-        return map.key_values[0].second;
+        assert_true_always(false, "fixed sentinel map is full");
+        return nullptr;
     }
     template<typename K, typename V, U64 C, K S>
-    V& find_or_insert(MapFixedSentinel<K, V, C, S>& map, const K& key) {
-        if (V* value = find(map, key); value != nullptr) {
-            return *value;
-        } else {
-            return insert(map, key);
-        }
+    V* try_insert(MapFixedSentinel<K, V, C, S>& map, const K& key) {
+        return find(map, key) != nullptr ? nullptr : insert(map, key);
+    }
+    template<typename K, typename V, U64 C, K S>
+    V* find_or_insert(MapFixedSentinel<K, V, C, S>& map, const K& key) {
+        V* value = find(map, key);
+        return value != nullptr ? value : insert(map, key);
     }
     template<typename K, typename V, U64 C, K S>
     bool try_remove(MapFixedSentinel<K, V, C, S>& map, const K& key) {
@@ -1072,7 +1149,8 @@ export namespace plexdb {
     }
     template<typename K, typename V, U64 C, K S>
     void remove(MapFixedSentinel<K, V, C, S>& map, const K& key) {
-        assert_true(try_remove(map, key) != false, "attempting to remove key which is not present");
+        [[maybe_unused]] bool removed = try_remove(map, key);
+        assert_true(removed, "attempting to remove key which is not present");
     }
     template<typename K, typename V, U64 C, K S>
     void remove_it(MapFixedSentinel<K, V, C, S>& map, const typename MapFixedSentinel<K, V, C, S>::Iterator& it) {

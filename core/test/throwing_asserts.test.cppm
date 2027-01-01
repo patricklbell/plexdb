@@ -19,4 +19,8 @@ export {
         ThrowingAsserts& operator=(const ThrowingAsserts&) = delete;
         ~ThrowingAsserts();
     };
+
+    // message of the assert thrown in the current ThrowingAsserts, or nullptr
+    // @note not set by jobs that are never joined
+    const char* first_failed_assert();
 }

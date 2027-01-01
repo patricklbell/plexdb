@@ -1,0 +1,14 @@
+[project]
+name = "trace_io"
+version = "0.1.0"
+description = "Query the zones of a Tracy trace"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+trace-io = "trace_io.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

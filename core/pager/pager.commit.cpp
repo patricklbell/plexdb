@@ -7,7 +7,9 @@ module plexdb.pager;
 import :internal;
 
 import plexdb.base;
+import plexdb.os;
 import plexdb.plugin;
+import plexdb.aio;
 import plexdb.coroutine;
 import plexdb.pager.wal;
 
@@ -18,12 +20,72 @@ namespace plexdb::pager {
     static plugin::Stat stat_wal_bytes{&pager_producer, "wal.bytes"};               // the active WAL file's size
     static plugin::Stat stat_commit_batch_tx{&pager_producer, "commit.batch_tx"};
     static plugin::Stat stat_commit_batch_pages{&pager_producer, "commit.batch_pages"};
+    static plugin::Stat stat_commit_wait_us{&pager_producer, "commit.wait_us"}; // joining a batch to durable
 
     // @note woken for every batch: waiters for a later one wait again
     coroutine::Task<> wait_durable(CommitQueue& commits, const Watermarks& marks, U64 seq) {
         while (marks.durable < seq) {
             co_await coroutine::wait(commits.durable_waiters);
         }
+    }
+
+    static bool open_batch_full(const CommitQueue& commits, const Config& config, U64 page_size) {
+        return length(commits.open.pages) * page_size >= config.group_commit_max_batch_bytes;
+    }
+
+    static coroutine::Task<> expire(CommitQueue& commits, aio::FileIOContext& io, U64 microseconds, bool* expired) {
+        co_await io.delay(microseconds);
+        *expired = true;
+        coroutine::wake_all(commits.arrivals);
+    }
+
+    // number of answered writers to wait for to maximise commits per unit of time, predicted from
+    // the previous group's return times
+    static U64 returns_to_wait_for(const CommitQueue& commits, S64 since_answer_us) {
+        const AnsweredWriters& before   = commits.answered_before;
+        U64                    returned = commits.answered.return_us.length;
+        assert_true(returned <= commits.answered.count, "more writers returned than were answered");
+        assert_true(before.return_us.length <= before.count, "more writers returned than were answered");
+        U64 target  = 0;
+        U64 best_tx = commits.open.tx_count;
+        S64 best_us = commits.flush_us;
+        for (U64 i = 0; i < before.return_us.length && before.return_us[i] < commits.flush_us; i++) {
+            U64 returns = commits.answered.count * (i + 1) / before.count;
+            U64 tx      = commits.open.tx_count + max(returns, returned) - returned;
+            S64 us      = commits.flush_us + max(before.return_us[i] - since_answer_us, S64(0));
+            if (tx * U64(best_us) > best_tx * U64(us)) {
+                target  = returns;
+                best_tx = tx;
+                best_us = us;
+            }
+        }
+        return target;
+    }
+
+    // groups writers that would otherwise alternate flushes; waits at most one flush
+    static coroutine::Task<> wait_for_returning_writers(CommitQueue& commits, const Config& config, Storage& storage) {
+        S64 since_answer_us = os::monotonic_us() - commits.answered_us;
+        if (!storage.io->delay || since_answer_us >= commits.flush_us) {
+            co_return;
+        }
+        U64 target = returns_to_wait_for(commits, since_answer_us);
+        if (target == 0) {
+            co_return;
+        }
+        ZoneScopedNC("pager::batch_wait", 0xC0A040);
+        bool              expired = false;
+        coroutine::JobSet timer;
+        coroutine::spawn(timer, expire(commits, *storage.io, U64(commits.flush_us - since_answer_us), &expired));
+        assert_true(target <= commits.answered.count, "waiting for writers that were not answered");
+        while (!expired && commits.answered.return_us.length < target && !open_batch_full(commits, config, storage.page_size)) {
+            co_await coroutine::wait(commits.arrivals);
+        }
+        coroutine::dangerously_cancel_all(timer);
+    }
+
+    static bool checkpoint_due(const CheckpointState& checkpoint, const Config& config, const Wal& wal) {
+        return checkpoint.requested || checkpoint.commits_since >= config.checkpoint_interval
+            || wal.end_block * wal.header.page_size >= config.checkpoint_wal_bytes;
     }
 
     // writes sealed batches until none is open: one WAL write and one fsync per batch
@@ -38,6 +100,9 @@ namespace plexdb::pager {
                 co_await coroutine::wait(checkpoint.done_waiters);
             }
 
+            co_await wait_for_returning_writers(commits, pager.config, storage);
+
+            S64         started    = os::monotonic_us();
             CommitBatch batch      = move(commits.open);
             commits.open           = CommitBatch{};
             commits.open_first_seq = pager.marks.visible + 1;
@@ -50,10 +115,11 @@ namespace plexdb::pager {
             }
 
             Wal& wal = storage.wals[storage.active];
+            TracyPlot("pager.batch_tx", S64(batch.tx_count));
             {
                 ZoneScopedNC("wal::commit (write,fsync)", 0x4040C0);
                 ZoneValue(writes.length);
-                co_await wal::commit(wal, *storage.io, TArrayView<const wal::PageWrite>{writes.ptr, writes.length});
+                co_await wal::commit(wal, *storage.io, TArrayView<const wal::PageWrite>{writes.ptr, writes.length}, pager.writer.timestamp);
             }
             plugin::stat(stat_wal_bytes, wal.capacity_blocks * wal.header.page_size);
 
@@ -69,11 +135,19 @@ namespace plexdb::pager {
             plugin::stat(stat_commit_batch_pages, length(batch.pages));
             coroutine::wake_all(commits.durable_waiters);
 
+            assert_true(batch.tx_count > 0, "a flush answers someone");
+            commits.answered_before = move(commits.answered);
+            commits.answered        = AnsweredWriters{.count = batch.tx_count, .return_us = {}};
+            commits.answered_us     = os::monotonic_us();
+            S64 flush_us            = commits.answered_us - started;
+            commits.flush_us        = min(commits.last_flush_us, flush_us);
+            commits.last_flush_us   = flush_us;
+
             checkpoint.commits_since += batch.tx_count;
             plugin::stat(stat_checkpoint_lag, pager.marks.durable - pager.marks.checkpointed);
             // @note with two WALs a checkpoint still running defers the next one; the active WAL
             // keeps doubling until it ends
-            if (checkpoint.commits_since >= pager.config.checkpoint_interval || checkpoint.requested) {
+            if (checkpoint_due(checkpoint, pager.config, wal)) {
                 if (storage.wals.cap == 1) {
                     co_await checkpoint_segment(pager, begin_checkpoint(pager));
                 } else if (!checkpoint.in_progress) {
@@ -83,11 +157,6 @@ namespace plexdb::pager {
                 }
             }
         }
-    }
-
-    static bool open_batch_full(const CommitQueue& commits, const Config& config, U64 page_size) {
-        U64 bytes = length(commits.open.pages) * page_size;
-        return commits.open.tx_count >= config.group_commit_max_batch_tx || bytes >= config.group_commit_max_batch_bytes;
     }
 
     coroutine::Task<U64> commit_transaction(Pager& pager) {
@@ -113,13 +182,22 @@ namespace plexdb::pager {
         publish(writer, pager.versions, pager.checkpoint, horizon(pager.readers, pager.marks), seq, &commits);
         commits.open.tx_count++;
         commits.open.max_seq = seq;
+        if (commits.answered.return_us.length < commits.answered.count) {
+            push_back(commits.answered.return_us, os::monotonic_us() - commits.answered_us);
+        }
+        coroutine::wake_all(commits.arrivals);
 
         unlock_writer(writer, pager.versions, pager.readers, pager.marks, pager.checkpoint);
         // @note owned by the pager, so a writer's commit waits only for its own batch
         if (!coroutine::running(commits.flusher)) {
             coroutine::start(commits.flusher, flush_loop(pager));
         }
-        co_await wait_durable(commits, pager.marks, seq);
+        S64 wait_start = os::monotonic_us();
+        {
+            ZoneScopedNC("pager::commit_wait", 0xC04040);
+            co_await wait_durable(commits, pager.marks, seq);
+        }
+        plugin::stat(stat_commit_wait_us, os::monotonic_us() - wait_start);
 
         plugin::stat(stat_tx_committed, 1);
         co_return seq;

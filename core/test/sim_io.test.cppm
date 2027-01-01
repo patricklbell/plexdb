@@ -5,91 +5,115 @@ export module plexdb.test.sim_io;
 
 import plexdb.base;
 import plexdb.os;
+import plexdb.os.shims;
 import plexdb.aio;
+import plexdb.coroutine;
+import plexdb.dynamic.containers;
+import plexdb.test.random;
+import plexdb.test.sim_disk;
 
 using namespace plexdb;
 
+// file I/O on a simulated disk in simulated time
 export {
-    struct SimRng {
-        U64 state = 0x9E3779B97F4A7C15;
+    struct SimEvent {
+        U64  op        = 0; // index into SimHistory::ops
+        bool completes = false;
+        S64  at_us     = 0;
     };
 
-    U64 next(SimRng & rng);
-    U64 below(SimRng & rng, U64 n);
-
-    inline constexpr U64 SIM_SECTOR_BYTES = 512;
-
-    struct SimFile {
-        DynamicArray<U8> current;
-        DynamicArray<U8> durable; // as of the last sync
-        DynamicArray<U8> crashed; // as left by the crash, once captured
+    struct SimHistory {
+        DynamicArray<SimOp>    ops;
+        DynamicArray<SimEvent> events;
     };
 
-    // a write or resize not yet synced
-    struct SimWrite {
-        U64              file_idx = 0;
-        U64              offset   = 0;
-        DynamicArray<U8> bytes;
-        Optional<U64>    resize; // the new size
+    // microseconds, inclusive
+    struct SimLatency {
+        Rng1U64 access = {};
+        Rng1U64 sync   = {};
     };
 
-    // an op the disk was given: a write or resize, or a sync of the file
-    struct SimOp {
-        bool     is_sync = false;
-        SimWrite write;
+    using SimOpFilter  = AutoFunctor<bool(const SimOp&)>;
+    using SimOpResults = AutoFunctor<os::FileResult(const SimOp&)>;
+
+    // what an operation that did all it was asked returns
+    os::FileResult complete_result(const SimOp& op);
+
+    struct SimParked {
+        U64              op     = 0; // index into SimHistory::ops
+        bool             held   = false;
+        S64              due_us = 0;
+        void*            out    = nullptr; // read buffer
+        const void*      in     = nullptr; // write data
+        bool             raced  = false;   // overlapped by a write
+        coroutine::Waker waker{};
     };
 
-    // thrown by the op a disk stops at
-    struct SimStopped {};
-
-    // An in-memory disk that loses unsynced writes on power loss. Its files are named by handles
-    // from `sim_file` and only reachable through `sim_io_context`. Just before op `crash_at` (a
-    // write, resize or sync) it captures what the disk could hold after a crash: the durable bytes
-    // with each pending resize dropped or applied, and each pending write dropped, applied, or
-    // applied to a random subset of its sectors with garbage in others. The process ends without
-    // power loss at op `stop_at`: the next one sees what this one wrote, synced or not.
-    struct SimDisk {
-        DynamicArray<SimFile>  files;
-        DynamicArray<SimWrite> pending;
-        DynamicArray<SimOp>    history; // every op, when `records`
-        bool                   records  = false;
-        U64                    ops      = 0;
-        U64                    crash_at = MAX_U64;
-        U64                    stop_at  = MAX_U64;
-        bool                   crashed  = false;
-        SimRng                 rng;
+    // without latency, operations complete when issued unless held; with it, sim_run completes them
+    // @note a read racing with a write returns garbage, racing writes assert
+    // @note several may use one disk, one at a time
+    struct SimIo {
+        SimDisk*    disk = nullptr;
+        SimLatency  latency{};
+        SimRng      rng{};     // latencies
+        SimRng      entropy{}; // os::random_bytes
+        S64         now_us = 0;
+        SimOpFilter holds{}; // held until sim_finish or sim_release
+        // @note the disk keeps an operation that fails as in flight, for the process must stop
+        SimOpResults            results{};
+        DynamicArray<SimParked> parked{}; // in issue order
+        SimHistory              history{};
+        bool                    forgets = false; // drops history when idle
     };
 
-    // a new empty file
-    os::Handle sim_file(SimDisk & disk);
+    // this thread's clocks, sleeps, random bytes and file metadata come from `io`
+    struct SimShims {
+        os::Shims shims;
 
-    // a disk holding `crashed`'s crash image, its files under the same handles
-    SimDisk sim_restart(const SimDisk& crashed);
+        explicit SimShims(SimIo* io);
+    };
 
-    // a crash after every op so far, if none was captured
-    void finish(SimDisk & disk);
+    // @note `io` and its disk must outlive the context
+    aio::FileIOContext sim_io_context(SimIo * io);
+
+    // owns its disk
+    struct SimStorage {
+        SimDisk            disk;
+        SimIo              io{.disk = &disk};
+        aio::FileIOContext ctx = sim_io_context(&io);
+        SimShims           shims{&io};
+
+        SimStorage()                             = default;
+        SimStorage(const SimStorage&)            = delete;
+        SimStorage& operator=(const SimStorage&) = delete;
+    };
+
+    // completes the next operation due; false if none can
+    bool sim_step(SimIo & io);
+
+    template<typename T>
+    T sim_run(SimIo & io, coroutine::Task<T> task) {
+        return coroutine::run(move(task), [&io]() { return sim_step(io); });
+    }
+
+    coroutine::Task<> sim_delay(SimIo * io, U64 microseconds);
+
+    // completes the nth operation in flight
+    void sim_finish(SimIo & io, U64 nth = 0);
+    // completes all and stops holding
+    void sim_release(SimIo & io);
+
+    SimOpFilter sim_ops(SimOpKind kind);
+    SimOpFilter sim_ops(SimOpKind kind, os::Handle file);
+
+    U64 count_issued(const SimIo& io, const SimOpFilter& matches);
+    U64 count_in_flight(const SimIo& io, const SimOpFilter& matches);
 
     // ========================================================================
-    // every failure at one op
-    //   Replay a history op by op with `apply_op`; before each, the functions below give what a new
-    //   process could find had the old one ended there. They are numbered, so a loop covers them all.
+    // history
     // ========================================================================
-    // also what the process finds if the old one simply ended, with power on
-    SimDisk copy_files(const SimDisk& disk);
-    void    apply_op(SimDisk & disk, const SimOp& op);
+    void replay(SimDisk & disk, const SimHistory& history, const SimEvent& event);
 
-    // Power was lost: none or all of the pending writes reached the disk, or, for each write, it
-    // alone did, all others did, or they did with it torn or replaced by garbage.
-    U64     power_loss_count(const SimDisk& disk);
-    SimDisk after_power_loss(const SimDisk& disk, U64 outcome);
-
-    // `op` failed, which ends the process, and power stayed on.
-    // - a write was applied up to its middle, or not at all
-    // - a sync left some or all of what it should have written only in the cache, where reads find
-    //   it, and later syncs report success without writing it
-    U64     failed_op_count(const SimDisk& before, const SimOp& op);
-    SimDisk after_failed_op(const SimDisk& before, const SimOp& op, U64 outcome);
-
-    // @note the disk must outlive the context
-    aio::FileIOContext sim_io_context(SimDisk * disk);
+    // `lines` events before `at`, and a few after
+    AutoString8 trace(const SimDisk& disk, const SimHistory& history, U64 at, U64 lines = 40);
 }

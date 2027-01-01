@@ -10,7 +10,9 @@ import plexdb.pager;
 import plexdb.tagged_union;
 
 import cql.engine.execute.evaluator;
+import cql.engine.mutation.conditions;
 import cql.engine.mutation.using_parameters;
+import cql.engine.plan.insert_plan;
 import cql.engine.plan.mutation_plan;
 import cql.engine.result;
 import cql.engine.schema;
@@ -20,35 +22,37 @@ import cql.language.statements;
 using namespace plexdb;
 
 export namespace cql::engine {
-    // one INSERT, UPDATE or DELETE, checked against the schema and ready to apply. Leaves out its IF
-    // clause
-    struct PlannedWrite {
-        String8                                            keyspace;
-        schema::Table*                                     table;
-        CellStamp                                          stamp;
-        TaggedUnion<PartitionWrite, planner::MutationPlan> change; // an INSERT writes one partition
+    // unbound INSERT, UPDATE or DELETE
+    struct WritePlan {
+        const schema::Keyspace* keyspace;
+        schema::Table*          table;
+        const UsingParameters*  using_parameters;
+        S64                     default_ttl_ms; // without USING TTL
+        // @note INSERT JSON columns are known once its text is bound
+        TaggedUnion<planner::InsertPlan, const Insert::JsonClause*, planner::MutationPlan> change;
+        Optional<CheckPlan>                                                                check; // IF clause
     };
 
-    using WriteResult = Expected<PlannedWrite, Failure>;
+    bool is_conditional(const WritePlan& plan);
 
-    // `params` is the USING clause in effect, which a batch may supply
-    WriteResult plan_write(
-        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Insert& stmt
-    );
-    WriteResult plan_write(
-        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Update& stmt
-    );
-    WriteResult plan_write(
-        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Delete& stmt
+    Expected<WritePlan, Failure> plan_write(const schema::Schema& schema, const Insert& stmt, String8 session_keyspace);
+    Expected<WritePlan, Failure> plan_write(const schema::Schema& schema, const Update& stmt, String8 session_keyspace);
+    Expected<WritePlan, Failure> plan_write(const schema::Schema& schema, const Delete& stmt, String8 session_keyspace);
+
+    // bound write, without its IF clause
+    struct BoundWrite {
+        String8                                             keyspace;
+        schema::Table*                                      table;
+        CellStamp                                           stamp;
+        TaggedUnion<PartitionWrite, planner::BoundMutation> change; // INSERT writes one partition
+    };
+
+    // `batch_timestamp_us`: USING TIMESTAMP of the batch
+    Expected<BoundWrite, Failure> bind_write(
+        const WritePlan& plan, const EvalContext& ctx, WriteTime time, Optional<S64> batch_timestamp_us = {}
     );
 
     // the error the stored row gives a change that needs an element it does not hold, or empty
     // @note a failed write may leave some of its rows written, for the caller to abort
-    coroutine::Task<Optional<Failure>> apply_write(pager::WriteHandle tx, const PlannedWrite& write);
-
-    // what makes the INSERT fail whatever its bound values
-    Optional<Failure> insert_prepare_failure(const schema::Schema& schema, const Insert& stmt, String8 session_keyspace);
+    coroutine::Task<Optional<Failure>> apply_write(pager::WriteHandle tx, const BoundWrite& write);
 }

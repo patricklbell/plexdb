@@ -39,11 +39,11 @@ namespace cql::engine {
                 for (const auto& e : v) {
                     push_back(out, CollectionIndexEntry{e, NestedColumnValue{}, false});
                 }
-            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedSet<NestedColumnValue>>) {
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     push_back(out, CollectionIndexEntry{*it, NestedColumnValue{}, false});
                 }
-            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>) {
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     push_back(out, CollectionIndexEntry{(*it).first, (*it).second, true});
                 }
@@ -73,24 +73,24 @@ namespace cql::engine {
         switch (kind) {
             case schema::IndexKind::Values: {
                 if (type_matches_tag<type::List>(col_type.value)) {
-                    return key::encode_index_prefix_from_cv(e.key.value, get<type::List>(col_type.value).element);
+                    return key::encode_index_prefix(e.key.value, get<type::List>(col_type.value).element);
                 }
                 if (type_matches_tag<type::Vector>(col_type.value)) {
-                    return key::encode_index_prefix_from_cv(e.key.value, get<type::Vector>(col_type.value).element);
+                    return key::encode_index_prefix(e.key.value, get<type::Vector>(col_type.value).element);
                 }
                 if (type_matches_tag<type::Set>(col_type.value)) {
-                    return key::encode_index_prefix_from_cv(e.key.value, get<type::Set>(col_type.value).key);
+                    return key::encode_index_prefix(e.key.value, get<type::Set>(col_type.value).key);
                 }
                 // Map<K,V>: index the value half.
-                return key::encode_index_prefix_from_cv(e.map_value.value, get<type::Map>(col_type.value).value);
+                return key::encode_index_prefix(e.map_value.value, get<type::Map>(col_type.value).value);
             }
             case schema::IndexKind::Keys: {
-                return key::encode_index_prefix_from_cv(e.key.value, get<type::Map>(col_type.value).key);
+                return key::encode_index_prefix(e.key.value, get<type::Map>(col_type.value).key);
             }
             case schema::IndexKind::Entries: {
                 const auto&      m       = get<type::Map>(col_type.value);
-                DynamicArray<U8> out     = key::encode_index_prefix_from_cv(e.key.value, m.key);
-                DynamicArray<U8> val_buf = key::encode_index_prefix_from_cv(e.map_value.value, m.value);
+                DynamicArray<U8> out     = key::encode_index_prefix(e.key.value, m.key);
+                DynamicArray<U8> val_buf = key::encode_index_prefix(e.map_value.value, m.value);
                 for (U64 i = 0; i < val_buf.length; i++) {
                     push_back(out, val_buf[i]);
                 }
@@ -119,7 +119,7 @@ namespace cql::engine {
         const type::Type&  col_type = tbl->cols[idx.col_idx].type;
         U64                prefix   = 0;
         if (schema::indexes_whole_value(col_type, idx.kind)) {
-            prefix = key::encode_index_prefix_from_cv(cv, col_type).length;
+            prefix = key::encode_index_prefix(cv, col_type).length;
         } else {
             for (const auto& e : enumerate_collection_entries(cv)) {
                 prefix = max(prefix, encode_collection_index_prefix(e, idx.kind, col_type).length);
@@ -179,14 +179,14 @@ namespace cql::engine {
                 bool new_has = ci < new_cv.length && new_present[ci] && indexable(new_cv[ci]);
                 if (old_has) {
                     DynamicArray<U8> old_key = key::make_full_index_key(
-                        key::encode_index_prefix_from_cv(old_cv[ci], col_type), pk_view, ck_bytes
+                        key::encode_index_prefix(old_cv[ci], col_type), pk_view, ck_bytes
                     );
                     auto kv = TArrayView<const U8, U16>(old_key.ptr, static_cast<U16>(old_key.length));
                     co_await btree::remove(idx_tree, kv);
                 }
                 if (new_has) {
                     DynamicArray<U8> new_key = key::make_full_index_key(
-                        key::encode_index_prefix_from_cv(new_cv[ci], col_type), pk_view, ck_bytes
+                        key::encode_index_prefix(new_cv[ci], col_type), pk_view, ck_bytes
                     );
                     auto kv = TArrayView<const U8, U16>(new_key.ptr, static_cast<U16>(new_key.length));
                     co_await btree::tinsert(idx_tree, kv, entry_value);
@@ -298,7 +298,7 @@ namespace cql::engine {
                         schema::IndexEntry entry_value = {entry.static_page, *ck_it};
                         if (whole_value) {
                             DynamicArray<U8> ikey = key::make_full_index_key(
-                                key::encode_index_prefix_from_cv(cv[ci], col_type), pk_view, ck_bytes
+                                key::encode_index_prefix(cv[ci], col_type), pk_view, ck_bytes
                             );
                             auto kv = TArrayView<const U8, U16>(ikey.ptr, static_cast<U16>(ikey.length));
                             co_await btree::tinsert(idx_tree, kv, entry_value);
@@ -328,7 +328,7 @@ namespace cql::engine {
                     schema::IndexEntry entry_value = {entry.static_page, row_page};
                     if (whole_value) {
                         DynamicArray<U8> ikey = key::make_full_index_key(
-                            key::encode_index_prefix_from_cv(cv[ci], col_type), pk_view, ck_bytes
+                            key::encode_index_prefix(cv[ci], col_type), pk_view, ck_bytes
                         );
                         auto kv = TArrayView<const U8, U16>(ikey.ptr, static_cast<U16>(ikey.length));
                         co_await btree::tinsert(idx_tree, kv, entry_value);

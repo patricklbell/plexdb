@@ -28,6 +28,6 @@ namespace plexdb::tcp {
     }
 
     bool still_open(const Connection& conn, U32 generation) {
-        return !conn.closed && conn.generation == generation;
+        return !conn.closed && !conn.closing && conn.generation == generation;
     }
 }

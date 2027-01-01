@@ -15,7 +15,7 @@ export namespace plexdb::argparse {
         bool optional;
     };
 
-    constexpr U64 MAX_OPTIONS = 16;
+    constexpr U64 MAX_OPTIONS = 32;
 
     struct FlagDef {
         char long_name[MAX_NAME_LEN];
