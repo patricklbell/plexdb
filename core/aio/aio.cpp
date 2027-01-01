@@ -16,12 +16,12 @@ import plexdb.tagged_union;
 import plexdb.dynamic.containers;
 
 namespace plexdb::aio {
-    FileIOContext::FileIOContext(FileReadFunctor read, FileWriteFunctor write, FileSyncFunctor sync, WakeAfterFunctor wake_after, EventSource source)
+    FileIOContext::FileIOContext(FileReadFunctor read, FileWriteFunctor write, FileSyncFunctor sync, WakeAfterFunctor wake_after, EventWatcher watcher)
         : read(plexdb::move(read))
         , write(plexdb::move(write))
         , sync(plexdb::move(sync))
         , wake_after(plexdb::move(wake_after))
-        , source(plexdb::move(source)) {
+        , watcher(plexdb::move(watcher)) {
     }
 
     coroutine::Task<> file_read(FileIOContext& ctx, os::Handle file, Rng1U64 rng, void* dst) {
@@ -82,7 +82,7 @@ namespace plexdb::aio {
             co_await coroutine::wait(state->completed[slot]);
         }};
 
-        EventSource source{
+        EventWatcher watcher{
             loop, event_loop::OnEventFunctor{[state, slots](const os::PollEvent&) {
                 os::aio_notifier_drain(state->aio_ctx->notifier);
 
@@ -94,8 +94,8 @@ namespace plexdb::aio {
             }}
         };
 
-        event_loop::watch(source, aio_ctx->notifier);
-        return FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), WakeAfterFunctor{}, plexdb::move(source)};
+        event_loop::watch(watcher, aio_ctx->notifier);
+        return FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), WakeAfterFunctor{}, plexdb::move(watcher)};
     }
 
     struct Chunk {
@@ -266,7 +266,7 @@ namespace plexdb::aio {
             }
         }};
 
-        EventSource source{
+        EventWatcher watcher{
             loop, event_loop::OnEventFunctor{[state](const os::PollEvent&) {
                 ZoneScopedN("loop::file_cqes");
                 bool has_new_events = uring::ring_drain_event_fd(*state->ring);
@@ -312,8 +312,8 @@ namespace plexdb::aio {
             }}
         };
 
-        event_loop::watch(source, ring->event_fd);
-        return FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), plexdb::move(wake_after_fn), plexdb::move(source)};
+        event_loop::watch(watcher, ring->event_fd);
+        return FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), plexdb::move(wake_after_fn), plexdb::move(watcher)};
     }
 
     FileIOContext create_sync_file_io_context() {

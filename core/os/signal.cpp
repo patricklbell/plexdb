@@ -278,8 +278,8 @@ namespace plexdb::os {
         assert_true(static_cast<U64>(max(n, 0)) <= max_out_events_count, "too many events from epoll_wait");
         for (S32 i = 0; i < n; ++i) {
             (*out_events)[out_events->cap++] = PollEvent{
-                .handle = fd_to_handle(epoll_events_scratch[i].data.fd),
-                .events = linux_mask_to_poll(epoll_events_scratch[i].events),
+                .file_or_socket = fd_to_handle(epoll_events_scratch[i].data.fd),
+                .events         = linux_mask_to_poll(epoll_events_scratch[i].events),
             };
         }
 

@@ -868,10 +868,9 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
         prepared::PreparedCache cache;
         run_test_task(engine::load_database(database));
 
-        EventLoop             loop;
-        Notifier              interrupt{};
-        event_loop::Interrupt server_interrupt{loop, interrupt};
-        serve(database, cache, port1, {}, [&ready] { signal_notify_safe(ready); }, server_interrupt, loop);
+        EventLoop loop;
+        Notifier  interrupt{};
+        serve(database, cache, port1, {}, [&ready] { signal_notify_safe(ready); }, interrupt, loop);
         process_exit(0);
     }
 

@@ -56,11 +56,10 @@ int main(int argc, char* argv[]) {
     auto      on_ready = [&options]() {
         println("listening on port ", to_str(options->port), " (RESP)");
     };
-    event_loop::Interrupt interrupt{loop, g_signal_notifier};
 
     if (options->in_memory) {
         engine::InMemoryEngine engine{};
-        Optional<String8>      err = resp::run(options->listen_address, options->port, engine, on_ready, options->use_uring, interrupt, loop);
+        Optional<String8>      err = resp::run(options->listen_address, options->port, engine, on_ready, options->use_uring, g_signal_notifier, loop);
         if (err) {
             println(*err);
             return 1;

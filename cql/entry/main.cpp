@@ -165,8 +165,7 @@ int main(int argc, char* argv[]) {
         auto                            handle_connection = [&](const tcp::Request& req) {
             return native::handle_connection(database, prepared_statements, server_config, subscribers, requests, req);
         };
-        auto                  tcp_server = tcp::create_tcp_server(&handle_connection, loop, options->use_uring, options->network_budget);
-        event_loop::Interrupt interrupt{loop, g_signal_notifier};
+        auto tcp_server = tcp::create_tcp_server(&handle_connection, loop, options->use_uring, options->network_budget);
 
         auto serve = [&]() -> coroutine::Task<> {
             if (auto error = tcp::listen(tcp_server, options->listen_address, options->port)) {
@@ -174,7 +173,7 @@ int main(int argc, char* argv[]) {
                 exit_code = 1;
             } else {
                 println("listening on port ", to_str(options->port));
-                co_await event_loop::wait(interrupt);
+                co_await event_loop::wait(loop, g_signal_notifier);
                 co_await tcp::close(tcp_server);
                 co_await coroutine::join(requests);
             }

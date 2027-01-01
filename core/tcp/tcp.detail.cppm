@@ -50,7 +50,7 @@ export namespace plexdb::tcp {
     //   any coroutine. Closing hands ConnectionClosed to whatever still waits on the
     //   connection, such as another coroutine's send; the entry is kept in `closed` until the
     //   next before_wait, so the coroutines that wake run while it is still valid.
-    //   A connection that ends before its handler does is hung up: it keeps its handle, and
+    //   A connection that ends before its handler does is hung up: it keeps its socket, and
     //   its receives and sends fail until the handler returns.
     // ========================================================================
     template<typename H>
@@ -76,7 +76,7 @@ export namespace plexdb::tcp {
         DynamicArray<os::Handle> closed;
         bool                     accepting = true;
         coroutine::WaitQueue     connection_closed;
-        EventSource              source;
+        EventWatcher             watcher;
 
         UringListenerState(uring::Ring r)
             : ring(move(r)) {
@@ -105,7 +105,7 @@ export namespace plexdb::tcp {
         DynamicArray<os::Handle> closed;
         bool                     accepting = true;
         coroutine::WaitQueue     connection_closed;
-        EventSource              source;
+        EventWatcher             watcher;
 
         SocketListenerState()                      = default;
         SocketListenerState(SocketListenerState&&) = default;
@@ -167,7 +167,7 @@ export namespace plexdb::tcp {
     void start_accepting(UringListenerState& s, os::Handle socket);
     void start_accepting(SocketListenerState& s, os::Handle socket);
 
-    // sets the state's receive, send and event source
+    // sets the state's receive, send and watcher
     // @note the state must not move afterwards
     void attach(UringListenerState* in_s, const ConnectionHandler auto* in_handler, EventLoop& loop) {
         assert_true(static_cast<bool>(in_s->ring), "cannot listen to invalid uring");
@@ -218,7 +218,7 @@ export namespace plexdb::tcp {
             co_return Error::None;
         }};
 
-        in_s->source = EventSource{
+        in_s->watcher = EventWatcher{
             loop, event_loop::OnEventFunctor{[in_s, in_handler](const os::PollEvent&) {
                 ZoneScopedN("loop::net_cqes");
 
@@ -310,7 +310,7 @@ export namespace plexdb::tcp {
                 uring::sqe_submit_non_blocking(in_s->ring);
             }}
         };
-        event_loop::watch(in_s->source, in_s->ring.event_fd);
+        event_loop::watch(in_s->watcher, in_s->ring.event_fd);
     }
 
     void attach(SocketListenerState* in_s, const ConnectionHandler auto* in_handler, EventLoop& loop) {
@@ -399,14 +399,14 @@ export namespace plexdb::tcp {
             co_return Error::None;
         }};
 
-        in_s->source = EventSource{
+        in_s->watcher = EventWatcher{
             loop, event_loop::OnEventFunctor{[in_s, in_handler](const os::PollEvent& event) {
                 bool has_read  = ((event.events) & os::PollEventMask::Read) != os::PollEventMask::None;
                 bool has_write = ((event.events) & os::PollEventMask::Write) != os::PollEventMask::None;
                 bool has_err   = ((event.events) & os::PollEventMask::Error) != os::PollEventMask::None;
                 bool has_hup   = ((event.events) & os::PollEventMask::HangUp) != os::PollEventMask::None;
 
-                if (event.handle == in_s->socket) {
+                if (event.file_or_socket == in_s->socket) {
                     while (true) {
                         os::Handle client = os::socket_accept(in_s->socket);
                         if (os::is_zero_handle(client)) {
@@ -421,13 +421,13 @@ export namespace plexdb::tcp {
 
                         os::socket_set_option(client, os::SocketOption::NonBlocking, true);
                         os::socket_set_option(client, os::SocketOption::NoDelay, true);
-                        event_loop::watch(in_s->source, client, SocketListenerState::CLIENT_EVENTS);
+                        event_loop::watch(in_s->watcher, client, SocketListenerState::CLIENT_EVENTS);
                         open_connection(*in_s, in_handler, client);
                     }
                     return;
                 }
 
-                Connection* conn = find(in_s->client_to_connection, event.handle);
+                Connection* conn = find(in_s->client_to_connection, event.file_or_socket);
                 if (conn == nullptr || conn->closed) {
                     return;
                 }

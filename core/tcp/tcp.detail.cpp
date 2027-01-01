@@ -38,7 +38,7 @@ namespace plexdb::tcp {
 
     void close_connection(SocketListenerState& s, Connection& conn) {
         os::Handle client = conn.client;
-        event_loop::unwatch(s.source, client);
+        event_loop::unwatch(s.watcher, client);
         os::socket_close(client);
         s.stats.active_connections--;
         mark_closed(conn, s.closed, client);
@@ -64,7 +64,7 @@ namespace plexdb::tcp {
     void start_accepting(SocketListenerState& s, os::Handle socket) {
         s.socket = socket;
         os::socket_set_option(socket, os::SocketOption::NonBlocking, true);
-        event_loop::watch(s.source, socket);
+        event_loop::watch(s.watcher, socket);
     }
 
     // @note the kernel may still read a pending send's bytes: its completion wakes the sender

@@ -75,10 +75,16 @@ namespace plexdb::thread_worker {
             assert_true_always(!worker.stopping, "work given to a worker that has stopped");
             push_back(worker.queued, work);
         }
+        if (worker.submitted++ == 0) {
+            event_loop::watch(worker.watcher, worker.finished_some.read);
+        }
         worker.available.signal();
     }
 
     Submitted::~Submitted() {
+        if (--worker.submitted == 0) {
+            event_loop::unwatch(worker.watcher, worker.finished_some.read);
+        }
         if (work->returned) {
             return;
         }
@@ -91,11 +97,10 @@ namespace plexdb::thread_worker {
 namespace plexdb {
     ThreadWorker::ThreadWorker(EventLoop& loop)
         : mutex(os::mutex_open())
-        , source(loop, event_loop::OnEventFunctor{[this](const os::PollEvent&) {
-                     os::drain_notifier(finished_some);
-                     thread_worker::complete_finished(*this);
-                 }}) {
-        event_loop::watch(source, finished_some.read);
+        , watcher(loop, event_loop::OnEventFunctor{[this](const os::PollEvent&) {
+                      os::drain_notifier(finished_some);
+                      thread_worker::complete_finished(*this);
+                  }}) {
         thread = threads::launch("worker", [this]() { thread_worker::run_queued(*this); });
     }
 

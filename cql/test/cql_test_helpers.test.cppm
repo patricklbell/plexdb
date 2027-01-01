@@ -179,7 +179,7 @@ export namespace cql::test {
     // serves until the interrupt fires, and leaves the pager open
     void serve(
         engine::Database& database, prepared::PreparedCache& cache, U16 port, const native::ServerConfig& config,
-        const auto& on_ready, event_loop::Interrupt& interrupt, EventLoop& loop
+        const auto& on_ready, Notifier& interrupt, EventLoop& loop
     ) {
         native::SchemaChangeSubscribers subscribers;
         native::RequestTasks            requests;
@@ -194,7 +194,7 @@ export namespace cql::test {
             auto error = tcp::listen(tcp_server, os::IPV4_LOOPBACK, port);
             assert_true_always(!error, "the test server cannot listen");
             on_ready();
-            co_await event_loop::wait(interrupt);
+            co_await event_loop::wait(loop, interrupt);
             co_await tcp::close(tcp_server);
             co_await coroutine::join(requests);
             co_await pager::wait_idle(*database.pager);
@@ -208,14 +208,14 @@ export namespace cql::test {
     void run_native_server(ServerFixture& f, ClientFn&& client_fn) {
         run_server_test("cql-test-client", [&](Notifier& interrupt) {
                 Socket client = client_connect(f.port);
-                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& loop) { serve(f.database, f.cache, f.port, {}, on_ready, server_interrupt, loop); });
+                client_fn(client, interrupt); }, [&](auto on_ready, auto& interrupt, auto& loop) { serve(f.database, f.cache, f.port, {}, on_ready, interrupt, loop); });
     }
 
     // Fixture variant with a server configuration (e.g. authentication). The client lambda
     // receives the port so it can open extra connections.
     template<typename ClientFn>
     void run_native_server_with_config(ServerFixture& f, const native::ServerConfig& config, ClientFn&& client_fn) {
-        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& loop) { serve(f.database, f.cache, f.port, config, on_ready, server_interrupt, loop); });
+        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& interrupt, auto& loop) { serve(f.database, f.cache, f.port, config, on_ready, interrupt, loop); });
     }
 
     // Variant for multi-session / WAL / crash tests where the caller manages
@@ -224,7 +224,7 @@ export namespace cql::test {
     void run_native_server(engine::Database& database, prepared::PreparedCache& cache, U16 port, ClientFn&& client_fn) {
         run_server_test("cql-test-client", [&](Notifier& interrupt) {
                 Socket client = client_connect(port);
-                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& loop) { serve(database, cache, port, {}, on_ready, server_interrupt, loop); });
+                client_fn(client, interrupt); }, [&](auto on_ready, auto& interrupt, auto& loop) { serve(database, cache, port, {}, on_ready, interrupt, loop); });
     }
 
     // Handshake variants (perform STARTUP before handing socket to client_fn).

@@ -31,8 +31,7 @@ export {
             client_fn(interrupt);
         });
 
-        EventLoop             loop;
-        event_loop::Interrupt server_interrupt{loop, interrupt};
-        server_fn([&ready]() { ready.signal(); }, server_interrupt, loop);
+        EventLoop loop;
+        server_fn([&ready]() { ready.signal(); }, interrupt, loop);
     }
 }

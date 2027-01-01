@@ -41,8 +41,8 @@ namespace {
         }
     };
 
-    coroutine::Task<> close_after(event_loop::Interrupt& interrupt, TcpServer& tcp) {
-        co_await event_loop::wait(interrupt);
+    coroutine::Task<> close_after(EventLoop& loop, Notifier& interrupt, TcpServer& tcp) {
+        co_await event_loop::wait(loop, interrupt);
         co_await tcp::close(tcp);
     }
 }
@@ -89,8 +89,7 @@ TEST_CASE("receives request", "[cql.tcp]") {
     };
     auto tcp = create_tcp_server(&handler, loop, try_uring);
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
 
     REQUIRE(received == "HELLO");
 }
@@ -130,8 +129,7 @@ TEST_CASE("receives large request", "[cql.tcp]") {
     };
     auto tcp = create_tcp_server(&handler, loop);
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
 
     REQUIRE(total_received >= DATA_SIZE);
 }
@@ -165,8 +163,7 @@ TEST_CASE("handles multiple sequential connections", "[cql.tcp]") {
     };
     auto tcp = create_tcp_server(&handler, loop);
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
 
     REQUIRE(connection_count == NUM_CONNECTIONS);
 }
@@ -210,8 +207,7 @@ TEST_CASE("handles concurrent connections", "[cql.tcp]") {
     };
     auto tcp = create_tcp_server(&handler, loop);
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
 
     REQUIRE(request_count == NUM_CLIENTS);
 }
@@ -240,8 +236,7 @@ TEST_CASE("handles client disconnect", "[cql.tcp]") {
     };
     auto tcp = create_tcp_server(&handler, loop);
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
 }
 
 TEST_CASE("tracks statistics correctly", "[cql.tcp]") {
@@ -269,8 +264,7 @@ TEST_CASE("tracks statistics correctly", "[cql.tcp]") {
     };
     auto tcp = create_tcp_server(&handler, loop);
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
 
     REQUIRE(tcp.stats->total_connections >= 1);
     REQUIRE(tcp.stats->total_bytes_read >= 8);
@@ -304,8 +298,7 @@ TEST_CASE("binary data with null bytes", "[cql.tcp]") {
     };
     auto tcp = create_tcp_server(&handler, loop);
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
 
     REQUIRE(received.size() >= 10);
     REQUIRE(received[0] == 0x01);
@@ -381,8 +374,7 @@ TEST_CASE("idle connections beyond the receive buffer count do not block others"
     auto      handler = make_echo_handler(4);
     auto      tcp     = create_tcp_server(&handler, loop, try_uring, uring::IOBudgetOverride{.buffer_size = {}, .buffer_count = 8, .queue_depth = {}});
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
     client_thread = {};
 
     if (try_uring && get_kernel_features()->io_uring.supported) {
@@ -419,8 +411,7 @@ TEST_CASE("echoes a payload much larger than one receive or send", "[cql.tcp]") 
     auto      handler = make_echo_handler(DATA_SIZE);
     auto      tcp     = create_tcp_server(&handler, loop, try_uring);
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
     client_thread = {};
 
     if (try_uring && get_kernel_features()->io_uring.supported) {
@@ -437,14 +428,14 @@ namespace {
     struct Parking {
         Notifier             release;
         coroutine::WaitQueue parked;
-        EventSource          source;
+        EventWatcher         watcher;
 
         explicit Parking(EventLoop& loop)
-            : source(loop, event_loop::OnEventFunctor{[this](const PollEvent&) {
-                         drain_notifier(release);
-                         coroutine::wake_all(parked);
-                     }}) {
-            event_loop::watch(source, release.read);
+            : watcher(loop, event_loop::OnEventFunctor{[this](const PollEvent&) {
+                          drain_notifier(release);
+                          coroutine::wake_all(parked);
+                      }}) {
+            event_loop::watch(watcher, release.read);
         }
         Parking(const Parking&)            = delete;
         Parking& operator=(const Parking&) = delete;
@@ -495,14 +486,13 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
 
     auto tcp = create_tcp_server(&handler, loop, try_uring);
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
 
-    U64         waits = 0;
-    EventSource counter{loop, {}, event_loop::BeforeWaitFunctor{[&waits] {
-                            waits++;
-                        }}};
+    U64          waits = 0;
+    EventWatcher counter{loop, {}, event_loop::BeforeWaitFunctor{[&waits] {
+                             waits++;
+                         }}};
 
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
     client_thread = {};
 
     REQUIRE(replied);
@@ -547,8 +537,7 @@ TEST_CASE("a handler whose client is gone runs to its end", "[cql.tcp]") {
     };
     auto tcp = create_tcp_server(&handler, loop, try_uring);
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
     CHECK(after != Error::None);
 }
 
@@ -602,8 +591,7 @@ TEST_CASE("a server stops once every handler has returned", "[cql.tcp]") {
     };
     auto tcp = create_tcp_server(&handler, loop, try_uring);
     server.listen(tcp);
-    event_loop::Interrupt interrupt{loop, server.interrupt};
-    event_loop::run(loop, close_after(interrupt, tcp));
+    event_loop::run(loop, close_after(loop, server.interrupt, tcp));
     CHECK(returned == 3);
     CHECK(tcp.stats->active_connections == 0);
 }

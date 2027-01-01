@@ -27,10 +27,10 @@ export namespace plexdb::aio {
         // wakes the queue once, after the delay. A later call replaces the one before, and a null
         // queue only forgets it
         WakeAfterFunctor wake_after;
-        EventSource      source; // reports completions; empty when the operations block
+        EventWatcher     watcher; // reports completions; empty when the operations block
 
         // @note no defaults: a backend that lacks an operation does not compile
-        FileIOContext(FileReadFunctor read, FileWriteFunctor write, FileSyncFunctor sync, WakeAfterFunctor wake_after, EventSource source = {});
+        FileIOContext(FileReadFunctor read, FileWriteFunctor write, FileSyncFunctor sync, WakeAfterFunctor wake_after, EventWatcher watcher = {});
     };
 
     coroutine::Task<> file_read(FileIOContext& ctx, os::Handle file, Rng1U64 rng, void* out);

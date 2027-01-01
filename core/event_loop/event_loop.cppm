@@ -15,24 +15,19 @@ export namespace plexdb::event_loop {
     using BeforeWaitFunctor = AutoFunctor<void()>;
 }
 
-namespace plexdb::event_loop {
-    struct Callbacks {
-        OnEventFunctor    on_event;
-        BeforeWaitFunctor before_wait;
-    };
-}
-
 export namespace plexdb {
+    struct EventWatcher;
+
     // Waits for the operating system on behalf of a thread's coroutines: once none is ready it
-    // sleeps until a watched handle has an event, and passes the event to the source watching it.
-    // @note non-movable: its sources point at it, and must be destroyed first
+    // sleeps until a watched file or socket has an event, and passes that to its watcher.
+    // @note non-movable: its watchers point at it, and must be destroyed first
     struct EventLoop {
         static constexpr U64 MAX_EVENTS_PER_WAIT = 256; // further events stay queued for the next wait
 
-        os::Poll                                             poll;
-        DynamicArray<event_loop::Callbacks*>                 sources;
-        DynamicTaggedMap<os::Handle, event_loop::Callbacks*> watching;
-        os::PollEvent                                        events[MAX_EVENTS_PER_WAIT];
+        os::Poll                                    poll;
+        DynamicArray<EventWatcher*>                 watchers;
+        DynamicTaggedMap<os::Handle, EventWatcher*> watched;
+        os::PollEvent                               events[MAX_EVENTS_PER_WAIT];
 
         EventLoop() = default;
         ~EventLoop();
@@ -40,21 +35,21 @@ export namespace plexdb {
         EventLoop& operator=(const EventLoop&) = delete;
     };
 
-    // Turns the events of the handles it watches into wakes. Part of its loop until destroyed.
-    // @note the callbacks run between coroutines: they may wake them and watch handles, but neither
-    // create nor destroy sources
-    struct EventSource {
-        EventLoop*                       loop = nullptr; // null for an empty source, which does nothing
-        UniquePtr<event_loop::Callbacks> callbacks;
+    // Reacts to the events of what it watches by waking coroutines. Part of its loop until destroyed.
+    // @note the callbacks run between coroutines: they may wake them and call watch() and unwatch(),
+    // but not create, move or destroy watchers
+    struct EventWatcher {
+        EventLoop*                    loop = nullptr; // null for one that watches nothing
+        event_loop::OnEventFunctor    on_event;
+        event_loop::BeforeWaitFunctor before_wait; // the loop is about to sleep: submit what is queued
 
-        EventSource() = default;
-        // `before_wait` runs each time the loop is about to sleep, to submit what coroutines queued
-        explicit EventSource(EventLoop& loop, event_loop::OnEventFunctor on_event, event_loop::BeforeWaitFunctor before_wait = {});
-        ~EventSource();
-        EventSource(EventSource&& other) noexcept;
-        EventSource& operator=(EventSource&& other) noexcept;
-        EventSource(const EventSource&)            = delete;
-        EventSource& operator=(const EventSource&) = delete;
+        EventWatcher() = default;
+        explicit EventWatcher(EventLoop& loop, event_loop::OnEventFunctor on_event, event_loop::BeforeWaitFunctor before_wait = {});
+        ~EventWatcher();
+        EventWatcher(EventWatcher&& other) noexcept;
+        EventWatcher& operator=(EventWatcher&& other) noexcept;
+        EventWatcher(const EventWatcher&)            = delete;
+        EventWatcher& operator=(const EventWatcher&) = delete;
     };
 }
 
@@ -66,10 +61,10 @@ namespace plexdb::event_loop {
 export namespace plexdb::event_loop {
     inline constexpr os::PollEventMask READABLE = os::PollEventMask::Read | os::PollEventMask::Error | os::PollEventMask::HangUp;
 
-    // @precondition no source of the loop watches the handle
-    void watch(EventSource& source, os::Handle handle, os::PollEventMask events = READABLE);
-    // @precondition the handle is still open
-    void unwatch(EventSource& source, os::Handle handle);
+    // @precondition no watcher of the loop watches it already
+    void watch(EventWatcher& watcher, os::Handle file_or_socket, os::PollEventMask events = READABLE);
+    // @precondition it is still open
+    void unwatch(EventWatcher& watcher, os::Handle file_or_socket);
 
     // Runs `task` as the main task and returns its result. Call it from plain code, never from
     // inside a coroutine; see coroutine::run.
@@ -81,17 +76,7 @@ export namespace plexdb::event_loop {
         return coroutine::run(plexdb::move(task), block);
     }
 
-    // Fires once, when the notifier is signalled: from another thread or a signal handler.
-    // @note non-movable: its source points at it. The notifier must outlive it
-    struct Interrupt {
-        bool                 fired = false;
-        coroutine::WaitQueue waiters;
-        EventSource          source;
-
-        Interrupt(EventLoop& loop, os::Notifier& notifier);
-        Interrupt(const Interrupt&)            = delete;
-        Interrupt& operator=(const Interrupt&) = delete;
-    };
-
-    coroutine::Task<> wait(Interrupt& interrupt);
+    // Returns once the notifier is signalled, or at once if it was since the last wait.
+    // @precondition nobody else waits for this notifier
+    coroutine::Task<> wait(EventLoop& loop, os::Notifier& notifier);
 }

@@ -8,63 +8,74 @@ module plexdb.event_loop;
 
 namespace plexdb {
     EventLoop::~EventLoop() {
-        assert_true(sources.length == 0, "an event loop is destroyed before its sources");
+        assert_true(watchers.length == 0, "an event loop is destroyed before its watchers");
     }
 
-    EventSource::EventSource(EventLoop& in_loop, event_loop::OnEventFunctor on_event, event_loop::BeforeWaitFunctor before_wait)
+    EventWatcher::EventWatcher(EventLoop& in_loop, event_loop::OnEventFunctor in_on_event, event_loop::BeforeWaitFunctor in_before_wait)
         : loop(&in_loop)
-        , callbacks(new(os::allocate(sizeof(event_loop::Callbacks))) event_loop::Callbacks{move(on_event), move(before_wait)}, sizeof(event_loop::Callbacks)) {
-        push_back(loop->sources, callbacks.ptr);
+        , on_event(move(in_on_event))
+        , before_wait(move(in_before_wait)) {
+        push_back(loop->watchers, this);
     }
 
-    EventSource::~EventSource() {
+    EventWatcher::~EventWatcher() {
         if (loop == nullptr) {
             return;
         }
         // @note backwards, as removing an entry moves the last one into its place
-        for (U64 i = loop->watching.entries.length; i > 0; i--) {
-            auto entry = loop->watching.entries[i - 1];
-            if (entry.second == callbacks.ptr) {
+        for (U64 i = loop->watched.entries.length; i > 0; i--) {
+            auto entry = loop->watched.entries[i - 1];
+            if (entry.second == this) {
                 event_loop::unwatch(*this, entry.first);
             }
         }
-        remove_value(loop->sources, callbacks.ptr);
+        remove_value(loop->watchers, this);
     }
 
-    EventSource::EventSource(EventSource&& other) noexcept
+    EventWatcher::EventWatcher(EventWatcher&& other) noexcept
         : loop(exchange(other.loop, nullptr))
-        , callbacks(move(other.callbacks)) {
+        , on_event(move(other.on_event))
+        , before_wait(move(other.before_wait)) {
+        if (loop == nullptr) {
+            return;
+        }
+        for (EventWatcher*& watcher : loop->watchers) {
+            watcher = watcher == &other ? this : watcher;
+        }
+        for (auto& entry : loop->watched.entries) {
+            entry.second = entry.second == &other ? this : entry.second;
+        }
     }
 
-    EventSource& EventSource::operator=(EventSource&& other) noexcept {
+    EventWatcher& EventWatcher::operator=(EventWatcher&& other) noexcept {
         if (this != &other) {
-            this->~EventSource();
-            new (this) EventSource{move(other)};
+            this->~EventWatcher();
+            new (this) EventWatcher{move(other)};
         }
         return *this;
     }
 }
 
 namespace plexdb::event_loop {
-    void watch(EventSource& source, os::Handle handle, os::PollEventMask events) {
-        assert_true(source.loop != nullptr, "a source without an event loop cannot watch");
-        bool added = try_insert(source.loop->watching, handle, source.callbacks.ptr) != nullptr;
-        assert_true(added, "the event loop already watches this handle");
-        os::poll_unblock_on(source.loop->poll, handle, events);
+    void watch(EventWatcher& watcher, os::Handle file_or_socket, os::PollEventMask events) {
+        assert_true(watcher.loop != nullptr, "a watcher without an event loop cannot watch");
+        bool added = try_insert(watcher.loop->watched, file_or_socket, &watcher) != nullptr;
+        assert_true(added, "the event loop already watches this");
+        os::poll_unblock_on(watcher.loop->poll, file_or_socket, events);
     }
 
-    void unwatch(EventSource& source, os::Handle handle) {
-        remove(source.loop->watching, handle);
-        os::poll_dont_unblock_on(source.loop->poll, handle);
+    void unwatch(EventWatcher& watcher, os::Handle file_or_socket) {
+        remove(watcher.loop->watched, file_or_socket);
+        os::poll_dont_unblock_on(watcher.loop->poll, file_or_socket);
     }
 
     bool wait_for_events(EventLoop& loop) {
-        if (length(loop.watching) == 0) {
+        if (length(loop.watched) == 0) {
             return false;
         }
-        for (Callbacks* source : loop.sources) {
-            if (source->before_wait) {
-                source->before_wait();
+        for (EventWatcher* watcher : loop.watchers) {
+            if (watcher->before_wait) {
+                watcher->before_wait();
             }
         }
         if (coroutine::has_ready()) {
@@ -78,24 +89,21 @@ namespace plexdb::event_loop {
         }
         FrameMarkNamed("loop");
         for (U64 i = 0; i < events.cap; i++) {
-            // @note not found if an earlier event's callback unwatched the handle
-            if (Callbacks** source = find(loop.watching, events[i].handle)) {
-                (*source)->on_event(events[i]);
+            // @note not found if an earlier event's callback unwatched it
+            if (EventWatcher** watcher = find(loop.watched, events[i].file_or_socket)) {
+                (*watcher)->on_event(events[i]);
             }
         }
         return true;
     }
 
-    Interrupt::Interrupt(EventLoop& loop, os::Notifier& notifier)
-        : source(loop, OnEventFunctor{[this, &notifier](const os::PollEvent&) {
-                     os::drain_notifier(notifier);
-                     fired = true;
-                     coroutine::wake_all(waiters);
-                 }}) {
-        watch(source, notifier.read);
-    }
-
-    coroutine::Task<> wait(Interrupt& interrupt) {
-        return coroutine::wait(interrupt.waiters, [&interrupt] { return interrupt.fired; });
+    coroutine::Task<> wait(EventLoop& loop, os::Notifier& notifier) {
+        coroutine::WaitQueue waiter;
+        EventWatcher         watcher{loop, OnEventFunctor{[&](const os::PollEvent&) {
+                                 os::drain_notifier(notifier);
+                                 coroutine::wake_all(waiter);
+                             }}};
+        watch(watcher, notifier.read);
+        co_await coroutine::wait(waiter);
     }
 }

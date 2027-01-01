@@ -80,4 +80,4 @@
   `cql/engine/storage/indexes.cpp`).
 
 # Dev notes
-- Signal cannot interrupt in-progress `event_loop::run` startup calls (pager init, engine init) — the event loop does not watch the signal notifier until the `event_loop::Interrupt` is created, so a signal during e.g. a slow WAL recovery queues but does not abort the operation
+- Signal cannot interrupt in-progress `event_loop::run` startup calls (pager init, engine init) — the event loop does not watch the signal notifier until the server listens, so a signal during e.g. a slow WAL recovery queues but does not abort the operation

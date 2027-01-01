@@ -5,7 +5,6 @@
 #include <stdexcept>
 #include <string>
 
-import plexdb.aio;
 import plexdb.event_loop;
 import plexdb.thread_worker;
 import plexdb.base;
@@ -123,3 +122,17 @@ TEST_CASE("work queued on a worker that stops fails, and so does work given to i
     CHECK(stopped);
     CHECK(reason == (later ? "work given to a worker that has stopped" : "the worker stopped before it ran this"));
 }
+
+#if PLEXDB_DEBUG
+TEST_CASE("an idle worker does not hide that nothing can wake a coroutine", "[plexdb.thread_worker]") {
+    ThrowingAsserts      asserts;
+    EventLoop            loop;
+    ThreadWorker         worker{loop};
+    coroutine::WaitQueue queue;
+    auto                 waits = [&]() -> coroutine::Task<> {
+        co_await square(&worker, 3);
+        co_await coroutine::wait(queue);
+    };
+    CHECK_THROWS_AS(event_loop::run(loop, waits()), AssertFailed);
+}
+#endif

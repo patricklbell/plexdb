@@ -22,13 +22,13 @@ export namespace keyvalue::resp {
     concept OnReady = requires(F f) { f(); };
 
     Optional<String8> run(
-        os::IPv4Address        address,
-        U16                    port,
-        Engine auto&           engine,
-        const OnReady auto&    on_ready_callback,
-        bool                   use_uring,
-        event_loop::Interrupt& interrupt,
-        EventLoop&             loop
+        os::IPv4Address     address,
+        U16                 port,
+        Engine auto&        engine,
+        const OnReady auto& on_ready_callback,
+        bool                use_uring,
+        os::Notifier&       interrupt,
+        EventLoop&          loop
     ) {
         S64 active_connections = 0;
 
@@ -89,7 +89,7 @@ export namespace keyvalue::resp {
             if (!error) {
                 log::db_connection_max(128);
                 on_ready_callback();
-                co_await event_loop::wait(interrupt);
+                co_await event_loop::wait(loop, interrupt);
                 co_await tcp::close(tcp_server);
             }
             co_return error;

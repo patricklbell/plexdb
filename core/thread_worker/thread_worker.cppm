@@ -55,7 +55,7 @@ namespace plexdb::thread_worker {
 export namespace plexdb {
     // Runs functions one at a time, in the order given, on a thread of its own: for work that would
     // hold up the event loop.
-    // @note non-movable: its thread and source point at it. No coroutine may still wait for it when
+    // @note non-movable: its thread and watcher point at it. No coroutine may still wait for it when
     // it is destroyed
     struct ThreadWorker {
         os::Handle                         mutex;    // held to use queued, finished and stopping
@@ -64,7 +64,8 @@ export namespace plexdb {
         bool                               stopping = false;
         threads::Semaphore                 available;     // signalled once for each queued, and to stop
         os::Notifier                       finished_some; // signalled after adding to finished
-        EventSource                        source;
+        EventWatcher                       watcher;       // watches finished_some while work is submitted
+        U64                                submitted = 0;
         threads::Thread                    thread;
 
         explicit ThreadWorker(EventLoop& loop);

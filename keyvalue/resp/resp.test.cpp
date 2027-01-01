@@ -127,8 +127,8 @@ namespace {
         run_server_test(
             "resp-client",
             forward<ClientFn>(client_fn),
-            [&](auto on_ready, auto& signal_consumer, auto& loop) {
-                resp::run(os::IPV4_LOOPBACK, port, eng, on_ready, false, signal_consumer, loop);
+            [&](auto on_ready, auto& interrupt, auto& loop) {
+                resp::run(os::IPV4_LOOPBACK, port, eng, on_ready, false, interrupt, loop);
             }
         );
     }
