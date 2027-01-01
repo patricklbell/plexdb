@@ -4,6 +4,7 @@ module;
 #include <errno.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <sched.h>
 #include <time.h>
 #endif
@@ -65,6 +66,11 @@ namespace plexdb::os {
         CPU_ZERO(&cpuset);
         CPU_SET(core_id, &cpuset);
         pthread_setaffinity_np(entity->pthread, sizeof(cpu_set_t), &cpuset);
+    }
+
+    void thread_send_signal(Handle handle, int signal_number) {
+        auto* entity = reinterpret_cast<ThreadEntity*>(handle.u64[0]);
+        pthread_kill(entity->pthread, signal_number);
     }
 
     Handle thread_current() {

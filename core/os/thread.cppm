@@ -11,6 +11,7 @@ export namespace plexdb::os {
     void   thread_detach(Handle handle);
     void   thread_set_name(Handle handle, const char* name);
     void   thread_set_affinity(Handle handle, U32 core_id);
+    void   thread_send_signal(Handle handle, int signal_number);
     Handle thread_current();
 
     Handle semaphore_open(U32 initial_count);

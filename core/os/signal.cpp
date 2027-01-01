@@ -61,13 +61,19 @@ namespace plexdb::os {
         sigaction_linux(signal_number, sa);
     }
 
-    void signal_register_kill(SignalHandler handler) {
+    int kill_signal() {
 #ifdef PLEXDB_ENABLE_USER_KILL_SIGNAL
         // @note used by custom kill script
-        signal_register_linux(SIGUSR1, handler);
+        return SIGUSR1;
 #else
+        return SIGTERM;
+#endif
+    }
+
+    void signal_register_kill(SignalHandler handler) {
+        signal_register_linux(kill_signal(), handler);
+#ifndef PLEXDB_ENABLE_USER_KILL_SIGNAL
         signal_register_linux(SIGINT, handler);
-        signal_register_linux(SIGTERM, handler);
 #endif
     }
 

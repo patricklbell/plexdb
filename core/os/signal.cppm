@@ -27,6 +27,8 @@ export namespace plexdb::os {
     using SignalHandler = void (*)(int);
 
     void signal_register_kill(SignalHandler handler);
+    // a signal that signal_register_kill() handles
+    int  kill_signal();
     void signal_register_stop(SignalHandler handler);
     void signal_ignore_pipe();
     void signal_ignore_reload();
