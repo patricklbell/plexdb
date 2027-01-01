@@ -75,7 +75,10 @@ namespace plexdb::os {
     void deallocate(void* ptr, [[maybe_unused]] U64 byte_count) {
         TracyFree(ptr);
 #if CORE_ENABLE_TCMALLOC
-        assert_true(ptr == nullptr || tc_malloc_size(ptr) == tc_nallocx(byte_count, 0), "memory freed with a size it was not allocated with");
+        // @profile an assert's arguments are evaluated in release builds too
+        if constexpr (k_debug) {
+            assert_true(ptr == nullptr || tc_malloc_size(ptr) == tc_nallocx(byte_count, 0), "memory freed with a size it was not allocated with");
+        }
         tc_free_sized(ptr, byte_count);
 #else
         free(ptr);

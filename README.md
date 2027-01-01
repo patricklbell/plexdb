@@ -35,6 +35,8 @@ sudo setcap cap_ipc_lock+ep build/cql/plexdb_cql_server
 
 Enabling TLS support requires openssl-devel ≥ 3.0 with `-DPLEXDB_ENABLE_TLS=ON`.
 
+`-DPLEXDB_ENABLE_LTO=ON` optimizes across modules when linking, which release packages use. Clang needs `llvm-ar` and LLVM's linker plugin for it.
+
 `-DPLEXDB_ENABLE_TCMALLOC=ON` allocates with tcmalloc instead of libc. gperftools-devel ≥ 2.15 avoids building from source.
 
 ### Plugins

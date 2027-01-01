@@ -79,6 +79,9 @@ jobs:
             -DCMAKE_CXX_SCAN_FOR_MODULES=ON \
             -DBUILD_SHARED_LIBS=OFF \
             -DPLEXDB_ENABLE_PLUGINS=ON \
+            -DPLEXDB_ENABLE_LTO=ON \
+            -DPLEXDB_ENABLE_TCMALLOC=ON \
+            -DPLEXDB_BUILD_TCMALLOC=ON \
             -DPLEXDB_BUILD_SODIUM=ON
 
       - name: Build
