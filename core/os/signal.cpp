@@ -13,7 +13,6 @@ module;
 module plexdb.os.signal;
 
 import plexdb.dynamic.containers;
-import plexdb.os.signal_number;
 
 namespace plexdb::os {
 #if PLEXDB_OS_LINUX
@@ -67,38 +66,67 @@ namespace plexdb::os {
         return "unknown";
     }
 
-    using LinuxSignalHandler = void (*)(int);
+    struct LinuxSignal {
+        int    number;
+        Signal signal;
+    };
 
-    static void sigaction_linux(int signal_number, struct sigaction& sa) {
-        ::sigemptyset(&sa.sa_mask);
-        assert_true_always(::sigaction(signal_number, &sa, nullptr) == 0, "sigaction failed");
-    }
+    // @note the first of each kind is the one that is sent
+    static constexpr LinuxSignal k_signals[] = {
+#ifdef PLEXDB_ENABLE_USER_KILL_SIGNAL
+        // @note used by custom kill script
+        {SIGUSR1,               Signal::Kill},
+#else
+        {SIGTERM, Signal::Kill},
+        {SIGINT, Signal::Kill},
+#endif
+        {SIGSEGV,  Signal::SegmentationFault},
+        { SIGBUS,           Signal::BusError},
+        { SIGILL, Signal::IllegalInstruction},
+        { SIGFPE,    Signal::ArithmeticError},
+    };
 
-    static void signal_register_linux(int signal_number, LinuxSignalHandler handler) {
-        struct sigaction sa{};
-        sa.sa_handler = handler;
-        sigaction_linux(signal_number, sa);
+    static int number_to_send(Signal signal) {
+        for (const LinuxSignal& s : k_signals) {
+            if (s.signal == signal) {
+                return s.number;
+            }
+        }
+        assert_true_always(false, "a signal without a number");
+        return 0;
     }
 
     static SignalHandler g_kill_handler  = nullptr;
     static SignalHandler g_crash_handler = nullptr;
 
+    static void handle_linux_signal(int number) {
+        for (const LinuxSignal& s : k_signals) {
+            if (s.number == number) {
+                (s.signal == Signal::Kill ? g_kill_handler : g_crash_handler)(s.signal);
+            }
+        }
+    }
+
+    static void sigaction_linux(int number, void (*handler)(int), int flags = 0) {
+        struct sigaction sa{};
+        sa.sa_handler = handler;
+        sa.sa_flags   = flags;
+        ::sigemptyset(&sa.sa_mask);
+        assert_true_always(::sigaction(number, &sa, nullptr) == 0, "sigaction failed");
+    }
+
     void signal_register_kill(SignalHandler handler) {
-        g_kill_handler                  = handler;
-        LinuxSignalHandler call_handler = [](int) {
-            g_kill_handler(Signal::Kill);
-        };
-        signal_register_linux(to_signal_number(Signal::Kill), call_handler);
-#ifndef PLEXDB_ENABLE_USER_KILL_SIGNAL
-        signal_register_linux(SIGINT, call_handler);
-#endif
+        g_kill_handler = handler;
+        for (const LinuxSignal& s : k_signals) {
+            if (s.signal == Signal::Kill) {
+                sigaction_linux(s.number, handle_linux_signal);
+            }
+        }
     }
 
     void signal_ignore_reload() {
-        signal_register_linux(SIGHUP, SIG_IGN);
+        sigaction_linux(SIGHUP, SIG_IGN);
     }
-
-    static constexpr Signal k_crash_signals[] = {Signal::SegmentationFault, Signal::BusError, Signal::IllegalInstruction, Signal::ArithmeticError};
 
     // @todo the alternate stack is per-thread, so only the registering thread can report a stack overflow
     void signal_register_crash(SignalHandler handler) {
@@ -106,27 +134,26 @@ namespace plexdb::os {
         stack_t   ss{.ss_sp = alt_stack, .ss_flags = 0, .ss_size = sizeof(alt_stack)};
         assert_true_always(::sigaltstack(&ss, nullptr) == 0, "sigaltstack failed");
 
-        struct sigaction sa{};
         g_crash_handler = handler;
-        sa.sa_handler   = [](int signal_number) {
-            g_crash_handler(to_signal(signal_number));
-        };
-        // @note SA_RESETHAND: a fault inside the handler, or the faulting instruction re-running
-        // after it returns, takes the default action
-        sa.sa_flags = SA_ONSTACK | SA_RESETHAND;
-        for (Signal signal : k_crash_signals) {
-            sigaction_linux(to_signal_number(signal), sa);
+        for (const LinuxSignal& s : k_signals) {
+            if (s.signal != Signal::Kill) {
+                // @note SA_RESETHAND: a fault inside the handler, or the faulting instruction re-running
+                // after it returns, takes the default action
+                sigaction_linux(s.number, handle_linux_signal, SA_ONSTACK | SA_RESETHAND);
+            }
         }
     }
 
     void signal_reset_crash() {
-        for (Signal signal : k_crash_signals) {
-            signal_register_linux(to_signal_number(signal), SIG_DFL);
+        for (const LinuxSignal& s : k_signals) {
+            if (s.signal != Signal::Kill) {
+                sigaction_linux(s.number, SIG_DFL);
+            }
         }
     }
 
     void signal_ignore_pipe() {
-        signal_register_linux(SIGPIPE, SIG_IGN);
+        sigaction_linux(SIGPIPE, SIG_IGN);
     }
 
     static_assert(sizeof(pid_t) == sizeof(U32));
@@ -138,8 +165,12 @@ namespace plexdb::os {
         ::kill(linux_handle_to_pid(process), SIGKILL);
     }
 
+    void signal_send_to_thread(Handle thread, Signal signal) {
+        ::pthread_kill(static_cast<pthread_t>(thread.u64[0]), number_to_send(signal));
+    }
+
     void signal_raise(Signal signal) {
-        ::raise(to_signal_number(signal));
+        ::raise(number_to_send(signal));
     }
 
     Poll::Poll() {

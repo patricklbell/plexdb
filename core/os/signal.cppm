@@ -39,6 +39,7 @@ export namespace plexdb::os {
     void signal_ignore_pipe();
     void signal_ignore_reload();
     void signal_send_kill(Handle process);
+    void signal_send_to_thread(Handle thread, Signal signal);
     void signal_raise(Signal signal);
 
     // Invalid memory access, illegal instruction or arithmetic fault. The handler runs once, with

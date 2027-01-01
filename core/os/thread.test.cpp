@@ -25,7 +25,7 @@ TEST_CASE("a signal handled by a thread that waits for a semaphore does not end 
     });
     for (int sent = 1; sent <= SIGNALS && !has_returned; sent++) {
         os::sleep_ms(1);
-        os::thread_send_signal(waiter.handle, os::Signal::Kill);
+        os::signal_send_to_thread(waiter.handle, os::Signal::Kill);
         while (handled < sent && !has_returned) {
             os::sleep_ms(1);
         }
