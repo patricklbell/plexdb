@@ -11,6 +11,7 @@ import plexdb.blob.paged.detail;
 import plexdb.blob.in_memory.detail;
 import plexdb.base;
 import plexdb.os;
+import plexdb.dynamic.containers;
 import plexdb.coroutine;
 import plexdb.pager;
 
@@ -41,25 +42,27 @@ namespace plexdb::blob {
 
 export namespace plexdb::blob {
     // ========================================================================
-    // BlobCursor — streaming read cursor over a BlobDynamicPaged; reads go through
-    // the transaction it was created with.
+    // reading a dynamic blob's bytes, valid until the transaction ends
     // ========================================================================
-    struct BlobCursor {
-        BlobDynamicPaged<pager::ReadHandle> blob;
-        U64                                 offset = 0;
+    struct Head {
+        U64                  size_bytes; // of the whole blob
+        TArrayView<const U8> bytes;      // those its first page holds
     };
+    coroutine::Task<Head> head(pager::ReadHandle tx, U64 page_idx);
 
-    // false until loaded by create_cursor
-    bool valid(const BlobCursor& cursor);
-    // advances the offset without any I/O
-    void skip(BlobCursor& cursor, U64 size);
-    // a cursor at the start of the blob at `page_idx`, reading through `tx`
-    coroutine::Task<BlobCursor> create_cursor(pager::ReadHandle tx, U64 page_idx);
-    // copies `size` bytes at the cursor's offset into `dst`, advancing the offset by `size`
-    coroutine::Task<void> read(BlobCursor& cursor, U8* dst, U64 size);
-    // the contiguous bytes from the cursor's offset to the end of their page block or of the
-    // blob, whichever comes first, without advancing the offset; valid until the next suspension
-    coroutine::Task<TArrayView<const U8>> peek(BlobCursor& cursor);
+    // every byte of the blob: in its page when one holds them all, otherwise copied to `buffer`
+    coroutine::Task<TArrayView<const U8>> read_all(pager::ReadHandle tx, U64 page_idx, DynamicArray<U8>& buffer);
+
+    // Reads only the parts of a blob that are asked for, front to back. Each byte of the blob has its
+    // place in `bytes`, which is unspecified until it is read.
+    struct ForwardReader {
+        BlobDynamicPaged<pager::ReadHandle> blob;
+        DynamicArray<U8>*                   bytes  = nullptr;
+        U64                                 end_at = 0; // of the last page read
+    };
+    coroutine::Task<void> open(ForwardReader& reader, pager::ReadHandle tx, U64 page_idx, DynamicArray<U8>& bytes);
+    // @precondition `from` is not before that of an earlier read
+    coroutine::Task<void> read(ForwardReader& reader, U64 from, U64 to);
 
     // ========================================================================
     // untyped interface

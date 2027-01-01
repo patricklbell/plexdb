@@ -1,6 +1,7 @@
 export module cql.language.codec;
 
 import plexdb.base;
+import plexdb.bytes;
 import plexdb.os;
 import plexdb.dynamic.containers;
 
@@ -59,15 +60,20 @@ export namespace cql::codec {
     // a native [bytes] value: an [int] length, -1 for null, then the body
     void append_value(DynamicArray<U8>& out, const ColumnValue& v, const type::Type& t);
 
-    // reads the [bytes] value at `p`, which ends by `end`, and moves `p` past it
-    // @note asserts on a malformed value
-    ColumnValue decode_value(const U8*& p, const U8* end, const type::Type& t);
+    // takes the [bytes] value `r` starts with
+    // @note asserts on a malformed value, in release too when it would read past the end
+    ColumnValue take_value(ByteReader& r, const type::Type& t);
 
     // byte size of the stored value at `p`, which must hold its length prefix when variable-width
     U64 stored_size(const U8* p, type::Basic b);
     U64 stored_size(const U8* p, const type::Type& t);
 
-    // @note asserts on a malformed body; validate untrusted bytes first
+    // the stored value `r` starts with; the first is empty, and takes nothing, when `r` ends before it does
+    Optional<TArrayView<const U8>> try_take_stored(ByteReader& r, const type::Type& t);
+    TArrayView<const U8>           take_stored(ByteReader& r, const type::Type& t);
+
+    // @note asserts on a malformed body, in release too when it would read past the end; validate
+    // untrusted bytes first
     ColumnValue decode_body(const U8* p, U64 len, type::Basic b);
     ColumnValue decode_body(const U8* p, U64 len, const type::Type& t);
     ColumnValue decode_stored(const U8* p, U64 size, type::Basic b);

@@ -15,6 +15,37 @@ namespace cql::cells {
         return ts_us <= d.ts_us;
     }
 
+    void put_deletion(DynamicArray<U8>& out, const Deletion& d) {
+        put(out, d.ts_us);
+        put(out, d.deleted_at_ms);
+    }
+
+    Deletion take_deletion(ByteReader& r) {
+        Deletion d;
+        d.ts_us         = take<S64>(r);
+        d.deleted_at_ms = take<S64>(r);
+        return d;
+    }
+
+    // @note a cell that is neither a tombstone nor expiring stores no deletion time
+    void put_cell_header(DynamicArray<U8>& out, const CellHeader& c) {
+        put(out, c.flags);
+        put(out, c.ts_us);
+        if (c.flags != 0) {
+            put(out, c.dead_from_ms);
+        }
+    }
+
+    CellHeader take_cell_header(ByteReader& r) {
+        CellHeader c;
+        c.flags = take<U8>(r);
+        c.ts_us = take<S64>(r);
+        if (c.flags != 0) {
+            c.dead_from_ms = take<S64>(r);
+        }
+        return c;
+    }
+
     bool is_written(const CellHeader& c) {
         return c.ts_us != NO_TIMESTAMP;
     }

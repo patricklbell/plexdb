@@ -316,7 +316,7 @@ namespace cql::engine {
         const bool names_row = ck.is_equality || !schema::has_clustering_keys(tbl);
         cells::Row current   = cells::empty_row(tbl.cols.length);
         if (reads_row(tbl, updates)) {
-            current = co_await read_live_row(tx, &tbl, write.pk, ck.is_equality ? ck.begin : DynamicArray<U8>{});
+            current = co_await read_live_row(tx, &tbl, write.pk, ck.is_equality ? ck.begin : DynamicArray<U8>{}, stamp.now_ms);
         }
         auto update = updated_cells(tbl, current, updates, stamp);
         if (!update) {

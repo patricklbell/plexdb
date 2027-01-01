@@ -112,13 +112,14 @@ target_sources(plexdb_cql
             engine/storage/row_store.cppm
             engine/storage/partition_tree.cppm
             engine/storage/clustering_compare.cppm
-            engine/storage/column_iterator.cppm
+            engine/storage/row_iterator.cppm
             engine/storage/locator.cppm
             engine/storage/io.codec.cppm
             engine/storage/io.cppm
             engine/storage/io.evaluator.cppm
             column_types/io.cppm
             engine/storage/key.cppm
+            engine/storage/row_format.cppm
             engine/storage/rows.cppm
             engine/storage/cells.cppm
             engine/storage/partition.cppm
@@ -197,11 +198,12 @@ target_sources(plexdb_cql
         engine/storage/row_store.cpp
         engine/storage/partition_tree.cpp
         engine/storage/clustering_compare.cpp
-        engine/storage/column_iterator.cpp
+        engine/storage/row_iterator.cpp
         engine/storage/io.codec.cpp
         engine/storage/io.evaluator.cpp
         engine/storage/key.cpp
         engine/storage/locator.cpp
+        engine/storage/row_format.cpp
         engine/storage/rows.cpp
         engine/storage/cells.cpp
         engine/storage/elements.cpp

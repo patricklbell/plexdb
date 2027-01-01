@@ -81,6 +81,7 @@ target_sources(plexdb_core
             btree/btree.print.cppm
             btree/btree.slots.cppm
             btree/btree.types.cppm
+            bytes/bytes.cppm
             coroutine/base.cppm
             coroutine/coroutine.cppm
             coroutine/debug.cppm
@@ -137,6 +138,7 @@ target_sources(plexdb_core
         base/string.cpp
         base/types.cpp
         blob/blob.cpp
+        bytes/bytes.cpp
         blob/implementations/blob.paged.cpp
         blob/implementations/blob.paged.detail.cpp
         debug/debug.cpp

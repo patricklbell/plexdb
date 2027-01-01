@@ -6,6 +6,7 @@ module;
 module cql.engine.storage.rows;
 
 import plexdb.blob;
+import plexdb.bytes;
 import plexdb.btree;
 import plexdb.btree.types;
 import plexdb.os;
@@ -20,80 +21,91 @@ import cql.language.types;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    coroutine::Task<void> drain_columns(
-        const schema::Table* tbl, ColumnIterator& col_it, DynamicArray<ColumnValue>& values, DynamicArray<bool>& present,
-        DynamicArray<cells::CellHeader>* out_cells, DynamicArray<cells::Elements>* out_elements
-    ) {
-        resize(values, tbl->cols.length);
-        resize(present, tbl->cols.length);
-        if (out_cells != nullptr) {
-            resize(*out_cells, tbl->cols.length);
+    static void clear_slots(cells::Row& row, U64 column_count) {
+        resize(row.values, column_count);
+        resize(row.cells, column_count);
+        clear(row.elements);
+        resize(row.elements, column_count);
+        for (U64 slot = 0; slot < column_count; slot++) {
+            row.values[slot] = ColumnValue{Null{}};
+            row.cells[slot]  = {};
         }
-        ColumnIterator col_end{};
-        U64            ci = 0;
-        while (col_it != col_end && ci < tbl->cols.length) {
-            ColumnValue val = co_await col_it.deref();
-            present[ci]     = !type_matches_tag<Null>(val);
-            values[ci]      = move(val);
-            if (out_cells != nullptr) {
-                (*out_cells)[ci] = col_it.current_cell;
-            }
-            if (out_elements != nullptr && col_it.current_elements.length > 0) {
-                (*out_elements)[ci] = cells::decode_elements(col_it.current_elements.ptr, tbl->cols[ci].type);
-            }
-            co_await col_it.advance();
-            ++ci;
-        }
-        // Columns the iterator never reached are still default-constructed (invalid) slots.
-        for (U64 j = ci; j < tbl->cols.length; j++) {
-            present[j] = false;
-            values[j]  = ColumnValue{Null{}};
-            if (out_cells != nullptr) {
-                (*out_cells)[j] = {};
-            }
-        }
+        row.marker   = {};
+        row.deletion = {};
     }
 
-    coroutine::Task<void> read_row_into(
-        pager::ReadHandle tx, const schema::Table* tbl, U64 page_idx, U64 static_page_idx,
-        DynamicArray<ColumnValue>& values, DynamicArray<bool>& present,
-        io::RowHeader* out_header, DynamicArray<cells::CellHeader>* out_cells,
-        TArrayView<const U8, U16> ck_bytes, DynamicArray<cells::Elements>* out_elements
+    // The bytes of the stored row at `page`. Where it is longer than a page, `buffer` holds them, and
+    // those of values that are not wanted are unspecified.
+    static coroutine::Task<TArrayView<const U8>> read_wanted(
+        pager::ReadHandle tx, U64 page, RowPlace place, const schema::Table* tbl, WantedSlots wanted, DynamicArray<U8>& buffer
     ) {
-        resize(values, tbl->cols.length);
-        resize(present, tbl->cols.length);
-        if (out_header != nullptr) {
-            *out_header = {};
+        blob::Head first = co_await blob::head(tx, page);
+        if (first.bytes.length == first.size_bytes) {
+            co_return first.bytes;
         }
-        if (out_cells != nullptr) {
-            resize(*out_cells, tbl->cols.length);
+        Optional<RowParts> parts = split_row(reader_of(first.bytes), tbl, place);
+        // @note a static row whose key fills the first page looks as if it had no cells
+        if (!parts || parts->column_count == 0 || wanted.length == 0) {
+            co_return co_await blob::read_all(tx, page, buffer);
         }
-        if (page_idx == 0 && static_page_idx == 0) {
-            for (U64 i = 0; i < tbl->cols.length; i++) {
-                present[i] = false;
-                values[i]  = ColumnValue{Null{}};
-                if (out_cells != nullptr) {
-                    (*out_cells)[i] = {};
-                }
+        blob::ForwardReader reader;
+        co_await blob::open(reader, tx, page, buffer);
+        co_await blob::read(reader, 0, first.bytes.length);
+        U64 at = U64(parts->cells.ptr - first.bytes.ptr);
+        for (U64 slot = 0; slot < parts->column_count; slot++) {
+            if (!is_stored(*parts, slot)) {
+                continue;
             }
-            co_return;
+            co_await blob::read(reader, at, min(at + CELL_HEAD_BYTES, buffer.length));
+            ByteReader cell{.ptr = buffer.ptr + at, .end = buffer.ptr + buffer.length};
+            skip_cell(cell, tbl->cols[slot].type);
+            U64 end = U64(cell.ptr - buffer.ptr);
+            if (is_wanted(wanted, slot)) {
+                co_await blob::read(reader, at, end);
+            }
+            at = end;
         }
-        ColumnIterator col_it;
-        co_await load(col_it, tx, tbl, page_idx, static_page_idx, ck_bytes);
-        if (out_header != nullptr) {
-            *out_header = col_it.header;
-        }
-        co_await drain_columns(tbl, col_it, values, present, out_cells, out_elements);
+        co_return TArrayView<const U8>(buffer.ptr, buffer.length);
     }
 
-    coroutine::Task<cells::Row> read_row_cells(pager::ReadHandle tx, const schema::Table* tbl, U64 page_idx, U64 static_page_idx, TArrayView<const U8, U16> ck_bytes) {
-        cells::Row         row = cells::empty_row(tbl->cols.length);
-        DynamicArray<bool> present;
-        io::RowHeader      header;
-        co_await read_row_into(tx, tbl, page_idx, static_page_idx, row.values, present, &header, &row.cells, ck_bytes, &row.elements);
-        row.marker   = header.marker;
-        row.deletion = header.deletion;
-        co_return row;
+    static io::RowHeader take_blob(
+        TArrayView<const U8> bytes, RowPlace place, const schema::Table* tbl, S64 now_ms, bool with_elements, WantedSlots wanted, cells::Row& row
+    ) {
+        Optional<RowParts> parts = split_row(reader_of(bytes), tbl, place);
+        assert_true_always(parts.has_value(), "a stored row is cut short");
+        take_key_columns(parts->key, tbl, tbl->partition_key_col_indices, wanted, row);
+        take_cells(*parts, tbl, now_ms, with_elements, wanted, row);
+        return parts->header;
+    }
+
+    coroutine::Task<io::RowHeader> read_row(
+        pager::ReadHandle tx, const schema::Table* tbl, const RowLocation& at, S64 now_ms, cells::Row& row, bool with_elements, WantedSlots wanted
+    ) {
+        clear_slots(row, tbl->cols.length);
+        take_key_columns(reader_of({at.clustering.ptr, at.clustering.length}), tbl, tbl->clustering_key_col_indices, wanted, row);
+
+        DynamicArray<U8> buffer;
+        if (at.static_page != 0) {
+            take_blob(co_await read_wanted(tx, at.static_page, RowPlace::StaticBlob, tbl, wanted, buffer), RowPlace::StaticBlob, tbl, now_ms, with_elements, wanted, row);
+        }
+        if (at.row_page == 0) {
+            co_return io::RowHeader{};
+        }
+        co_return take_blob(co_await read_wanted(tx, at.row_page, RowPlace::RowBlob, tbl, wanted, buffer), RowPlace::RowBlob, tbl, now_ms, with_elements, wanted, row);
+    }
+
+    coroutine::Task<io::RowHeader> read_row_header(pager::ReadHandle tx, const schema::Table* tbl, const RowLocation& at) {
+        if (at.row_page == 0) {
+            co_return io::RowHeader{};
+        }
+        blob::Head         first = co_await blob::head(tx, at.row_page);
+        Optional<RowParts> parts = split_row(reader_of(first.bytes), tbl, RowPlace::RowBlob);
+        if (!parts) {
+            DynamicArray<U8> buffer;
+            parts = split_row(reader_of(co_await blob::read_all(tx, at.row_page, buffer)), tbl, RowPlace::RowBlob);
+        }
+        assert_true_always(parts.has_value(), "a stored row is cut short");
+        co_return parts->header;
     }
 
     bool is_regular_slot(const schema::Table* tbl, U64 slot) {
@@ -136,44 +148,14 @@ namespace cql::engine {
         co_await blob::remove(b);
     }
 
-    void write_pk_preamble(DynamicArray<U8>& out, const schema::Table* tbl, const DynamicArray<ColumnValue>& values) {
-        for (U64 pk_ci : tbl->partition_key_col_indices) {
-            assert_true(pk_ci < values.length && !type_matches_tag<Null>(values[pk_ci]), "partition-key columns must already be populated to write the pk preamble");
-            io::write_column_value(out, values[pk_ci], tbl->cols[pk_ci].type);
-        }
-    }
-
-    void write_row_cells(DynamicArray<U8>& out, const schema::Table* tbl, const cells::Row& row, const io::RowHeader& header, bool (*stored)(const schema::Table*, U64)) {
-        auto write_fn  = io::sync_buffer_writer(out);
-        auto write     = io::to_writer(write_fn);
-        auto is_stored = [&](U64 idx) {
-            return idx < row.cells.length && cells::is_written(row.cells[idx]) && stored(tbl, idx);
-        };
-        io::write_row_header(write, header);
-        io::write_column_mask(write, io::to_checker(is_stored), tbl->cols.length);
-        for (U64 ci = 0; ci < tbl->cols.length; ci++) {
-            if (is_stored(ci) && type::is_multi_cell(tbl->cols[ci].type)) {
-                cells::append_elements(out, row.elements[ci], tbl->cols[ci].type);
-            } else if (is_stored(ci)) {
-                cells::CellHeader cell = row.cells[ci];
-                bool              live = !cells::is_tombstone(cell);
-                cell.flags             = U8((cell.flags & ~cells::CELL_EMPTY) | (live && type_matches_tag<Empty>(row.values[ci]) ? cells::CELL_EMPTY : 0));
-                io::write_cell_header(write, cell);
-                if (cells::has_stored_value(cell)) {
-                    io::write_column_value(out, row.values[ci], tbl->cols[ci].type);
-                }
-            }
-        }
-    }
-
     coroutine::Task<U64> write_row_blob(pager::WriteHandle tx, const schema::Table* tbl, const cells::Row& row, const io::RowHeader& header, U64 existing_page) {
         DynamicArray<U8> buf;
         // @note tables without a clustering key have exactly one row blob per partition and no
         // static columns, so the partition key goes here rather than in a separate static page
         if (!schema::has_clustering_keys(*tbl)) {
-            write_pk_preamble(buf, tbl, row.values);
+            put_partition_key(buf, tbl, row.values);
         }
-        write_row_cells(buf, tbl, row, header, is_regular_slot);
+        put_row(buf, tbl, row, header, is_regular_slot);
         co_return co_await write_blob_in_place(tx, existing_page, buf.ptr, buf.length);
     }
 
@@ -183,9 +165,9 @@ namespace cql::engine {
             any_static = any_static || (cells::is_written(row.cells[si]) && is_static_slot(tbl, si));
         }
         DynamicArray<U8> buf;
-        write_pk_preamble(buf, tbl, row.values);
+        put_partition_key(buf, tbl, row.values);
         if (any_static) {
-            write_row_cells(buf, tbl, row, io::RowHeader{}, is_static_slot);
+            put_row(buf, tbl, row, io::RowHeader{}, is_static_slot);
         }
         entry.static_page = co_await write_blob_in_place(tx, entry.static_page, buf.ptr, buf.length);
     }

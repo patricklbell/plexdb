@@ -259,6 +259,7 @@ namespace cql::engine {
         bool              whole_value = schema::indexes_whole_value(col_type, idx.kind);
         U64               ci          = idx.col_idx;
         auto              idx_tree    = schema::index_btree(idx, tx);
+        S64               now_ms      = S64(os::unix_ms_now());
 
         auto partitions = schema::partition_btree(*tbl, tx);
         auto part_it    = co_await btree::begin<schema::PartitionEntry>(partitions);
@@ -286,11 +287,11 @@ namespace cql::engine {
                     os::memory_copy(ck_buf.ptr, ck_view.ptr, ck_view.length);
                     TArrayView<const U8, U16> ck_bytes{ck_buf.ptr, ck_view.length};
 
-                    DynamicArray<ColumnValue> cv;
-                    DynamicArray<bool>        present;
-                    co_await read_row_into(tx, tbl, *ck_it, entry.static_page, cv, present, nullptr, nullptr, ck_bytes);
+                    cells::Row row;
+                    co_await read_row(tx, tbl, {.row_page = *ck_it, .static_page = entry.static_page, .clustering = ck_bytes}, now_ms, row);
+                    const DynamicArray<ColumnValue>& cv = row.values;
 
-                    if (ci < cv.length && present[ci] && indexable(cv[ci])) {
+                    if (indexable(cv[ci])) {
                         if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, ck_bytes.length)) {
                             co_return error;
                         }
@@ -315,12 +316,12 @@ namespace cql::engine {
                 }
             } else {
                 TArrayView<const U8, U16> ck_bytes{nullptr, 0};
-                DynamicArray<ColumnValue> cv;
-                DynamicArray<bool>        present;
                 U64                       row_page = schema::has_clustering_keys(*tbl) ? 0 : entry.data_page;
-                co_await read_row_into(tx, tbl, row_page, entry.static_page, cv, present);
+                cells::Row                row;
+                co_await read_row(tx, tbl, {.row_page = row_page, .static_page = entry.static_page}, now_ms, row);
+                const DynamicArray<ColumnValue>& cv = row.values;
 
-                if (ci < cv.length && present[ci] && indexable(cv[ci])) {
+                if (indexable(cv[ci])) {
                     if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, 0)) {
                         co_return error;
                     }

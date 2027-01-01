@@ -44,6 +44,19 @@ TEST_CASE("keys longer than a page are stored, found and deleted", "[cql.engine]
     CHECK(select(d, "SELECT a FROM ks.t;").rows.length == 5);
 }
 
+TEST_CASE("rows behind keys longer than a page are counted", "[cql.engine][key_size]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (a text, b text, v text, PRIMARY KEY ((a, b)));");
+    U64 count = 0;
+    for (U64 length : {10, 4000, 4050, 4060, 4070, 4076, 4080, 4090, 5000, 30000}) {
+        exec(d, statement("INSERT INTO ks.t (a, b, v) VALUES ('", AutoString8('y', length), "', '", AutoString8("b"), "', 'v');"));
+        count++;
+        CAPTURE(length);
+        CHECK(select_text(d, "SELECT COUNT(*) FROM ks.t;") == AutoString8(to_str(count)));
+    }
+}
+
 TEST_CASE("values longer than a page can be indexed", "[cql.engine][key_size]") {
     Database d;
     create_keyspace(d);

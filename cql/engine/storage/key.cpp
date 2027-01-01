@@ -1,6 +1,7 @@
 module cql.engine.storage.key;
 
 import plexdb.base;
+import plexdb.bytes;
 import plexdb.os;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
@@ -105,43 +106,39 @@ namespace cql::key {
 
     DynamicArray<U8> make_full_index_key(const DynamicArray<U8>& prefix, TArrayView<const U8, U16> pk_bytes, TArrayView<const U8, U16> ck_bytes) {
         DynamicArray<U8> out;
-        auto             sink = io::sync_buffer_writer(out);
-        sink(prefix.ptr, prefix.length);
-        sink(pk_bytes.ptr, pk_bytes.length);
-        if (ck_bytes.length > 0) {
-            sink(ck_bytes.ptr, ck_bytes.length);
-        }
+        put_bytes(out, prefix.ptr, prefix.length);
+        put_bytes(out, pk_bytes.ptr, pk_bytes.length);
+        put_bytes(out, ck_bytes.ptr, ck_bytes.length);
         return out;
     }
 
     U16 index_key_ck_start(const schema::Table& tbl, const schema::Index& idx, TArrayView<const U8, U16> key_view) {
-        U64 ck_count   = tbl.clustering_key_col_indices.length;
-        U64 skip_count = idx.key_specs.length - ck_count;
-        U16 pos        = 0;
+        U64        ck_count   = tbl.clustering_key_col_indices.length;
+        U64        skip_count = idx.key_specs.length - ck_count;
+        ByteReader key        = reader_of({key_view.ptr, key_view.length});
         for (U64 i = 0; i < skip_count; i++) {
-            pos = U16(pos + codec::stored_size(key_view.ptr + pos, idx.key_specs[i].type));
+            codec::take_stored(key, idx.key_specs[i].type);
         }
-        return pos;
+        return U16(key_view.length - remaining(key));
     }
 
-    static DynamicArray<ColumnValue> decode_components(const schema::Table& tbl, const DynamicArray<U64>& col_indices, TArrayView<const U8, U16> key_bytes, U16 pos) {
+    static DynamicArray<ColumnValue> decode_components(const schema::Table& tbl, const DynamicArray<U64>& col_indices, ByteReader key) {
         DynamicArray<ColumnValue> out;
-        for (U64 i = 0; i < col_indices.length && pos < key_bytes.length; i++) {
-            const type::Type& type = tbl.cols[col_indices[i]].type;
-            U64               size = codec::stored_size(key_bytes.ptr + pos, type);
-            assert_true(pos + size <= key_bytes.length, "key component exceeds the key");
-            push_back(out, codec::decode_stored(key_bytes.ptr + pos, size, type));
-            pos = U16(pos + size);
+        for (U64 i = 0; i < col_indices.length && remaining(key) > 0; i++) {
+            const type::Type&    type  = tbl.cols[col_indices[i]].type;
+            TArrayView<const U8> value = codec::take_stored(key, type);
+            push_back(out, codec::decode_stored(value.ptr, value.length, type));
         }
         return out;
     }
 
     DynamicArray<ColumnValue> decode_clustering(const schema::Table& tbl, TArrayView<const U8, U16> key_bytes) {
-        return decode_components(tbl, tbl.clustering_key_col_indices, key_bytes, 0);
+        return decode_components(tbl, tbl.clustering_key_col_indices, reader_of({key_bytes.ptr, key_bytes.length}));
     }
 
     DynamicArray<ColumnValue> decode_partition_key(const schema::Table& tbl, TArrayView<const U8, U16> key_bytes) {
-        U16 token_size = U16(codec::stored_size(key_bytes.ptr, type::Basic::bigint));
-        return decode_components(tbl, tbl.partition_key_col_indices, key_bytes, token_size);
+        ByteReader key = reader_of({key_bytes.ptr, key_bytes.length});
+        take_bytes(key, sizeof(S64)); // the token
+        return decode_components(tbl, tbl.partition_key_col_indices, key);
     }
 }

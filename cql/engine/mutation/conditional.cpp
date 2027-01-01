@@ -90,7 +90,7 @@ namespace cql::engine {
     static coroutine::Task<ReadRow> read_row(
         pager::ReadHandle tx, const schema::Table& tbl, const CheckedRow& checked, S64 now_ms, ConditionalForm form
     ) {
-        cells::Row       row               = co_await read_live_row(tx, &tbl, checked.pk, checked.ck);
+        cells::Row       row               = co_await read_live_row(tx, &tbl, checked.pk, checked.ck, now_ms);
         DynamicArray<U8> ck                = checked.ck;
         bool             has_static_values = false;
         for (U64 ci : tbl.static_col_indices) {
