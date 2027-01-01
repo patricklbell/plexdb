@@ -15,6 +15,7 @@ import cql.engine;
 import cql.prepared;
 
 export import cql.native.auth;
+export import cql.native.request_slots;
 
 using namespace plexdb;
 using namespace cql;
@@ -25,6 +26,8 @@ export namespace cql::native {
         DynamicArray<AuthCredential> credentials;
         // requests of one connection running at once; reading stops while the limit is reached
         U64 max_in_flight_per_connection = 128;
+        // requests of all connections running at once; the others wait their turn
+        U64 max_in_flight = 1024;
         // clients must then use TLS
         const support::tls::ServerContext* tls = nullptr;
     };
@@ -42,6 +45,6 @@ export namespace cql::native {
     // they no longer have a connection to send on
     coroutine::Task<void> handle_connection(
         engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
-        SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req
+        SchemaChangeSubscribers& subscribers, RequestTasks& requests, RequestSlots& slots, const tcp::Request& req
     );
 }

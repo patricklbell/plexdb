@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <coroutine>
 #include <string>
@@ -75,6 +76,63 @@ CQL_NATIVE_TEST_CASE("Pipelined requests on one connection all complete with the
     run_native_server_with_handshake(fixture, [](Socket& client, Notifier& interrupt) {
         create_table(client);
         check_pipelined_inserts(client, 48);
+        signal_notify_safe(interrupt);
+    });
+}
+
+CQL_NATIVE_TEST_CASE("requests beyond the server's limit wait and are all answered", "[cql.native][concurrency]") {
+    native::ServerConfig config;
+    config.max_in_flight = GENERATE(1_u64, 3_u64);
+    run_native_server_with_config(fixture, config, [](U16 port, Notifier& interrupt) {
+        Socket clients[4];
+        for (Socket& client : clients) {
+            client = client_connect(port);
+            handshake(client);
+        }
+        create_table(clients[0]);
+
+        constexpr S32 COUNT = 30;
+        S32           id    = 0;
+        for (Socket& client : clients) {
+            DynamicArray<DynamicArray<U8>> frames{};
+            for (S32 i = 0; i < COUNT; i++) {
+                AutoString8 q;
+                push_back(frames, build_query(insert_query(q, id++), S16(i)));
+            }
+            send_pipelined(client, frames);
+        }
+        for (Socket& client : clients) {
+            for (S32 i = 0; i < COUNT; i++) {
+                CHECK(recv_frame(client).opcode == op::RESULT);
+            }
+        }
+        signal_notify_safe(interrupt);
+    });
+}
+
+CQL_NATIVE_TEST_CASE("clients that do not read leave the others able to run requests", "[cql.native][concurrency]") {
+    native::ServerConfig config;
+    config.max_in_flight = 2;
+    run_native_server_with_config(fixture, config, [](U16 port, Notifier& interrupt) {
+        Socket reader = client_connect(port);
+        handshake(reader);
+        REQUIRE(send_query(reader, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};").opcode == op::RESULT);
+        REQUIRE(send_query(reader, "CREATE TABLE ks.t (id int PRIMARY KEY, v text);").opcode == op::RESULT);
+        std::string insert = "INSERT INTO ks.t (id, v) VALUES (1, '" + std::string(1'000'000, 'x') + "');";
+        REQUIRE(send_query(reader, insert.c_str()).opcode == op::RESULT);
+
+        // more than the socket buffers and the server's own hold
+        Socket                         silent = client_connect(port);
+        DynamicArray<DynamicArray<U8>> frames{};
+        for (S32 i = 0; i < 40; i++) {
+            push_back(frames, build_query("SELECT v FROM ks.t WHERE id = 1;", S16(i)));
+        }
+        handshake(silent);
+        send_pipelined(silent, frames);
+
+        for (S32 i = 0; i < 20; i++) {
+            CHECK(send_query(reader, "SELECT release_version FROM system.local;").opcode == op::RESULT);
+        }
         signal_notify_safe(interrupt);
     });
 }

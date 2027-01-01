@@ -217,7 +217,7 @@ namespace cql::native {
     // ========================================================================
     // @note owns its envelope, keyspace and user: the connection's buffers and session move on
     static coroutine::Task<> run_request(
-        ConnectionUse use, engine::Database& database, prepared::PreparedCache& cache,
+        ConnectionUse use, RequestSlot, engine::Database& database, prepared::PreparedCache& cache,
         const SchemaChangeSubscribers& subscribers, RequestTasks& tasks, DynamicArray<U8> envelope,
         AutoString8 keyspace, Optional<AutoString8> user
     ) {
@@ -263,6 +263,7 @@ namespace cql::native {
 
         U64 limit = max(config.max_in_flight_per_connection, U64(1));
         co_await coroutine::wait(c.requests_changed, [&c, limit] { return c.requests < limit; });
+        RequestSlot slot = co_await take_slot(*c.transport.slots);
         if (c.closing || c.transport.write_failed) {
             co_return false;
         }
@@ -271,7 +272,7 @@ namespace cql::native {
         os::memory_copy(copy.ptr, envelope.ptr, envelope.length);
         coroutine::start(
             tasks,
-            run_request(ConnectionUse{&c, &ConnectionState::requests}, database, cache, subscribers, tasks, move(copy), AutoString8(c.session.keyspace), c.session.user)
+            run_request(ConnectionUse{&c, &ConnectionState::requests}, move(slot), database, cache, subscribers, tasks, move(copy), AutoString8(c.session.keyspace), c.session.user)
         );
         co_return true;
     }
@@ -375,11 +376,12 @@ namespace cql::native {
 
     coroutine::Task<void> handle_connection(
         engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
-        SchemaChangeSubscribers& subscribers, RequestTasks& tasks, const tcp::Request& req
+        SchemaChangeSubscribers& subscribers, RequestTasks& tasks, RequestSlots& slots, const tcp::Request& req
     ) {
         ZoneScopedN("request");
-        auto* c          = new (os::allocate_zero(sizeof(ConnectionState))) ConnectionState{};
-        c->transport.req = &req;
+        auto* c            = new (os::allocate_zero(sizeof(ConnectionState))) ConnectionState{};
+        c->transport.req   = &req;
+        c->transport.slots = &slots;
         if (config.tls != nullptr) {
             c->secure.emplace(req, *config.tls);
             c->transport.req = &c->secure->secured;
