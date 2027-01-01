@@ -192,98 +192,57 @@ namespace cql::cells {
     //   U32 size of what follows, the deletion: S64 ts, S64 deleted at
     //   per element: U32 path length, path, U8 flags, S64 ts, [S64 dead from], value as [bytes]
     // ========================================================================
-    template<typename T>
-    static void put(DynamicArray<U8>& out, const T& v) {
-        U64 at = out.length;
-        resize(out, at + sizeof(T));
-        os::memory_copy(out.ptr + at, &v, sizeof(T));
-    }
-
-    template<typename T>
-    static T take(const U8*& p) {
-        T v = os::memory_cast<T>(p);
-        p += sizeof(T);
-        return v;
-    }
-
     void append_elements(DynamicArray<U8>& out, const Elements& elements, const type::Type& type) {
-        static_assert(ELEMENTS_SIZE_BYTES == sizeof(U32));
         U64 start = out.length;
         put(out, U32(0));
-        put(out, elements.deletion.ts_us);
-        put(out, elements.deletion.deleted_at_ms);
+        put_deletion(out, elements.deletion);
         for (const ElementCell& e : elements.cells) {
             put(out, U32(e.path.length));
-            U64 at = out.length;
-            resize(out, at + e.path.length);
-            os::memory_copy(out.ptr + at, e.path.ptr, e.path.length);
-            put(out, e.cell.flags);
-            put(out, e.cell.ts_us);
-            if (e.cell.flags != 0) {
-                put(out, e.cell.dead_from_ms);
-            }
+            put_bytes(out, e.path.ptr, e.path.length);
+            put_cell_header(out, e.cell);
             codec::append_value(out, e.value, element_type(type, e.path));
         }
-        U64 size = out.length - start - ELEMENTS_SIZE_BYTES;
+        U64 size = out.length - start - sizeof(U32);
         assert_true_always(size <= MAX_U32, "a collection is larger than a stored cell may be");
         U32 stored = U32(size);
         os::memory_copy(out.ptr + start, &stored, sizeof(stored));
     }
 
-    U64 stored_elements_size(const U8* p) {
-        return ELEMENTS_SIZE_BYTES + os::memory_cast<U32>(p);
+    ByteReader take_elements(ByteReader& r) {
+        U32 size = take<U32>(r);
+        return reader_of(take_bytes(r, size));
     }
 
     struct StoredElement {
-        const U8*   path;
-        U64         path_length;
-        CellHeader  cell;
-        ColumnValue value;
+        TArrayView<const U8> path;
+        CellHeader           cell;
+        ColumnValue          value;
     };
 
-    static Deletion take_deletion(const U8*& p) {
-        Deletion deletion;
-        deletion.ts_us         = take<S64>(p);
-        deletion.deleted_at_ms = take<S64>(p);
-        return deletion;
+    static StoredElement take_element(ByteReader& r, const type::Type& type) {
+        U32                  path_length = take<U32>(r);
+        TArrayView<const U8> path        = take_bytes(r, path_length);
+        CellHeader           cell        = take_cell_header(r);
+        return {.path = path, .cell = cell, .value = codec::decode_value(r.ptr, r.end, element_type(type, path.ptr))};
     }
 
-    static StoredElement take_element(const U8*& p, const U8* end, const type::Type& type) {
-        StoredElement e{};
-        e.path_length = take<U32>(p);
-        e.path        = p;
-        p += e.path_length;
-        e.cell.flags = take<U8>(p);
-        e.cell.ts_us = take<S64>(p);
-        if (e.cell.flags != 0) {
-            e.cell.dead_from_ms = take<S64>(p);
-        }
-        e.value = codec::decode_value(p, end, element_type(type, e.path));
-        return e;
-    }
-
-    Elements decode_elements(const U8* p, const type::Type& type) {
-        const U8* end = p + stored_elements_size(p);
-        p += ELEMENTS_SIZE_BYTES;
-        Elements out{.deletion = take_deletion(p), .cells = {}};
-        while (p < end) {
-            StoredElement e = take_element(p, end, type);
+    Elements decode_elements(ByteReader stored, const type::Type& type) {
+        Elements out{.deletion = take_deletion(stored), .cells = {}};
+        while (remaining(stored) > 0) {
+            StoredElement e = take_element(stored, type);
             ElementCell&  c = push_back(out.cells, ElementCell{.path = {}, .cell = e.cell, .value = move(e.value)});
-            resize(c.path, e.path_length);
-            os::memory_copy(c.path.ptr, e.path, e.path_length);
+            put_bytes(c.path, e.path.ptr, e.path.length);
         }
         return out;
     }
 
-    Assembled assemble_stored_elements(const U8* p, const type::Type& type, S64 now_ms) {
-        const U8* end = p + stored_elements_size(p);
-        p += ELEMENTS_SIZE_BYTES;
-        Assembler a = make_assembler(take_deletion(p), type, now_ms);
-        while (p < end) {
-            StoredElement e = take_element(p, end, type);
+    Assembled assemble_stored_elements(ByteReader stored, const type::Type& type, S64 now_ms) {
+        Assembler a = make_assembler(take_deletion(stored), type, now_ms);
+        while (remaining(stored) > 0) {
+            StoredElement e = take_element(stored, type);
             add_header(a, e.cell);
             if (is_live(e.cell, now_ms)) {
-                add_live(a, e.path, e.path_length, move(e.value));
+                add_live(a, e.path.ptr, e.path.length, move(e.value));
             }
         }
         return assembled(move(a));

@@ -127,19 +127,11 @@ namespace cql::codec {
     // ========================================================================
     // encode
     // ========================================================================
-    static void append_raw(DynamicArray<U8>& out, const void* p, U64 n) {
-        U64 at = out.length;
-        resize(out, at + n);
-        if (n > 0) {
-            os::memory_copy(out.ptr + at, p, n);
-        }
-    }
-
     template<typename T>
     static void append_be(DynamicArray<U8>& out, T v) {
         U8 bytes[sizeof(T)];
         store_be(bytes, v);
-        append_raw(out, bytes, sizeof(T));
+        put_bytes(out, bytes, sizeof(T));
     }
 
     static U64 begin_length(DynamicArray<U8>& out) {
@@ -169,7 +161,7 @@ namespace cql::codec {
         append_body(body, v, element);
         auto sink = io::sync_buffer_writer(out);
         vint::write_unsigned(io::to_writer(sink), body.length);
-        append_raw(out, body.ptr, body.length);
+        put_bytes(out, body.ptr, body.length);
     }
 
     static void append_array(DynamicArray<U8>& out, const DynamicArray<NestedColumnValue>& v, const type::Type& t) {
@@ -213,13 +205,13 @@ namespace cql::codec {
             } else if constexpr (SameAs<T, F64>) {
                 append_be(out, os::memory_cast<U64>(&v));
             } else if constexpr (SameAs<T, AutoString8>) {
-                append_raw(out, v.c_str, v.length);
+                put_bytes(out, v.c_str, v.length);
             } else if constexpr (SameAs<T, Blob>) {
-                append_raw(out, v.value.ptr, v.value.length);
+                put_bytes(out, v.value.ptr, v.value.length);
             } else if constexpr (SameAs<T, UUID>) {
-                append_raw(out, &v.value[0], UUID::length);
+                put_bytes(out, &v.value[0], UUID::length);
             } else if constexpr (SameAs<T, Inet>) {
-                append_raw(out, v.is_v6 ? &v.v6[0] : &v.v4[0], v.is_v6 ? 16 : 4);
+                put_bytes(out, v.is_v6 ? &v.v6[0] : &v.v4[0], v.is_v6 ? 16 : 4);
             } else if constexpr (SameAs<T, VarInt>) {
                 append_varint(out, v);
             } else if constexpr (SameAs<T, Decimal>) {
@@ -290,6 +282,30 @@ namespace cql::codec {
         return width != 0 ? width : LENGTH_PREFIX_BYTES + load_be<U32>(p);
     }
 
+    // size of the stored value `r` starts with, 0 when `r` ends before it does
+    static U64 whole_stored_size(const ByteReader& r, const type::Type& t) {
+        U64 left = remaining(r);
+        U64 size = fixed_width(t);
+        if (size == 0 && left >= LENGTH_PREFIX_BYTES) {
+            size = LENGTH_PREFIX_BYTES + load_be<U32>(r.ptr);
+        }
+        return size <= left ? size : 0;
+    }
+
+    Optional<TArrayView<const U8>> try_take_stored(ByteReader& r, const type::Type& t) {
+        U64 size = whole_stored_size(r, t);
+        if (size == 0) {
+            return {};
+        }
+        return take_bytes(r, size);
+    }
+
+    TArrayView<const U8> take_stored(ByteReader& r, const type::Type& t) {
+        U64 size = whole_stored_size(r, t);
+        assert_true_always(size != 0, "a stored value exceeds its record");
+        return take_bytes(r, size);
+    }
+
     static VarInt decode_varint(const U8* p, U64 len) {
         twos_complement::Decoded d = twos_complement::read(p, len);
         return VarInt{.negative = d.negative, .magnitude = move(d.magnitude)};
@@ -328,7 +344,7 @@ namespace cql::codec {
             case type::Basic::blob:
             case type::Basic::hex: {
                 Blob v{};
-                append_raw(v.value, p, len);
+                put_bytes(v.value, p, len);
                 return ColumnValue{move(v)};
             }
             case type::Basic::uuid:

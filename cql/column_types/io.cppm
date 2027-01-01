@@ -1,7 +1,7 @@
 export module cql.column_types.io;
 
 import plexdb.base;
-import plexdb.os;
+import plexdb.bytes;
 import plexdb.dynamic.containers;
 
 using namespace plexdb;
@@ -12,15 +12,8 @@ export namespace cql::io {
         f(src, size);
     };
 
-    // Constrains to_checker below to a callable indexable by column.
-    template<typename F>
-    concept ColumnIndexFn = requires(F f, U64 col_idx) {
-        f(col_idx);
-    };
-
     // Type-erased concrete IO handles — 16 bytes, pass by value
-    using Writer              = plexdb::Functor<void, const U8*, U64>;
-    using ColumnActiveChecker = plexdb::Functor<bool, U64>;
+    using Writer = plexdb::Functor<void, const U8*, U64>;
 
     // Bridge helpers: wrap a concept-satisfying callable into the concrete erased handle.
     // The callable must outlive the handle.
@@ -33,14 +26,7 @@ export namespace cql::io {
     // handle, owns the buf reference).
     inline auto sync_buffer_writer(DynamicArray<U8>& buf) {
         return [&buf](const U8* in_value, U64 size) {
-            U64 old_len = buf.length;
-            resize(buf, old_len + size);
-            os::memory_copy(buf.ptr + old_len, in_value, size);
+            put_bytes(buf, in_value, size);
         };
-    }
-
-    template<ColumnIndexFn F>
-    ColumnActiveChecker to_checker(F& f) {
-        return plexdb::to_functor<bool, U64>(f);
     }
 }

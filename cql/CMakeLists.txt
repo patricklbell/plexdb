@@ -116,6 +116,7 @@ target_sources(plexdb_cql
             engine/storage/io.evaluator.cppm
             column_types/io.cppm
             engine/storage/key.cppm
+            engine/storage/row_format.cppm
             engine/storage/rows.cppm
             engine/storage/cells.cppm
             engine/storage/partition.cppm
@@ -196,6 +197,7 @@ target_sources(plexdb_cql
         engine/storage/io.evaluator.cpp
         engine/storage/key.cpp
         engine/storage/locator.cpp
+        engine/storage/row_format.cpp
         engine/storage/rows.cpp
         engine/storage/cells.cpp
         engine/storage/elements.cpp

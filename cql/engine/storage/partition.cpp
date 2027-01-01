@@ -4,6 +4,7 @@ module;
 module cql.engine.storage.partition;
 
 import plexdb.blob;
+import plexdb.bytes;
 import plexdb.btree;
 import plexdb.btree.types;
 import plexdb.os;
@@ -64,19 +65,9 @@ namespace cql::engine {
         return cells::deletes_nothing(d.deletions) && !d.static_row && d.rows.length == 0;
     }
 
-    template<typename T>
-    static void put(DynamicArray<U8>& out, const T& v) {
-        const U8* p = reinterpret_cast<const U8*>(&v);
-        for (U64 i = 0; i < sizeof(T); i++) {
-            push_back(out, p[i]);
-        }
-    }
-
     static void put_key(DynamicArray<U8>& out, const DynamicArray<U8>& key) {
         put(out, static_cast<U16>(key.length));
-        for (U8 b : key) {
-            push_back(out, b);
-        }
+        put_bytes(out, key.ptr, key.length);
     }
 
     static void put_bound(DynamicArray<U8>& out, const cells::ClusteringBound& b) {
@@ -91,77 +82,68 @@ namespace cql::engine {
         flags |= d.static_row ? RECORD_HAS_STATIC : 0;
         put(out, flags);
         if (cells::is_written(d.deletions.partition)) {
-            put(out, d.deletions.partition.ts_us);
-            put(out, d.deletions.partition.deleted_at_ms);
+            cells::put_deletion(out, d.deletions.partition);
         }
         put(out, static_cast<U32>(d.deletions.ranges.length));
         for (const cells::RangeTombstone& rt : d.deletions.ranges) {
             put_bound(out, rt.start);
             put_bound(out, rt.end);
-            put(out, rt.deletion.ts_us);
-            put(out, rt.deletion.deleted_at_ms);
+            cells::put_deletion(out, rt.deletion);
         }
         if (d.static_row) {
-            write_row_cells(out, tbl, *d.static_row, io::RowHeader{}, is_static_slot);
+            put_row(out, tbl, *d.static_row, io::RowHeader{}, is_static_slot);
         }
         put(out, static_cast<U32>(d.rows.length));
         for (const DeadRow& r : d.rows) {
             put_key(out, r.ck);
-            write_row_cells(out, tbl, r.row, io::make_row_header(r.row, cells::Liveness{}), is_regular_slot);
+            put_row(out, tbl, r.row, io::make_row_header(r.row, cells::Liveness{}), is_regular_slot);
         }
         return out;
     }
 
-    template<typename T>
-    static T take(const U8*& p) {
-        T v = os::memory_cast<T>(p);
-        p += sizeof(T);
-        return v;
+    static DynamicArray<U8> take_key(ByteReader& r) {
+        U16                  length = take<U16>(r);
+        TArrayView<const U8> bytes  = take_bytes(r, length);
+        return copy_key(KeyView(bytes.ptr, length));
     }
 
-    static DynamicArray<U8> take_key(const U8*& p) {
-        U16              length = take<U16>(p);
-        DynamicArray<U8> key    = copy_key(KeyView(p, length));
-        p += length;
-        return key;
+    static cells::ClusteringBound take_bound(ByteReader& r) {
+        U8 bits = take<U8>(r);
+        return {.present = (bits & 1) != 0, .inclusive = (bits & 2) != 0, .key = take_key(r)};
     }
 
-    static cells::ClusteringBound take_bound(const U8*& p) {
-        U8 bits = take<U8>(p);
-        return {.present = (bits & 1) != 0, .inclusive = (bits & 2) != 0, .key = take_key(p)};
-    }
-
-    static cells::Row take_row(const U8*& p, const schema::Table* tbl, S64 now_ms) {
+    static cells::Row take_row(ByteReader& r, const schema::Table* tbl, S64 now_ms) {
+        Optional<RowParts> parts = split_row(r, tbl, RowPlace::DeletionsRecord);
+        assert_true_always(parts.has_value(), "a stored row is cut short");
         cells::Row row = cells::empty_row(tbl->cols.length);
-        take_row_cells(p, tbl, now_ms, row, true);
+        take_cells(*parts, tbl, now_ms, true, WantedSlots{}, row);
+        r = parts->cells;
         return row;
     }
 
-    static StoredDeletions decode_deletions_record(const schema::Table* tbl, const U8* p, S64 now_ms) {
+    static StoredDeletions decode_deletions_record(const schema::Table* tbl, ByteReader r, S64 now_ms) {
         StoredDeletions d;
-        U8              flags = take<U8>(p);
+        U8              flags = take<U8>(r);
         if ((flags & RECORD_PARTITION_DELETED) != 0) {
-            d.deletions.partition.ts_us         = take<S64>(p);
-            d.deletions.partition.deleted_at_ms = take<S64>(p);
+            d.deletions.partition = cells::take_deletion(r);
         }
-        U32 range_count = take<U32>(p);
+        U32 range_count = take<U32>(r);
         for (U32 i = 0; i < range_count; i++) {
             cells::RangeTombstone rt;
-            rt.start                  = take_bound(p);
-            rt.end                    = take_bound(p);
-            rt.deletion.ts_us         = take<S64>(p);
-            rt.deletion.deleted_at_ms = take<S64>(p);
+            rt.start    = take_bound(r);
+            rt.end      = take_bound(r);
+            rt.deletion = cells::take_deletion(r);
             push_back(d.deletions.ranges, move(rt));
         }
         if ((flags & RECORD_HAS_STATIC) != 0) {
-            d.static_row = take_row(p, tbl, now_ms);
+            d.static_row = take_row(r, tbl, now_ms);
         }
-        U32 row_count = take<U32>(p);
+        U32 row_count = take<U32>(r);
         for (U32 i = 0; i < row_count; i++) {
-            DeadRow r;
-            r.ck  = take_key(p);
-            r.row = take_row(p, tbl, now_ms);
-            push_back(d.rows, move(r));
+            DeadRow dead;
+            dead.ck  = take_key(r);
+            dead.row = take_row(r, tbl, now_ms);
+            push_back(d.rows, move(dead));
         }
         return d;
     }
@@ -289,7 +271,7 @@ namespace cql::engine {
         }
         p.deletions_page = *page;
         DynamicArray<U8> buffer;
-        p.deleted = decode_deletions_record(p.tbl, (co_await blob::read_all(p.tx, *page, buffer)).ptr, p.now_ms);
+        p.deleted = decode_deletions_record(p.tbl, reader_of(co_await blob::read_all(p.tx, *page, buffer)), p.now_ms);
     }
 
     // Fills key_values from the stored partition key when the write did not supply them.
