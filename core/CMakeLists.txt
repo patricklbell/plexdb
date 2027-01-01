@@ -102,6 +102,7 @@ target_sources(plexdb_core
             os/errors.cppm
             os/os.cppm
             os/signal.cppm
+            os/signal_number.cppm
             os/socket.cppm
             os/sysinfo.cppm
             os/thread.cppm
@@ -147,6 +148,7 @@ target_sources(plexdb_core
         os/core.cpp
         os/errors.cpp
         os/signal.cpp
+        os/signal_number.cpp
         os/socket.cpp
         os/sysinfo.cpp
         os/thread.cpp

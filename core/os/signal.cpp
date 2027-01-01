@@ -13,6 +13,7 @@ module;
 module plexdb.os.signal;
 
 import plexdb.dynamic.containers;
+import plexdb.os.signal_number;
 
 namespace plexdb::os {
 #if PLEXDB_OS_LINUX
@@ -50,30 +51,46 @@ namespace plexdb::os {
         ::write(handle_to_fd(notifier.write), &c, 1);
     }
 
+    const char* signal_name(Signal signal) {
+        switch (signal) {
+            case Signal::Kill:
+                return "kill";
+            case Signal::SegmentationFault:
+                return "segmentation fault";
+            case Signal::BusError:
+                return "bus error";
+            case Signal::IllegalInstruction:
+                return "illegal instruction";
+            case Signal::ArithmeticError:
+                return "arithmetic error";
+        }
+        return "unknown";
+    }
+
+    using LinuxSignalHandler = void (*)(int);
+
     static void sigaction_linux(int signal_number, struct sigaction& sa) {
         ::sigemptyset(&sa.sa_mask);
         assert_true_always(::sigaction(signal_number, &sa, nullptr) == 0, "sigaction failed");
     }
 
-    static void signal_register_linux(int signal_number, SignalHandler handler) {
+    static void signal_register_linux(int signal_number, LinuxSignalHandler handler) {
         struct sigaction sa{};
         sa.sa_handler = handler;
         sigaction_linux(signal_number, sa);
     }
 
-    int kill_signal() {
-#ifdef PLEXDB_ENABLE_USER_KILL_SIGNAL
-        // @note used by custom kill script
-        return SIGUSR1;
-#else
-        return SIGTERM;
-#endif
-    }
+    static SignalHandler g_kill_handler  = nullptr;
+    static SignalHandler g_crash_handler = nullptr;
 
     void signal_register_kill(SignalHandler handler) {
-        signal_register_linux(kill_signal(), handler);
+        g_kill_handler                  = handler;
+        LinuxSignalHandler call_handler = [](int) {
+            g_kill_handler(Signal::Kill);
+        };
+        signal_register_linux(to_signal_number(Signal::Kill), call_handler);
 #ifndef PLEXDB_ENABLE_USER_KILL_SIGNAL
-        signal_register_linux(SIGINT, handler);
+        signal_register_linux(SIGINT, call_handler);
 #endif
     }
 
@@ -81,12 +98,7 @@ namespace plexdb::os {
         signal_register_linux(SIGHUP, SIG_IGN);
     }
 
-    void signal_register_stop(SignalHandler handler) {
-        signal_register_linux(SIGSTOP, handler);
-        signal_register_linux(SIGTSTP, handler);
-    }
-
-    static constexpr int k_crash_signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE};
+    static constexpr Signal k_crash_signals[] = {Signal::SegmentationFault, Signal::BusError, Signal::IllegalInstruction, Signal::ArithmeticError};
 
     // @todo the alternate stack is per-thread, so only the registering thread can report a stack overflow
     void signal_register_crash(SignalHandler handler) {
@@ -95,18 +107,21 @@ namespace plexdb::os {
         assert_true_always(::sigaltstack(&ss, nullptr) == 0, "sigaltstack failed");
 
         struct sigaction sa{};
-        sa.sa_handler = handler;
+        g_crash_handler = handler;
+        sa.sa_handler   = [](int signal_number) {
+            g_crash_handler(to_signal(signal_number));
+        };
         // @note SA_RESETHAND: a fault inside the handler, or the faulting instruction re-running
         // after it returns, takes the default action
         sa.sa_flags = SA_ONSTACK | SA_RESETHAND;
-        for (int signal_number : k_crash_signals) {
-            sigaction_linux(signal_number, sa);
+        for (Signal signal : k_crash_signals) {
+            sigaction_linux(to_signal_number(signal), sa);
         }
     }
 
     void signal_reset_crash() {
-        for (int signal_number : k_crash_signals) {
-            signal_register_linux(signal_number, SIG_DFL);
+        for (Signal signal : k_crash_signals) {
+            signal_register_linux(to_signal_number(signal), SIG_DFL);
         }
     }
 
@@ -123,8 +138,8 @@ namespace plexdb::os {
         ::kill(linux_handle_to_pid(process), SIGKILL);
     }
 
-    void signal_raise(int signal_number) {
-        ::raise(signal_number);
+    void signal_raise(Signal signal) {
+        ::raise(to_signal_number(signal));
     }
 
     Poll::Poll() {

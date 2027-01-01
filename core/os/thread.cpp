@@ -11,6 +11,8 @@ module;
 
 module plexdb.os.thread;
 
+import plexdb.os.signal_number;
+
 #if CORE_ENABLE_SHIMS
 import plexdb.os.shims;
 #endif
@@ -68,9 +70,9 @@ namespace plexdb::os {
         pthread_setaffinity_np(entity->pthread, sizeof(cpu_set_t), &cpuset);
     }
 
-    void thread_send_signal(Handle handle, int signal_number) {
+    void thread_send_signal(Handle handle, Signal signal) {
         auto* entity = reinterpret_cast<ThreadEntity*>(handle.u64[0]);
-        pthread_kill(entity->pthread, signal_number);
+        pthread_kill(entity->pthread, to_signal_number(signal));
     }
 
     Handle thread_current() {

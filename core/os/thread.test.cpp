@@ -13,7 +13,7 @@ TEST_CASE("a signal handled by a thread that waits for a semaphore does not end 
     static std::atomic<int> handled;
     handled = 0;
     // @note the test runner restores its own handlers after the test
-    os::signal_register_kill([](int) { handled++; });
+    os::signal_register_kill([](os::Signal) { handled++; });
 
     threads::Semaphore available{0}, returned{0}, may_exit{0};
     std::atomic<bool>  has_returned = false;
@@ -25,7 +25,7 @@ TEST_CASE("a signal handled by a thread that waits for a semaphore does not end 
     });
     for (int sent = 1; sent <= SIGNALS && !has_returned; sent++) {
         os::sleep_ms(1);
-        os::thread_send_signal(waiter.handle, os::kill_signal());
+        os::thread_send_signal(waiter.handle, os::Signal::Kill);
         while (handled < sent && !has_returned) {
             os::sleep_ms(1);
         }
