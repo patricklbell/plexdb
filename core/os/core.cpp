@@ -110,6 +110,9 @@ namespace plexdb::os {
     }
     static int handle_to_fd(Handle handle) {
         assert_true(!is_zero_handle(handle), "invalid file handle");
+#if CORE_ENABLE_SHIMS
+        assert_true_always(!is_shimmed(handle), "a file call on a shimmed handle has no shim");
+#endif
         return static_cast<int>(handle.u32[0]);
     }
 
@@ -203,8 +206,8 @@ namespace plexdb::os {
     }
     static S64 try_resize_zero(Handle file, U64 new_byte_count) {
 #if CORE_ENABLE_SHIMS
-        if (Shims* shims = current_shims()) {
-            return shims->file_resize(file, new_byte_count);
+        if (is_shimmed(file)) {
+            return shims_of(file).file_resize(file, new_byte_count);
         }
 #endif
         assert_true(static_cast<U64>((S64)new_byte_count) == new_byte_count, "range overflow");
@@ -263,8 +266,8 @@ namespace plexdb::os {
     }
     FileStats file_get_stats(Handle file) {
 #if CORE_ENABLE_SHIMS
-        if (Shims* shims = current_shims()) {
-            return FileStats{.byte_count = shims->file_size(file)};
+        if (is_shimmed(file)) {
+            return FileStats{.byte_count = shims_of(file).file_size(file)};
         }
 #endif
         int fd = handle_to_fd(file);
@@ -377,6 +380,12 @@ namespace plexdb::os {
     }
 
     void random_bytes(U8* buf, U64 count) {
+#if CORE_ENABLE_SHIMS
+        if (Shims* shims = current_shims()) {
+            shims->random_bytes(buf, count);
+            return;
+        }
+#endif
         while (count > 0) {
             ssize_t n = getrandom(buf, count, 0);
             if (n <= 0) {

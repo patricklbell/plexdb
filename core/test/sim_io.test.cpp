@@ -1,5 +1,6 @@
 module;
 #include <coroutine>
+#include <time.h>
 
 module plexdb.test.sim_io;
 
@@ -136,9 +137,29 @@ static U64 size_of(const SimIo& io, os::Handle file) {
     return io.disk->files[file_of(file)].current.length;
 }
 
+static S64 clock_ns(const SimIo& io, int clock_id) {
+    constexpr S64 BOOTED_UNIX_US = 1'700'000'000'000'000;
+    switch (clock_id) {
+        case CLOCK_MONOTONIC:
+            return io.now_us * 1000;
+        case CLOCK_REALTIME:
+            return (BOOTED_UNIX_US + io.now_us) * 1000;
+        default:
+            break;
+    }
+    assert_true_always(false, "a clock that is not simulated");
+    return 0;
+}
+
 SimShims::SimShims(SimIo* io)
     : shims(
-          [io]() { return io->now_us; },
+          [io](int clock_id) { return clock_ns(*io, clock_id); },
+          [io](U32 ms) { io->now_us += S64(ms) * 1000; },
+          [io](U8* out, U64 count) {
+              for (U64 i = 0; i < count; i++) {
+                  out[i] = U8(next(io->entropy));
+              }
+          },
           [io](os::Handle f, U64 byte_count) {
               size_of(*io, f);
               SimOp op{

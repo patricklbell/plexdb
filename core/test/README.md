@@ -8,13 +8,17 @@ The simulator replaces two things:
 
 - **The I/O backend**, which production also chooses at startup. It is an `aio::FileIOContext` like
   the real ones, and does not compile without every operation.
-- **System calls that never vary in production**: the clock, resizing a file and its size. Callers use
-  `os::` directly. Builds with tests compile a check for `os::Shims` into those functions, other
-  builds do not. `SimStorage` installs them for its thread, `SimShims` does so for a bare `SimIo`.
+- **System calls that never vary in production**: clocks, sleeps, random bytes, and a file's size and
+  resizing. Callers use `os::` directly. Builds with tests compile a check for `os::Shims` into the
+  few functions of `core/os` that everything else goes through, other builds do not. `SimStorage`
+  installs them for its thread, `SimShims` does so for a bare `SimIo`.
 
 What keeps it honest:
 
-- **A system call nobody shimmed** fails: simulated handles are never open descriptors.
+- **Nothing falls through to the real system.** A file call on a simulated handle without a shim, or
+  a clock the simulator does not know, stops the test. Opening, deleting and other calls by path are
+  the exception: they are real.
+- **Other threads are not simulated**, such as `aio::Worker`.
 - **An error** is the result an operation returns. `os::check_io` stops the process on it whatever
   returned it, so no list of errors is needed. `SimIo::results` returns any.
 - **What a disk keeps after a failure** is a model no compiler can check against a real one. When
@@ -33,4 +37,4 @@ A failing random test prints its seed, its workload and the operations around th
     PLEXDB_TEST_SEED=253 build/core/core_tests "[random]"     # only that seed
     PLEXDB_TEST_SCALE=100 build/core/core_tests "[random]"    # a hundred times as many seeds
 
-A seed fixes the whole run, the clock included.
+A seed fixes the whole run, clocks and random bytes included.

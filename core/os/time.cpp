@@ -12,27 +12,28 @@ import plexdb.os.shims;
 
 namespace plexdb::os {
 #if PLEXDB_OS_LINUX
-    S64 monotonic_us() {
+    // @note every clock in this file goes through here
+    static S64 clock_ns(clockid_t id) {
 #if CORE_ENABLE_SHIMS
         if (Shims* shims = current_shims()) {
-            return shims->monotonic_us();
+            return shims->clock_ns(id);
         }
 #endif
         struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        return S64(ts.tv_sec) * 1000000 + S64(ts.tv_nsec) / 1000;
+        clock_gettime(id, &ts);
+        return S64(ts.tv_sec) * 1'000'000'000 + S64(ts.tv_nsec);
+    }
+
+    S64 monotonic_us() {
+        return clock_ns(CLOCK_MONOTONIC) / 1000;
     }
 
     U64 unix_ms_now() {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        return U64(ts.tv_sec) * 1000 + U64(ts.tv_nsec) / 1000000;
+        return U64(clock_ns(CLOCK_REALTIME)) / 1'000'000;
     }
 
     S64 unix_us_now() {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        return S64(ts.tv_sec) * 1000000 + S64(ts.tv_nsec) / 1000;
+        return clock_ns(CLOCK_REALTIME) / 1000;
     }
 
     S64 unix_days_now() {
@@ -40,10 +41,7 @@ namespace plexdb::os {
     }
 
     S64 unix_ns_since_midnight_now() {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        S64 day_seconds = static_cast<S64>(ts.tv_sec % 86400);
-        return day_seconds * 1000000000LL + static_cast<S64>(ts.tv_nsec);
+        return clock_ns(CLOCK_REALTIME) % 86'400'000'000'000;
     }
 #endif
 }

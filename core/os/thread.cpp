@@ -9,6 +9,10 @@ module;
 
 module plexdb.os.thread;
 
+#if CORE_ENABLE_SHIMS
+import plexdb.os.shims;
+#endif
+
 namespace plexdb::os {
 
 #if PLEXDB_OS_LINUX
@@ -125,6 +129,12 @@ namespace plexdb::os {
     // sleep - linux
     // ========================================================================
     void sleep_ms(U32 ms) {
+#if CORE_ENABLE_SHIMS
+        if (Shims* shims = current_shims()) {
+            shims->sleep_ms(ms);
+            return;
+        }
+#endif
         struct timespec ts;
         ts.tv_sec  = ms / 1000;
         ts.tv_nsec = (ms % 1000) * 1000000L;

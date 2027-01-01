@@ -4,22 +4,38 @@ import plexdb.base;
 import plexdb.os.function;
 import plexdb.os.core;
 
-// system calls a test replaces on its own thread
+// what a test replaces in the os layer, on its own thread
 // @note only in builds with tests
 export namespace plexdb::os {
-    struct Shims {
-        AutoFunctor<S64()>                       monotonic_us;
-        AutoFunctor<S64(Handle, U64 byte_count)> file_resize; // 0 or a negated errno
-        AutoFunctor<U64(Handle)>                 file_size;
+    // handles from here on are never open descriptors. A file call on one goes to its shim, or
+    // stops the process if it has none
+    inline constexpr U64 FIRST_SHIMMED_HANDLE = 1_u64 << 30;
 
-        Shims(AutoFunctor<S64()> monotonic_us, AutoFunctor<S64(Handle, U64)> file_resize, AutoFunctor<U64(Handle)> file_size);
+    bool is_shimmed(Handle handle);
+
+    using ClockShim      = AutoFunctor<S64(int clock_id)>; // nanoseconds, of a CLOCK_* constant
+    using SleepShim      = AutoFunctor<void(U32 ms)>;
+    using RandomShim     = AutoFunctor<void(U8* out, U64 count)>;
+    using FileResizeShim = AutoFunctor<S64(Handle, U64 byte_count)>; // 0 or a negated errno
+    using FileSizeShim   = AutoFunctor<U64(Handle)>;
+
+    struct Shims {
+        ClockShim      clock_ns;
+        SleepShim      sleep_ms;
+        RandomShim     random_bytes;
+        FileResizeShim file_resize;
+        FileSizeShim   file_size;
+        Shims*         previous;
+
+        // @note no defaults: a test that leaves one out does not compile
+        Shims(ClockShim clock_ns, SleepShim sleep_ms, RandomShim random_bytes, FileResizeShim file_resize, FileSizeShim file_size);
         Shims(const Shims&)            = delete;
         Shims& operator=(const Shims&) = delete;
         ~Shims();
-
-        Shims* previous;
     };
 
     // innermost of this thread, or nullptr
     Shims* current_shims();
+    // @precondition `handle` is shimmed
+    Shims& shims_of(Handle handle);
 }

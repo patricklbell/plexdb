@@ -261,6 +261,7 @@ namespace {
         life.io.disk    = &disk;
         life.io.latency = w.latency;
         life.io.rng     = rng_of(~w.seed);
+        life.io.entropy = rng_of(w.seed + depth);
         life.io.now_us  = S64((depth + 1) * LIFE_US);
         struct Stopped {};
         SimShims        shims{&life.io};

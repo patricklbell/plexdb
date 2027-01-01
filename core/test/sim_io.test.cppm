@@ -56,7 +56,8 @@ export {
     struct SimIo {
         SimDisk*    disk = nullptr;
         SimLatency  latency{};
-        SimRng      rng{};
+        SimRng      rng{};     // latencies
+        SimRng      entropy{}; // os::random_bytes
         S64         now_us = 0;
         SimOpFilter holds{}; // held until sim_finish or sim_release
         // @note the disk keeps an operation that fails as in flight, for the process must stop
@@ -66,7 +67,7 @@ export {
         bool                    forgets = false; // drops history when idle
     };
 
-    // makes this thread's clock and file metadata those of `io`
+    // this thread's clocks, sleeps, random bytes and file metadata come from `io`
     struct SimShims {
         os::Shims shims;
 
