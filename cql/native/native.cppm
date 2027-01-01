@@ -88,7 +88,7 @@ export namespace cql::native {
                 return {"failed to listen on server socket"};
             }
 
-            aio::run(io_poll, create_login_roles(database, config), file_io_consumer);
+            aio::run(io_poll, create_login_roles(database, config), file_io_consumer, interrupt.consumer);
             auto tcp_server = tcp::create_tcp_server(socket, &connection_handler, io_poll, use_uring, network_override);
 
             on_ready_callback();

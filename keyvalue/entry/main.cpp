@@ -87,6 +87,7 @@ int main(int argc, char* argv[]) {
         Optional<String8>      err = resp::run(*listen_address, port, engine, on_ready, !no_uring, interrupt, io_poll);
         if (err) {
             println(*err);
+            return 1;
         }
     } else {
         assert_not_implemented("persistent engine");
