@@ -5,7 +5,6 @@ module cql.test_helpers;
 
 import plexdb.base;
 import plexdb.os;
-import plexdb.aio;
 import plexdb.pager;
 import plexdb.coroutine;
 import plexdb.dynamic.containers;

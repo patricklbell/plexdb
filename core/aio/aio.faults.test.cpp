@@ -8,6 +8,7 @@ import plexdb.os;
 import plexdb.threads;
 import plexdb.arena;
 import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.test.io_backends;
@@ -46,8 +47,8 @@ namespace {
                 break;
             }
             case Fault::ShortWrite: {
-                FileSizeLimit limit{BYTES / 2};
                 os::File      file{os::file_open(path, os::WRITE)};
+                FileSizeLimit limit{BYTES / 2};
                 co_await aio::file_write(ctx, file, range, bytes);
                 break;
             }
@@ -163,46 +164,6 @@ TEST_CASE("a file operation that fails or is cut short stops the process", "[ple
 }
 
 namespace {
-    coroutine::Task<> abandon_read(aio::FileIOContext& ctx, os::Handle file, U8* bytes) {
-        coroutine::Job read;
-        coroutine::start(read, aio::file_read(ctx, file, {.start = 0, .end = BYTES}, bytes));
-        co_await settle();
-        coroutine::dangerously_cancel(read);
-        for (;;) {
-            co_await aio::file_sync(ctx, file);
-        }
-    }
-}
-
-TEST_CASE("an operation that fails after its coroutine was cancelled stops the process", "[plexdb.aio][directed][faults]") {
-    IoBackend backend = GENERATE(IoBackend::Aio, IoBackend::Uring, IoBackend::Sim);
-    INFO(name_of(backend));
-    AutoString8 reason;
-    bool        ran = with_backend(backend, [&](IoRunner& runner) {
-        os::File   real{os::file_tmp()};
-        os::Handle file = real;
-        if (runner.sim) {
-            file                   = sim_file(runner.sim->disk);
-            runner.sim->io.results = [](const SimOp& op) {
-                return op.kind == SimOpKind::Read ? os::FileResult{.byte_count = BYTES / 2} : complete_result(op);
-            };
-        }
-        os::file_resize_zero(file, runner.sim ? BYTES : BYTES / 2);
-        U8              bytes[BYTES]{};
-        ThrowingAsserts throwing;
-        try {
-            run_io(runner, abandon_read(runner.ctx, file, bytes));
-        } catch (const AssertFailed& failed) {
-            reason = AutoString8(failed.message);
-        }
-    });
-    if (!ran) {
-        SKIP("unavailable");
-    }
-    CHECK(reason == "file read was cut short: 2048 of 4096 bytes");
-}
-
-namespace {
     struct RefusedSync {
         bool        ran = false;
         AutoString8 reason;
@@ -212,20 +173,16 @@ namespace {
         threads::Context thread_ctx{};
         threads::equip(&thread_ctx);
         threads::Scope scratch = threads::scratch();
-        os::Poll       poll{};
+        EventLoop      loop;
         os::File       file{os::file_tmp()};
         os::AIOContext aio_ctx{8, os::aio_notifier_create()};
         if (!aio_ctx || !refuse(call, error)) {
             return;
         }
-        out.ran              = true;
-        auto [ctx, consumer] = aio::create_aio_async_file_io_context(&aio_ctx, *scratch.arena, poll);
-        if (backend == IoBackend::Sync) {
-            ctx      = aio::create_sync_file_io_context();
-            consumer = {};
-        }
+        out.ran  = true;
+        auto ctx = backend == IoBackend::Sync ? aio::create_sync_file_io_context() : aio::create_aio_async_file_io_context(&aio_ctx, *scratch.arena, loop);
         try {
-            aio::run(poll, aio::file_sync(ctx, file), consumer);
+            event_loop::run(loop, aio::file_sync(ctx, file));
         } catch (const AssertFailed& failed) {
             out.reason = AutoString8(failed.message);
         }

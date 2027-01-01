@@ -1,5 +1,6 @@
 module;
 #include <coroutine>
+#include <exception>
 
 #include <plexdb/macros/macros.h>
 
@@ -13,6 +14,7 @@ namespace plexdb::coroutine::detail {
     static thread_local Scheduler g_scheduler;
 
     Waiter::~Waiter() {
+        assert_true(list == nullptr || unwinding(), "a coroutine was destroyed while it waits");
         if (list) {
             unlink(*this);
         }
@@ -62,6 +64,14 @@ namespace plexdb::coroutine::detail {
         return g_scheduler;
     }
 
+    bool unwinding() noexcept {
+#ifdef PLEXDB_EXCEPTIONS
+        return std::uncaught_exceptions() > 0;
+#else
+        return false;
+#endif
+    }
+
     RunScope::RunScope()
         : scheduler(&g_scheduler) {
         assert_true(!scheduler->running, "run() is already active on this thread: it must not be nested");
@@ -69,12 +79,13 @@ namespace plexdb::coroutine::detail {
     }
 
     RunScope::~RunScope() {
+        Conditional<k_debug, debug::FrameLink, debug::EmptyFrame> none{};
+        debug::restore_frame(none);
         scheduler->running = false;
     }
 
     void schedule(Waiter& waiter) {
         assert_true(waiter.handle && waiter.list == nullptr, "scheduled a waiter that is not suspended or already queued");
-        waiter.woken = true;
         link_back(g_scheduler.ready, waiter);
     }
 
@@ -101,7 +112,6 @@ namespace plexdb::coroutine::detail {
         if (!s.waiter.handle) {
             return;
         }
-        s.resumed = true;
         debug::restore_frame(s.saved_frame);
         fiber::unpark(s.parked);
     }
@@ -117,15 +127,6 @@ namespace plexdb::coroutine::detail {
 namespace plexdb::coroutine {
     bool has_ready() {
         return detail::thread_scheduler().ready.length > 0;
-    }
-
-    void wake(Waker& w) {
-        if (!w.waiter) {
-            return;
-        }
-        detail::Waiter* waiter = w.waiter;
-        w.waiter               = nullptr;
-        detail::schedule(*waiter);
     }
 
     detail::YieldAwaiter yield() {

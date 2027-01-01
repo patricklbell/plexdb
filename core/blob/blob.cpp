@@ -24,12 +24,15 @@ namespace plexdb::blob {
     }
 
     coroutine::Task<void> read(BlobCursor& cursor, U8* dst, U64 size) {
-        co_await get(cursor.blob, dst, size, cursor.offset);
+        U64 offset = cursor.offset;
         cursor.offset += size;
+        return get(cursor.blob, dst, size, offset);
     }
 
     coroutine::Task<TArrayView<const U8>> peek(BlobCursor& cursor) {
-        TArrayView<const U8> block = co_await rblock(cursor.blob, cursor.offset);
-        co_return TArrayView<const U8>(block.ptr, min(block.length, cursor.blob.size_bytes - cursor.offset));
+        U64 left = cursor.blob.size_bytes - cursor.offset;
+        return coroutine::map_result(rblock(cursor.blob, cursor.offset), [left](TArrayView<const U8> block) {
+            return TArrayView<const U8>(block.ptr, min(block.length, left));
+        });
     }
 }

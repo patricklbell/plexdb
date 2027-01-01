@@ -123,29 +123,35 @@ static SimParked* find_parked(SimIo& io, U64 op) {
     return nullptr;
 }
 
-static coroutine::Task<> run_op(SimIo* io, SimOp op, void* out, const void* in) {
-    SimParked parked{.op = begin(*io, move(op)), .held = false, .due_us = 0, .out = out, .in = in, .raced = false, .waker = {}};
-    parked.raced  = races(*io, io->history.ops[parked.op]);
-    parked.held   = io->holds && io->holds(io->history.ops[parked.op]);
-    parked.due_us = io->now_us + S64(duration(*io, io->history.ops[parked.op]));
-    if (!parked.held && !has_latency(*io)) {
-        io->now_us = parked.due_us;
-        check(io->history.ops[parked.op], end(*io, parked));
-        co_return;
-    }
-    push_back(io->parked, parked);
-    co_await coroutine::Awaitable{
-        [io, op = parked.op](coroutine::Waker w) { find_parked(*io, op)->waker = w; },
-        []() {},
-        // @note the kernel would complete it too
-        [io, op = parked.op]() {
-            if (SimParked* p = find_parked(*io, op)) {
-                p->waker = {};
-                p->out   = nullptr;
-                p->in    = nullptr;
-            }
-        }
+static SimOp delay_op(U64 microseconds) {
+    return SimOp{
+        .kind = SimOpKind::Delay, .range = {.start = 0, .end = microseconds},
+             .bytes = {}
     };
+}
+
+// returns the operation, in flight if `done` is still to be woken
+static U64 start_op(SimIo& io, SimOp op, void* out, const void* in, coroutine::WaitQueue* done) {
+    SimParked parked{.op = begin(io, move(op)), .held = false, .due_us = 0, .out = out, .in = in, .raced = false, .done = done};
+    parked.raced  = races(io, io.history.ops[parked.op]);
+    parked.held   = io.holds && io.holds(io.history.ops[parked.op]);
+    parked.due_us = io.now_us + S64(duration(io, io.history.ops[parked.op]));
+    if (!parked.held && !has_latency(io)) {
+        io.now_us = parked.due_us;
+        check(io.history.ops[parked.op], end(io, parked));
+        coroutine::wake_all(*done);
+    } else {
+        push_back(io.parked, parked);
+    }
+    return parked.op;
+}
+
+static coroutine::Task<> run_op(SimIo* io, SimOp op, void* out, const void* in) {
+    coroutine::WaitQueue done;
+    U64                  started = start_op(*io, move(op), out, in, &done);
+    if (find_parked(*io, started)) {
+        co_await coroutine::wait(done);
+    }
 }
 
 static U64 size_of(const SimIo& io, os::Handle file) {
@@ -194,18 +200,18 @@ aio::FileIOContext sim_io_context(SimIo* io) {
             size_of(*io, f);
             co_await run_op(io, SimOp{.kind = SimOpKind::Sync, .file = file_of(f), .range = {}, .bytes = {}}, nullptr, nullptr);
         }},
-        aio::DelayFunctor{[io](U64 microseconds) {
-            return sim_delay(io, microseconds);
+        aio::WakeAfterFunctor{[io](coroutine::WaitQueue* queue, U64 microseconds) {
+            // @note the kernel completes a replaced one too
+            if (SimParked* replaced = find_parked(*io, io->wake_op)) {
+                replaced->done = nullptr;
+            }
+            io->wake_op = queue ? start_op(*io, delay_op(microseconds), nullptr, nullptr, queue) : MAX_U64;
         }},
     };
 }
 
 coroutine::Task<> sim_delay(SimIo* io, U64 microseconds) {
-    SimOp op{
-        .kind = SimOpKind::Delay, .range = {.start = 0, .end = microseconds},
-             .bytes = {}
-    };
-    co_await run_op(io, move(op), nullptr, nullptr);
+    co_await run_op(io, delay_op(microseconds), nullptr, nullptr);
 }
 
 // ============================================================================
@@ -218,8 +224,14 @@ void sim_finish(SimIo& io, U64 nth) {
         io.parked[i] = io.parked[i + 1];
     }
     pop_back(io.parked);
+    // a delay never ends early
+    if (io.history.ops[p.op].kind == SimOpKind::Delay) {
+        io.now_us = max(io.now_us, p.due_us);
+    }
     check(io.history.ops[p.op], end(io, p));
-    coroutine::wake(p.waker);
+    if (p.done) {
+        coroutine::wake_all(*p.done);
+    }
 }
 
 bool sim_step(SimIo& io) {

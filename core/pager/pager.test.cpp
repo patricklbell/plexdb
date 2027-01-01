@@ -1191,8 +1191,8 @@ namespace {
     // A task started as a job, with somewhere for its result to land.
     template<typename T>
     struct Started {
-        coroutine::Job job;
-        T              value{};
+        coroutine::JobSet job;
+        T                 value{};
     };
 
     template<typename T>
@@ -1205,7 +1205,7 @@ namespace {
         coroutine::start(started.job, store_into(move(task), &started.value));
     }
 
-    bool finished(const coroutine::Job& job) {
+    bool finished(const coroutine::JobSet& job) {
         return !coroutine::running(job);
     }
 
@@ -1246,7 +1246,7 @@ PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are
     coroutine::JobSet writers;
     for (U64 i = 0; i < 8; i++) {
         U64 pidx = pages[min(i, U64(6))];
-        coroutine::spawn(writers, gc_write(&p, pidx, U8(0x10 + i)));
+        coroutine::start(writers, gc_write(&p, pidx, U8(0x10 + i)));
         co_await settle();
     }
     REQUIRE(count_issued(storage.io, sim_ops(SimOpKind::Sync)) == 1);
@@ -1284,10 +1284,10 @@ PAGER_TEST_CASE("group commit: a writer returns once its batch is durable while 
     storage.io.history = {};
     storage.io.holds   = sim_ops(SimOpKind::Sync);
 
-    coroutine::Job first;
+    coroutine::JobSet first;
     coroutine::start(first, gc_write(&p, pages[0], 0x01));
     co_await settle();
-    coroutine::Job second;
+    coroutine::JobSet second;
     coroutine::start(second, gc_write(&p, pages[1], 0x02));
     co_await settle();
     REQUIRE(storage.io.parked.length == 1);
@@ -1338,7 +1338,7 @@ namespace {
     coroutine::Task<> commit_stepped(SteppedPager* s, U64 count, S64 after_us) {
         s->storage.io.now_us += after_us;
         for (U64 i = 0; i < count; i++) {
-            coroutine::spawn(s->writers, gc_write(&s->pager, s->pages[i], 0x01));
+            coroutine::start(s->writers, gc_write(&s->pager, s->pages[i], 0x01));
             co_await settle();
         }
     }
@@ -1472,7 +1472,7 @@ PAGER_TEST_CASE("group commit: a writer that writes nothing waits for the batch 
     storage.io.history = {};
     storage.io.holds   = sim_ops(SimOpKind::Sync);
 
-    coroutine::Job writer;
+    coroutine::JobSet writer;
     coroutine::start(writer, gc_write(&p, pages[0], 0x42));
     co_await settle();
     REQUIRE(!finished(writer));
@@ -1574,10 +1574,10 @@ PAGER_TEST_CASE("group commit: an aborted writer discards its writes and waits f
     storage.io.history = {};
     storage.io.holds   = sim_ops(SimOpKind::Sync);
 
-    coroutine::Job writer;
+    coroutine::JobSet writer;
     coroutine::start(writer, gc_write(&p, pages[0], 0x42));
     co_await settle();
-    coroutine::Job aborted;
+    coroutine::JobSet aborted;
     coroutine::start(aborted, gc_write_and_abort(&p, pages[1], 0x43));
     co_await settle();
     REQUIRE(!finished(aborted));
@@ -1605,7 +1605,7 @@ PAGER_TEST_CASE("group commit: checkpoint during concurrent transactions keeps d
         coroutine::JobSet writers;
         storage.io.holds = sim_ops(SimOpKind::Sync);
         for (U64 i = 0; i < pages.length; i++) {
-            coroutine::spawn(writers, gc_write(&p, pages[i], U8(round * 16 + i)));
+            coroutine::start(writers, gc_write(&p, pages[i], U8(round * 16 + i)));
             co_await settle();
         }
         REQUIRE(co_await gc_read(&p, pages[round], Via::ReadTx) == U8(round == 0 ? 0 : (round - 1) * 16 + round));
@@ -1957,7 +1957,7 @@ PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue
     Pager pager;
     co_await create_test_pager(pager, f, f_wal, page_size);
     // yield_point lets task1 pause mid-transaction
-    coroutine::Waker yield_point{};
+    coroutine::WaitQueue yield_point;
 
     // Task1: begin transaction, allocate a page, then pause (simulating a long operation),
     // then commit.
@@ -1968,11 +1968,7 @@ PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue
         pager::WriteTx tx = co_await pager::begin_write(pager);
         U64            p1 = co_await pager::new_page(tx.handle);
         // Pause mid-transaction so task2 can attempt to begin_transaction
-        co_await coroutine::Awaitable{
-            [&](coroutine::Waker w) { yield_point = w; },
-            [] {
-            }
-        };
+        co_await coroutine::wait(yield_point);
         co_await pager::commit(move(tx));
         co_return p1;
     };
@@ -1993,14 +1989,14 @@ PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue
     REQUIRE(pager.writer.lock.held);
 
     // Run task2: it tries to begin_transaction, finds it active, and queues
-    coroutine::Job task2;
+    coroutine::JobSet task2;
     coroutine::start(task2, task2_fn());
     co_await settle();
     REQUIRE(!finished(task2));
     REQUIRE(coroutine::waiter_count(pager.writer.lock.waiters) == 1);
 
     // Wake task1 via yield_point: task1 commits, which hands the lock to task2
-    coroutine::wake(yield_point);
+    coroutine::wake_all(yield_point);
     co_await settle();
 
     REQUIRE(finished(task1.job));
@@ -2192,7 +2188,7 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
     storage.io.holds = [](const SimOp&) {
         return true;
     };
-    coroutine::Job checkpoint_job;
+    coroutine::JobSet checkpoint_job;
     coroutine::start(checkpoint_job, pager::checkpoint(pager));
     co_await settle();
 
@@ -2477,7 +2473,7 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
     REQUIRE(length(p.versions.pages) <= CACHE_PAGES + length(p.storage.wals[sealed].wal_index) + PAGES_PER_TX);
     co_await require_page(p, first, 0x01);
 
-    coroutine::Job explicit_checkpoint;
+    coroutine::JobSet explicit_checkpoint;
     coroutine::start(explicit_checkpoint, pager::checkpoint(p));
     co_await settle();
     REQUIRE(coroutine::running(explicit_checkpoint));

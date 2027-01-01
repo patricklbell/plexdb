@@ -43,16 +43,16 @@ export namespace plexdb::tcp {
     // @note reads and writes have independent waiters so one coroutine may write to a
     // connection while another is suspended reading from it.
     struct IOWaiter {
-        coroutine::Waker waker;
-        IOResult*        result = nullptr;
+        coroutine::WaitQueue waiter;
+        IOResult*            result = nullptr;
         // receives a copy of the bytes that arrived, for completions whose buffer is reused
         DynamicArray<U8>* out = nullptr;
     };
 
     struct Connection {
-        os::Handle     client;
-        coroutine::Job task;
-        Request        req;
+        os::Handle        client;
+        coroutine::JobSet task;
+        Request           req;
         // distinguishes this connection from a previous one that held the same (since reused)
         // handle and entry
         U32 generation = 0;
@@ -74,11 +74,11 @@ export namespace plexdb::tcp {
     // Waits until at least one byte arrives and appends what arrived to `out`.
     // @note holds no network buffer while waiting
     inline coroutine::Task<Error> receive(const Request& req, DynamicArray<U8>& out) {
-        co_return co_await (*req.receive)(req.connection, &out);
+        return (*req.receive)(req.connection, &out);
     }
     // Sends all `byte_count` bytes. `data` must stay valid until this completes.
     inline coroutine::Task<Error> send(const Request& req, const U8* data, U64 byte_count) {
-        co_return co_await (*req.send)(req.connection, data, byte_count);
+        return (*req.send)(req.connection, data, byte_count);
     }
 
     // Serves one connection; the listener runs it as the connection's job and closes the

@@ -174,26 +174,46 @@ namespace plexdb::pager {
         versions.count       = 0;
     }
 
+    // a version in no chain yet, freed unless taken
+    struct LoadingVersion {
+        PageVersions& versions;
+        VersionNode*  node;
+
+        explicit LoadingVersion(PageVersions& v)
+            : versions(v)
+            , node(alloc_version(v, 0, false)) {
+        }
+        LoadingVersion(const LoadingVersion&)            = delete;
+        LoadingVersion& operator=(const LoadingVersion&) = delete;
+        ~LoadingVersion() {
+            if (node) {
+                free_version(versions, node);
+            }
+        }
+    };
+
+    static VersionNode* take(LoadingVersion& loading) {
+        VersionNode* node = loading.node;
+        loading.node      = nullptr;
+        return node;
+    }
+
     // @note the durable copy is correct for every active snapshot: a page is only evicted once
     // nothing newer than the oldest snapshot exists, and a WAL's index only holds durable frames
-    coroutine::Task<> ensure_cached(PageVersions& versions, Storage& storage, U64 idx) {
-        if (find(versions.pages, idx)) {
-            plugin::stat(stat_cache_hit, 1);
-            co_return;
-        }
+    static coroutine::Task<CachedPage*> load_page(PageVersions& versions, Storage& storage, U64 idx) {
         plugin::stat(stat_cache_miss, 1);
         ZoneScopedNC("pager::page_miss", 0xC0A040);
         ZoneValue(idx);
 
-        VersionNode* node   = alloc_version(versions, 0, false);
-        U8*          data   = node->value.data;
-        bool         loaded = false;
+        LoadingVersion loading{versions};
+        U8*            data   = loading.node->value.data;
+        bool           loaded = false;
         // the active WAL holds newer frames than one being checkpointed, the only other with any
         for (U32 i = 0; i < storage.wals.cap && !loaded; i++) {
             U32  w   = U32((storage.active + i) % storage.wals.cap);
             Wal& wal = storage.wals[w];
             if (wal::FrameRef* ref = find(wal.wal_index, idx)) {
-                // @note counted so a checkpoint does not reset the WAL under an in-flight read
+                // keeps a checkpoint from resetting the WAL under the read
                 storage.reads_in_flight[w]++;
                 co_await wal::read_frame(wal, *storage.io, idx, *ref, data);
                 storage.reads_in_flight[w]--;
@@ -209,10 +229,19 @@ namespace plexdb::pager {
         }
 
         // @note a concurrent load of the same page may have finished first
-        if (find(versions.pages, idx)) {
-            free_version(versions, node);
-            co_return;
+        if (CachedPage* page = find(versions.pages, idx)) {
+            co_return page;
         }
-        push_front(insert(versions.pages, idx, CachedPage{})->versions, node);
+        CachedPage* page = insert(versions.pages, idx, CachedPage{});
+        push_front(page->versions, take(loading));
+        co_return page;
+    }
+
+    coroutine::Task<CachedPage*> cached_page(PageVersions& versions, Storage& storage, U64 idx) {
+        if (CachedPage* page = find(versions.pages, idx)) {
+            plugin::stat(stat_cache_hit, 1);
+            return coroutine::finished_task(page);
+        }
+        return load_page(versions, storage, idx);
     }
 }
