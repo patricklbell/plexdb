@@ -41,6 +41,9 @@ export namespace cql::io {
         cells::Deletion deletion;
     };
 
+    // `flags` and every optional field
+    constexpr U64 MAX_ROW_HEADER_BYTE_COUNT = sizeof(U8) + 5 * sizeof(S64);
+
     bool row_is_expired(const RowHeader& h, S64 now_ms);
 
     // The header for `row`: its marker and deletion, and when it stops being live.

@@ -22,14 +22,6 @@ import cql.language.types;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    // @note names Cassandra's limit when the key exceeds it, and the storage's otherwise
-    static Optional<AutoString8> key_length_error(U64 length, U64 stored_limit) {
-        if (length <= stored_limit) {
-            return {};
-        }
-        return "Key length of "_as + plexdb::to_str(length) + " is longer than maximum of " + plexdb::to_str(length > io::MAX_CQL_KEY_VALUE_BYTES ? io::MAX_CQL_KEY_VALUE_BYTES : stored_limit);
-    }
-
     // the cells of `row` in the slots `keep` accepts, or empty when it has none there
     static Optional<cells::Row> cells_in_slots(const schema::Table& tbl, const cells::Row& row, bool (*keep)(const schema::Table*, U64)) {
         cells::Row out = cells::empty_row(tbl.cols.length);
@@ -237,7 +229,7 @@ namespace cql::engine {
     }
 
     WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Insert& stmt
     ) {
         ZoneScopedN("engine::plan_insert");
@@ -278,7 +270,7 @@ namespace cql::engine {
         CellStamp      stamp  = cell_stamp(params, tbl.options.default_ttl_ms, time);
         PartitionWrite write  = inserted_row(tbl, move(*values), writes_clustering_row(tbl, columns->names), stamp);
         U64            length = max(write.pk.length, write.rows.length > 0 ? write.rows[0].ck.length : 0);
-        if (auto error = key_length_error(length, max_stored_key_bytes(tx))) {
+        if (auto error = key_length_error(length)) {
             return fail(move(*error));
         }
         return PlannedWrite{.keyspace = resolved.keyspace_name, .table = resolved.table, .stamp = stamp, .change = move(write)};
@@ -287,7 +279,7 @@ namespace cql::engine {
     // ========================================================================
     // UPDATE and DELETE
     // ========================================================================
-    static Optional<AutoString8> longest_key_error(const planner::MutatedRows& rows, U64 stored_limit) {
+    static Optional<AutoString8> longest_key_error(const planner::MutatedRows& rows) {
         U64 longest = 0;
         for (const DynamicArray<U8>& pk : rows.partitions) {
             longest = max(longest, pk.length);
@@ -295,24 +287,24 @@ namespace cql::engine {
         for (const KeyBounds& range : rows.clustering) {
             longest = max(longest, max(range.begin.length, range.end.length));
         }
-        return key_length_error(longest, stored_limit);
+        return key_length_error(longest);
     }
 
     static WriteResult planned_mutation(
-        const ResolvedTable& resolved, pager::ReadHandle tx, Expected<planner::MutationPlan, AutoString8> plan,
+        const ResolvedTable& resolved, Expected<planner::MutationPlan, AutoString8> plan,
         const CellStamp& stamp
     ) {
         if (!plan) {
             return fail(move(plan.error()));
         }
-        if (auto error = longest_key_error(plan->rows, max_stored_key_bytes(tx))) {
+        if (auto error = longest_key_error(plan->rows)) {
             return fail(move(*error));
         }
         return PlannedWrite{.keyspace = resolved.keyspace_name, .table = resolved.table, .stamp = stamp, .change = move(*plan)};
     }
 
     WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Update& stmt
     ) {
         ZoneScopedN("engine::plan_update");
@@ -324,13 +316,13 @@ namespace cql::engine {
             return fail(move(*error));
         }
         return planned_mutation(
-            resolved, tx, planner::plan_update(stmt, *resolved.table, ctx),
+            resolved, planner::plan_update(stmt, *resolved.table, ctx),
             cell_stamp(params, resolved.table->options.default_ttl_ms, time)
         );
     }
 
     WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Delete& stmt
     ) {
         ZoneScopedN("engine::plan_delete");
@@ -348,7 +340,7 @@ namespace cql::engine {
         if (auto error = parameters_error(*resolved.table, params)) {
             return fail(move(*error));
         }
-        return planned_mutation(resolved, tx, planner::plan_delete(stmt, *resolved.table, ctx), cell_stamp(params, 0, time));
+        return planned_mutation(resolved, planner::plan_delete(stmt, *resolved.table, ctx), cell_stamp(params, 0, time));
     }
 
     // ========================================================================
@@ -403,7 +395,7 @@ namespace cql::engine {
     static coroutine::Task<Optional<AutoString8>> apply_partition(
         pager::WriteHandle tx, schema::Table* tbl, const PartitionWrite& write, S64 now_ms
     ) {
-        if (Optional<AutoString8> error = oversized_key_error(tx, tbl, write)) {
+        if (Optional<AutoString8> error = oversized_key_error(tbl, write)) {
             co_return error;
         }
         co_await apply_partition_write(tx, tbl, write, now_ms);

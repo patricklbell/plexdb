@@ -10,6 +10,7 @@ import plexdb.coroutine;
 import plexdb.btree.types;
 import plexdb.btree.policy;
 import plexdb.btree.node;
+import plexdb.btree.slots;
 
 namespace plexdb::btree {
     export template<KeyPolicy KP, ValuePolicy VP>
@@ -51,17 +52,32 @@ namespace plexdb::btree {
         }
     };
 
+    inline void deallocate_overflow(NodeRef ref, U32 node_bytes) {
+        while (ref != 0) {
+            NodeRef next = reinterpret_cast<const Node*>(ref)->next;
+            os::deallocate(reinterpret_cast<void*>(ref), node_bytes);
+            ref = next;
+        }
+    }
+
     template<KeyPolicy KP, ValuePolicy VP>
     void deallocate_tree(BTreeInMemory<KP, VP>& btree, Node* node, CountType depth) {
-        if (depth == btree.header.depth) {
-            os::deallocate(node);
-        } else {
-            NodeRef*  ch = internal_children(node, btree.node_bytes, btree.kp);
-            CountType n  = static_cast<CountType>(node->key_count + 1);
-            for (CountType i = 0; i < n; i++) {
-                deallocate_tree(btree, reinterpret_cast<Node*>(ch[i]), static_cast<CountType>(depth + 1));
+        bool is_leaf = depth == btree.header.depth;
+        with_page(node, btree.node_bytes, btree.kp, btree.vp, is_leaf, [&](auto page) {
+            for (CountType i = 0; i < page.count; i++) {
+                Cell cell = cell_at(page, i);
+                if (has_overflow_key(page, cell)) {
+                    deallocate_overflow(os::memory_cast<NodeRef>(cell.key), btree.node_bytes);
+                }
+                if (has_overflow_value(page, cell)) {
+                    deallocate_overflow(os::memory_cast<NodeRef>(cell.value), btree.node_bytes);
+                }
             }
-            os::deallocate(node);
+        });
+        for (CountType i = 0; !is_leaf && i <= node->key_count; i++) {
+            NodeRef child = internal_child(node, btree.node_bytes, btree.kp, btree.vp, i);
+            deallocate_tree(btree, reinterpret_cast<Node*>(child), static_cast<CountType>(depth + 1));
         }
+        os::deallocate(node, btree.node_bytes);
     }
 }

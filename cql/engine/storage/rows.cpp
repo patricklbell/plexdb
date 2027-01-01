@@ -14,6 +14,7 @@ import plexdb.dynamic.tagged_union;
 import plexdb.dynamic.containers;
 
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.language.codec;
 import cql.language.types;
 
@@ -120,13 +121,31 @@ namespace cql::engine {
         co_return take_row_cells(p, tbl, now_ms, row, with_elements);
     }
 
+    // whether the start of a row's blob reaches past its header, which follows any partition key
+    static bool holds_row_header(TArrayView<const U8> bytes, const schema::Table* tbl) {
+        U64 offset = 0;
+        if (!schema::has_clustering_keys(*tbl)) {
+            for (U64 slot : tbl->partition_key_col_indices) {
+                if (offset + codec::LENGTH_PREFIX_BYTES > bytes.length) {
+                    return false;
+                }
+                offset += codec::stored_size(bytes.ptr + offset, tbl->cols[slot].type);
+            }
+        }
+        return offset + io::MAX_ROW_HEADER_BYTE_COUNT <= bytes.length;
+    }
+
     coroutine::Task<io::RowHeader> read_row_header(pager::ReadHandle tx, const schema::Table* tbl, const RowLocation& at) {
         if (at.row_page == 0) {
             co_return io::RowHeader{};
         }
-        // @note the key before the header is at most a quarter page, so both lie in the first page
-        blob::Head first = co_await blob::head(tx, at.row_page);
-        const U8*  p     = first.bytes.ptr;
+        blob::Head           first = co_await blob::head(tx, at.row_page);
+        TArrayView<const U8> bytes = first.bytes;
+        DynamicArray<U8>     buffer;
+        if (bytes.length < first.size_bytes && !holds_row_header(bytes, tbl)) {
+            bytes = co_await blob::read_all(tx, at.row_page, buffer);
+        }
+        const U8* p = bytes.ptr;
         if (!schema::has_clustering_keys(*tbl)) {
             for (U64 slot : tbl->partition_key_col_indices) {
                 p += codec::stored_size(p, tbl->cols[slot].type);
@@ -239,13 +258,13 @@ namespace cql::engine {
         start.reverse_clustering = reverse_clustering;
         start.single_partition   = partitions.is_equality;
         if (partitions.is_equality) {
-            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::RequireEquality>(start.partition_btree, partitions.begin);
+            start.partition_it = co_await partition_tree::seek<schema::PartitionEntry, SearchStrategy::RequireEquality>(start.partition_btree, *tbl, partitions.begin);
         } else if (!partitions.has_begin) {
             start.partition_it = co_await btree::begin<schema::PartitionEntry>(start.partition_btree);
         } else if (partitions.begin_inclusive) {
-            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::FirstGreaterEqual>(start.partition_btree, partitions.begin);
+            start.partition_it = co_await partition_tree::seek<schema::PartitionEntry, SearchStrategy::FirstGreaterEqual>(start.partition_btree, *tbl, partitions.begin);
         } else {
-            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::FirstGreater>(start.partition_btree, partitions.begin);
+            start.partition_it = co_await partition_tree::seek<schema::PartitionEntry, SearchStrategy::FirstGreater>(start.partition_btree, *tbl, partitions.begin);
         }
         assert_true(partitions.is_equality || !partitions.has_end, "partitions are read by name or to the last");
         co_await find_first_row(start, stop);

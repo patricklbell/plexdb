@@ -12,6 +12,7 @@ import plexdb.dynamic.containers;
 
 import cql.engine.storage.clustering_compare;
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.engine.schema;
 
 namespace cql {
@@ -71,7 +72,7 @@ namespace cql {
     }
 
     engine::RowLocation row_location(const RowIterator& it) {
-        schema::PartitionEntry entry = *it.partition_it;
+        schema::PartitionEntry entry = engine::partition_tree::entry_of(it.partition_it);
         if (!schema::has_clustering_keys(*it.table)) {
             return {.row_page = entry.data_page};
         }
@@ -162,7 +163,7 @@ namespace cql {
             co_return;
         }
         while (it != stop) {
-            const schema::PartitionEntry entry = *it.partition_it;
+            const schema::PartitionEntry entry = engine::partition_tree::entry_of(it.partition_it);
             it.clustering_btree                = ClusteringBTree{
                 it.tx, entry.data_page, schema::make_clustering_key_policy(*it.table), btree::FixedValuePolicy<sizeof(U64)>{}
             };

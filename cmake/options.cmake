@@ -24,6 +24,12 @@ endif()
 if(NOT DEFINED PLEXDB_BUILD_SODIUM)
   option(PLEXDB_BUILD_SODIUM "Build libsodium from source even if it is installed" OFF)
 endif()
+if(NOT DEFINED PLEXDB_ENABLE_TCMALLOC)
+  option(PLEXDB_ENABLE_TCMALLOC "Allocate memory with tcmalloc instead of libc" OFF)
+endif()
+if(NOT DEFINED PLEXDB_BUILD_TCMALLOC)
+  option(PLEXDB_BUILD_TCMALLOC "Build tcmalloc from source even if it is installed" OFF)
+endif()
 # @todo detect debugger
 # @todo investigate how gdb interferes with these
 if(NOT DEFINED PLEXDB_ENABLE_USER_KILL_SIGNAL)

@@ -42,7 +42,7 @@ namespace plexdb::aio::detail {
     void destroy_typed(Work* work) {
         auto* typed = reinterpret_cast<TypedWork<T>*>(work);
         typed->~TypedWork<T>();
-        os::deallocate(typed);
+        os::deallocate(typed, sizeof(*typed));
     }
 
     // destroys the work once neither the worker nor the coroutine needs it

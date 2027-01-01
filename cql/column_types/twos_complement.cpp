@@ -59,9 +59,7 @@ namespace cql::twos_complement {
         U64              pad   = total - len;
         DynamicArray<U8> out;
         resize(out, total);
-        for (U64 i = 0; i < pad; i++) {
-            out.ptr[i] = 0;
-        }
+        os::memory_zero(out.ptr, pad);
         os::memory_copy(out.ptr + pad, magnitude + start, len);
         if (negative) {
             for (U64 i = 0; i < total; i++) {

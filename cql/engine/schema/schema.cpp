@@ -278,12 +278,7 @@ namespace cql::schema {
 
     template<pager::Handle H>
     PartitionBTree<H> partition_btree(const Table& tbl, H tx) {
-        ClusteringKeyPolicy policy{
-            clustering_compare::ClusteringKeyComparator{
-                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.partition_key_specs.ptr, tbl.partition_key_specs.length)
-            }
-        };
-        return PartitionBTree<H>{tx, tbl.partition_page, policy, btree::FixedValuePolicy<sizeof(PartitionEntry)>{}};
+        return PartitionBTree<H>{tx, tbl.partition_page, btree::FixedKeyPolicy<PartitionKey>{}, btree::VarlenValuePolicy{}};
     }
 
     template<pager::Handle H>
@@ -293,12 +288,7 @@ namespace cql::schema {
 
     template<pager::Handle H>
     DeletionsBTree<H> deletions_btree(const Table& tbl, H tx) {
-        ClusteringKeyPolicy policy{
-            clustering_compare::ClusteringKeyComparator{
-                TArrayView<const clustering_compare::ClusteringColumnSpec, U64>(tbl.partition_key_specs.ptr, tbl.partition_key_specs.length)
-            }
-        };
-        return DeletionsBTree<H>{tx, tbl.deletions_page, policy, btree::FixedValuePolicy<sizeof(U64)>{}};
+        return DeletionsBTree<H>{tx, tbl.deletions_page, btree::FixedKeyPolicy<PartitionKey>{}, btree::VarlenValuePolicy{}};
     }
 
     template DeletionsBTree<pager::ReadHandle>  deletions_btree(const Table&, pager::ReadHandle);

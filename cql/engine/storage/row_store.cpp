@@ -14,6 +14,7 @@ import cql.language.types;
 import cql.engine.execute.evaluator;
 import cql.engine.storage.io;
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.engine.storage.rows;
 
 namespace cql::engine::row_store {
@@ -80,12 +81,12 @@ namespace cql::engine::row_store {
         io::RowHeader                    header     = io::make_row_header(stored, cells::Liveness{.live = true, .expiry_ms = 0});
         DynamicArray<U8>                 pk_bytes   = key::encode_partition_key(tbl, {row.ptr, row.length});
         auto                             partitions = schema::partition_btree(tbl, tx);
-        Optional<schema::PartitionEntry> entry      = co_await btree::tfind<schema::PartitionEntry>(partitions, view(pk_bytes));
+        Optional<schema::PartitionEntry> entry      = co_await partition_tree::find<schema::PartitionEntry>(partitions, tbl, view(pk_bytes));
 
         if (!schema::has_clustering_keys(tbl)) {
             U64 page = co_await write_row_blob(tx, &tbl, stored, header, entry ? entry->data_page : 0);
             if (!entry) {
-                co_await btree::tinsert(partitions, view(pk_bytes), schema::PartitionEntry{page, 0});
+                co_await partition_tree::put(partitions, tbl, view(pk_bytes), schema::PartitionEntry{page, 0});
             }
             co_return;
         }
@@ -96,7 +97,7 @@ namespace cql::engine::row_store {
             cells::Row static_row = cells::empty_row(tbl.cols.length);
             static_row.values     = row;
             co_await rewrite_static(tx, created, &tbl, move(static_row));
-            co_await btree::tinsert(partitions, view(pk_bytes), created);
+            co_await partition_tree::put(partitions, tbl, view(pk_bytes), created);
             entry = created;
         }
         auto             rows     = clustering_btree(tbl, tx, entry->data_page);
@@ -111,13 +112,13 @@ namespace cql::engine::row_store {
     coroutine::Task<void> delete_rows(pager::WriteHandle tx, const schema::Table& tbl, const Row& key, U16 clustering_prefix) {
         DynamicArray<U8>                 pk_bytes   = key::encode_partition_key(tbl, {key.ptr, key.length});
         auto                             partitions = schema::partition_btree(tbl, tx);
-        Optional<schema::PartitionEntry> entry      = co_await btree::tfind<schema::PartitionEntry>(partitions, view(pk_bytes));
+        Optional<schema::PartitionEntry> entry      = co_await partition_tree::find<schema::PartitionEntry>(partitions, tbl, view(pk_bytes));
         if (!entry) {
             co_return;
         }
         if (!schema::has_clustering_keys(tbl)) {
             co_await remove_blob(tx, entry->data_page);
-            co_await btree::remove(partitions, view(pk_bytes));
+            co_await partition_tree::remove<schema::PartitionEntry>(partitions, tbl, view(pk_bytes));
             co_return;
         }
 
@@ -144,7 +145,7 @@ namespace cql::engine::row_store {
         auto first = co_await btree::begin<U64>(rows);
         if (first == btree::end<U64>(rows)) {
             co_await remove_blob(tx, entry->static_page);
-            co_await btree::remove(partitions, view(pk_bytes));
+            co_await partition_tree::remove<schema::PartitionEntry>(partitions, tbl, view(pk_bytes));
         }
     }
 
@@ -171,7 +172,7 @@ namespace cql::engine::row_store {
         DynamicArray<Row>                out;
         DynamicArray<U8>                 pk_bytes   = key::encode_partition_key(tbl, {key.ptr, key.length});
         auto                             partitions = schema::partition_btree(tbl, tx);
-        Optional<schema::PartitionEntry> entry      = co_await btree::tfind<schema::PartitionEntry>(partitions, view(pk_bytes));
+        Optional<schema::PartitionEntry> entry      = co_await partition_tree::find<schema::PartitionEntry>(partitions, tbl, view(pk_bytes));
         if (!entry) {
             co_return out;
         }
@@ -188,7 +189,7 @@ namespace cql::engine::row_store {
             auto it         = co_await btree::begin<schema::PartitionEntry>(partitions);
             auto end        = btree::end<schema::PartitionEntry>(partitions);
             while (it != end) {
-                push_back(entries, *it);
+                push_back(entries, partition_tree::entry_of(it));
                 co_await it.advance();
             }
         }

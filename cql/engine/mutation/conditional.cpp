@@ -66,7 +66,7 @@ namespace cql::engine {
     }
 
     static ConditionalResult plan_conditional_statement(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const auto& stmt
     ) {
         using Statement            = Decay<decltype(stmt)>;
@@ -89,7 +89,7 @@ namespace cql::engine {
             }
             check = move(*conditions);
         }
-        auto write = plan_write(schema, tx, ctx, time, session_keyspace, params, stmt);
+        auto write = plan_write(schema, ctx, time, session_keyspace, params, stmt);
         if (!write) {
             return Unexpected<Failure>{move(write.error())};
         }
@@ -116,24 +116,24 @@ namespace cql::engine {
     }
 
     ConditionalResult plan_conditional(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Insert& stmt
     ) {
-        return plan_conditional_statement(schema, tx, ctx, time, session_keyspace, params, stmt);
+        return plan_conditional_statement(schema, ctx, time, session_keyspace, params, stmt);
     }
 
     ConditionalResult plan_conditional(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Update& stmt
     ) {
-        return plan_conditional_statement(schema, tx, ctx, time, session_keyspace, params, stmt);
+        return plan_conditional_statement(schema, ctx, time, session_keyspace, params, stmt);
     }
 
     ConditionalResult plan_conditional(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Delete& stmt
     ) {
-        return plan_conditional_statement(schema, tx, ctx, time, session_keyspace, params, stmt);
+        return plan_conditional_statement(schema, ctx, time, session_keyspace, params, stmt);
     }
 
     // ========================================================================

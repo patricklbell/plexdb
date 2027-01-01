@@ -47,7 +47,7 @@ namespace plexdb::threads {
         auto* fn = static_cast<AutoFunctor<void()>*>(raw);
         (*fn)();
         fn->~AutoFunctor<void()>();
-        os::deallocate(fn);
+        os::deallocate(fn, sizeof(*fn));
     }
 
     Thread launch(AutoFunctor<void()> fn, const char* name) {
