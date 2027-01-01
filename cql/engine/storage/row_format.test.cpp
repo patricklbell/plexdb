@@ -74,10 +74,13 @@ TEST_CASE("a stored row splits into its parts only once its cells begin", "[cql.
     }
 
     SECTION("slots that are not wanted stay unwritten, and the rest still read") {
-        bool       wanted[3] = {false, true, true};
-        cells::Row read      = cells::empty_row(3);
-        take_key_columns(whole->key, &tbl, tbl.partition_key_col_indices, {wanted, 3}, read);
-        take_cells(*whole, &tbl, 100, false, {wanted, 3}, read);
+        U8        wanted[3] = {0, SLOT_VALUE, SLOT_VALUE};
+        SlotReads reads{
+            .uses = {wanted, 3}
+        };
+        cells::Row read = cells::empty_row(3);
+        take_key_columns(whole->key, &tbl, tbl.partition_key_col_indices, reads, read);
+        take_cells(*whole, &tbl, 100, false, reads, read);
         CHECK(type_matches_tag<Null>(read.values[0]));
         CHECK(get<AutoString8>(read.values[1]) == "");
         CHECK(get<AutoString8>(read.values[2]) == "value");

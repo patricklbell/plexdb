@@ -397,13 +397,13 @@ namespace cql::engine::auth {
             }
             if (stmt.user_syntax) {
                 const ColumnValue values[]{text_value(name), bool_value(role.superuser), text_value("ALL")};
-                sink.row(sink.context, {values, 3});
+                send_row(sink, {values, 3});
             } else {
                 const ColumnValue no_options{DynamicTaggedMap<NestedColumnValue, NestedColumnValue>{}};
                 const ColumnValue values[]{
                     text_value(name), bool_value(role.superuser), bool_value(role.can_login), no_options, text_value("ALL")
                 };
-                sink.row(sink.context, {values, 5});
+                send_row(sink, {values, 5});
             }
             count++;
         }
@@ -482,7 +482,7 @@ namespace cql::engine::auth {
             Optional<Resource> resource = parse_key(row.resource_key);
             assert_true(resource.has_value(), "stored resource keys are written by to_key");
             const ColumnValue values[]{text_value(row.role), text_value(row.role), text_value(display_name(*resource)), text_value(permission_name(row.bit))};
-            sink.row(sink.context, {values, 4});
+            send_row(sink, {values, 4});
         }
         co_return Rows{.count = listed.length};
     }

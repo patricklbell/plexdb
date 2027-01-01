@@ -214,6 +214,27 @@ TEST_CASE("every basic type round-trips through its stored form", "[cql.codec]")
     }
 }
 
+TEST_CASE("the body of a stored value is its native value", "[cql.codec]") {
+    auto check = [](const ColumnValue& value, const type::Type& type) {
+        CAPTURE(to_str(type), to_str(value, type));
+        DynamicArray<U8> stored, native, from_body;
+        codec::append_stored(stored, value, type);
+        codec::append_value(native, value, type);
+        codec::append_value(from_body, codec::stored_body({stored.ptr, stored.length}, type));
+        CHECK(from_body == native);
+    };
+    for (U64 b = 0; b < U64(type::Basic::COUNT); b++) {
+        for (const ColumnValue& value : samples(type::Basic(b))) {
+            check(value, type::create_basic(type::Basic(b)));
+        }
+    }
+    DynamicArray<NestedColumnValue> list;
+    push_back(list, NestedColumnValue{ColumnValue{S32(1)}});
+    check(ColumnValue{list}, type::create_list(type::Basic::int_, true));
+    check(ColumnValue{list}, type::create_vector(type::Basic::int_, 1));
+    check(ColumnValue{DynamicArray<NestedColumnValue>{}}, type::create_list(type::Basic::int_, true));
+}
+
 TEST_CASE("compare_stored orders like compare_column_value", "[cql.codec]") {
     for (U8 i = 0; i < U8(type::Basic::COUNT); i++) {
         type::Basic b = type::Basic(i);

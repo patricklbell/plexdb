@@ -72,6 +72,45 @@ TEST_CASE("a select reads the columns it uses, wherever it uses them", "[cql.eng
     CHECK(select_text(d, "SELECT a FROM ks.t WHERE b = 'y';") == "20");
     CHECK(select_text(d, "SELECT k FROM ks.t WHERE b = 'y' AND a = 20 ALLOW FILTERING;") == "1");
 }
+
+// how a SELECT's first row reached its sink, per column: 'b' for a stored body, 'v' for a value
+static AutoString8 first_row_forms(Database& d, String8 cql) {
+    AutoString8     forms;
+    engine::RowSink sink = discard_rows();
+    sink.context         = &forms;
+    sink.row             = [](void* context, TArrayView<const engine::ResultValue> values) {
+        auto& out = *static_cast<AutoString8*>(context);
+        for (U64 i = 0; out.length < values.length && i < values.length; i++) {
+            out = out + (values[i].value == nullptr ? "b" : "v");
+        }
+    };
+    CHECK(succeeded(run(d, cql, sink)));
+    return forms;
+}
+
+TEST_CASE("a column selected by itself is sent as it is stored", "[cql.engine][stored_bodies]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int, c text, s text STATIC, a int, e int, n int, f frozen<list<int>>, m map<int, int>, PRIMARY KEY (k, c)) WITH CLUSTERING ORDER BY (c DESC);");
+    exec(d, "INSERT INTO ks.t (k, c, s, a, e, f, m) VALUES (1, 'x', 's', 5, blobAsInt(0x), [1, 2], {3: 4});");
+
+    String8 every_column = "SELECT k, c, s, a, e, n, f, m FROM ks.t;";
+    CHECK(first_row_forms(d, every_column) == "bbbbvvbv");
+    CHECK(select_text(d, every_column) == "1, x, s, 5, , null, [1, 2], {3: 4}");
+
+    SECTION("and decoded where something else uses it") {
+        String8 both = "SELECT a, a, a + 1 FROM ks.t WHERE a = 5 AND c = 'x' ALLOW FILTERING;";
+        CHECK(first_row_forms(d, both) == "bbv");
+        CHECK(select_text(d, both) == "5, 5, 6");
+        CHECK(select_text(d, "SELECT JSON k, a, c FROM ks.t;") == R"({"k": 1, "a": 5, "c": "x"})");
+    }
+    SECTION("but not when rows are held back") {
+        exec(d, "INSERT INTO ks.t (k, c, a) VALUES (2, 'y', 6);");
+        CHECK(select_text(d, "SELECT a, c FROM ks.t WHERE k IN (1, 2) ORDER BY c DESC;") == "6, y | 5, x");
+        CHECK(select_text(d, "SELECT a, max(c) FROM ks.t GROUP BY k;") == "5, x | 6, y");
+    }
+}
+
 TEST_CASE("any columns of a row of any length read back", "[cql.engine][large_rows]") {
     constexpr U64 PAGE_DATA = 4096 - 2 * sizeof(U64);
     constexpr U64 COLUMNS   = 7;

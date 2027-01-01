@@ -116,7 +116,7 @@ namespace cql::engine {
         Optional<RowParts> parts = split_row(r, tbl, RowPlace::DeletionsRecord);
         assert_true_always(parts.has_value(), "a stored row is cut short");
         cells::Row row = cells::empty_row(tbl->cols.length);
-        take_cells(*parts, tbl, now_ms, true, WantedSlots{}, row);
+        take_cells(*parts, tbl, now_ms, true, {}, row);
         r = parts->cells;
         return row;
     }
