@@ -247,7 +247,9 @@ namespace plexdb::pager {
         for (const RetiredVersions& retired : versions.retired) {
             count += chain_length(retired.versions, marks.visible);
         }
-        count += length(pager.writer.pages);
+        for (const auto& pair : pager.writer.pages) {
+            count += U64(pair.second.dirty);
+        }
         assert_true_always(count == versions.count, "the cache's version count does not match its versions");
 
         assert_true_always(pager.writer.lock.held || length(pager.writer.pages) == 0, "private pages without a write transaction");
