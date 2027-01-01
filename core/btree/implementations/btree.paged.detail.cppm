@@ -25,6 +25,11 @@ export namespace plexdb::btree {
     U32 node_size(const BTreePaged<KP, VP, H>& b) noexcept {
         return static_cast<U32>(pager::page_size(*b.tx.pager));
     }
+    // whether a node stays as it was read for as long as the tree can be
+    template<KeyPolicy KP, ValuePolicy VP, pager::Handle H>
+    bool has_immutable_nodes(const BTreePaged<KP, VP, H>& b) noexcept {
+        return pager::is_snapshot(b.tx);
+    }
     template<KeyPolicy KP, ValuePolicy VP, pager::Handle H>
     coroutine::Task<const Header*> read_header(BTreePaged<KP, VP, H>& b) {
         return coroutine::map_result(pager::rpage(b.tx, b.header_page), [](auto* page) { return reinterpret_cast<const Header*>(page); });

@@ -20,7 +20,7 @@ import plexdb.btree.node;
 export namespace plexdb::btree {
     // ========================================================================
     // Iterator<BT, T> — T is the value type returned by operator*, or a byte view of the
-    // value, valid until the iterator moves
+    // value, valid until the iterator moves or its transaction ends
     // ========================================================================
     template<BTree BT, typename T>
     struct Iterator {

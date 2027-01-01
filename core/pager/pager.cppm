@@ -54,6 +54,10 @@ export namespace plexdb::pager {
     template<typename H>
     concept Handle = Either<H, ReadHandle, WriteHandle>;
 
+    // whether the pages `tx` reads cannot change before it ends, as the writer's can
+    bool is_snapshot(ReadHandle tx);
+    bool is_snapshot(WriteHandle tx);
+
     // @note a returned pointer is valid until the transaction ends; within a write transaction
     // every access to a page returns the same buffer
     coroutine::Task<const U8*> rpage(ReadHandle tx, U64 idx);

@@ -617,6 +617,52 @@ PAGER_TEST_CASE("reverse iteration after splits and merges", "[plexdb.btree.page
     co_await close_test_pager(pager);
 }
 
+PAGER_TEST_CASE("an iterator keeps the leaf it reads while entries are removed", "[plexdb.btree.paged]") {
+    constexpr int KEYS = 200;
+    using Values       = FixedValuePolicy<sizeof(int)>;
+
+    os::File pfile(os::file_tmp());
+    os::File pfile_wal{os::file_tmp()};
+    Pager    pager;
+    co_await create_test_pager(pager, pfile, pfile_wal, 128_u64);
+    pager::WriteTx setup       = co_await pager::begin_write(pager);
+    U64            header_page = co_await btree::create_paged(setup.handle, FixedKeyPolicy<U64>{}, Values{});
+    BTreePaged     filled(setup.handle, header_page, FixedKeyPolicy<U64>{}, Values{});
+    for (int key = 0; key < KEYS; key++) {
+        co_await tinsert(filled, key, key);
+    }
+    co_await pager::commit(move(setup));
+
+    SECTION("a snapshot reads every entry, though they are gone once the writer commits") {
+        pager::ReadTx  snapshot = co_await pager::begin_read(pager);
+        BTreePaged     seen(snapshot.handle, header_page, FixedKeyPolicy<U64>{}, Values{});
+        auto           it = co_await begin<int>(seen);
+        pager::WriteTx tx = co_await pager::begin_write(pager);
+        BTreePaged     t(tx.handle, header_page, FixedKeyPolicy<U64>{}, Values{});
+        for (int key = 0; key < KEYS; key++) {
+            CHECK(*it == key);
+            co_await remove(t, key);
+            CHECK(*it == key);
+            co_await it.advance();
+        }
+        co_await pager::commit(move(tx));
+        CHECK(it == end<int>(seen));
+    }
+    SECTION("so does the writer, also through a read handle") {
+        pager::WriteTx    tx = co_await pager::begin_write(pager);
+        BTreePaged        t(tx.handle, header_page, FixedKeyPolicy<U64>{}, Values{});
+        pager::ReadHandle handle = tx.handle;
+        BTreePaged        seen(handle, header_page, FixedKeyPolicy<U64>{}, Values{});
+        auto              it     = co_await begin<int>(t);
+        auto              it_too = co_await begin<int>(seen);
+        co_await remove(t, 0);
+        CHECK(*it == 0);
+        CHECK(*it_too == 0);
+        co_await pager::commit(move(tx));
+    }
+    co_await close_test_pager(pager);
+}
+
 TEST_CASE("nodes with entries of any size are addressed with 16-bit offsets", "[plexdb.btree.paged]") {
     CHECK(is_node_size_valid(64u << 10, VarlenKeyPolicy<>{}, VarlenValuePolicy{}));
     CHECK(!is_node_size_valid(128u << 10, VarlenKeyPolicy<>{}, VarlenValuePolicy{}));

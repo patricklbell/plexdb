@@ -761,17 +761,22 @@ export namespace plexdb::btree {
         return !has_overflow_key(page, cell) && !has_overflow_value(page, cell);
     }
 
+    // @profile only a tree that can change needs its leaf copied
     template<BTree BT>
-    void copy_leaf(BT& t, IteratorOf<BT>& it, NodeRef ref, const Node* node) {
+    void enter_leaf(BT& t, IteratorOf<BT>& it, NodeRef ref, const Node* node) {
+        it.ref       = ref;
+        it.node_size = node_size(t);
+        it.kp        = key_policy(t);
+        it.vp        = value_policy(t);
+        it.leaf      = node;
+        if (has_immutable_nodes(t)) {
+            return;
+        }
         if (it.leaf_buf.ptr == nullptr) {
-            it.node_size = node_size(t);
-            it.leaf_buf  = UniquePtr<U8>{os::allocate(it.node_size), it.node_size};
-            it.leaf      = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
-            it.kp        = key_policy(t);
-            it.vp        = value_policy(t);
+            it.leaf_buf = UniquePtr<U8>{os::allocate(it.node_size), it.node_size};
         }
         os::memory_copy(it.leaf_buf.ptr, node, it.node_size);
-        it.ref = ref;
+        it.leaf = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
     }
 
     // moves to the first entry of the leaf `ref`, or to the end when there is none
@@ -782,7 +787,7 @@ export namespace plexdb::btree {
             reset(it);
             co_return;
         }
-        copy_leaf(t, it, ref, node);
+        enter_leaf(t, it, ref, node);
         if (!set_position(it, 0)) {
             co_await load_overflow(t, it);
         }
@@ -795,7 +800,7 @@ export namespace plexdb::btree {
             reset(it);
             co_return;
         }
-        copy_leaf(t, it, ref, node);
+        enter_leaf(t, it, ref, node);
         if (!set_position(it, static_cast<CountType>(it.leaf->key_count - 1))) {
             co_await load_overflow(t, it);
         }
@@ -878,7 +883,7 @@ export namespace plexdb::btree {
         } else if (!is_last && idx == node->key_count) {
             co_await enter_leaf_start(t, it, node->next);
         } else {
-            copy_leaf(t, it, ref, node);
+            enter_leaf(t, it, ref, node);
             if (!set_position(it, static_cast<CountType>(is_last ? idx - 1 : idx))) {
                 co_await load_overflow(t, it);
             }
