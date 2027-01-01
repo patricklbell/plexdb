@@ -267,7 +267,8 @@ namespace plexdb::os {
                 return setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&opt, sizeof(opt)) == 0;
             }
             case SocketOption::Reuse: {
-                return setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt)) == 0;
+                // @note the default here, SO_REUSEADDR would share the port with other listeners
+                return true;
             }
             case SocketOption::ReusePort: {
                 return setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt)) == 0;
