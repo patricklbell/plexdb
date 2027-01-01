@@ -20,120 +20,43 @@ import cql.language.types;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    bool is_conditional(const Insert& stmt) {
-        return stmt.if_not_exists;
-    }
-
-    bool is_conditional(const Update& stmt) {
-        return bool(stmt.if_);
-    }
-
-    bool is_conditional(const Delete& stmt) {
-        return bool(stmt.if_);
-    }
-
     // ========================================================================
-    // planning
+    // binding
     // ========================================================================
-    // `kind` names the statement in messages: "updates" or "deletions"
-    static Expected<CheckedRow, Failure> checked_row(const PlannedWrite& write, bool conditional, String8 kind) {
-        bool has_clustering = schema::has_clustering_keys(*write.table);
+    static CheckedRow checked_row(const BoundWrite& write) {
         if (type_matches_tag<PartitionWrite>(write.change)) {
             const auto& partition = get<PartitionWrite>(write.change);
             bool        is_static = partition.rows.length == 0;
             return CheckedRow{.pk = partition.pk, .ck = is_static ? DynamicArray<U8>{} : partition.rows[0].ck, .is_static = is_static};
         }
-        const planner::MutatedRows& rows = get<planner::MutationPlan>(write.change).rows;
-        if (rows.lists_partitions) {
-            return fail("IN on the partition key is not supported with conditional "_as + kind);
-        }
-        if (conditional && rows.lists_clustering) {
-            return fail("IN on the clustering key columns is not supported with conditional "_as + kind);
-        }
-        bool names_row = rows.clustering.length == 1 && rows.clustering[0].is_equality;
-        return CheckedRow{.pk = rows.partitions[0], .ck = names_row ? rows.clustering[0].begin : DynamicArray<U8>{}, .is_static = has_clustering && !names_row};
+        const RowLocator& locator   = get<planner::BoundMutation>(write.change).locator;
+        const bool        names_row = locator.clustering.length == 1 && locator.clustering[0].is_equality;
+        return CheckedRow{
+            .pk        = locator.partitions->length > 0 ? (*locator.partitions)[0] : DynamicArray<U8>{},
+            .ck        = names_row ? locator.clustering[0].begin : DynamicArray<U8>{},
+            .is_static = schema::has_clustering_keys(*write.table) && !names_row,
+        };
     }
 
-    static bool checks_regular_column(const RowCheck& check, const schema::Table& tbl) {
-        if (type_matches_tag<IfAllHold>(check)) {
-            for (const ResolvedCondition& condition : get<IfAllHold>(check)) {
-                if (!tbl.cols[condition.col_idx].is_static) {
-                    return true;
-                }
-            }
+    Expected<ConditionalWrite, Failure> bind_conditional(const WritePlan& plan, const EvalContext& ctx, WriteTime time) {
+        // @note batches report one row per statement
+        if (type_matches_tag<planner::MutationPlan>(plan.change) && get<planner::MutationPlan>(plan.change).rows.lists_partitions) {
+            return fail("IN on the partition key is not supported with conditional updates"_as);
         }
-        return false;
-    }
-
-    static ConditionalResult plan_conditional_statement(
-        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const auto& stmt
-    ) {
-        using Statement            = Decay<decltype(stmt)>;
-        constexpr bool deletes     = SameAs<Statement, Delete>;
-        const bool     conditional = is_conditional(stmt);
-        if (conditional && has_timestamp(params)) {
-            return fail("Cannot provide custom timestamp for conditional updates"_as);
-        }
-        Optional<RowCheck> check;
-        if constexpr (SameAs<Statement, Insert>) {
-            check = conditional ? Optional<RowCheck>{IfRowNotExists{}} : Optional<RowCheck>{};
-        } else if (conditional) {
-            ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::Write);
-            if (resolved.failure) {
-                return Unexpected<Failure>{move(*resolved.failure)};
-            }
-            auto conditions = resolve_check(*stmt.if_, *resolved.table, ctx);
-            if (!conditions) {
-                return Unexpected<Failure>{move(conditions.error())};
-            }
-            check = move(*conditions);
-        }
-        auto write = plan_write(schema, ctx, time, session_keyspace, params, stmt);
+        auto write = bind_write(plan, ctx, time);
         if (!write) {
             return Unexpected<Failure>{move(write.error())};
         }
-        const schema::Table& tbl = *write->table;
-        auto                 row = checked_row(*write, conditional, deletes ? "deletions" : "updates");
-        if (!row) {
-            return Unexpected<Failure>{move(row.error())};
-        }
-        if (check && schema::has_counters(tbl)) {
-            return fail("Conditional updates are not supported on counter tables"_as);
-        }
-        if (check && !SameAs<Statement, Insert> && row->is_static) {
-            if (type_matches_tag<planner::DeleteRows>(get<planner::MutationPlan>(write->change).change)) {
-                return fail("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to delete non static columns"_as);
+        Optional<RowCheck> check;
+        if (plan.check) {
+            auto bound = bind_check(*plan.check, *plan.table, ctx);
+            if (!bound) {
+                return Unexpected<Failure>{move(bound.error())};
             }
-            if (checks_regular_column(*check, tbl) && deletes) {
-                return fail("DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to use IF conditions on non static columns"_as);
-            }
-            if (checks_regular_column(*check, tbl)) {
-                return fail("Some clustering keys are missing: "_as + tbl.cols[tbl.clustering_key_col_indices[0]].name);
-            }
+            check = move(*bound);
         }
-        return ConditionalWrite{.write = move(*write), .row = move(*row), .check = move(check)};
-    }
-
-    ConditionalResult plan_conditional(
-        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Insert& stmt
-    ) {
-        return plan_conditional_statement(schema, ctx, time, session_keyspace, params, stmt);
-    }
-
-    ConditionalResult plan_conditional(
-        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Update& stmt
-    ) {
-        return plan_conditional_statement(schema, ctx, time, session_keyspace, params, stmt);
-    }
-
-    ConditionalResult plan_conditional(
-        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Delete& stmt
-    ) {
-        return plan_conditional_statement(schema, ctx, time, session_keyspace, params, stmt);
+        CheckedRow row = checked_row(*write);
+        return ConditionalWrite{.write = move(*write), .row = move(row), .check = move(check)};
     }
 
     // ========================================================================
@@ -280,7 +203,7 @@ namespace cql::engine {
     }
 
     static U64 send_outcome(
-        RowSink sink, const PlannedWrite& target, bool applied, const DynamicArray<U64>& cols,
+        RowSink sink, const BoundWrite& target, bool applied, const DynamicArray<U64>& cols,
         const DynamicArray<ReadRow>& rows
     ) {
         const schema::Table&       tbl = *target.table;
@@ -311,7 +234,7 @@ namespace cql::engine {
         const DynamicArray<ConditionalWrite>& writes
     ) {
         ZoneScopedN("engine::conditional");
-        const PlannedWrite& target = writes[0].write;
+        const BoundWrite& target = writes[0].write;
         for (const ConditionalWrite& write : writes) {
             if (write.write.table != target.table) {
                 co_return invalid("Batch with conditions cannot span multiple tables"_as);

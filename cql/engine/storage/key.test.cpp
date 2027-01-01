@@ -10,6 +10,7 @@ import cql.engine.storage.clustering_compare;
 import cql.language.column_value;
 import cql.engine.execute.evaluator;
 import cql.engine.storage.io.codec;
+import cql.engine.storage.io.evaluator;
 import cql.engine.storage.key;
 import cql.engine.schema;
 import cql.language.statements;
@@ -59,15 +60,20 @@ namespace {
         io::write_column_value(out, cv, type::Type{dtype});
     }
 
+    ColumnValue clustering_value(const schema::Table& tbl, U64 position, const Evaluated& v) {
+        return *io::resolve_evaluated(v, tbl.cols[tbl.clustering_key_col_indices[position]].type, EvalContext{});
+    }
+
     DynamicArray<U8> ser_ck_single(const schema::Table& tbl, Evaluated v) {
-        return key::encode_clustering_prefix(tbl, {&v, 1});
+        ColumnValue value = clustering_value(tbl, 0, v);
+        return key::encode_clustering_prefix(tbl, {&value, 1});
     }
 
     DynamicArray<U8> ser_ck_pair(const schema::Table& tbl, Evaluated v1, Evaluated v2) {
-        DynamicArray<Evaluated> arr;
-        push_back(arr, v1);
-        push_back(arr, v2);
-        return key::encode_clustering(tbl, TArrayView<const Evaluated, U64>{arr.ptr, arr.length});
+        DynamicArray<ColumnValue> values;
+        push_back(values, clustering_value(tbl, 0, v1));
+        push_back(values, clustering_value(tbl, 1, v2));
+        return key::encode_clustering(tbl, {values.ptr, values.length});
     }
 
     Ordering ck_order(const schema::Table& tbl, const DynamicArray<U8>& a, const DynamicArray<U8>& b) {
@@ -380,8 +386,7 @@ TEST_CASE("date and time are usable as clustering key types", "[cql.key]") {
     }
 }
 
-// @note token() on a column evaluates to a ColumnValue-arm Evaluated, not a Literal.
-TEST_CASE("compute_partition_token_from_evals accepts a ColumnValue-arm Evaluated for every partition key type", "[cql.key]") {
+TEST_CASE("a partition key encodes the same from a row and from its key columns", "[cql.key]") {
     struct Case {
         type::Basic dtype;
         ColumnValue value;
@@ -404,17 +409,7 @@ TEST_CASE("compute_partition_token_from_evals accepts a ColumnValue-arm Evaluate
         INFO("dtype=" << U64(c.dtype));
         auto tbl = make_single_pk_table(c.dtype);
 
-        // The known-safe path: token computed directly from ColumnValue.
-        S64 expected = key::compute_partition_token(tbl, {&c.value, 1});
-
-        // The previously-crashing path: a ColumnValue wrapped as an Evaluated, matching
-        // what a `token(column_ref)` term evaluates to.
-        Evaluated               col_ref_eval{c.value};
-        DynamicArray<Evaluated> evals;
-        push_back(evals, col_ref_eval);
-        S64 from_columnvalue_eval = key::compute_partition_token_from_evals(tbl, {evals.ptr, evals.length});
-
-        CHECK(from_columnvalue_eval == expected);
+        CHECK(key::encode_partition_key_columns(tbl, {&c.value, 1}) == key::encode_partition_key(tbl, {&c.value, 1}));
     }
 }
 

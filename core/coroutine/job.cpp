@@ -100,7 +100,7 @@ namespace plexdb::coroutine {
     }
 
     Job::~Job() {
-        assert_true(!running(*this), "job destroyed while running: join or cancel it first");
+        assert_true(!running(*this), "job destroyed while running: join it first");
         free_frame(*this);
     }
 
@@ -135,7 +135,7 @@ namespace plexdb::coroutine {
         finish(job);
     }
 
-    void cancel(Job& job) {
+    void dangerously_cancel(Job& job) {
         free_frame(job);
     }
 
@@ -147,7 +147,7 @@ namespace plexdb::coroutine {
     // JobSet
     // ========================================================================
     JobSet::~JobSet() {
-        cancel_all(*this);
+        assert_true(count == 0, "job set destroyed while a task runs: join them first");
     }
 
     void spawn(JobSet& set, Task<> task) {
@@ -176,7 +176,7 @@ namespace plexdb::coroutine {
 #endif
     }
 
-    void cancel_all(JobSet& set) {
+    void dangerously_cancel_all(JobSet& set) {
         while (set.head) {
             JobPromise& p = *set.head;
             unlink_from_set(p);

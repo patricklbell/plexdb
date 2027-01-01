@@ -225,14 +225,14 @@ namespace cql::codec {
                 vint::write(w, v.nanoseconds);
             } else if constexpr (SameAs<T, DynamicArray<NestedColumnValue>>) {
                 append_array(out, v, t);
-            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedSet<NestedColumnValue>>) {
                 // @note sets and maps are hash containers; Cassandra orders them by key
                 const type::Type& key = get<type::Set>(t.value).key;
                 append_be(out, S32(length(v)));
                 for (const auto* e : sorted_set_elements(v, key)) {
                     append_value(out, e->value, key);
                 }
-            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>) {
                 const auto& m = get<type::Map>(t.value);
                 append_be(out, S32(length(v)));
                 for (const auto* e : sorted_map_entries(v, m.key)) {
@@ -432,16 +432,16 @@ namespace cql::codec {
                 assert_true(remaining(r) == 0, "list value has trailing bytes");
                 return ColumnValue{move(out)};
             } else if constexpr (SameAs<T, type::Set>) {
-                U32                           n = take_count(r);
-                DynamicSet<NestedColumnValue> out{};
+                U32                                 n = take_count(r);
+                DynamicTaggedSet<NestedColumnValue> out{};
                 for (U32 i = 0; i < n; i++) {
                     insert(out, NestedColumnValue{take_value(r, tv.key)});
                 }
                 assert_true(remaining(r) == 0, "set value has trailing bytes");
                 return ColumnValue{move(out)};
             } else if constexpr (SameAs<T, type::Map>) {
-                U32                                              n = take_count(r);
-                DynamicMap<NestedColumnValue, NestedColumnValue> out{};
+                U32                                                    n = take_count(r);
+                DynamicTaggedMap<NestedColumnValue, NestedColumnValue> out{};
                 for (U32 i = 0; i < n; i++) {
                     NestedColumnValue k{take_value(r, tv.key)};
                     NestedColumnValue v{take_value(r, tv.value)};

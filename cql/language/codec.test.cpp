@@ -281,7 +281,7 @@ TEST_CASE("collections use the native protocol layout", "[cql.codec]") {
     using B = type::Basic;
 
     SECTION("set elements are written in key order") {
-        DynamicSet<NestedColumnValue> set{};
+        DynamicTaggedSet<NestedColumnValue> set{};
         insert(set, NestedColumnValue{ColumnValue{S32(3)}});
         insert(set, NestedColumnValue{ColumnValue{S32(1)}});
         insert(set, NestedColumnValue{ColumnValue{S32(2)}});
@@ -297,7 +297,7 @@ TEST_CASE("collections use the native protocol layout", "[cql.codec]") {
         push_back(list, NestedColumnValue{ColumnValue{AutoString8("")}});
         require_round_trip(ColumnValue{move(list)}, type::create_list(B::text));
 
-        DynamicMap<NestedColumnValue, NestedColumnValue> map{};
+        DynamicTaggedMap<NestedColumnValue, NestedColumnValue> map{};
         insert(map, NestedColumnValue{ColumnValue{AutoString8("k2")}}, NestedColumnValue{ColumnValue{S64(-1)}});
         insert(map, NestedColumnValue{ColumnValue{AutoString8("k1")}}, NestedColumnValue{ColumnValue{S64(42)}});
         require_round_trip(ColumnValue{move(map)}, type::create_map(B::text, B::bigint));
@@ -417,9 +417,9 @@ TEST_CASE("a damaged body never decodes past its end", "[cql.codec]") {
     DynamicArray<NestedColumnValue> texts{};
     push_back(texts, NestedColumnValue{ColumnValue{AutoString8("ab")}});
     push_back(texts, NestedColumnValue{ColumnValue{AutoString8("c")}});
-    DynamicSet<NestedColumnValue> set{};
+    DynamicTaggedSet<NestedColumnValue> set{};
     insert(set, NestedColumnValue{ColumnValue{S32(1)}});
-    DynamicMap<NestedColumnValue, NestedColumnValue> map{};
+    DynamicTaggedMap<NestedColumnValue, NestedColumnValue> map{};
     insert(map, NestedColumnValue{ColumnValue{inet_v4(1, 2, 3, 4)}}, NestedColumnValue{ColumnValue{Decimal{.scale = 2, .unscaled = varint(false, {5})}}});
     DynamicArray<type::Type> fields{};
     push_back(fields, type::create_basic(B::text));

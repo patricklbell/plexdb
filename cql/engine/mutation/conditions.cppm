@@ -36,14 +36,31 @@ export namespace cql::engine {
         DynamicArray<ColumnValue> values;
     };
 
+    // unbound IF condition
+    struct PlannedCondition {
+        struct Element {
+            const Term* key;
+            type::Type  key_type;
+        };
+
+        U64                                                                            col_idx;
+        Operator                                                                       op;
+        TaggedUnion<ResolvedCondition::WholeColumn, Element, ResolvedCondition::Field> part;
+        type::Type                                                                     type;  // see ResolvedCondition
+        const Term*                                                                    value; // list for IN
+    };
+
     struct IfRowExists {};
     struct IfRowNotExists {};
-    using IfAllHold = DynamicArray<ResolvedCondition>;
+    using IfAllHold     = DynamicArray<ResolvedCondition>;
+    using IfAllHoldPlan = DynamicArray<PlannedCondition>;
 
     // what a conditional statement requires of the row it names
-    using RowCheck = TaggedUnion<IfRowExists, IfRowNotExists, IfAllHold>;
+    using RowCheck  = TaggedUnion<IfRowExists, IfRowNotExists, IfAllHold>;
+    using CheckPlan = TaggedUnion<IfRowExists, IfRowNotExists, IfAllHoldPlan>;
 
-    Expected<RowCheck, Failure> resolve_check(const IfClause& clause, const schema::Table& tbl, const EvalContext& ctx);
+    Expected<CheckPlan, Failure> plan_check(const IfClause& clause, const schema::Table& tbl);
+    Expected<RowCheck, Failure>  bind_check(const CheckPlan& plan, const schema::Table& tbl, const EvalContext& ctx);
 
     // whether the condition holds for a row whose column `col_idx` holds `column_value`
     bool condition_holds(const ResolvedCondition& condition, const ColumnValue& column_value);

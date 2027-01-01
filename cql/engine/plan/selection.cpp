@@ -10,9 +10,22 @@ import cql.language.term_text;
 namespace cql::planner {
     struct SelectionLowering {
         const schema::Table& tbl;
-        const EvalContext&   ctx;
+        const EvalContext*   ctx; // null before binding
         ProjectionPlan&      projection;
+        // needed a value before binding; the projection is invalid
+        bool needs_values = false;
     };
+
+    static Evaluated term_value(SelectionLowering& l, const Term& term) {
+        if (l.ctx != nullptr) {
+            return evaluate(term, *l.ctx);
+        }
+        if (is_constant(term)) {
+            return evaluate(term);
+        }
+        l.needs_values = true;
+        return Evaluated{Literal{Null{}}};
+    }
 
     // a selector's root node, and its name as Cassandra labels a result column
     struct Lowered {
@@ -38,7 +51,7 @@ namespace cql::planner {
     static LowerResult lower_selector(SelectionLowering& l, const Select::Selector& selector, bool in_aggregate);
 
     static LowerResult lower_typed_term(SelectionLowering& l, const Term& term, const type::Type& type) {
-        Optional<ColumnValue> value = io::resolve_evaluated(evaluate(term, l.ctx), type, l.ctx);
+        Optional<ColumnValue> value = io::resolve_evaluated(term_value(l, term), type, l.ctx != nullptr ? *l.ctx : EvalContext{});
         if (!value) {
             return fail("Invalid term in selection clause for type "_as + to_str(type));
         }
@@ -134,11 +147,11 @@ namespace cql::planner {
         return push_node(l, SelectNode{.value = move(call), .type = type::create_basic(type::Basic::bigint)}, label + ")");
     }
 
-    static bool is_count_of_constant(const Select::Function& fn, String8 name, const EvalContext& ctx) {
+    static bool is_count_of_constant(SelectionLowering& l, const Select::Function& fn, String8 name) {
         if (name != "count" || fn.arguments.length != 1 || !type_matches_tag<Term>(fn.arguments[0].value)) {
             return false;
         }
-        Evaluated argument = evaluate(get<Term>(fn.arguments[0].value), ctx);
+        Evaluated argument = term_value(l, get<Term>(fn.arguments[0].value));
         return type_matches_tag<Literal>(argument.value) && !is_null(argument);
     }
 
@@ -155,7 +168,7 @@ namespace cql::planner {
             const Select::Selector& arg = fn.arguments[i];
             if (type_matches_tag<Term>(arg.value)) {
                 const Term&           term  = get<Term>(arg.value);
-                const Evaluated&      value = push_back(constants, evaluate(term, l.ctx));
+                const Evaluated&      value = push_back(constants, term_value(l, term));
                 Optional<type::Basic> hint  = outer_type_hint_basic(term);
                 push_back(args, functions::Argument{
                                     .type    = hint ? Optional<type::Type>{type::create_basic(*hint)} : Optional<type::Type>{},
@@ -214,7 +227,7 @@ namespace cql::planner {
         if (aggregate && in_aggregate) {
             return fail("aggregate functions cannot be used as arguments of aggregate functions"_as);
         }
-        if (is_count_of_constant(fn, name, l.ctx)) {
+        if (is_count_of_constant(l, fn, name)) {
             return lower_count(l, in_aggregate);
         }
         if (!functions::is_known(name)) {
@@ -331,11 +344,11 @@ namespace cql::planner {
     // arithmetic
     // ========================================================================
     // the type of a term that only its own form gives: its hint, or that of a constant
-    static Optional<type::Basic> operand_type(const Term& term, const EvalContext& ctx) {
+    static Optional<type::Basic> operand_type(SelectionLowering& l, const Term& term) {
         if (Optional<type::Basic> hint = outer_type_hint_basic(term)) {
             return hint;
         }
-        Evaluated value = evaluate(term, ctx);
+        Evaluated value = term_value(l, term);
         return type_matches_tag<Literal>(value.value) ? functions::constant_type(get<Literal>(value.value)) : Optional<type::Basic>{};
     }
 
@@ -359,7 +372,7 @@ namespace cql::planner {
         LowerResult       lowered = Lowered{};
         if (type_matches_tag<Term>(selector.value)) {
             const Term& term = get<Term>(selector.value);
-            out.type         = operand_type(term, l.ctx);
+            out.type         = operand_type(l, term);
             out.constant     = !outer_type_hint_basic(term);
             out.label        = parenthesized(term_text(term), selector.parentheses);
             if (!out.type) {
@@ -498,30 +511,52 @@ namespace cql::planner {
         return lowered;
     }
 
-    Expected<ProjectionPlan, AutoString8> plan_projection(
-        const Select::SelectClause& select, const schema::Table& tbl, const EvalContext& ctx
-    ) {
-        ProjectionPlan    projection;
-        SelectionLowering lowering{.tbl = tbl, .ctx = ctx, .projection = projection};
-        auto              push_output = [&](Lowered output) {
+    static Optional<AutoString8> lower_clauses(SelectionLowering& l, const Select::SelectClause& select) {
+        ProjectionPlan& projection  = l.projection;
+        auto            push_output = [&](Lowered output, const Optional<AutoString8>& alias) {
             push_back(projection.outputs, output.node);
-            push_back(projection.labels, move(output.label));
+            push_back(projection.columns, engine::ResultColumn{
+                                                         .name = alias ? *alias : move(output.label),
+                                                         .type = projection.nodes[output.node].type,
+                                          });
         };
         for (const auto& clause : select.clauses) {
-            LowerResult output = lower_selector(lowering, clause.column, false);
+            LowerResult output = lower_selector(l, clause.column, false);
             if (!output) {
-                return Unexpected<AutoString8>{move(output.error())};
+                return move(output.error());
             }
             // @note alone, `(x)` could be the tuple of `x`
             if (clause.column.parentheses > 0) {
-                return Unexpected<AutoString8>{"Cannot infer type for term "_as + output->label + " in selection clause (try using a cast to force a type)"};
+                return "Cannot infer type for term "_as + output->label + " in selection clause (try using a cast to force a type)";
             }
-            push_output(move(*output));
+            push_output(move(*output), clause.as);
         }
         if (select.clauses.length == 0) {
-            for (U64 ci : tbl.select_star_col_indices) {
-                push_output(move(*push_node(lowering, SelectNode{.value = SelectNode::Column{ci}, .type = tbl.cols[ci].type}, tbl.cols[ci].name)));
+            for (U64 ci : l.tbl.select_star_col_indices) {
+                push_output(move(*push_node(l, SelectNode{.value = SelectNode::Column{ci}, .type = l.tbl.cols[ci].type}, l.tbl.cols[ci].name)), {});
             }
+        }
+        return {};
+    }
+
+    Expected<Optional<ProjectionPlan>, AutoString8> plan_projection(const Select::SelectClause& select, const schema::Table& tbl) {
+        ProjectionPlan        projection;
+        SelectionLowering     lowering{.tbl = tbl, .ctx = nullptr, .projection = projection};
+        Optional<AutoString8> error = lower_clauses(lowering, select);
+        if (lowering.needs_values) {
+            return Optional<ProjectionPlan>{};
+        }
+        if (error) {
+            return Unexpected<AutoString8>{move(*error)};
+        }
+        return Optional<ProjectionPlan>{move(projection)};
+    }
+
+    Expected<ProjectionPlan, AutoString8> bind_projection(const Select::SelectClause& select, const schema::Table& tbl, const EvalContext& ctx) {
+        ProjectionPlan    projection;
+        SelectionLowering lowering{.tbl = tbl, .ctx = &ctx, .projection = projection};
+        if (Optional<AutoString8> error = lower_clauses(lowering, select)) {
+            return Unexpected<AutoString8>{move(*error)};
         }
         return projection;
     }

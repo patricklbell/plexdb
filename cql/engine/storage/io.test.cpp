@@ -289,30 +289,30 @@ TEST_CASE("io roundtrip - collections", "[cql.engine.storage.io]") {
     }
 
     SECTION("set<bigint>") {
-        Buffer                        buf;
-        type::Type                    t = type::create_set(type::Basic::bigint);
-        DynamicSet<NestedColumnValue> s{};
+        Buffer                              buf;
+        type::Type                          t = type::create_set(type::Basic::bigint);
+        DynamicTaggedSet<NestedColumnValue> s{};
         insert(s, NestedColumnValue{ColumnValue{S64(100LL)}});
         insert(s, NestedColumnValue{ColumnValue{S64(200LL)}});
         insert(s, NestedColumnValue{ColumnValue{S64(300LL)}});
         ColumnValue in{move(s)};
         write_column_value(buf.data, in, t);
         auto out = buf.read(t);
-        REQUIRE(type_matches_tag<DynamicSet<NestedColumnValue>>(out));
-        REQUIRE(length(get<DynamicSet<NestedColumnValue>>(out)) == 3);
+        REQUIRE(type_matches_tag<DynamicTaggedSet<NestedColumnValue>>(out));
+        REQUIRE(length(get<DynamicTaggedSet<NestedColumnValue>>(out)) == 3);
     }
 
     SECTION("map<text,bigint>") {
-        Buffer                                           buf;
-        type::Type                                       t = type::create_map(type::Basic::text, type::Basic::bigint);
-        DynamicMap<NestedColumnValue, NestedColumnValue> m{};
+        Buffer                                                 buf;
+        type::Type                                             t = type::create_map(type::Basic::text, type::Basic::bigint);
+        DynamicTaggedMap<NestedColumnValue, NestedColumnValue> m{};
         insert(m, NestedColumnValue{ColumnValue{AutoString8("key1")}}, NestedColumnValue{ColumnValue{S64(42LL)}});
         insert(m, NestedColumnValue{ColumnValue{AutoString8("key2")}}, NestedColumnValue{ColumnValue{S64(-1LL)}});
         ColumnValue in{move(m)};
         write_column_value(buf.data, in, t);
         auto out = buf.read(t);
-        REQUIRE(type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(out));
-        REQUIRE(length(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(out)) == 2);
+        REQUIRE(type_matches_tag<DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>(out));
+        REQUIRE(length(get<DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>(out)) == 2);
     }
 }
 
