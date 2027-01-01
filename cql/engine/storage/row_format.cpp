@@ -116,8 +116,20 @@ namespace cql::engine {
         return parts;
     }
 
-    static bool is_wanted(WantedSlots wanted, U64 slot) {
+    bool is_wanted(WantedSlots wanted, U64 slot) {
         return wanted.length == 0 || wanted[slot];
+    }
+
+    bool is_stored(const RowParts& parts, U64 slot) {
+        return slot < parts.column_count && is_set(parts.mask, slot);
+    }
+
+    void skip_cell(ByteReader& r, const type::Type& type) {
+        if (type::is_multi_cell(type)) {
+            cells::take_elements(r);
+        } else if (cells::has_stored_value(cells::take_cell_header(r))) {
+            codec::take_stored(r, type);
+        }
     }
 
     void take_key_columns(ByteReader key, const schema::Table* tbl, const DynamicArray<U64>& columns, WantedSlots wanted, cells::Row& row) {
@@ -130,11 +142,8 @@ namespace cql::engine {
         }
     }
 
-    static void take_elements(ByteReader& r, const type::Type& type, S64 now_ms, bool with_elements, bool wanted, U64 slot, cells::Row& row) {
+    static void take_elements(ByteReader& r, const type::Type& type, S64 now_ms, bool with_elements, U64 slot, cells::Row& row) {
         ByteReader stored = cells::take_elements(r);
-        if (!wanted) {
-            return;
-        }
         if (with_elements) {
             cells::set_elements(row, slot, cells::decode_elements(stored, type), type, now_ms);
             return;
@@ -144,14 +153,11 @@ namespace cql::engine {
         row.values[slot]           = move(assembled.value);
     }
 
-    static void take_cell(ByteReader& r, const type::Type& type, S64 now_ms, bool wanted, U64 slot, cells::Row& row) {
+    static void take_cell(ByteReader& r, const type::Type& type, S64 now_ms, U64 slot, cells::Row& row) {
         cells::CellHeader    cell = cells::take_cell_header(r);
         TArrayView<const U8> value{nullptr, 0};
         if (cells::has_stored_value(cell)) {
             value = codec::take_stored(r, type);
-        }
-        if (!wanted) {
-            return;
         }
         row.cells[slot] = cell;
         if (cells::is_live(cell, now_ms)) {
@@ -163,14 +169,16 @@ namespace cql::engine {
         row.marker   = parts.header.marker;
         row.deletion = parts.header.deletion;
         for (U64 slot = 0; slot < parts.column_count; slot++) {
-            if (!is_set(parts.mask, slot)) {
+            if (!is_stored(parts, slot)) {
                 continue;
             }
             const type::Type& type = tbl->cols[slot].type;
-            if (type::is_multi_cell(type)) {
-                take_elements(parts.cells, type, now_ms, with_elements, is_wanted(wanted, slot), slot, row);
+            if (!is_wanted(wanted, slot)) {
+                skip_cell(parts.cells, type);
+            } else if (type::is_multi_cell(type)) {
+                take_elements(parts.cells, type, now_ms, with_elements, slot, row);
             } else {
-                take_cell(parts.cells, type, now_ms, is_wanted(wanted, slot), slot, row);
+                take_cell(parts.cells, type, now_ms, slot, row);
             }
         }
     }
