@@ -65,8 +65,9 @@ namespace plexdb::pager {
         U64                               page_size = 0;
         U64                               limit     = 0; // cached pages before eviction
         DynamicTaggedMap<U64, CachedPage> pages;
-        U64                               clock_hand = 0; // next entry of `pages` to sweep
-        DynamicDeque<RetiredVersions>     retired;        // evicted but visible to older readers, oldest ticket first
+        U64                               clock_hand  = 0; // next entry of `pages` to sweep
+        U64                               swept_count = 0; // pages left by the last sweep
+        DynamicDeque<RetiredVersions>     retired;         // evicted but visible to older readers, oldest ticket first
         VersionChain                      free;
         U64                               spare_pages = 0; // free nodes with a page buffer
         U64                               count       = 0; // allocated, including private pages
