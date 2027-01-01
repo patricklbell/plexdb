@@ -677,3 +677,62 @@ PAGER_TEST_CASE("long varlen keys split, merge and stay findable", "[plexdb.btre
     co_await pager::commit(move(tx));
     co_await close_test_pager(pager);
 }
+
+PAGER_TEST_CASE("random inserts of varlen keys leave pages at least half full on average", "[plexdb.btree.paged]") {
+    using PartBTree = BTreePaged<VarlenKeyPolicy<>, FixedValuePolicy<16>, pager::WriteHandle>;
+    os::File pfile(os::file_tmp());
+    os::File pfile_wal{os::file_tmp()};
+    Pager    pager;
+    co_await create_test_pager(pager, pfile, pfile_wal, 4096_u64);
+
+    constexpr U64  N         = 5000;
+    constexpr U64  ENTRY     = 12 + 16 + 8; // key, value and slot
+    U8             value[16] = {};
+    pager::WriteTx tx        = co_await pager::begin_write(pager);
+    U64            header    = co_await btree::create_paged(tx.handle, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+    PartBTree      t(tx.handle, header, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+    U64            pages_before = pager.writer.extent;
+    for (U64 i = 0; i < N; i++) {
+        U8  key[12] = {};
+        U64 hash    = (i + 1) * 0x9e3779b97f4a7c15;
+        os::memory_copy(key, &hash, sizeof(hash));
+        co_await insert(t, TArrayView<const U8, U16>{key, sizeof(key)}, TArrayView<const U8, U16>{value, sizeof(value)});
+    }
+    CHECK(pager.writer.extent - pages_before < 2 * N * ENTRY / 4096);
+    co_await pager::commit(move(tx));
+    co_await close_test_pager(pager);
+}
+
+PAGER_TEST_CASE("the half of a leaf that a split leaves behind has room again", "[plexdb.btree.paged]") {
+    using ValueBTree = BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy, pager::WriteHandle>;
+    os::File pfile(os::file_tmp());
+    os::File pfile_wal{os::file_tmp()};
+    Pager    pager;
+    co_await create_test_pager(pager, pfile, pfile_wal, 4096_u64);
+
+    pager::WriteTx tx     = co_await pager::begin_write(pager);
+    U64            header = co_await btree::create_paged(tx.handle, VarlenKeyPolicy<>{}, VarlenValuePolicy{});
+    ValueBTree     t(tx.handle, header, VarlenKeyPolicy<>{}, VarlenValuePolicy{});
+    U8             value[200] = {};
+    U8             key[2];
+    auto           key_of = [&key](U64 n) {
+        key[0] = U8(n >> 8);
+        key[1] = U8(n);
+        return TArrayView<const U8, U16>{key, 2};
+    };
+
+    // one full leaf, descending: the smallest keys lie lowest in it, below what a split frees
+    constexpr U64 N = 4000 / (8 + 2 + sizeof(value)); // slot, key and value
+    for (U64 i = N; i > 0; i--) {
+        co_await insert(t, key_of(10 * i), TArrayView<const U8, U16>{value, sizeof(value)});
+    }
+    U64 pages_before = pager.writer.extent;
+    // the first splits the leaf, later ones go just above the last key of its left half
+    for (U64 i = N; i > 0; i--) {
+        co_await insert(t, key_of(10 * i + 5), TArrayView<const U8, U16>{value, sizeof(value)});
+    }
+    CHECK(pager.writer.extent - pages_before <= 4);
+    CHECK(co_await btree::size(t) == 2 * N);
+    co_await pager::commit(move(tx));
+    co_await close_test_pager(pager);
+}

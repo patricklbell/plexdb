@@ -5,7 +5,6 @@ export module plexdb.test.log_consumer_helpers;
 
 import plexdb.base;
 import plexdb.os;
-import plexdb.aio;
 import plexdb.pager;
 import plexdb.pager.wal;
 import plexdb.pager.types;

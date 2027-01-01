@@ -40,13 +40,14 @@ export {
     os::FileResult complete_result(const SimOp& op);
 
     struct SimParked {
-        U64              op     = 0; // index into SimHistory::ops
-        bool             held   = false;
-        S64              due_us = 0;
-        void*            out    = nullptr; // read buffer
-        const void*      in     = nullptr; // write data
-        bool             raced  = false;   // overlapped by a write
-        coroutine::Waker waker{};
+        U64         op     = 0; // index into SimHistory::ops
+        bool        held   = false;
+        S64         due_us = 0;
+        void*       out    = nullptr; // read buffer
+        const void* in     = nullptr; // write data
+        bool        raced  = false;   // overlapped by a write
+
+        coroutine::WaitQueue* done = nullptr; // woken once complete
     };
 
     // without latency, operations complete when issued unless held; with it, sim_run completes them
@@ -63,7 +64,8 @@ export {
         SimOpResults            results{};
         DynamicArray<SimParked> parked{}; // in issue order
         SimHistory              history{};
-        bool                    forgets = false; // drops history when idle
+        bool                    forgets = false;   // drops history when idle
+        U64                     wake_op = MAX_U64; // latest wake_after
     };
 
     // this thread's clocks, sleeps, random bytes and file metadata come from `io`
