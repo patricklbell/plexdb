@@ -54,12 +54,13 @@ namespace plexdb::coroutine::detail {
     //   never on the stack of whatever woke it. So a waker always finishes its own step first,
     //   and a woken coroutine may free whatever woke it.
     //
-    //   One per thread. run() drives it; a wake while no run() is active stays queued for the
-    //   next one, and a frame destroyed meanwhile leaves the queue
+    //   One per thread. run() drives it; a job started while no run() is active stays queued
+    //   for the next one
     // ========================================================================
     struct Scheduler {
         WaiterList ready;
-        bool       running = false;
+        U64        unfinished_jobs = 0;
+        bool       running         = false;
     };
 
     Scheduler& thread_scheduler();
@@ -84,7 +85,7 @@ namespace plexdb::coroutine::detail {
     // ========================================================================
     // Suspension
     //   Bookkeeping every suspension point shares: its waiter, plus the async stack and Tracy
-    //   fiber hooks (see plexdb.coroutine.fiber). Awaiters built on it need nothing else.
+    //   fiber hooks (see plexdb.coroutine.fiber). Awaiters built on it need nothing else
     // ========================================================================
     struct Suspension {
         Waiter waiter;
@@ -117,20 +118,6 @@ namespace plexdb::coroutine::detail {
 }
 
 export namespace plexdb::coroutine {
-    // ========================================================================
-    // Waker
-    //   held by an event source for one suspended coroutine, wake() queues it and empties the waker
-    // ========================================================================
-    struct Waker {
-        detail::Waiter* waiter = nullptr;
-
-        explicit operator bool() const noexcept {
-            return waiter != nullptr;
-        }
-    };
-
-    void wake(Waker& w);
-
     // co_await yield(): lets every other queued coroutine run first
     detail::YieldAwaiter yield();
 
@@ -225,24 +212,40 @@ namespace plexdb::coroutine::detail {
         }
     };
 
-    struct NoOp {
-        void operator()() const noexcept {
+    struct Nothing {};
+
+    // small results a Task can hold itself, without a coroutine
+    template<typename T>
+    concept Holdable = SameAs<T, void> || (TriviallyCopyable<T> && sizeof(T) <= 16);
+
+    template<typename T>
+    struct HeldResult {
+        static constexpr bool has_value() noexcept {
+            return false;
         }
+    };
+    template<Holdable T>
+    struct HeldResult<T> : Optional<T> {
+    };
+    template<>
+    struct HeldResult<void> : Optional<Nothing> {
     };
 }
 
 export namespace plexdb::coroutine {
     // ========================================================================
     // Task<T>
-    //   return type of a coroutine producing T, owns the frame
-    //   @note lazy, the body runs once co_awaited or handed to a Job, JobSet, when_all() or run()
+    //   the result of an asynchronous function: a suspended coroutine, whose frame it owns, or
+    //   a small result that was there already, see finished_task()
+    //   @note await it once and right away, or hand it to start(), when_all() or run(). A
+    //   coroutine's body runs only then, a plain function returning a Task has run already
     // ========================================================================
     template<typename T>
     struct [[nodiscard]] Task {
         using promise_type = detail::TaskPromise<T>;
 
         bool await_ready() const noexcept {
-            return handle.done();
+            return held.has_value() || handle.done();
         }
 
         std::coroutine_handle<> await_suspend(std::coroutine_handle<> caller) noexcept {
@@ -253,6 +256,15 @@ export namespace plexdb::coroutine {
         }
 
         T await_resume() {
+            if constexpr (SameAs<T, void>) {
+                if (held.has_value()) {
+                    return;
+                }
+            } else if constexpr (detail::Holdable<T>) {
+                if (held.has_value()) {
+                    return *held;
+                }
+            }
             fiber::await_returned(handle.promise().fiber_state);
             handle.promise().rethrow_if_failed();
             if constexpr (!SameAs<T, void>) {
@@ -260,14 +272,19 @@ export namespace plexdb::coroutine {
             }
         }
 
+        explicit Task(detail::HeldResult<T> result) noexcept
+            : held(result) {
+        }
         Task(Task&& other) noexcept
-            : handle(other.handle) {
+            : held(other.held)
+            , handle(other.handle) {
             other.handle = nullptr;
         }
 
         Task& operator=(Task&& other) noexcept {
             if (this != &other) {
                 destroy();
+                held         = other.held;
                 handle       = other.handle;
                 other.handle = nullptr;
             }
@@ -283,7 +300,10 @@ export namespace plexdb::coroutine {
     private:
         friend promise_type;
 
+        [[no_unique_address]]
+        detail::HeldResult<T>               held;
         std::coroutine_handle<promise_type> handle;
+
         explicit Task(std::coroutine_handle<promise_type> h) noexcept
             : handle(h) {
         }
@@ -304,231 +324,33 @@ export namespace plexdb::coroutine {
     }
 
     // ========================================================================
-    // ValueTask<T>
-    //   A value, or the Task that produces it. For functions that rarely wait: they are plain
-    //   functions which return the value, or call a coroutine when they have to wait, so the
-    //   common case has no coroutine frame.
-    //   @note not lazy, the function has already run up to its first wait
+    // results without a coroutine
+    //   For functions that rarely wait: a plain function returns finished_task() when it has the
+    //   result, and calls a coroutine only when it has to wait
     // ========================================================================
-    template<typename T>
-    struct [[nodiscard]] ValueTask {
-        Optional<T>       value;
-        Optional<Task<T>> task;
+    template<detail::Holdable T>
+        requires(!SameAs<T, void>)
+    Task<T> finished_task(T result) {
+        detail::HeldResult<T> held;
+        held.emplace(result);
+        return Task<T>{held};
+    }
+    inline Task<> finished_task() {
+        detail::HeldResult<void> held;
+        held.emplace(detail::Nothing{});
+        return Task<>{held};
+    }
 
-        ValueTask(T v)
-            : value(move(v)) {
-        }
-        ValueTask(Task<T> t)
-            : task(move(t)) {
-        }
-
-        bool await_ready() const noexcept {
-            return value.has_value();
-        }
-        std::coroutine_handle<> await_suspend(std::coroutine_handle<> caller) noexcept {
-            return task->await_suspend(caller);
-        }
-        T await_resume() {
-            return value.has_value() ? move(*value) : task->await_resume();
-        }
-    };
-
-    // fn(value), once there is one
-    template<typename T, typename Fn>
-    auto then(ValueTask<T> source, Fn fn) -> ValueTask<decltype(fn(declval<T>()))> {
+    // a task for fn(result of `task`), @note calls fn right away if `task` is finished
+    template<detail::Holdable T, typename Fn>
+        requires(!SameAs<T, void>)
+    auto map_result(Task<T> task, Fn fn) -> Task<decltype(fn(declval<T>()))> {
         using U = decltype(fn(declval<T>()));
-        if (source.value.has_value()) {
-            return fn(move(*source.value));
+        if (task.await_ready()) {
+            return finished_task<U>(fn(task.await_resume()));
         }
         return [](Task<T> task, Fn fn) -> Task<U> {
             co_return fn(co_await task);
-        }(move(*source.task), move(fn));
+        }(move(task), move(fn));
     }
-
-    // ========================================================================
-    // Awaitable
-    //   Generic bridge between a coroutine and an external async event source
-    //   (e.g. io_uring, timers, inter-thread signals).
-    //
-    //   OnSuspend: void(Waker)
-    //     Called when the coroutine suspends. Keep the waker and submit the async operation;
-    //     wake() it once the operation completes. Store the operation's result where the
-    //     coroutine can read it before waking: the coroutine runs later, from the scheduler.
-    //
-    //   OnResume: Result()
-    //     Called to extract the result after the coroutine is woken.
-    //
-    //   OnDelete: void() — must be TriviallyCopyable (no reference captures)
-    //     Called in ~Awaitable only if the coroutine is destroyed before it was woken. Use to
-    //     forget the waker on_suspend handed out. Capture pointers, not references — the
-    //     TriviallyCopyable constraint enforces this at compile time.
-    // ========================================================================
-    template<typename OnSuspend, typename OnResume, typename OnDelete = detail::NoOp>
-        requires TriviallyCopyable<OnDelete>
-    struct [[nodiscard]] Awaitable {
-        OnSuspend          on_suspend;
-        OnResume           on_resume;
-        OnDelete           on_delete;
-        detail::Suspension suspension;
-
-        Awaitable(OnSuspend s, OnResume r)
-            : on_suspend(move(s))
-            , on_resume(move(r)) {
-        }
-        Awaitable(OnSuspend s, OnResume r, OnDelete d)
-            : on_suspend(move(s))
-            , on_resume(move(r))
-            , on_delete(move(d)) {
-        }
-        Awaitable(const Awaitable&)            = delete;
-        Awaitable& operator=(const Awaitable&) = delete;
-
-        bool await_ready() noexcept {
-            return false;
-        }
-
-        void await_suspend(std::coroutine_handle<> h) {
-            suspend(suspension, h);
-            on_suspend(Waker{&suspension.waiter});
-        }
-
-        decltype(auto) await_resume() {
-            resumed(suspension);
-            return on_resume();
-        }
-
-        ~Awaitable() {
-            if (suspension.waiter.handle && !suspension.waiter.woken) {
-                on_delete();
-            }
-        }
-    };
-
-    template<typename OnSuspend, typename OnResume>
-    Awaitable(OnSuspend, OnResume) -> Awaitable<OnSuspend, OnResume, detail::NoOp>;
-
-    template<typename OnSuspend, typename OnResume, typename OnDelete>
-    Awaitable(OnSuspend, OnResume, OnDelete) -> Awaitable<OnSuspend, OnResume, OnDelete>;
-
-    // ========================================================================
-    // generator
-    //   @note lazy
-    // ========================================================================
-    template<typename T>
-    struct [[nodiscard]] Generator {
-        // ====================================================================
-        // built-in api (e.g. co_await)
-        // ====================================================================
-        struct promise_type {
-            Optional<T> current;
-
-            Generator get_return_object() noexcept {
-                return Generator{std::coroutine_handle<promise_type>::from_promise(*this)};
-            }
-
-            std::suspend_always initial_suspend() noexcept {
-                return {};
-            }
-            std::suspend_always final_suspend() noexcept {
-                return {};
-            }
-
-            std::suspend_always yield_value(T value) {
-                current.emplace(move(value));
-                return {};
-            }
-
-            void return_void() noexcept {
-            }
-            void unhandled_exception() {
-            }
-        };
-
-        struct Iterator {
-            std::coroutine_handle<promise_type> handle;
-
-            Iterator& operator++() {
-                assert_true(handle && !handle.done(), "incremented past-end generator iterator");
-                handle.resume();
-                if (handle.done()) {
-                    handle = nullptr;
-                }
-                return *this;
-            }
-
-            T& operator*() const {
-                return handle.promise().current.value();
-            }
-            T* operator->() const {
-                return &handle.promise().current.value();
-            }
-
-            bool operator==(const Iterator& other) const noexcept {
-                return handle == other.handle;
-            }
-        };
-
-        Iterator begin() {
-            if (handle) {
-                handle.resume();
-            }
-            if (!handle || handle.done()) {
-                return end();
-            }
-            return Iterator{handle};
-        }
-
-        Iterator end() noexcept {
-            return Iterator{nullptr};
-        }
-
-        // ====================================================================
-        // manual api
-        // ====================================================================
-        Optional<T> next() {
-            if (!handle || handle.done()) {
-                return {};
-            }
-            handle.resume();
-            if (handle.done()) {
-                return {};
-            }
-            return Optional<T>{move(handle.promise().current.value())};
-        }
-
-        // ====================================================================
-        // constructors/destructors
-        // ====================================================================
-        Generator(Generator&& other) noexcept
-            : handle(other.handle) {
-            other.handle = nullptr;
-        }
-
-        Generator& operator=(Generator&& other) noexcept {
-            if (this != &other) {
-                destroy();
-                handle       = other.handle;
-                other.handle = nullptr;
-            }
-            return *this;
-        }
-
-        Generator(const Generator&)            = delete;
-        Generator& operator=(const Generator&) = delete;
-        ~Generator() {
-            destroy();
-        }
-
-    private:
-        std::coroutine_handle<promise_type> handle;
-        explicit Generator(std::coroutine_handle<promise_type> h) noexcept
-            : handle(h) {
-        }
-        void destroy() {
-            if (handle) {
-                handle.destroy();
-                handle = nullptr;
-            }
-        }
-    };
 }

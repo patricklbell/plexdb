@@ -90,12 +90,12 @@ namespace {
 
         coroutine::JobSet txs;
         for (U64 id = 0; id < TXS; id++) {
-            coroutine::spawn(txs, run_tx(&r, &p, id));
+            coroutine::start(txs, run_tx(&r, &p, id));
             if (!concurrent) {
-                co_await coroutine::join_all(txs);
+                co_await coroutine::join(txs);
             }
         }
-        co_await coroutine::join_all(txs);
+        co_await coroutine::join(txs);
         co_await pager::close(p);
     }
 

@@ -64,13 +64,13 @@ namespace {
 
     // an INSERT and a SELECT arrive while a DROP TABLE's commit is held at its fsync
     coroutine::Task<> drop_while_others_wait(Database& d, SyncGate& gate, Outcomes& outcomes) {
-        coroutine::Job drop;
+        coroutine::JobSet drop;
         coroutine::start(drop, execute_into(&d.database, "DROP TABLE ks.t;", &outcomes.drop));
         co_await settle();
         REQUIRE(coroutine::running(drop));
-        coroutine::Job insert;
+        coroutine::JobSet insert;
         coroutine::start(insert, execute_into(&d.database, "INSERT INTO ks.t (k, v) VALUES (1, 1);", &outcomes.insert));
-        coroutine::Job query;
+        coroutine::JobSet query;
         coroutine::start(query, execute_into(&d.database, "SELECT * FROM ks.t;", &outcomes.query));
         co_await settle();
         REQUIRE(coroutine::running(insert));
@@ -84,13 +84,13 @@ namespace {
 
     // alice's INSERT and SELECT arrive while the commit of a REVOKE from alice is held at its fsync
     coroutine::Task<> revoke_while_others_wait(Database& d, SyncGate& gate, Outcomes& outcomes) {
-        coroutine::Job revoke;
+        coroutine::JobSet revoke;
         coroutine::start(revoke, execute_into(&d.database, "REVOKE ALL ON ks.t FROM alice;", &outcomes.revoke, {.timestamp_us = {}, .user = String8("admin")}));
         co_await settle();
         REQUIRE(coroutine::running(revoke));
-        coroutine::Job insert;
+        coroutine::JobSet insert;
         coroutine::start(insert, execute_into(&d.database, "INSERT INTO ks.t (k, v) VALUES (1, 1);", &outcomes.insert, {.timestamp_us = {}, .user = String8("alice")}));
-        coroutine::Job query;
+        coroutine::JobSet query;
         coroutine::start(query, execute_into(&d.database, "SELECT * FROM ks.t;", &outcomes.query, {.timestamp_us = {}, .user = String8("alice")}));
         co_await settle();
         REQUIRE(!coroutine::running(query));

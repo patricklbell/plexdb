@@ -48,6 +48,10 @@ namespace cql::native {
 
     // each credential becomes a superuser role that may log in, unless a role of its name exists
     coroutine::Task<void> create_login_roles(engine::Database& database, const ServerConfig& config);
+
+    // serves until the interrupt fires, then closes every connection and lets the requests already
+    // running finish
+    coroutine::Task<void> serve(tcp::TcpServer& server, aio::Interrupt& interrupt, RequestTasks& requests, engine::Database& database);
 }
 
 export namespace cql::native {
@@ -61,7 +65,6 @@ export namespace cql::native {
         uring::IOBudgetOverride network_override = {},
         const ServerConfig&     config           = {}
     ) {
-        // @note declared before the listener: connections and their requests are torn down first
         SchemaChangeSubscribers subscribers;
         RequestTasks            requests;
         const auto              connection_handler = [&database, &cache, &config, &subscribers, &requests](const tcp::Request& req) -> coroutine::Task<> {
@@ -92,7 +95,7 @@ export namespace cql::native {
 
             aio::EventConsumer  no_worker{};
             aio::EventConsumer& worker_consumer = database.worker != nullptr ? database.worker->consumer : no_worker;
-            aio::run(io_poll, coroutine::wait(interrupt.fired), file_io_consumer, worker_consumer, interrupt.consumer, tcp_server.consumer);
+            aio::run(io_poll, serve(tcp_server, interrupt, requests, database), file_io_consumer, worker_consumer, interrupt.consumer, tcp_server.consumer);
         }
 
         return {};

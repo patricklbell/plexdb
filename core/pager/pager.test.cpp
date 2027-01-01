@@ -1194,21 +1194,70 @@ PAGER_TEST_CASE("checkpoint interval is honoured with a WAL", "[plexdb.pager.cac
     co_await close_test_pager(reopened);
 }
 
+PAGER_TEST_CASE("cancelling a page read from the WAL does not hold up its checkpoint", "[plexdb.pager.cache]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    Pager    p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64, .page_cache_pages = 2});
+    DynamicArray<U64> pages;
+    for (U64 i = 0; i < 8; i++) {
+        push_back(pages, co_await cache_test_write(p, 0, U8(0x10 + i)));
+    }
+    U64 evicted = MAX_U64;
+    for (U64 i = 0; i < pages.length; i++) {
+        if (!find(p.versions.pages, pages[i])) {
+            evicted = i;
+        }
+    }
+    REQUIRE(evicted != MAX_U64);
+
+    coroutine::WaitQueue parked;
+    aio::FileIOContext   stuck = test_io_context(
+        aio::FileReadFunctor{[&parked](os::Handle, Rng1U64, void*) -> coroutine::Task<> {
+            co_await coroutine::wait(parked);
+        }},
+        aio::FileWriteFunctor{[](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
+            os::file_write(f, rng, in);
+            co_return;
+        }},
+        aio::FileSyncFunctor{[](os::Handle f) -> coroutine::Task<> {
+            os::file_sync(f);
+            co_return;
+        }}
+    );
+    p.storage.io = &stuck;
+    auto read    = [](Pager* pager, U64 pidx) -> coroutine::Task<> {
+        pager::ReadTx tx = co_await pager::begin_read(*pager);
+        co_await rpage(tx.handle, pidx);
+    };
+    coroutine::JobSet reader;
+    coroutine::start(reader, read(&p, pages[evicted]));
+    co_await settle();
+    REQUIRE(!coroutine::empty(parked));
+    coroutine::cancel(reader);
+    p.storage.io = &g_test_sync_file_io_ctx;
+    CHECK(p.versions.count == length(p.versions.pages));
+
+    co_await pager::checkpoint(p);
+    REQUIRE(co_await cache_test_read(p, pages[evicted], Via::ReadTx) == U8(0x10 + evicted));
+    co_await close_test_pager(p);
+}
+
 // ============================================================================
 // Group commit
 // ============================================================================
 namespace {
     struct GatedSync {
-        bool                           closed = true;
-        U64                            syncs  = 0;
-        DynamicArray<coroutine::Waker> pending;
+        bool                 closed = true;
+        U64                  syncs  = 0;
+        coroutine::WaitQueue pending;
     };
 
     // A task started as a job, with somewhere for its result to land.
     template<typename T>
     struct Started {
-        coroutine::Job job;
-        T              value{};
+        coroutine::JobSet job;
+        T                 value{};
     };
 
     template<typename T>
@@ -1221,7 +1270,7 @@ namespace {
         coroutine::start(started.job, store_into(move(task), &started.value));
     }
 
-    bool finished(const coroutine::Job& job) {
+    bool finished(const coroutine::JobSet& job) {
         return !coroutine::running(job);
     }
 
@@ -1238,11 +1287,7 @@ namespace {
             aio::FileSyncFunctor{[gate](os::Handle f) -> coroutine::Task<> {
                 gate->syncs++;
                 if (gate->closed) {
-                    co_await coroutine::Awaitable{
-                        [gate](coroutine::Waker w) { push_back(gate->pending, w); },
-                        []() {
-                        }
-                    };
+                    co_await coroutine::wait(gate->pending);
                 }
                 os::file_sync(f);
             }}
@@ -1251,10 +1296,7 @@ namespace {
 
     coroutine::Task<> open_gate(GatedSync& gate) {
         gate.closed = false;
-        while (gate.pending.length > 0) {
-            coroutine::wake(gate.pending[gate.pending.length - 1]);
-            pop_back(gate.pending);
-        }
+        coroutine::wake_all(gate.pending);
         co_await settle();
     }
 
@@ -1277,6 +1319,36 @@ namespace {
     }
 }
 
+PAGER_TEST_CASE("group commit: cancelling a writer that waits for room in the batch releases the write lock", "[plexdb.pager.group_commit]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    Pager    p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64, .group_commit_max_batch_tx = 1});
+    auto pages = co_await gc_setup(p, 3);
+
+    GatedSync          gate{};
+    aio::FileIOContext gated = make_gated_sync_context(&gate);
+    p.storage.io             = &gated;
+
+    // one batch is being written and the next is full, so the third writer waits
+    coroutine::JobSet writers[3];
+    for (U64 i = 0; i < 3; i++) {
+        coroutine::start(writers[i], gc_write(&p, pages[i], U8(0x10 + i)));
+        co_await settle();
+    }
+    REQUIRE(p.writer.lock.held);
+    coroutine::cancel(writers[2]);
+    REQUIRE(!p.writer.lock.held);
+
+    co_await open_gate(gate);
+    co_await coroutine::join(writers[0]);
+    co_await coroutine::join(writers[1]);
+    p.storage.io = &g_test_sync_file_io_ctx;
+    REQUIRE(co_await cache_test_read(p, pages[1], Via::ReadTx) == 0x11);
+    REQUIRE(co_await cache_test_read(p, pages[2], Via::WriteTx) == 0x00);
+    co_await close_test_pager(p);
+}
+
 PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are not blocked", "[plexdb.pager.group_commit]") {
     os::File db{os::file_tmp()};
     os::File wal_f{os::file_tmp()};
@@ -1295,7 +1367,7 @@ PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are
     coroutine::JobSet writers;
     for (U64 i = 0; i < 8; i++) {
         U64 pidx = pages[min(i, U64(6))];
-        coroutine::spawn(writers, gc_write(&p, pidx, U8(0x10 + i)));
+        coroutine::start(writers, gc_write(&p, pidx, U8(0x10 + i)));
         co_await settle();
     }
     REQUIRE(gate.syncs == 1);
@@ -1333,22 +1405,21 @@ PAGER_TEST_CASE("group commit: a writer returns once its batch is durable while 
     aio::FileIOContext gated = make_gated_sync_context(&gate);
     p.storage.io             = &gated;
 
-    coroutine::Job first;
+    coroutine::JobSet first;
     coroutine::start(first, gc_write(&p, pages[0], 0x01));
     co_await settle();
-    coroutine::Job second;
+    coroutine::JobSet second;
     coroutine::start(second, gc_write(&p, pages[1], 0x02));
     co_await settle();
-    REQUIRE(gate.pending.length == 1);
+    REQUIRE(coroutine::waiter_count(gate.pending) == 1);
 
     // release only the first batch's fsync; the flush moves on to the second batch and blocks
-    coroutine::wake(gate.pending[0]);
-    pop_back(gate.pending);
+    coroutine::wake_one(gate.pending);
     co_await settle();
     REQUIRE(finished(first));
     REQUIRE(!finished(second));
     REQUIRE(coroutine::running(p.commits.flusher));
-    REQUIRE(gate.pending.length == 1);
+    REQUIRE(coroutine::waiter_count(gate.pending) == 1);
 
     co_await open_gate(gate);
     REQUIRE(finished(second));
@@ -1369,7 +1440,7 @@ PAGER_TEST_CASE("group commit: a writer that writes nothing waits for the batch 
     aio::FileIOContext gated = make_gated_sync_context(&gate);
     p.storage.io             = &gated;
 
-    coroutine::Job writer;
+    coroutine::JobSet writer;
     coroutine::start(writer, gc_write(&p, pages[0], 0x42));
     co_await settle();
     REQUIRE(!finished(writer));
@@ -1471,10 +1542,10 @@ PAGER_TEST_CASE("group commit: an aborted writer discards its writes and waits f
     aio::FileIOContext gated = make_gated_sync_context(&gate);
     p.storage.io             = &gated;
 
-    coroutine::Job writer;
+    coroutine::JobSet writer;
     coroutine::start(writer, gc_write(&p, pages[0], 0x42));
     co_await settle();
-    coroutine::Job aborted;
+    coroutine::JobSet aborted;
     coroutine::start(aborted, gc_write_and_abort(&p, pages[1], 0x43));
     co_await settle();
     REQUIRE(!finished(aborted));
@@ -1504,7 +1575,7 @@ PAGER_TEST_CASE("group commit: checkpoint during concurrent transactions keeps d
     for (U64 round = 0; round < 6; round++) {
         coroutine::JobSet writers;
         for (U64 i = 0; i < pages.length; i++) {
-            coroutine::spawn(writers, gc_write(&p, pages[i], U8(round * 16 + i)));
+            coroutine::start(writers, gc_write(&p, pages[i], U8(round * 16 + i)));
             co_await settle();
         }
         REQUIRE(co_await gc_read(&p, pages[round], Via::ReadTx) == U8(round == 0 ? 0 : (round - 1) * 16 + round));
@@ -1857,7 +1928,7 @@ PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue
     Pager pager;
     co_await create_test_pager(pager, f, f_wal, page_size);
     // yield_point lets task1 pause mid-transaction
-    coroutine::Waker yield_point{};
+    coroutine::WaitQueue yield_point;
 
     // Task1: begin transaction, allocate a page, then pause (simulating a long operation),
     // then commit.
@@ -1868,11 +1939,7 @@ PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue
         pager::WriteTx tx = co_await pager::begin_write(pager);
         U64            p1 = co_await pager::new_page(tx.handle);
         // Pause mid-transaction so task2 can attempt to begin_transaction
-        co_await coroutine::Awaitable{
-            [&](coroutine::Waker w) { yield_point = w; },
-            [] {
-            }
-        };
+        co_await coroutine::wait(yield_point);
         co_await pager::commit(move(tx));
         co_return p1;
     };
@@ -1893,14 +1960,14 @@ PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue
     REQUIRE(pager.writer.lock.held);
 
     // Run task2: it tries to begin_transaction, finds it active, and queues
-    coroutine::Job task2;
+    coroutine::JobSet task2;
     coroutine::start(task2, task2_fn());
     co_await settle();
     REQUIRE(!finished(task2));
     REQUIRE(coroutine::waiter_count(pager.writer.lock.waiters) == 1);
 
     // Wake task1 via yield_point: task1 commits, which hands the lock to task2
-    coroutine::wake(yield_point);
+    coroutine::wake_all(yield_point);
     co_await settle();
 
     REQUIRE(finished(task1.job));
@@ -2061,11 +2128,11 @@ namespace {
     // immediately, so a test can drive completions in a chosen order rather
     // than the sync backend's incidental FIFO ordering.
     struct ManualOp {
-        os::Handle       file{};
-        Rng1U64          rng{};
-        void*            read_dst  = nullptr;
-        const void*      write_src = nullptr;
-        coroutine::Waker waker{};
+        os::Handle           file{};
+        Rng1U64              rng{};
+        void*                read_dst  = nullptr;
+        const void*          write_src = nullptr;
+        coroutine::WaitQueue waiter;
     };
 
     struct ManualIOState {
@@ -2081,12 +2148,8 @@ namespace {
                 op->file     = f;
                 op->rng      = rng;
                 op->read_dst = out;
-                co_await coroutine::Awaitable{
-                    [op](coroutine::Waker w) { op->waker = w; },
-                    [op]() {
-                        os::file_read(op->file, op->rng, op->read_dst);
-                    }
-                };
+                co_await coroutine::wait(op->waiter);
+                os::file_read(op->file, op->rng, op->read_dst);
             }},
             aio::FileWriteFunctor{[state](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
                 assert_true(state->op_count < 32, "manual io: too many concurrent ops");
@@ -2094,12 +2157,8 @@ namespace {
                 op->file      = f;
                 op->rng       = rng;
                 op->write_src = in;
-                co_await coroutine::Awaitable{
-                    [op](coroutine::Waker w) { op->waker = w; },
-                    [op]() {
-                        os::file_write(op->file, op->rng, op->write_src);
-                    }
-                };
+                co_await coroutine::wait(op->waiter);
+                os::file_write(op->file, op->rng, op->write_src);
             }},
             aio::FileSyncFunctor{[](os::Handle f) -> coroutine::Task<> {
                 os::file_sync(f);
@@ -2145,7 +2204,7 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
     aio::FileIOContext manual_ctx = make_manual_io_context(&io_state);
     pager.storage.io              = &manual_ctx;
 
-    coroutine::Job checkpoint_job;
+    coroutine::JobSet checkpoint_job;
     coroutine::start(checkpoint_job, pager::checkpoint(pager));
     co_await settle();
 
@@ -2153,7 +2212,7 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
         U64 candidates[32];
         U64 candidate_count = 0;
         for (U64 i = 0; i < io_state.op_count; i++) {
-            if (io_state.ops[i].waker) {
+            if (!coroutine::empty(io_state.ops[i].waiter)) {
                 candidates[candidate_count++] = i;
             }
         }
@@ -2161,7 +2220,7 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
         // Pick from the middle of the pending set rather than FIFO/LIFO order,
         // so different iterations' reads and writes genuinely interleave
         // instead of one iteration draining to completion before the next starts.
-        coroutine::wake(io_state.ops[candidates[candidate_count / 2]].waker);
+        coroutine::wake_all(io_state.ops[candidates[candidate_count / 2]].waiter);
         co_await settle();
     }
 
@@ -2185,12 +2244,12 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
 namespace {
     // Writes to `gated` park until the test releases them; everything else completes at once.
     struct GatedIO {
-        os::Handle                    gated{};
-        bool                          open = false;
-        std::vector<coroutine::Waker> parked;
-        U64                           writes        = 0;
-        U64                           in_flight     = 0;
-        U64                           max_in_flight = 0;
+        os::Handle           gated{};
+        bool                 open = false;
+        coroutine::WaitQueue parked;
+        U64                  writes        = 0;
+        U64                  in_flight     = 0;
+        U64                  max_in_flight = 0;
     };
 
     aio::FileIOContext make_gated_io_context(GatedIO* io) {
@@ -2208,11 +2267,7 @@ namespace {
                 io->in_flight++;
                 io->max_in_flight = max(io->max_in_flight, io->in_flight);
                 if (!io->open) {
-                    co_await coroutine::Awaitable{
-                        [io](coroutine::Waker w) { io->parked.push_back(w); },
-                        []() {
-                        }
-                    };
+                    co_await coroutine::wait(io->parked);
                 }
                 os::file_write(f, rng, in);
                 io->in_flight--;
@@ -2226,10 +2281,7 @@ namespace {
 
     coroutine::Task<> release_gated(GatedIO& io) {
         io.open = true;
-        for (coroutine::Waker& w : io.parked) {
-            coroutine::wake(w);
-        }
-        io.parked.clear();
+        coroutine::wake_all(io.parked);
         co_await settle();
     }
 
@@ -2301,7 +2353,7 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
     REQUIRE(pages[PAGE_COUNT - 1] == pager::FIRST_BITSET_PAGE + PAGE_COUNT);
     REQUIRE(p.checkpoint.in_progress);
     REQUIRE(p.storage.active == 1);
-    REQUIRE(io.parked.size() > 0);
+    REQUIRE(coroutine::waiter_count(io.parked) > 0);
 
     // commits while the checkpoint is held in the middle of its db writes
     {
@@ -2467,7 +2519,7 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
     REQUIRE(length(p.versions.pages) <= CACHE_PAGES + length(p.storage.wals[sealed].wal_index) + PAGES_PER_TX);
     co_await require_page(p, first, 0x01);
 
-    coroutine::Job explicit_checkpoint;
+    coroutine::JobSet explicit_checkpoint;
     coroutine::start(explicit_checkpoint, pager::checkpoint(p));
     co_await settle();
     REQUIRE(coroutine::running(explicit_checkpoint));

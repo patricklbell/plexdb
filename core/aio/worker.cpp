@@ -46,7 +46,7 @@ namespace plexdb::aio {
         if (work->unused) {
             work->destroy(work);
         } else {
-            coroutine::wake(work->waker);
+            coroutine::wake_all(work->waiter);
         }
     }
 

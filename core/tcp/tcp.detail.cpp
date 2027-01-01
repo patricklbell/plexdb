@@ -27,6 +27,10 @@ namespace plexdb::tcp {
         s.stats.active_connections--;
         // @note cancels whatever is still in flight on the socket before closing it
         assert_true_always(uring::sqe_push_close(s.ring, client), "failed to submit io_uring close SQE");
+        // @note a send reads the sender's memory, which goes with its coroutine
+        if (!coroutine::empty(conn.write_waiter.waiter)) {
+            uring::sqe_submit_non_blocking(s.ring);
+        }
         mark_closed(conn, s.closed, client);
     }
 
@@ -51,34 +55,15 @@ namespace plexdb::tcp {
         clear(closed);
     }
 
-    // @note after run() has returned: nothing resumes the coroutines woken here, so they see
-    // ConnectionClosed only if their frames are not destroyed first
     UringListenerState::~UringListenerState() {
         if (ring) {
-            for (auto& it : client_to_connection) {
-                Connection& conn = it.second;
-                if (!conn.closed) {
-                    complete(conn.read_waiter, Error::ConnectionClosed);
-                    complete(conn.write_waiter, Error::ConnectionClosed);
-                    coroutine::cancel(conn.task);
-                    uring::sqe_push_close(ring, it.first);
-                }
-            }
+            stop_accepting_and_close_all(*this);
             uring::sqe_submit_non_blocking(ring);
         }
     }
 
     SocketListenerState::~SocketListenerState() {
-        for (auto& it : client_to_connection) {
-            Connection& conn = it.second;
-            if (!conn.closed) {
-                os::poll_dont_unblock_on(*poll, conn.client);
-                os::socket_close(conn.client);
-                complete(conn.read_waiter, Error::ConnectionClosed);
-                complete(conn.write_waiter, Error::ConnectionClosed);
-                coroutine::cancel(conn.task);
-            }
-        }
+        stop_accepting_and_close_all(*this);
     }
 }
 

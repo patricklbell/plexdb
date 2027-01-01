@@ -71,6 +71,7 @@ export namespace plexdb::tcp {
         SendFunctor              send_fn;
         DynamicArray<os::Handle> finished;
         DynamicArray<os::Handle> closed;
+        bool                     accepting = true;
 
         UringListenerState(uring::Ring r)
             : ring(move(r)) {
@@ -101,6 +102,7 @@ export namespace plexdb::tcp {
         SendFunctor              send_fn;
         DynamicArray<os::Handle> finished;
         DynamicArray<os::Handle> closed;
+        bool                     accepting = true;
 
         SocketListenerState(os::Handle s, os::Poll* p)
             : socket(s)
@@ -122,7 +124,7 @@ export namespace plexdb::tcp {
         ~SocketListenerState();
     };
 
-    // @note never from inside a coroutine: cancels the connection's job
+    // @note never from the connection's own job, which it cancels
     void close_connection(UringListenerState& s, Connection& conn);
     void close_connection(SocketListenerState& s, Connection& conn);
 
@@ -134,6 +136,16 @@ export namespace plexdb::tcp {
             }
         }
         clear(s.finished);
+    }
+
+    template<typename S>
+    void stop_accepting_and_close_all(S& s) {
+        s.accepting = false;
+        for (auto& it : s.client_to_connection) {
+            if (!it.second.closed) {
+                close_connection(s, it.second);
+            }
+        }
     }
 
     template<typename S, typename H>
@@ -167,42 +179,29 @@ export namespace plexdb::tcp {
 
         in_s->receive_fn = ReceiveFunctor{[in_s](Connection* conn, DynamicArray<U8>* out) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "receive on closed connection");
-            assert_true(!conn->read_waiter.waker, "connection already has a receive pending");
+            assert_true(coroutine::empty(conn->read_waiter.waiter), "connection already has a receive pending");
 
             // @note the completion copies what arrived into `out` before recycling its buffer
             IOResult result;
-            co_await coroutine::Awaitable{
-                [in_s, conn, out, r = &result](coroutine::Waker w) {
-                    conn->read_waiter = IOWaiter{.waker = w, .result = r, .out = out};
-                    assert_true_always(uring::sqe_push_recv(in_s->ring, conn->client, encode_token(*conn)), "failed to submit io_uring recv SQE");
-                },
-                []() {},
-                [conn]() {
-                    conn->read_waiter = {};
-                }
-            };
+            conn->read_waiter.result = &result;
+            conn->read_waiter.out    = out;
+            assert_true_always(uring::sqe_push_recv(in_s->ring, conn->client, encode_token(*conn)), "failed to submit io_uring recv SQE");
+            co_await coroutine::wait(conn->read_waiter.waiter);
             co_return result.error;
         }};
 
         in_s->send_fn = SendFunctor{[in_s](Connection* conn, const U8* data, U64 byte_count) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "send on closed connection");
-            assert_true(!conn->write_waiter.waker, "connection already has a send pending");
+            assert_true(coroutine::empty(conn->write_waiter.waiter), "connection already has a send pending");
 
             // @note the sender may be another connection's coroutine
             U32 generation = conn->generation;
             while (byte_count > 0) {
                 U32      chunk = U32(min(byte_count, U64(MAX_U32)));
                 IOResult result;
-                co_await coroutine::Awaitable{
-                    [in_s, conn, data, chunk, r = &result](coroutine::Waker w) {
-                        conn->write_waiter = IOWaiter{.waker = w, .result = r};
-                        assert_true_always(uring::sqe_push_send(in_s->ring, conn->client, data, chunk, encode_token(*conn)), "failed to submit io_uring send SQE");
-                    },
-                    []() {},
-                    [conn]() {
-                        conn->write_waiter = {};
-                    }
-                };
+                conn->write_waiter.result = &result;
+                assert_true_always(uring::sqe_push_send(in_s->ring, conn->client, data, chunk, encode_token(*conn)), "failed to submit io_uring send SQE");
+                co_await coroutine::wait(conn->write_waiter.waiter);
                 if (result.error != Error::None) {
                     co_return result.error;
                 }
@@ -241,7 +240,7 @@ export namespace plexdb::tcp {
                             using T = RemoveCVRef<decltype(ev)>;
                             if constexpr (SameAs<T, uring::RecvEvent>) {
                                 Connection* conn = find_by_token(in_s->client_to_connection, ev.token);
-                                if (conn == nullptr || !conn->read_waiter.waker) {
+                                if (conn == nullptr || coroutine::empty(conn->read_waiter.waiter)) {
                                     if (ev.has_buffer) {
                                         uring::recv_buffer_recycle(in_s->ring, ev.buffer_id);
                                     }
@@ -265,7 +264,7 @@ export namespace plexdb::tcp {
                                 }
                             } else if constexpr (SameAs<T, uring::SendEvent>) {
                                 Connection* conn = find_by_token(in_s->client_to_connection, ev.token);
-                                if (conn == nullptr || !conn->write_waiter.waker) {
+                                if (conn == nullptr || coroutine::empty(conn->write_waiter.waiter)) {
                                     return;
                                 }
 
@@ -293,7 +292,7 @@ export namespace plexdb::tcp {
                                     return;
                                 }
 
-                                if (in_s->stats.active_connections >= MAX_CONCURRENT_CONNECTIONS) {
+                                if (!in_s->accepting || in_s->stats.active_connections >= MAX_CONCURRENT_CONNECTIONS) {
                                     in_s->stats.dropped_connections++;
                                     assert_true_always(uring::sqe_push_close(in_s->ring, ev.client), "failed to submit io_uring close SQE");
                                     return;
@@ -327,7 +326,7 @@ export namespace plexdb::tcp {
 
         in_s->receive_fn = ReceiveFunctor{[in_s](Connection* conn, DynamicArray<U8>* out) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "receive on closed connection");
-            assert_true(!conn->read_waiter.waker, "connection already has a receive pending");
+            assert_true(coroutine::empty(conn->read_waiter.waiter), "connection already has a receive pending");
 
             while (true) {
                 auto result = os::socket_receive(conn->client, reserve_tail(*out, IO_CHUNK_BYTE_COUNT), IO_CHUNK_BYTE_COUNT);
@@ -342,15 +341,8 @@ export namespace plexdb::tcp {
                         co_return Error::ConnectionClosed;
                     case os::SocketError::WouldBlock: {
                         IOResult ready;
-                        co_await coroutine::Awaitable{
-                            [conn, r = &ready](coroutine::Waker w) {
-                                conn->read_waiter = IOWaiter{.waker = w, .result = r};
-                            },
-                            []() {},
-                            [conn]() {
-                                conn->read_waiter = {};
-                            }
-                        };
+                        conn->read_waiter.result = &ready;
+                        co_await coroutine::wait(conn->read_waiter.waiter);
                         if (ready.error != Error::None) {
                             co_return Error::ConnectionClosed;
                         }
@@ -371,7 +363,7 @@ export namespace plexdb::tcp {
 
         in_s->send_fn = SendFunctor{[in_s](Connection* conn, const U8* data, U64 byte_count) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "send on closed connection");
-            assert_true(!conn->write_waiter.waker, "connection already has a send pending");
+            assert_true(coroutine::empty(conn->write_waiter.waiter), "connection already has a send pending");
 
             // @note the sender may be another connection's coroutine
             U32 generation = conn->generation;
@@ -390,15 +382,8 @@ export namespace plexdb::tcp {
                         co_return Error::Other;
                     case os::SocketError::WouldBlock: {
                         IOResult ready;
-                        co_await coroutine::Awaitable{
-                            [conn, r = &ready](coroutine::Waker w) {
-                                conn->write_waiter = IOWaiter{.waker = w, .result = r};
-                            },
-                            []() {},
-                            [conn]() {
-                                conn->write_waiter = {};
-                            }
-                        };
+                        conn->write_waiter.result = &ready;
+                        co_await coroutine::wait(conn->write_waiter.waiter);
                         if (ready.error != Error::None || !still_open(*conn, generation)) {
                             co_return Error::ConnectionClosed;
                         }
@@ -437,7 +422,7 @@ export namespace plexdb::tcp {
                                     break;
                                 }
 
-                                if (in_s->stats.active_connections >= MAX_CONCURRENT_CONNECTIONS) {
+                                if (!in_s->accepting || in_s->stats.active_connections >= MAX_CONCURRENT_CONNECTIONS) {
                                     in_s->stats.dropped_connections++;
                                     os::socket_close(client);
                                     continue;

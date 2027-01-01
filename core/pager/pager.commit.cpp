@@ -19,11 +19,8 @@ namespace plexdb::pager {
     static plugin::Stat stat_commit_batch_tx{&pager_producer, "commit.batch_tx"};
     static plugin::Stat stat_commit_batch_pages{&pager_producer, "commit.batch_pages"};
 
-    // @note woken for every batch: waiters for a later one wait again
     coroutine::Task<> wait_durable(CommitQueue& commits, const Watermarks& marks, U64 seq) {
-        while (marks.durable < seq) {
-            co_await coroutine::wait(commits.durable_waiters);
-        }
+        return coroutine::wait(commits.durable_waiters, [&marks, seq] { return marks.durable >= seq; });
     }
 
     // writes sealed batches until none is open: one WAL write and one fsync per batch
@@ -34,9 +31,7 @@ namespace plexdb::pager {
         Storage&         storage    = pager.storage;
         while (commits.open.tx_count > 0) {
             // a lone WAL is reset by its checkpoint, so nothing may be appended meanwhile
-            while (storage.wals.cap == 1 && checkpoint.in_progress) {
-                co_await coroutine::wait(checkpoint.done_waiters);
-            }
+            co_await coroutine::wait(checkpoint.done_waiters, [&] { return storage.wals.cap > 1 || !checkpoint.in_progress; });
 
             CommitBatch batch      = move(commits.open);
             commits.open           = CommitBatch{};
@@ -90,6 +85,10 @@ namespace plexdb::pager {
         return commits.open.tx_count >= config.group_commit_max_batch_tx || bytes >= config.group_commit_max_batch_bytes;
     }
 
+    coroutine::Task<> wait_for_room(CommitQueue& commits, const Config& config, U64 page_size) {
+        return coroutine::wait(commits.space_waiters, [&commits, &config, page_size] { return !open_batch_full(commits, config, page_size); });
+    }
+
     coroutine::Task<U64> commit_transaction(Pager& pager) {
         assert_true(pager.writer.lock.held, "no active write transaction");
         WriteState&  writer  = pager.writer;
@@ -103,10 +102,6 @@ namespace plexdb::pager {
             unlock_writer(writer, pager.versions, pager.readers, pager.marks, pager.checkpoint);
             co_await wait_durable(commits, pager.marks, base_seq);
             co_return base_seq;
-        }
-
-        while (open_batch_full(commits, pager.config, pager.storage.page_size)) {
-            co_await coroutine::wait(commits.space_waiters);
         }
 
         U64 seq = ++pager.marks.visible;

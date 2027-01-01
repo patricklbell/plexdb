@@ -238,21 +238,22 @@ namespace {
 
     // A client and the network between it and the server, all in memory.
     struct SimPeer {
-        SSL_CTX*            context;
-        SSL*                ssl;
-        AutoString8         message;             // sent once the handshake is done
-        AutoString8         answered;            // what the client received
-        DynamicArray<U8>    in_flight;           // to the server
-        U64                 delivered = 0;       // bytes the server received
-        U64                 sends     = 0;       // that the server began
-        U64                 chunk     = 64_kb;   // most bytes per receive
-        U64                 cut_at    = MAX_U64; // the connection closes after this many bytes
-        U64                 damage_at = MAX_U64; // the byte that arrives changed
-        U64                 fail_send = MAX_U64; // the send that fails
-        coroutine::Event*   hold      = nullptr; // sends wait for it
-        tcp::ReceiveFunctor receive;
-        tcp::SendFunctor    send;
-        tcp::Request        request;
+        SSL_CTX*             context;
+        SSL*                 ssl;
+        AutoString8          message;             // sent once the handshake is done
+        AutoString8          answered;            // what the client received
+        DynamicArray<U8>     in_flight;           // to the server
+        U64                  delivered = 0;       // bytes the server received
+        U64                  sends     = 0;       // that the server began
+        U64                  chunk     = 64_kb;   // most bytes per receive
+        U64                  cut_at    = MAX_U64; // the connection closes after this many bytes
+        U64                  damage_at = MAX_U64; // the byte that arrives changed
+        U64                  fail_send = MAX_U64; // the send that fails
+        bool                 held      = false;   // sends wait until it is cleared
+        coroutine::WaitQueue held_sends;
+        tcp::ReceiveFunctor  receive;
+        tcp::SendFunctor     send;
+        tcp::Request         request;
 
         explicit SimPeer(String8 in)
             : context(SSL_CTX_new(TLS_client_method()))
@@ -309,9 +310,7 @@ namespace {
 
         static coroutine::Task<tcp::Error> accept(SimPeer* peer, const U8* data, U64 byte_count) {
             bool fails = peer->sends++ == peer->fail_send;
-            if (peer->hold != nullptr) {
-                co_await coroutine::wait(*peer->hold);
-            }
+            co_await coroutine::wait(peer->held_sends, [peer] { return !peer->held; });
             if (fails) {
                 co_return tcp::Error::Other;
             }
@@ -424,8 +423,7 @@ TEST_CASE("a TLS send waiting for another never touches a closed connection", "[
     native::SecureTransport transport{peer.request, context};
     run_test_task(echo(transport));
 
-    coroutine::Event hold;
-    peer.hold         = &hold;
+    peer.held         = true;
     peer.sends        = 0;
     tcp::Error first  = tcp::Error::None;
     tcp::Error second = tcp::Error::None;
@@ -435,12 +433,13 @@ TEST_CASE("a TLS send waiting for another never touches a closed connection", "[
     };
     run_test_task([&]() -> coroutine::Task<> {
         coroutine::JobSet sends;
-        coroutine::spawn(sends, send(first));
-        coroutine::spawn(sends, send(second));
+        coroutine::start(sends, send(first));
+        coroutine::start(sends, send(second));
         co_await settle();
         transport.closed = true;
-        coroutine::set(hold);
-        co_await coroutine::join_all(sends);
+        peer.held        = false;
+        coroutine::wake_all(peer.held_sends);
+        co_await coroutine::join(sends);
     }());
     CHECK(second == tcp::Error::ConnectionClosed);
     CHECK(peer.sends == 1);

@@ -19,7 +19,7 @@ namespace plexdb::pager {
         if (!coroutine::try_lock(writer.lock)) {
             ZoneScopedNC("pager::tx_lock_wait", 0xC04040);
             TracyPlot("pager.tx_waiters", S64(coroutine::waiter_count(writer.lock.waiters) + 1));
-            co_await coroutine::lock(writer.lock);
+            coroutine::leave_locked(co_await coroutine::lock(writer.lock));
         }
         writer.generation++;
         writer.saved_extent = writer.extent;
@@ -35,11 +35,11 @@ namespace plexdb::pager {
         return page->node->value.data;
     }
 
-    coroutine::ValueTask<U8*> writer_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx, bool write) {
+    coroutine::Task<U8*> writer_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx, bool write) {
         if (U8* data = find_private(writer, idx, write)) {
-            return data;
+            return coroutine::finished_task(data);
         }
-        return coroutine::then(cached_page(versions, storage, idx), [&writer, &versions, idx, write](CachedPage* cached) {
+        return coroutine::map_result(cached_page(versions, storage, idx), [&writer, &versions, idx, write](CachedPage* cached) {
             // @note another access may have copied the page while this one waited for it
             if (U8* data = find_private(writer, idx, write)) {
                 return data;

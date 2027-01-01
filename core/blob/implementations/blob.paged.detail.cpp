@@ -32,7 +32,7 @@ namespace plexdb::blob {
 
     template<typename B, pager::Handle H>
         requires Either<B, const U8, U8>
-    static coroutine::ValueTask<TArrayView<B>> r_or_rw_block(BlobStaticPaged<H>& blob, U64 offset) {
+    static coroutine::Task<TArrayView<B>> r_or_rw_block(BlobStaticPaged<H>& blob, U64 offset) {
         U64 page_size = pager::page_size(*blob.tx.pager);
 
         U64 address        = offset + blob.header_bytes;
@@ -43,16 +43,16 @@ namespace plexdb::blob {
             return TArrayView<B>(page + offset_in_page, page_size - offset_in_page);
         };
         if constexpr (IsConst<B>) {
-            return coroutine::then(pager::rpage(blob.tx, blob.pages[page_idx]), block);
+            return coroutine::map_result(pager::rpage(blob.tx, blob.pages[page_idx]), block);
         } else {
-            return coroutine::then(pager::rwpage(blob.tx, blob.pages[page_idx]), block);
+            return coroutine::map_result(pager::rwpage(blob.tx, blob.pages[page_idx]), block);
         }
     }
     template<pager::Handle H>
-    coroutine::ValueTask<TArrayView<const U8>> rblock(BlobStaticPaged<H>& blob, U64 offset) {
+    coroutine::Task<TArrayView<const U8>> rblock(BlobStaticPaged<H>& blob, U64 offset) {
         return r_or_rw_block<const U8>(blob, offset);
     }
-    coroutine::ValueTask<TArrayView<U8>> rwblock(BlobStaticPaged<pager::WriteHandle>& blob, U64 offset) {
+    coroutine::Task<TArrayView<U8>> rwblock(BlobStaticPaged<pager::WriteHandle>& blob, U64 offset) {
         return r_or_rw_block<U8>(blob, offset);
     }
 
@@ -69,7 +69,7 @@ namespace plexdb::blob {
 
     template<typename B, pager::Handle H>
         requires Either<B, const U8, U8>
-    static coroutine::ValueTask<TArrayView<B>> r_or_rw_block(BlobDynamicPaged<H>& blob, U64 offset) {
+    static coroutine::Task<TArrayView<B>> r_or_rw_block(BlobDynamicPaged<H>& blob, U64 offset) {
         U64 page_size = pager::page_size(*blob.tx.pager);
 
         U64 address = offset + sizeof(U64);
@@ -91,16 +91,16 @@ namespace plexdb::blob {
             return TArrayView<B>(page + offset_in_page, length);
         };
         if constexpr (IsConst<B>) {
-            return coroutine::then(pager::rpage(blob.tx, blob.data_pages[page_idx]), block);
+            return coroutine::map_result(pager::rpage(blob.tx, blob.data_pages[page_idx]), block);
         } else {
-            return coroutine::then(pager::rwpage(blob.tx, blob.data_pages[page_idx]), block);
+            return coroutine::map_result(pager::rwpage(blob.tx, blob.data_pages[page_idx]), block);
         }
     }
     template<pager::Handle H>
-    coroutine::ValueTask<TArrayView<const U8>> rblock(BlobDynamicPaged<H>& blob, U64 offset) {
+    coroutine::Task<TArrayView<const U8>> rblock(BlobDynamicPaged<H>& blob, U64 offset) {
         return r_or_rw_block<const U8>(blob, offset);
     }
-    coroutine::ValueTask<TArrayView<U8>> rwblock(BlobDynamicPaged<pager::WriteHandle>& blob, U64 offset) {
+    coroutine::Task<TArrayView<U8>> rwblock(BlobDynamicPaged<pager::WriteHandle>& blob, U64 offset) {
         return r_or_rw_block<U8>(blob, offset);
     }
 
@@ -255,12 +255,12 @@ namespace plexdb::blob {
         blob.header_pages = new_header_pages;
     }
 
-    template U64                                        size(const BlobStaticPaged<pager::ReadHandle>&);
-    template U64                                        size(const BlobStaticPaged<pager::WriteHandle>&);
-    template U64                                        size(const BlobDynamicPaged<pager::ReadHandle>&);
-    template U64                                        size(const BlobDynamicPaged<pager::WriteHandle>&);
-    template coroutine::ValueTask<TArrayView<const U8>> rblock(BlobStaticPaged<pager::ReadHandle>&, U64);
-    template coroutine::ValueTask<TArrayView<const U8>> rblock(BlobStaticPaged<pager::WriteHandle>&, U64);
-    template coroutine::ValueTask<TArrayView<const U8>> rblock(BlobDynamicPaged<pager::ReadHandle>&, U64);
-    template coroutine::ValueTask<TArrayView<const U8>> rblock(BlobDynamicPaged<pager::WriteHandle>&, U64);
+    template U64                                   size(const BlobStaticPaged<pager::ReadHandle>&);
+    template U64                                   size(const BlobStaticPaged<pager::WriteHandle>&);
+    template U64                                   size(const BlobDynamicPaged<pager::ReadHandle>&);
+    template U64                                   size(const BlobDynamicPaged<pager::WriteHandle>&);
+    template coroutine::Task<TArrayView<const U8>> rblock(BlobStaticPaged<pager::ReadHandle>&, U64);
+    template coroutine::Task<TArrayView<const U8>> rblock(BlobStaticPaged<pager::WriteHandle>&, U64);
+    template coroutine::Task<TArrayView<const U8>> rblock(BlobDynamicPaged<pager::ReadHandle>&, U64);
+    template coroutine::Task<TArrayView<const U8>> rblock(BlobDynamicPaged<pager::WriteHandle>&, U64);
 }

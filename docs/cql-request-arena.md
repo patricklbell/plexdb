@@ -48,10 +48,10 @@ every coroutine. The whole mechanism reuses idioms already in the tree:
    points (`native::run`, `native.cppm:653`, spawns one
    `connection_handler` per connection), so a thread-local naming "the
    current request's arena" must be saved and restored across each
-   `co_await`. `Awaitable` (`core/coroutine/base.cppm`) — the *only*
+   `co_await`. `Suspension` (`core/coroutine/base.cppm`) — the *only*
    awaiter that causes a real suspension anywhere in the tree; every
    suspending `co_await` in `core/aio/aio.cpp` constructs a
-   `coroutine::Awaitable{...}` — already does exactly this for Tracy fiber
+   `coroutine::detail::Suspension` — already does exactly this for Tracy fiber
    tracking: `g_current_tracy_fiber` (`base.cppm:74`) is saved in
    `await_suspend` and restored in `await_resume` (`base.cppm:465-491`).
    The request arena is the same shape of problem and gets the same fix: a
@@ -141,7 +141,7 @@ void                       reset(RequestArena&);              // arena::pop_to(r
 
 **Ambient hook.** Extend `threads::Context` with a field independent of
 the existing `arenas[2]`, and mirror the Tracy save/restore in
-`Awaitable`:
+`Suspension`:
 
 ```
 struct Context {
@@ -152,7 +152,7 @@ struct Context {
 Arena* current_request_arena();
 void   set_current_request_arena(Arena*);    // frame_handler entry only
 
-// Awaitable (base.cppm), alongside _saved_tracy_fiber:
+// Suspension (base.cppm), alongside _saved_tracy_fiber:
 [[no_unique_address]] Arena* _saved_request_arena{};
 // await_suspend: _saved_request_arena = threads::current_request_arena();
 // await_resume:  threads::set_current_request_arena(_saved_request_arena);
@@ -237,9 +237,9 @@ struct on `Engine`:
    `engine.cpp`. **Re-measure here:** if steps 1–3 already flattened the
    per-query allocation count, this step may not be worth its review cost.
 5. **The ambient hook.** Add the `threads::Context` field and the
-   `Awaitable` save/restore. Two files, a handful of lines, mirroring code
+   `Suspension` save/restore. Two files, a handful of lines, mirroring code
    in the same file. Verify: two `Task`s each looping `co_await` on a
-   dummy `Awaitable`, each with a distinct arena, asserting
+   dummy `Suspension`, each with a distinct arena, asserting
    `current_request_arena()` is always its own between awaits, run as two
    jobs woken alternately.
 6. **Wire `RequestArena` into `cql/native`** and the accept-layer
@@ -269,10 +269,10 @@ struct on `Engine`:
   Enforced by the phase-9 grep-lint.
 - `threads::current_request_arena()` is correct — the resumed connection's
   arena, or `nullptr` outside any request — everywhere except
-  mid-suspension inside `Awaitable`. This holds only while **every** real
-  suspension constructs a `coroutine::Awaitable` (true today,
+  mid-suspension inside `Suspension`. This holds only while **every** real
+  suspension constructs a `coroutine::detail::Suspension` (true today,
   grep-checked); a future suspension primitive that bypasses it breaks
-  arena continuity. Worth a one-line comment on `Awaitable`'s declaration.
+  arena continuity. Worth a one-line comment on `Suspension`'s declaration.
 - `RequestArena` is owned by one `post_startup_loop` frame; only the
   *pointer* is thread-local and swapped, never the arena.
 - `try_reserve` returns `None` before every allocation that could exceed

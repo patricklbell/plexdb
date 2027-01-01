@@ -119,15 +119,6 @@ namespace plexdb::coroutine {
         return detail::thread_scheduler().ready.length > 0;
     }
 
-    void wake(Waker& w) {
-        if (!w.waiter) {
-            return;
-        }
-        detail::Waiter* waiter = w.waiter;
-        w.waiter               = nullptr;
-        detail::schedule(*waiter);
-    }
-
     detail::YieldAwaiter yield() {
         return detail::YieldAwaiter{};
     }

@@ -104,12 +104,12 @@ namespace {
         coroutine::JobSet set;
         for (U64 id = 0; id < CRASH_TXS; id++) {
             if (concurrent) {
-                coroutine::spawn(set, crash_tx(&w, id));
+                coroutine::start(set, crash_tx(&w, id));
             } else {
                 co_await crash_tx(&w, id);
             }
         }
-        co_await coroutine::join_all(set);
+        co_await coroutine::join(set);
         pager::validate(p);
         co_await pager::close(p);
         finish(disk);

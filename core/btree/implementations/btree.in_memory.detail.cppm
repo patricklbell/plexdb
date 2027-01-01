@@ -40,20 +40,20 @@ export namespace plexdb::btree {
         return b.node_bytes;
     }
     template<KeyPolicy KP, ValuePolicy VP>
-    coroutine::ValueTask<const Header*> read_header(BTreeInMemory<KP, VP>& b) {
-        return &b.header;
+    coroutine::Task<const Header*> read_header(BTreeInMemory<KP, VP>& b) {
+        return coroutine::finished_task<const Header*>(&b.header);
     }
     template<KeyPolicy KP, ValuePolicy VP>
-    coroutine::ValueTask<Header*> update_header(BTreeInMemory<KP, VP>& b) {
-        return &b.header;
+    coroutine::Task<Header*> update_header(BTreeInMemory<KP, VP>& b) {
+        return coroutine::finished_task(&b.header);
     }
     template<KeyPolicy KP, ValuePolicy VP>
-    coroutine::ValueTask<const Node*> read_node(BTreeInMemory<KP, VP>&, const NodeRef& ref) {
-        return reinterpret_cast<const Node*>(ref);
+    coroutine::Task<const Node*> read_node(BTreeInMemory<KP, VP>&, const NodeRef& ref) {
+        return coroutine::finished_task(reinterpret_cast<const Node*>(ref));
     }
     template<KeyPolicy KP, ValuePolicy VP>
-    coroutine::ValueTask<Node*> update_node(BTreeInMemory<KP, VP>&, const NodeRef& ref) {
-        return reinterpret_cast<Node*>(ref);
+    coroutine::Task<Node*> update_node(BTreeInMemory<KP, VP>&, const NodeRef& ref) {
+        return coroutine::finished_task(reinterpret_cast<Node*>(ref));
     }
     template<KeyPolicy KP, ValuePolicy VP>
     coroutine::Task<NodeRef> create_internal(BTreeInMemory<KP, VP>& b) {

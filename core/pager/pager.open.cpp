@@ -253,17 +253,18 @@ namespace plexdb::pager {
         co_return created;
     }
 
+    coroutine::Task<> wait_idle(Pager& p) {
+        // @note the flusher may start a background checkpoint, so it is joined first
+        co_await coroutine::join(p.commits.flusher);
+        co_await coroutine::join(p.checkpoint.job);
+    }
+
     coroutine::Task<> close(Pager& p) {
         assert_true(p.storage.io != nullptr, "pager closed without being opened");
         if (p.writer.lock.held) {
             rollback_transaction(p);
         }
-        // @note the flusher may start a background checkpoint, so it is joined first
-        co_await coroutine::join(p.commits.flusher);
-        co_await coroutine::join(p.checkpoint.job);
-        while (p.checkpoint.in_progress) {
-            co_await coroutine::wait(p.checkpoint.done_waiters);
-        }
+        co_await wait_idle(p);
         assert_true(p.readers.active.length == 0, "pager closed with read transactions active");
         free_all(p.versions, p.writer);
         p.storage.io = nullptr;

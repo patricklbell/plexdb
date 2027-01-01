@@ -22,15 +22,15 @@ namespace {
     coroutine::Task<> square_all(aio::Worker* worker, DynamicArray<U64>& out) {
         coroutine::JobSet jobs;
         for (U64 i = 0; i < 50; i++) {
-            coroutine::spawn(jobs, [](aio::Worker* w, U64 v, DynamicArray<U64>* results) -> coroutine::Task<> {
+            coroutine::start(jobs, [](aio::Worker* w, U64 v, DynamicArray<U64>* results) -> coroutine::Task<> {
                 push_back(*results, co_await square(w, v));
             }(worker, i, &out));
         }
-        co_await coroutine::join_all(jobs);
+        co_await coroutine::join(jobs);
     }
 
     coroutine::Task<> cancel_while_it_runs(aio::Worker* worker, threads::Semaphore& started, threads::Semaphore& finish) {
-        coroutine::Job waiting;
+        coroutine::JobSet waiting;
         coroutine::start(waiting, [](aio::Worker* w, threads::Semaphore* s, threads::Semaphore* f) -> coroutine::Task<> {
             co_await aio::run_on<U64>(w, AutoFunctor<U64()>{[s, f] {
                                           s->signal();

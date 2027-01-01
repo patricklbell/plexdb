@@ -123,7 +123,7 @@ namespace plexdb::pager {
     struct CommitQueue {
         CommitBatch          open;
         U64                  open_first_seq = 1;
-        coroutine::Job       flusher; // running while a batch is being written
+        coroutine::JobSet    flusher; // running while a batch is being written
         coroutine::WaitQueue durable_waiters;
         coroutine::WaitQueue space_waiters; // for room in the open batch
     };
@@ -141,7 +141,7 @@ namespace plexdb::pager {
         const DynamicMap<U64, wal::FrameRef>* pages         = nullptr; // its WAL's index while running
         U64                                   commits_since = 0;       // write transactions committed since the last one
 
-        coroutine::Job       job; // when running in the background
+        coroutine::JobSet    job; // unless the flusher runs it
         coroutine::WaitQueue done_waiters;
     };
 

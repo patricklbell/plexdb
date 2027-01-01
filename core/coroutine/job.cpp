@@ -30,156 +30,99 @@ namespace plexdb::coroutine {
 #endif
     }
 
-    static void unlink_from_set(JobPromise& p) {
-        JobSet& set = *p.set;
-        if (p.set_prev) {
-            p.set_prev->set_next = p.set_next;
-        } else {
-            set.head = p.set_next;
+    static void add_job(JobSet& jobs, JobPromise& p) {
+        p.set  = &jobs;
+        p.next = jobs.head;
+        if (jobs.head) {
+            jobs.head->prev = &p;
         }
-        if (p.set_next) {
-            p.set_next->set_prev = p.set_prev;
-        }
-        set.count--;
-        p.set      = nullptr;
-        p.set_prev = nullptr;
-        p.set_next = nullptr;
+        jobs.head = &p;
+        jobs.count++;
+        detail::thread_scheduler().unfinished_jobs++;
     }
 
-    // @note the frame is parked at its end here, so freeing it is safe
+    static void remove_job(JobPromise& p) {
+        JobSet& jobs = *p.set;
+        if (p.prev) {
+            p.prev->next = p.next;
+        } else {
+            jobs.head = p.next;
+        }
+        if (p.next) {
+            p.next->prev = p.prev;
+        }
+        jobs.count--;
+        detail::thread_scheduler().unfinished_jobs--;
+    }
+
+    // @note the frame is suspended at its end here, so freeing it is safe
     std::coroutine_handle<> JobPromise::FinalAwaiter::await_suspend(JobHandle h) noexcept {
         JobPromise&             p    = h.promise();
+        JobSet&                 jobs = *p.set;
         std::coroutine_handle<> next = fiber::finished(nullptr);
-        if (p.job) {
-            wake_all(p.job->done);
-            return next;
-        }
-
-        JobSet& set = *p.set;
 #ifdef PLEXDB_EXCEPTIONS
-        if (p.exception && !set.exception) {
-            set.exception = p.exception;
+        if (p.exception && !jobs.exception) {
+            jobs.exception = p.exception;
         }
 #endif
-        unlink_from_set(p);
-        wake_all(set.changed);
+        remove_job(p);
+        wake_all(jobs.changed);
         h.destroy();
         return next;
     }
 
-    // ========================================================================
-    // Job
-    // ========================================================================
-    static void free_frame(Job& job) {
-        if (job.frame) {
-            fiber::destroy(job.frame);
-            job.frame = nullptr;
-        }
+    JobSet::JobSet(JobSet&& other) {
+        assert_true(!running(other), "job set moved while running");
+#ifdef PLEXDB_EXCEPTIONS
+        exception       = other.exception;
+        other.exception = nullptr;
+#endif
     }
 
-    Job::Job(Job&& other) {
-        assert_true(!running(other), "job moved while running");
-        frame       = other.frame;
-        other.frame = nullptr;
-        if (frame) {
-            frame.promise().job = this;
-        }
-    }
-
-    Job& Job::operator=(Job&& other) {
+    JobSet& JobSet::operator=(JobSet&& other) {
         if (this != &other) {
-            assert_true(!running(*this) && !running(other), "job moved while running");
-            free_frame(*this);
-            frame       = other.frame;
-            other.frame = nullptr;
-            if (frame) {
-                frame.promise().job = this;
-            }
+            assert_true(!running(*this) && !running(other), "job set moved while running");
+#ifdef PLEXDB_EXCEPTIONS
+            exception       = other.exception;
+            other.exception = nullptr;
+#endif
         }
         return *this;
     }
 
-    Job::~Job() {
-        assert_true(!running(*this), "job destroyed while running: join or cancel it first");
-        free_frame(*this);
-    }
-
-    void start(Job& job, Task<> task) {
-        assert_true(!running(job), "job started while still running");
-        free_frame(job);
-        job.frame               = job_frame(move(task)).handle;
-        job.frame.promise().job = &job;
-        detail::schedule(job.frame.promise().start);
-    }
-
-    bool running(const Job& job) {
-        return job.frame && !job.frame.done();
-    }
-
-    static void finish(Job& job) {
-#ifdef PLEXDB_EXCEPTIONS
-        std::exception_ptr exception = job.frame ? job.frame.promise().exception : nullptr;
-#endif
-        free_frame(job);
-#ifdef PLEXDB_EXCEPTIONS
-        if (exception) {
-            std::rethrow_exception(exception);
-        }
-#endif
-    }
-
-    Task<> join(Job& job) {
-        while (running(job)) {
-            co_await wait(job.done);
-        }
-        finish(job);
-    }
-
-    void cancel(Job& job) {
-        free_frame(job);
-    }
-
-    void detail::finish_root(Job& root) {
-        finish(root);
-    }
-
-    // ========================================================================
-    // JobSet
-    // ========================================================================
     JobSet::~JobSet() {
-        cancel_all(*this);
+        cancel(*this);
     }
 
-    void spawn(JobSet& set, Task<> task) {
-        JobHandle   h = job_frame(move(task)).handle;
-        JobPromise& p = h.promise();
-        p.set         = &set;
-        p.set_next    = set.head;
-        if (set.head) {
-            set.head->set_prev = &p;
-        }
-        set.head = &p;
-        set.count++;
+    void start(JobSet& jobs, Task<> task) {
+        JobPromise& p = job_frame(move(task)).handle.promise();
+        add_job(jobs, p);
         detail::schedule(p.start);
     }
 
-    Task<> join_all(JobSet& set) {
-        while (set.count > 0) {
-            co_await wait(set.changed);
-        }
+    bool running(const JobSet& jobs) {
+        return jobs.count > 0;
+    }
+
+    void detail::rethrow_failure([[maybe_unused]] JobSet& jobs) {
 #ifdef PLEXDB_EXCEPTIONS
-        if (set.exception) {
-            std::exception_ptr exception = set.exception;
-            set.exception                = nullptr;
+        if (jobs.exception) {
+            std::exception_ptr exception = jobs.exception;
+            jobs.exception               = nullptr;
             std::rethrow_exception(exception);
         }
 #endif
     }
 
-    void cancel_all(JobSet& set) {
-        while (set.head) {
-            JobPromise& p = *set.head;
-            unlink_from_set(p);
+    Task<> join(JobSet& jobs) {
+        co_await wait(jobs.changed, [&jobs] { return !running(jobs); });
+        detail::rethrow_failure(jobs);
+    }
+
+    void cancel(JobSet& jobs) {
+        while (jobs.head) {
+            JobPromise& p = *jobs.head;
+            remove_job(p);
             fiber::destroy(JobHandle::from_promise(p));
         }
     }

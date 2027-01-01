@@ -29,7 +29,7 @@ namespace plexdb::pager {
     // @note node memory is the arena's, released with the pager
     void free_all(PageVersions& versions, WriteState& writer);
     // the committed versions of `idx`, loading the durable copy on a miss
-    coroutine::ValueTask<CachedPage*> cached_page(PageVersions& versions, Storage& storage, U64 idx);
+    coroutine::Task<CachedPage*> cached_page(PageVersions& versions, Storage& storage, U64 idx);
 
     // ========================================================================
     // pager.readers.cpp
@@ -48,7 +48,7 @@ namespace plexdb::pager {
     // ========================================================================
     coroutine::Task<> lock_writer(WriteState& writer, const Watermarks& marks);
     // the writer's private copy of `idx`; every access in the transaction returns it
-    coroutine::ValueTask<U8*> writer_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx, bool write);
+    coroutine::Task<U8*> writer_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx, bool write);
     // gives `idx` a zeroed, dirty private copy without reading it
     void private_page_zeroed(WriteState& writer, PageVersions& versions, U64 idx);
     U64  written_page_count(const WriteState& writer);
@@ -68,7 +68,9 @@ namespace plexdb::pager {
     // ========================================================================
     // pager.commit.cpp
     // ========================================================================
-    coroutine::Task<>    wait_durable(CommitQueue& commits, const Watermarks& marks, U64 seq);
+    coroutine::Task<> wait_durable(CommitQueue& commits, const Watermarks& marks, U64 seq);
+    // waits until the open batch takes another transaction
+    coroutine::Task<>    wait_for_room(CommitQueue& commits, const Config& config, U64 page_size);
     coroutine::Task<U64> commit_transaction(Pager& pager);
 
     // ========================================================================

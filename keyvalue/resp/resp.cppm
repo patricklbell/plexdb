@@ -101,7 +101,7 @@ export namespace keyvalue::resp {
 
             auto tcp_server = tcp::create_tcp_server(socket, &connection_handler, io_poll, use_uring);
             on_ready_callback();
-            aio::run(io_poll, coroutine::wait(interrupt.fired), interrupt.consumer, tcp_server.consumer);
+            aio::run(io_poll, tcp::serve_until(tcp_server, interrupt), interrupt.consumer, tcp_server.consumer);
         }
 
         return {};

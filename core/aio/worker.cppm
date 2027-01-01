@@ -16,11 +16,11 @@ using namespace plexdb;
 namespace plexdb::aio::detail {
     // @note everything but what `run` touches belongs to the event loop's thread
     struct Work {
-        void (*run)(Work*)      = nullptr;
-        void (*destroy)(Work*)  = nullptr;
-        coroutine::Waker waker  = {};
-        bool             done   = false;
-        bool             unused = false; // the coroutine waiting for it is gone
+        void (*run)(Work*)          = nullptr;
+        void (*destroy)(Work*)      = nullptr;
+        coroutine::WaitQueue waiter = {};
+        bool                 done   = false;
+        bool                 unused = false; // the coroutine waiting for it is gone
     };
 
     template<typename T>
@@ -106,13 +106,7 @@ export namespace plexdb::aio {
         detail::Work*   work = &typed->work;
         detail::WorkUse use{work};
         detail::submit(*worker, work);
-        co_await coroutine::Awaitable{
-            [work](coroutine::Waker w) { work->waker = w; },
-            []() {},
-            [work]() {
-                work->waker = {};
-            }
-        };
+        co_await coroutine::wait(work->waiter);
         co_return move(*typed->result);
     }
 }

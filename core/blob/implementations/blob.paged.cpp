@@ -108,8 +108,9 @@ namespace plexdb::blob {
         U64 root;
 
         {
-            threads::Scope scratch = threads::scratch();
-            U64*           pages   = arena::push_array<U64>(*scratch.arena, total_page_count);
+            // @note heap, not scratch: others use the scratch arena while this suspends
+            DynamicArray<U64> pages;
+            resize(pages, max(total_page_count, 1 + h / sizeof(U64))); // the header may have unused entries
 
             for (U64 idx = 0; idx < total_page_count; idx++) {
                 // @todo bulk?

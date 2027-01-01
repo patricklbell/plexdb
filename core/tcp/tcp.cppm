@@ -1,3 +1,6 @@
+module;
+#include <coroutine>
+
 export module plexdb.tcp;
 
 import plexdb.os;
@@ -5,6 +8,7 @@ import plexdb.os.uring;
 import plexdb.aio;
 import plexdb.base;
 import plexdb.arena;
+import plexdb.coroutine;
 import plexdb.plugin;
 import plexdb.tagged_union;
 
@@ -42,6 +46,10 @@ export namespace plexdb::tcp {
             stats    = &get<SocketListenerState>(state).stats;
         }
     };
+
+    // accepts connections until the interrupt fires, then closes every connection. Their handlers
+    // are cancelled, and other coroutines waiting to send on one are told that it is closed
+    coroutine::Task<> serve_until(TcpServer& server, aio::Interrupt& interrupt);
 
     // @note relies on copy elision
     TcpServer create_tcp_server(

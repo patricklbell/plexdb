@@ -318,5 +318,6 @@ static coroutine::Task<bool> open_database(engine::Database& database, aio::File
         co_await engine::create_database(*database.pager);
     }
     co_await engine::load_database(database);
+    co_await pager::wait_idle(*database.pager);
     co_return created;
 }

@@ -32,23 +32,26 @@ export namespace plexdb::aio {
         OnBlockFunctor on_block{};
     };
 
-    // Sets `fired` when the notifier is signalled.
-    // @note non-movable: the consumer points at `fired`
+    // Fires once the notifier is signalled.
+    // @note non-movable: the consumer points at it
     struct Interrupt {
-        coroutine::Event fired;
-        EventConsumer    consumer;
+        bool                 fired = false;
+        coroutine::WaitQueue waiters;
+        EventConsumer        consumer;
 
         Interrupt(os::Notifier& notifier, os::Poll& poll);
         Interrupt(const Interrupt&)            = delete;
         Interrupt& operator=(const Interrupt&) = delete;
     };
 
+    coroutine::Task<> wait(Interrupt& interrupt);
+
     // check if there is an event for this handle
     bool has_event_for(const TArrayView<os::PollEvent>& events, os::Handle handle);
 
     // ========================================================================
     // run
-    //   Runs `task` as the root coroutine and returns its result, waiting on the poll for the
+    //   Runs `task` as the main task and returns its result, waiting on the poll for the
     //   consumers' events whenever no coroutine is ready. Call it from plain code, never from
     //   inside a coroutine; see coroutine::run.
     // ========================================================================
@@ -93,6 +96,8 @@ export namespace plexdb::aio {
 
     // ========================================================================
     // File I/O
+    //   @invariant once a coroutine waiting for an operation is destroyed, the operation no
+    //   longer uses the caller's memory, although it may still reach the file
     // ========================================================================
     using FileReadFunctor  = AutoFunctor<coroutine::Task<>(os::Handle, Rng1U64 rng, void* out)>;
     using FileWriteFunctor = AutoFunctor<coroutine::Task<>(os::Handle, Rng1U64 rng, const void* in)>;

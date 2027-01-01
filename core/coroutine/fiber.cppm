@@ -19,12 +19,11 @@ import plexdb.os.core;
 // code runs must be the one its zones were opened in. Otherwise the capture stops with
 // "Zone is ended twice." or "Invalid order of zone begin and end events.".
 //
-// A coroutine started on its own (a Job or JobSet task, including run()'s root) gets its own
-// fiber. A coroutine that is co_awaited runs in its caller's fiber: the caller waits for it
-// to finish, so their zones nest.
+// Each job, run()'s main task among them, gets its own fiber. A coroutine that is co_awaited
+// runs in its caller's fiber: the caller waits for it to finish, so their zones nest.
 //
 // Coroutine types report each step of a coroutine's life through the hooks exported below,
-// one call per step. Build new suspension points from coroutine::Awaitable, which already
+// one call per step. Build new suspension points from coroutine::WaitQueue, which already
 // does this.
 // ============================================================================
 namespace plexdb::coroutine::fiber {

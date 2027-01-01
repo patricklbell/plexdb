@@ -9,6 +9,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.dynamic.containers;
 import plexdb.coroutine;
+import plexdb.pager;
 import plexdb.tcp;
 
 import cql.engine;
@@ -105,7 +106,7 @@ namespace cql::native {
         for (ConnectionState* c : subscribers) {
             if (!c->transport.write_failed) {
                 engine::SchemaChanged copy = change;
-                coroutine::spawn(tasks, send_schema_change(ConnectionUse{c, &ConnectionState::events}, move(copy)));
+                coroutine::start(tasks, send_schema_change(ConnectionUse{c, &ConnectionState::events}, move(copy)));
             }
         }
     }
@@ -252,9 +253,7 @@ namespace cql::native {
     ) {
         log::native_info(fmt("RX frame: op=%02x(%s) version=%d stream=%d body_len=%llu", envelope.ptr[4], (const char*)op_codes_to_str(envelope.ptr[4]), (int)(envelope.ptr[0] & 0x7Fu), (int)read_be_s16(envelope.ptr + 2), (unsigned long long)(envelope.length - V4_FRAME_HEADER_BYTE_COUNT)));
         if (!runs_concurrently(c.session, envelope.ptr[4])) {
-            while (c.requests > 0) {
-                co_await coroutine::wait(c.requests_changed);
-            }
+            co_await coroutine::wait(c.requests_changed, [&c] { return c.requests == 0; });
             if (c.closing) {
                 co_return false;
             }
@@ -262,16 +261,14 @@ namespace cql::native {
         }
 
         U64 limit = max(config.max_in_flight_per_connection, U64(1));
-        while (c.requests >= limit) {
-            co_await coroutine::wait(c.requests_changed);
-        }
+        co_await coroutine::wait(c.requests_changed, [&c, limit] { return c.requests < limit; });
         if (c.closing || c.transport.write_failed) {
             co_return false;
         }
         DynamicArray<U8> copy{};
         resize(copy, envelope.length);
         os::memory_copy(copy.ptr, envelope.ptr, envelope.length);
-        coroutine::spawn(
+        coroutine::start(
             tasks,
             run_request(ConnectionUse{&c, &ConnectionState::requests}, database, cache, subscribers, tasks, move(copy), AutoString8(c.session.keyspace), c.session.user)
         );
@@ -396,6 +393,14 @@ namespace cql::native {
         for (const AuthCredential& credential : config.credentials) {
             co_await engine::create_superuser_if_missing(database, credential.username, credential.password);
         }
+        co_await pager::wait_idle(*database.pager);
+    }
+
+    coroutine::Task<void> serve(tcp::TcpServer& server, aio::Interrupt& interrupt, RequestTasks& requests, engine::Database& database) {
+        co_await tcp::serve_until(server, interrupt);
+        // @note no client can hold these up: they no longer have a connection to send on
+        co_await coroutine::join(requests);
+        co_await pager::wait_idle(*database.pager);
     }
 
     coroutine::Task<void> handle_connection(
@@ -412,8 +417,6 @@ namespace cql::native {
 
         co_await connection_loop(*c, database, cache, config, subscribers, tasks);
         c->closing = true;
-        while (c->requests > 0) {
-            co_await coroutine::wait(c->requests_changed);
-        }
+        co_await coroutine::wait(c->requests_changed, [c] { return c->requests == 0; });
     }
 }

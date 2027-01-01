@@ -24,6 +24,8 @@ export namespace plexdb::pager {
     coroutine::Task<bool> open(Pager& pager, aio::FileIOContext& io, PagerOptions options);
     // ends the write transaction, if any, and waits for background work; no reader may be active
     coroutine::Task<> close(Pager& pager);
+    // waits until no commit is being written and no checkpoint runs in the background
+    coroutine::Task<> wait_idle(Pager& pager);
 
     // copies every durable commit into the db file and empties the WAL
     coroutine::Task<> checkpoint(Pager& pager);
@@ -54,9 +56,9 @@ export namespace plexdb::pager {
 
     // @note a returned pointer is valid until the transaction ends; within a write transaction
     // every access to a page returns the same buffer
-    coroutine::ValueTask<const U8*> rpage(ReadHandle tx, U64 idx);
-    coroutine::ValueTask<const U8*> rpage(WriteHandle tx, U64 idx);
-    coroutine::ValueTask<U8*>       rwpage(WriteHandle tx, U64 idx);
+    coroutine::Task<const U8*> rpage(ReadHandle tx, U64 idx);
+    coroutine::Task<const U8*> rpage(WriteHandle tx, U64 idx);
+    coroutine::Task<U8*>       rwpage(WriteHandle tx, U64 idx);
     // a zeroed page
     coroutine::Task<U64> new_page(WriteHandle tx);
     coroutine::Task<>    delete_page(WriteHandle tx, U64 idx);
