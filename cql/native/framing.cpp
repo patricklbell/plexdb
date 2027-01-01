@@ -27,10 +27,30 @@ namespace cql::native {
     // ========================================================================
     // output
     // ========================================================================
-    static coroutine::Task<> send_bytes(Connection& c, const U8* data, U64 len) {
-        if (!c.write_failed && co_await tcp::send(*c.req, data, len) != tcp::Error::None) {
-            c.write_failed = true;
+    static constexpr U64 MAX_UNSENT_BYTE_COUNT    = 1_mb;   // further senders wait
+    static constexpr U64 MAX_IDLE_SEND_BYTE_COUNT = 256_kb; // capacity kept for the next response
+
+    // everything queued while a send is under way goes out in the next one
+    static coroutine::Task<> send_loop(Connection& c) {
+        DynamicArray<U8> sending;
+        while (c.unsent.length > 0 && !c.write_failed) {
+            swap(c.unsent, sending);
+            if (co_await tcp::send(*c.req, sending.ptr, sending.length) != tcp::Error::None) {
+                c.write_failed = true;
+            }
+            sending.length = 0;
+            coroutine::wake_all(c.sent);
         }
+        if (c.unsent.capacity < sending.capacity && c.unsent.length == 0) {
+            swap(c.unsent, sending);
+        }
+        if (c.write_failed || c.unsent.capacity > MAX_IDLE_SEND_BYTE_COUNT) {
+            c.unsent = {};
+        }
+    }
+
+    coroutine::Task<> finish_sending(Connection& c) {
+        return coroutine::join(c.sender);
     }
 
     static void append_short(DynamicArray<U8>& out, U16 v) {
@@ -112,6 +132,10 @@ namespace cql::native {
     coroutine::Task<> send_frame(Frame& f) {
         ZoneScopedN("send_frame");
         Connection& c = *f.conn;
+        co_await coroutine::wait(c.sent, [&c] { return c.unsent.length < MAX_UNSENT_BYTE_COUNT || c.write_failed; });
+        if (c.write_failed) {
+            co_return;
+        }
 
         // <tracing id><[string list] warnings>
         DynamicArray<U8> prefix_bytes{};
@@ -145,28 +169,23 @@ namespace cql::native {
             log::native_info(fmt("TX frame: op=%02x(%s) stream=%d body_len=%u", f.op, (const char*)op_codes_to_str(f.op), (int)f.stream, body_len));
         }
 
-        DynamicArray<U8> env{};
-        resize(env, V4_FRAME_HEADER_BYTE_COUNT + body_len);
-        os::memory_copy(env.ptr, header, V4_FRAME_HEADER_BYTE_COUNT);
-        if (prefix > 0) {
-            os::memory_copy(env.ptr + V4_FRAME_HEADER_BYTE_COUNT, prefix_bytes.ptr, prefix);
-        }
-        if (f.body.length > 0) {
-            os::memory_copy(env.ptr + V4_FRAME_HEADER_BYTE_COUNT + prefix, f.body.ptr, f.body.length);
-        }
-
-        DynamicArray<U8> framed{};
+        auto append_envelope = [&](DynamicArray<U8>& out) {
+            put_bytes(out, header, V4_FRAME_HEADER_BYTE_COUNT);
+            put_bytes(out, prefix_bytes.ptr, prefix);
+            put_bytes(out, f.body.ptr, f.body.length);
+        };
         if (c.framed) {
-            encode_v5_outer_frames(c, env.ptr, env.length, framed);
+            DynamicArray<U8> envelope{};
+            reserve(envelope, V4_FRAME_HEADER_BYTE_COUNT + U64(body_len));
+            append_envelope(envelope);
+            encode_v5_outer_frames(c, envelope.ptr, envelope.length, c.unsent);
+        } else {
+            append_envelope(c.unsent);
         }
-        const DynamicArray<U8>& out = c.framed ? framed : env;
-
-        if (!coroutine::try_lock(c.write_lock)) {
-            ZoneScopedNC("conn::write_lock_wait", 0xC04040);
-            coroutine::leave_locked(co_await coroutine::lock(c.write_lock));
+        // @note runs after the requests that are ready now, so their responses share its first send
+        if (!coroutine::running(c.sender)) {
+            coroutine::start(c.sender, send_loop(c));
         }
-        coroutine::LockGuard guard{&c.write_lock};
-        co_await send_bytes(c, out.ptr, out.length);
 
         f.body.length = 0;
     }
@@ -174,17 +193,29 @@ namespace cql::native {
     // ========================================================================
     // connection loop
     // ========================================================================
-    void consume_front(DynamicArray<U8>& buf, U64 n) {
-        U64 rem = buf.length - n;
-        if (rem > 0) {
-            os::memory_move(buf.ptr, buf.ptr + n, rem);
-        }
-        resize(buf, rem);
+    TArrayView<const U8> unread(const ReceiveBuffer& buf) {
+        return {buf.bytes.ptr + buf.consumed, buf.bytes.length - buf.consumed};
     }
 
-    coroutine::Task<bool> fill_to(Connection& c, DynamicArray<U8>& buf, U64 n) {
-        while (buf.length < n) {
-            if (!co_await try_append_tcp_read(*c.req, buf)) {
+    void consume(ReceiveBuffer& buf, U64 n) {
+        assert_true(n <= buf.bytes.length - buf.consumed, "consumed more than was received");
+        buf.consumed += n;
+        if (buf.consumed == buf.bytes.length) {
+            buf.bytes.length = 0;
+            buf.consumed     = 0;
+        }
+    }
+
+    coroutine::Task<bool> fill_to(Connection& c, ReceiveBuffer& buf, U64 n) {
+        while (unread(buf).length < n) {
+            // @profile moves only the start of an incomplete envelope, once per receive
+            if (buf.consumed > 0) {
+                TArrayView<const U8> rest = unread(buf);
+                os::memory_move(buf.bytes.ptr, rest.ptr, rest.length);
+                buf.bytes.length = rest.length;
+                buf.consumed     = 0;
+            }
+            if (!co_await try_append_tcp_read(*c.req, buf.bytes)) {
                 co_return false;
             }
         }
@@ -201,33 +232,35 @@ namespace cql::native {
     }
 
     // Reads one v5 outer frame and appends its (decompressed) payload to `payload`.
-    coroutine::Task<bool> read_v5_frame(Connection& c, DynamicArray<U8>& buf, DynamicArray<U8>& payload, bool& self_contained) {
+    coroutine::Task<bool> read_v5_frame(Connection& c, ReceiveBuffer& buf, DynamicArray<U8>& payload, bool& self_contained) {
         const U64 hdr_len = c.compressed ? V5_COMP_HDR_BYTE_COUNT : V5_UNCOMP_HDR_BYTE_COUNT;
         if (!co_await fill_to(c, buf, hdr_len + V5_HDR_CRC24_BYTE_COUNT)) {
             co_return false;
         }
-        U32 hdr_crc_computed = crc::crc24(buf.ptr, hdr_len);
-        U32 hdr_crc_stored   = U32(buf[hdr_len]) | (U32(buf[hdr_len + 1]) << 8) | (U32(buf[hdr_len + 2]) << 16);
+        const U8* frame            = unread(buf).ptr;
+        U32       hdr_crc_computed = crc::crc24(frame, hdr_len);
+        U32       hdr_crc_stored   = U32(frame[hdr_len]) | (U32(frame[hdr_len + 1]) << 8) | (U32(frame[hdr_len + 2]) << 16);
         if (hdr_crc_computed != hdr_crc_stored) {
             log::native_error("v5 frame header CRC24 mismatch, dropping connection");
             co_return false;
         }
 
-        U32 payload_len = U32(buf[0]) | (U32(buf[1]) << 8) | ((U32(buf[2]) & 0x01u) << 16);
+        U32 payload_len = U32(frame[0]) | (U32(frame[1]) << 8) | ((U32(frame[2]) & 0x01u) << 16);
         U32 uncomp_len  = 0;
         if (c.compressed) {
-            uncomp_len     = ((U32(buf[2]) >> 1) & 0x7Fu) | (U32(buf[3]) << 7) | ((U32(buf[4]) & 0x03u) << 15);
-            self_contained = ((buf[4] >> 2) & 1u) != 0;
+            uncomp_len     = ((U32(frame[2]) >> 1) & 0x7Fu) | (U32(frame[3]) << 7) | ((U32(frame[4]) & 0x03u) << 15);
+            self_contained = ((frame[4] >> 2) & 1u) != 0;
         } else {
-            self_contained = ((buf[2] >> 1) & 1u) != 0;
+            self_contained = ((frame[2] >> 1) & 1u) != 0;
         }
-        consume_front(buf, hdr_len + V5_HDR_CRC24_BYTE_COUNT);
+        consume(buf, hdr_len + V5_HDR_CRC24_BYTE_COUNT);
 
         if (!co_await fill_to(c, buf, payload_len + V5_PAYLOAD_CRC32_BYTE_COUNT)) {
             co_return false;
         }
-        U32 payload_crc_computed = crc::crc32(buf.ptr, payload_len, crc::CRC32_CQL_V5_INIT);
-        U32 payload_crc_stored   = U32(buf[payload_len]) | (U32(buf[payload_len + 1]) << 8) | (U32(buf[payload_len + 2]) << 16) | (U32(buf[payload_len + 3]) << 24);
+        frame                    = unread(buf).ptr;
+        U32 payload_crc_computed = crc::crc32(frame, payload_len, crc::CRC32_CQL_V5_INIT);
+        U32 payload_crc_stored   = U32(frame[payload_len]) | (U32(frame[payload_len + 1]) << 8) | (U32(frame[payload_len + 2]) << 16) | (U32(frame[payload_len + 3]) << 24);
         if (payload_crc_computed != payload_crc_stored) {
             log::native_error("v5 frame payload CRC32 mismatch, dropping connection");
             co_return false;
@@ -239,7 +272,7 @@ namespace cql::native {
                 co_return false;
             }
             resize(payload, old_len + uncomp_len);
-            S32 got = lz4::decompress(buf.ptr, payload.ptr + old_len, S32(payload_len), S32(uncomp_len));
+            S32 got = lz4::decompress(frame, payload.ptr + old_len, S32(payload_len), S32(uncomp_len));
             if (got != S32(uncomp_len)) {
                 log::native_error("v5 frame LZ4 decompression failed, dropping connection");
                 co_return false;
@@ -249,9 +282,9 @@ namespace cql::native {
                 co_return false;
             }
             resize(payload, old_len + payload_len);
-            os::memory_copy(payload.ptr + old_len, buf.ptr, payload_len);
+            os::memory_copy(payload.ptr + old_len, frame, payload_len);
         }
-        consume_front(buf, payload_len + V5_PAYLOAD_CRC32_BYTE_COUNT);
+        consume(buf, payload_len + V5_PAYLOAD_CRC32_BYTE_COUNT);
         co_return true;
     }
 }

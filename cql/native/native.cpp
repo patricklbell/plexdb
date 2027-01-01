@@ -281,7 +281,7 @@ namespace cql::native {
         SchemaChangeSubscribers& subscribers, RequestTasks& tasks
     ) {
         Connection&      t = c.transport;
-        DynamicArray<U8> buf{};
+        ReceiveBuffer    buf{};
         DynamicArray<U8> payload{};
         DynamicArray<U8> large{}; // a v5 envelope spread over non-self-contained frames
 
@@ -291,24 +291,24 @@ namespace cql::native {
                     co_return;
                 }
                 // @note v1/v2 headers are 8 bytes; answer before trying to parse a v3+ header
-                if (!c.session.started && (buf[0] & 0x7Fu) < MIN_PROTOCOL_VERSION) {
+                if (!c.session.started && (unread(buf)[0] & 0x7Fu) < MIN_PROTOCOL_VERSION) {
                     t.version = 4;
-                    co_await send_error(t, 0, error_codes::PROTOCOL_ERROR, String8(fmt("Invalid or unsupported protocol version (%d); supported versions are (3/v3, 4/v4, 5/v5)", (int)(buf[0] & 0x7Fu))));
+                    co_await send_error(t, 0, error_codes::PROTOCOL_ERROR, String8(fmt("Invalid or unsupported protocol version (%d); supported versions are (3/v3, 4/v4, 5/v5)", (int)(unread(buf)[0] & 0x7Fu))));
                     co_return;
                 }
                 if (!co_await fill_to(t, buf, V4_FRAME_HEADER_BYTE_COUNT)) {
                     co_return;
                 }
-                U64 size = envelope_size(buf.ptr);
+                U64 size = envelope_size(unread(buf).ptr);
                 if (size == 0) {
-                    co_await send_error(t, read_be_s16(buf.ptr + 2), error_codes::PROTOCOL_ERROR, "Invalid envelope body length");
+                    co_await send_error(t, read_be_s16(unread(buf).ptr + 2), error_codes::PROTOCOL_ERROR, "Invalid envelope body length");
                     co_return;
                 }
                 if (!co_await fill_to(t, buf, size)) {
                     co_return;
                 }
-                bool keep = co_await dispatch_envelope(c, database, cache, config, subscribers, tasks, TArrayView<const U8>{buf.ptr, size});
-                consume_front(buf, size);
+                bool keep = co_await dispatch_envelope(c, database, cache, config, subscribers, tasks, TArrayView<const U8>{unread(buf).ptr, size});
+                consume(buf, size);
                 if (!keep) {
                     co_return;
                 }
@@ -388,9 +388,11 @@ namespace cql::native {
         co_await connection_loop(*c, database, cache, config, subscribers, tasks);
         c->closing = true;
         co_await coroutine::wait(c->requests_changed, [c] { return c->requests == 0; });
-
         unsubscribe(subscribers, c);
+        co_await finish_sending(c->transport);
+
         c->transport.write_failed = true;
+        coroutine::wake_all(c->transport.sent);
         if (c->secure) {
             c->secure->closed = true;
         }
