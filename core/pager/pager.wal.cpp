@@ -67,8 +67,8 @@ namespace plexdb::wal {
         return x.hash();
     }
 
-    static U64 next_salt(U64 salt) {
-        U64 seed = static_cast<U64>(os::monotonic_us());
+    static U64 next_salt(aio::FileIOContext& ctx, U64 salt) {
+        U64 seed = static_cast<U64>(ctx.now_us());
         U64 next = XXHash64::hash(&salt, sizeof(salt), seed);
         return next + U64(next == salt);
     }
@@ -186,7 +186,7 @@ namespace plexdb::wal {
             .reserved    = {},
             .page_size   = page_size,
             .database_id = database_id,
-            .salt        = next_salt(wal.file.u64[0]),
+            .salt        = next_salt(ctx, wal.file.u64[0]),
             .generation  = generation,
             .checksum    = 0,
         };
@@ -382,7 +382,7 @@ namespace plexdb::wal {
         assert_true(!os::is_zero_handle(wal.file), "wal::reset requires valid file handle");
         assert_true(generation > wal.header.generation, "wal::reset: generations only increase");
         U64 used_blocks       = wal.end_block;
-        wal.header.salt       = next_salt(wal.header.salt);
+        wal.header.salt       = next_salt(ctx, wal.header.salt);
         wal.header.generation = generation;
         wal.header.checksum   = header_checksum(wal.header);
         co_await write_header_slot(wal, ctx, wal.header_slot ^ 1);

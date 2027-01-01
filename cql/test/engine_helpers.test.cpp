@@ -73,7 +73,8 @@ namespace cql::test {
     }
 
     Database::Database(const pager::Config& config) {
-        run_test_task(create_test_pager(pager, {.db = db, .wal = {wal}, .config = config}));
+        storage.io.forgets = true;
+        run_test_task(create_test_pager(pager, {.db = db, .wal = {wal}, .config = config}, storage.ctx));
         run_test_task(engine::create_database(pager));
         load(*this);
     }
@@ -88,7 +89,7 @@ namespace cql::test {
         run_test_task(close_test_pager(d.pager));
         d.pager.~Pager();
         new (&d.pager) Pager{};
-        run_test_task(open_test_pager(d.pager, static_cast<os::Handle>(d.db), static_cast<os::Handle>(d.wal)));
+        run_test_task(open_test_pager(d.pager, {.db = d.db, .wal = {d.wal}, .config = TEST_PAGER_CONFIG}, d.storage.ctx));
         load(d);
     }
 

@@ -9,6 +9,8 @@ import plexdb.dynamic.containers;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.test.pager_helpers;
+import plexdb.test.sim_disk;
+import plexdb.test.sim_io;
 
 import cql.engine;
 import cql.language.statements;
@@ -31,10 +33,11 @@ export namespace cql::test {
     // the columns' names, joined by ", "
     AutoString8 column_names(const CollectedRows& rows);
 
-    // A database on temporary files, with its catalog loaded.
+    // A database on a simulated disk, with its catalog loaded.
     struct Database {
-        os::File         db{os::file_tmp()};
-        os::File         wal{os::file_tmp()};
+        SimStorage       storage;
+        os::Handle       db  = sim_file(storage.disk, "db");
+        os::Handle       wal = sim_file(storage.disk, "wal");
         Pager            pager;
         engine::Database database = {};
 

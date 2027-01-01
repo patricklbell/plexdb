@@ -7,301 +7,250 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
 import plexdb.coroutine;
+import plexdb.dynamic.containers;
+import plexdb.test.random;
+import plexdb.test.sim_disk;
 
 using namespace plexdb;
 
-U64 next(SimRng& rng) {
-    rng.state ^= rng.state << 13;
-    rng.state ^= rng.state >> 7;
-    rng.state ^= rng.state << 17;
-    return rng.state;
+static bool is_access(SimOpKind kind) {
+    return kind == SimOpKind::Read || kind == SimOpKind::Write;
 }
 
-U64 below(SimRng& rng, U64 n) {
-    return next(rng) % n;
+static void record(SimIo& io, U64 op, bool completes) {
+    push_back(io.history.events, SimEvent{.op = op, .completes = completes, .at_us = io.now_us});
 }
 
-static SimFile& file_of(SimDisk& disk, os::Handle file) {
-    assert_true(file.u64[0] < disk.files.length, "not a simulated file");
-    return disk.files[file.u64[0]];
-}
-
-static void copy_bytes(DynamicArray<U8>& dst, const DynamicArray<U8>& src) {
-    resize(dst, src.length);
-    if (src.length > 0) {
-        os::memory_copy(dst.ptr, src.ptr, src.length);
-    }
-}
-
-static void resize_zero(DynamicArray<U8>& bytes, U64 length) {
-    U64 old_length = bytes.length;
-    resize(bytes, length);
-    if (length > old_length) {
-        os::memory_zero(bytes.ptr + old_length, length - old_length);
-    }
-}
-
-static void apply(DynamicArray<U8>& bytes, U64 offset, const U8* data, U64 length) {
-    resize_zero(bytes, max(bytes.length, offset + length));
-    os::memory_copy(bytes.ptr + offset, data, length);
-}
-
-static void apply(DynamicArray<U8>& bytes, const SimWrite& w) {
-    if (w.resize) {
-        resize_zero(bytes, *w.resize);
-    } else {
-        apply(bytes, w.offset, w.bytes.ptr, w.bytes.length);
-    }
-}
-
-static SimWrite copy_write(const SimWrite& w) {
-    SimWrite copy{.file_idx = w.file_idx, .offset = w.offset, .bytes = {}, .resize = w.resize};
-    copy_bytes(copy.bytes, w.bytes);
-    return copy;
-}
-
-static void capture_crash(SimDisk& disk) {
-    for (SimFile& f : disk.files) {
-        copy_bytes(f.crashed, f.durable);
-    }
-    for (const SimWrite& w : disk.pending) {
-        DynamicArray<U8>& image = disk.files[w.file_idx].crashed;
-        if (w.resize) {
-            if (below(disk.rng, 2) == 0) {
-                resize_zero(image, *w.resize);
-            }
+// marks reads that `op` races with; whether `op` is itself a read that races
+static bool races(SimIo& io, const SimOp& op) {
+    bool raced = false;
+    for (SimParked& p : io.parked) {
+        SimOpKind other = io.history.ops[p.op].kind;
+        if (!is_access(op.kind) || !is_access(other) || !overlaps(op, io.history.ops[p.op])) {
             continue;
         }
-        switch (below(disk.rng, 3)) {
-            case 0:
-                break;
-            case 1:
-                apply(image, w.offset, w.bytes.ptr, w.bytes.length);
-                break;
-            default:
-                for (U64 at = 0; at < w.bytes.length; at += SIM_SECTOR_BYTES) {
-                    U64 sector_bytes = min(SIM_SECTOR_BYTES, w.bytes.length - at);
-                    U64 fate         = below(disk.rng, 5);
-                    if (fate < 2) {
-                        apply(image, w.offset + at, w.bytes.ptr + at, sector_bytes);
-                    } else if (fate == 2) {
-                        U8 garbage[SIM_SECTOR_BYTES];
-                        for (U8& byte : garbage) {
-                            byte = U8(next(disk.rng) >> 32);
-                        }
-                        apply(image, w.offset + at, garbage, sector_bytes);
-                    }
-                }
-                break;
+        assert_true_always(op.kind == SimOpKind::Read || other == SimOpKind::Read, "two writes in flight touch the same bytes");
+        p.raced |= op.kind == SimOpKind::Write;
+        raced |= other == SimOpKind::Write;
+    }
+    return raced;
+}
+
+static U64 begin(SimIo& io, SimOp op) {
+    if (io.forgets && io.parked.length == 0) {
+        clear(io.history.ops);
+        clear(io.history.events);
+    }
+    op.id = io.disk->op_count++;
+    U64 n = io.history.ops.length;
+    push_back(io.history.ops, move(op));
+    record(io, n, false);
+    issue(*io.disk, io.history.ops[n]);
+    return n;
+}
+
+static void end(SimIo& io, const SimParked& p) {
+    const SimOp& op = io.history.ops[p.op];
+    record(io, p.op, true);
+    complete(*io.disk, op);
+    U64 length = op.range.end - op.range.start;
+    if (op.kind == SimOpKind::Read && p.out && length > 0) {
+        os::memory_copy(p.out, io.disk->files[op.file].current.ptr + op.range.start, length);
+        if (p.raced) {
+            os::memory_set(p.out, 0xA5, length);
         }
     }
-    disk.crashed = true;
-}
-
-static void before_op(SimDisk& disk) {
-    if (!disk.crashed && disk.ops == disk.crash_at) {
-        capture_crash(disk);
-    }
-    if (disk.ops >= disk.stop_at) {
-        throw SimStopped{};
+    if (op.kind == SimOpKind::Write && p.in && length > 0) {
+        assert_true_always(os::memory_compare(p.in, op.bytes.ptr, length) == 0, "a buffer changed while its write was in flight");
     }
 }
 
-os::Handle sim_file(SimDisk& disk) {
-    push_back(disk.files, SimFile{});
-    return os::Handle{.u64 = {disk.files.length - 1}};
+static bool has_latency(const SimIo& io) {
+    return io.latency.access.end > 0 || io.latency.sync.end > 0;
 }
 
-SimDisk sim_restart(const SimDisk& crashed) {
-    assert_true(crashed.crashed, "no crash was captured");
-    SimDisk disk;
-    for (const SimFile& f : crashed.files) {
-        push_back(disk.files, SimFile{});
-        SimFile& restarted = disk.files[disk.files.length - 1];
-        copy_bytes(restarted.current, f.crashed);
-        copy_bytes(restarted.durable, f.crashed);
+static U64 duration(SimIo& io, const SimOp& op) {
+    if (op.kind == SimOpKind::Delay) {
+        return op.range.end;
     }
-    return disk;
+    return between(io.rng, op.kind == SimOpKind::Sync ? io.latency.sync : io.latency.access);
 }
 
-void finish(SimDisk& disk) {
-    if (!disk.crashed) {
-        capture_crash(disk);
-    }
-}
-
-SimDisk copy_files(const SimDisk& disk) {
-    SimDisk copy;
-    for (const SimFile& f : disk.files) {
-        push_back(copy.files, SimFile{});
-        copy_bytes(copy.files[copy.files.length - 1].current, f.current);
-        copy_bytes(copy.files[copy.files.length - 1].durable, f.durable);
-    }
-    for (const SimWrite& w : disk.pending) {
-        push_back(copy.pending, copy_write(w));
-    }
-    return copy;
-}
-
-// removes the file's pending writes, applying those `reaches_disk` picks by their number
-static void settle_pending(SimDisk& disk, U64 file_idx, auto&& reaches_disk) {
-    DynamicArray<SimWrite> kept;
-    U64                    n = 0;
-    for (SimWrite& w : disk.pending) {
-        if (w.file_idx != file_idx) {
-            push_back(kept, move(w));
-        } else if (reaches_disk(n++)) {
-            apply(disk.files[file_idx].durable, w);
+static SimParked* find_parked(SimIo& io, U64 op) {
+    for (SimParked& p : io.parked) {
+        if (p.op == op) {
+            return &p;
         }
     }
-    disk.pending = move(kept);
+    return nullptr;
 }
 
-void apply_op(SimDisk& disk, const SimOp& op) {
-    U64 file_idx = op.write.file_idx;
-    disk.ops++;
-    if (op.is_sync) {
-        settle_pending(disk, file_idx, [](U64) { return true; });
-        return;
+static coroutine::Task<> run_op(SimIo* io, SimOp op, void* out, const void* in) {
+    SimParked parked{.op = begin(*io, move(op)), .held = false, .due_us = 0, .out = out, .in = in, .raced = false, .waker = {}};
+    parked.raced  = races(*io, io->history.ops[parked.op]);
+    parked.held   = io->holds && io->holds(io->history.ops[parked.op]);
+    parked.due_us = io->now_us + S64(duration(*io, io->history.ops[parked.op]));
+    if (!parked.held && !has_latency(*io)) {
+        io->now_us = parked.due_us;
+        end(*io, parked);
+        co_return;
     }
-    apply(disk.files[file_idx].current, op.write);
-    push_back(disk.pending, copy_write(op.write));
+    push_back(io->parked, parked);
+    co_await coroutine::Awaitable{
+        [io, op = parked.op](coroutine::Waker w) { find_parked(*io, op)->waker = w; },
+        []() {},
+        // the operation still completes, as the kernel would complete it
+        [io, op = parked.op]() {
+            if (SimParked* p = find_parked(*io, op)) {
+                p->waker = {};
+                p->out   = nullptr;
+                p->in    = nullptr;
+            }
+        }
+    };
+}
+
+aio::FileIOContext sim_io_context(SimIo* io) {
+    auto size_of = [io](os::Handle f) {
+        assert_true_always(f.u64[0] < io->disk->files.length, "not a simulated file");
+        return io->disk->files[f.u64[0]].current.length;
+    };
+    return aio::FileIOContext{
+        aio::FileReadFunctor{[io, size_of](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
+            assert_true_always(rng.end <= size_of(f), "read past the end of a simulated file");
+            co_await run_op(io, SimOp{.kind = SimOpKind::Read, .file = f.u64[0], .range = rng, .bytes = {}}, out, nullptr);
+        }},
+        aio::FileWriteFunctor{[io, size_of](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
+            size_of(f);
+            SimOp op{.kind = SimOpKind::Write, .file = f.u64[0], .range = rng, .bytes = {}};
+            resize(op.bytes, rng.end - rng.start);
+            os::memory_copy(op.bytes.ptr, in, op.bytes.length);
+            co_await run_op(io, move(op), nullptr, in);
+        }},
+        aio::FileSyncFunctor{[io, size_of](os::Handle f) -> coroutine::Task<> {
+            size_of(f);
+            co_await run_op(io, SimOp{.kind = SimOpKind::Sync, .file = f.u64[0], .range = {}, .bytes = {}}, nullptr, nullptr);
+        }},
+        aio::FileResizeFunctor{[io, size_of](os::Handle f, U64 byte_count) {
+            size_of(f);
+            SimOp op{
+                .kind = SimOpKind::Resize, .file = f.u64[0], .range = {.start = 0, .end = byte_count},
+                        .bytes = {}
+            };
+            end(*io, SimParked{.op = begin(*io, move(op))});
+        }},
+        aio::FileSizeFunctor{size_of},
+        aio::DelayFunctor{[io](U64 microseconds) {
+            return sim_delay(io, microseconds);
+        }},
+        aio::ClockFunctor{[io]() {
+            return io->now_us;
+        }},
+    };
+}
+
+coroutine::Task<> sim_delay(SimIo* io, U64 microseconds) {
+    SimOp op{
+        .kind = SimOpKind::Delay, .range = {.start = 0, .end = microseconds},
+             .bytes = {}
+    };
+    co_await run_op(io, move(op), nullptr, nullptr);
 }
 
 // ============================================================================
-// failures
+// completions
 // ============================================================================
-enum PowerLoss : U64 {
-    OnlyThis,
-    AllButThis,
-    FirstHalf,  // of its sectors, and all others
-    SecondHalf, // of its sectors, and all others
-    Garbage,    // and all others
-    POWER_LOSS_COUNT,
-};
-
-U64 power_loss_count(const SimDisk& disk) {
-    return disk.pending.length == 0 ? 1 : 2 + disk.pending.length * POWER_LOSS_COUNT;
+void sim_finish(SimIo& io, U64 nth) {
+    assert_true_always(nth < io.parked.length, "no such operation in flight");
+    SimParked p = io.parked[nth];
+    for (U64 i = nth; i + 1 < io.parked.length; i++) {
+        io.parked[i] = io.parked[i + 1];
+    }
+    pop_back(io.parked);
+    end(io, p);
+    coroutine::wake(p.waker);
 }
 
-// the sectors of `w` up to or from the middle one
-static void apply_half(DynamicArray<U8>& bytes, const SimWrite& w, bool first) {
-    U64 middle = (w.bytes.length / SIM_SECTOR_BYTES + 1) / 2 * SIM_SECTOR_BYTES;
-    middle     = min(middle, w.bytes.length);
-    if (first) {
-        apply(bytes, w.offset, w.bytes.ptr, middle);
-    } else if (middle < w.bytes.length) {
-        apply(bytes, w.offset + middle, w.bytes.ptr + middle, w.bytes.length - middle);
-    }
-}
-
-SimDisk after_power_loss(const SimDisk& disk, U64 outcome) {
-    assert_true(outcome < power_loss_count(disk), "no such outcome");
-    U64     target = outcome < 2 ? MAX_U64 : (outcome - 2) / POWER_LOSS_COUNT;
-    U64     fate   = outcome < 2 ? outcome : (outcome - 2) % POWER_LOSS_COUNT;
-    SimDisk left;
-    for (const SimFile& f : disk.files) {
-        push_back(left.files, SimFile{});
-        copy_bytes(left.files[left.files.length - 1].durable, f.durable);
-    }
-    for (U64 i = 0; i < disk.pending.length; i++) {
-        const SimWrite&   w     = disk.pending[i];
-        DynamicArray<U8>& bytes = left.files[w.file_idx].durable;
-        if (target == MAX_U64) {
-            if (fate == 1) {
-                apply(bytes, w);
-            }
-        } else if (i != target) {
-            if (fate != OnlyThis) {
-                apply(bytes, w);
-            }
-        } else if (fate == OnlyThis) {
-            apply(bytes, w);
-        } else if (fate != AllButThis && !w.resize) {
-            if (fate == Garbage) {
-                DynamicArray<U8> garbage;
-                resize(garbage, w.bytes.length);
-                os::memory_set(garbage.ptr, 0xA5, garbage.length);
-                apply(bytes, w.offset, garbage.ptr, garbage.length);
-            } else {
-                apply_half(bytes, w, fate == FirstHalf);
-            }
+bool sim_step(SimIo& io) {
+    U64 next = MAX_U64;
+    for (U64 i = 0; i < io.parked.length; i++) {
+        bool sooner = next == MAX_U64 || io.parked[i].due_us < io.parked[next].due_us;
+        if (!io.parked[i].held && sooner) {
+            next = i;
         }
     }
-    for (SimFile& f : left.files) {
-        copy_bytes(f.current, f.durable);
+    if (next == MAX_U64) {
+        return false;
     }
-    return left;
+    io.now_us = max(io.now_us, io.parked[next].due_us);
+    sim_finish(io, next);
+    return true;
 }
 
-static U64 pending_count(const SimDisk& disk, U64 file_idx) {
+void sim_release(SimIo& io) {
+    io.holds = {};
+    while (io.parked.length > 0) {
+        sim_finish(io);
+    }
+}
+
+// ============================================================================
+// history
+// ============================================================================
+SimOpFilter sim_ops(SimOpKind kind) {
+    return [kind](const SimOp& op) {
+        return op.kind == kind;
+    };
+}
+
+SimOpFilter sim_ops(SimOpKind kind, os::Handle file) {
+    return [kind, file](const SimOp& op) {
+        return op.kind == kind && op.file == file.u64[0];
+    };
+}
+
+U64 count_issued(const SimIo& io, const SimOpFilter& matches) {
     U64 count = 0;
-    for (const SimWrite& w : disk.pending) {
-        count += U64(w.file_idx == file_idx);
+    for (const SimOp& op : io.history.ops) {
+        count += U64(matches(op));
     }
     return count;
 }
 
-U64 failed_op_count(const SimDisk& before, const SimOp& op) {
-    if (op.is_sync) {
-        return 1 + pending_count(before, op.write.file_idx);
+U64 count_in_flight(const SimIo& io, const SimOpFilter& matches) {
+    U64 count = 0;
+    for (const SimParked& p : io.parked) {
+        count += U64(matches(io.history.ops[p.op]));
     }
-    return op.write.resize ? 1 : 2;
+    return count;
 }
 
-SimDisk after_failed_op(const SimDisk& before, const SimOp& op, U64 outcome) {
-    assert_true(outcome < failed_op_count(before, op), "no such outcome");
-    SimDisk left = copy_files(before);
-    if (op.is_sync) {
-        // @note `current` keeps what was not written: it is clean in the cache
-        settle_pending(left, op.write.file_idx, [&](U64 n) { return outcome > 0 && n != outcome - 1; });
-    } else if (outcome == 1) {
-        SimOp partial{.is_sync = false, .write = copy_write(op.write)};
-        resize(partial.write.bytes, max(op.write.bytes.length / 2, 1_u64));
-        apply_op(left, partial);
-    }
-    left.ops = 0;
-    return left;
-}
-
-// ============================================================================
-// io context
-// ============================================================================
-static void run_op(SimDisk& disk, SimOp op) {
-    before_op(disk);
-    apply_op(disk, op);
-    if (disk.records) {
-        push_back(disk.history, move(op));
+void replay(SimDisk& disk, const SimHistory& history, const SimEvent& event) {
+    const SimOp& op = history.ops[event.op];
+    if (event.completes) {
+        complete(disk, op);
+    } else {
+        issue(disk, op);
     }
 }
 
-aio::FileIOContext sim_io_context(SimDisk* disk) {
-    return aio::FileIOContext{
-        aio::FileReadFunctor{[disk](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
-            const SimFile& file = file_of(*disk, f);
-            assert_true(rng.end <= file.current.length, "read past the end of a simulated file");
-            os::memory_copy(out, file.current.ptr + rng.start, rng.end - rng.start);
-            co_return;
-        }},
-        aio::FileWriteFunctor{[disk](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
-            SimWrite w{.file_idx = f.u64[0], .offset = rng.start, .bytes = {}, .resize = {}};
-            apply(w.bytes, 0, static_cast<const U8*>(in), rng.end - rng.start);
-            run_op(*disk, SimOp{.is_sync = false, .write = move(w)});
-            co_return;
-        }},
-        aio::FileSyncFunctor{[disk](os::Handle f) -> coroutine::Task<> {
-            run_op(*disk, SimOp{
-                              .is_sync = true, .write = {.file_idx = f.u64[0], .offset = 0, .bytes = {}, .resize = {}}
-            });
-            co_return;
-        }},
-        aio::FileResizeFunctor{[disk](os::Handle f, U64 byte_count) {
-            run_op(*disk, SimOp{
-                              .is_sync = false, .write = {.file_idx = f.u64[0], .offset = 0, .bytes = {}, .resize = byte_count}
-            });
-        }},
-        aio::FileSizeFunctor{[disk](os::Handle f) {
-            return file_of(*disk, f).current.length;
-        }},
-    };
+AutoString8 trace(const SimDisk& disk, const SimHistory& history, U64 at, U64 lines) {
+    constexpr U64 AFTER = 4;
+    AutoString8   out;
+    U64           first = max(at, lines) - lines;
+    U64           last  = min(at + AFTER, history.events.length);
+    if (first > 0) {
+        out += fmt("    ... %llu earlier events\n", first);
+    }
+    for (U64 i = first; i <= last; i++) {
+        if (i == at) {
+            out += String8(">>> here\n");
+        }
+        if (i < history.events.length) {
+            const SimEvent& event = history.events[i];
+            AutoString8     op    = describe(disk, history.ops[event.op]);
+            out += fmt("%7llu %8lld us  %s  %s\n", i, event.at_us, event.completes ? "done " : "start", op.c_str);
+        }
+    }
+    return out;
 }

@@ -101,6 +101,7 @@ export namespace plexdb::aio {
     using FileResizeFunctor = AutoFunctor<void(os::Handle, U64 byte_count)>;
     using FileSizeFunctor   = AutoFunctor<U64(os::Handle)>;
     using DelayFunctor      = AutoFunctor<coroutine::Task<>(U64 microseconds)>;
+    using ClockFunctor      = AutoFunctor<S64()>;
 
     struct FileIOContext {
         FileReadFunctor   read;
@@ -111,6 +112,8 @@ export namespace plexdb::aio {
         // @optional
         // @note one at a time: cancel or await a delay before starting the next
         DelayFunctor delay{};
+        // microseconds on the clock that `delay` waits on
+        ClockFunctor now_us{&os::monotonic_us};
     };
 
     coroutine::Task<> file_read(FileIOContext& ctx, os::Handle file, Rng1U64 rng, void* out);

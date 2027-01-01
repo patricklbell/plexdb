@@ -19,4 +19,8 @@ export {
         ThrowingAsserts& operator=(const ThrowingAsserts&) = delete;
         ~ThrowingAsserts();
     };
+
+    // the message of the assert that threw in the current ThrowingAsserts, or nullptr
+    // @note a job that nobody joins keeps what it threw to itself
+    const char* first_failed_assert();
 }

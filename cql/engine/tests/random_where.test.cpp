@@ -9,7 +9,7 @@ import cql.engine;
 import cql.language.statements;
 import cql.prepared;
 import cql.test.engine_helpers;
-import plexdb.test.sim_io;
+import plexdb.test.random;
 
 using namespace plexdb;
 using namespace cql;

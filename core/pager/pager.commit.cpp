@@ -45,7 +45,7 @@ namespace plexdb::pager {
     // Lets writers answered by the last flush join the open batch. Flushing at once would split
     // clients that wait for each response into two groups, each waiting out the other's flush.
     static coroutine::Task<> wait_for_returning_writers(CommitQueue& commits, const Config& config, Storage& storage) {
-        S64 left = commits.expect_until_us - os::monotonic_us();
+        S64 left = commits.expect_until_us - storage.io->now_us();
         if (!storage.io->delay || left <= 0 || commits.open.tx_count >= commits.expected_tx) {
             co_return;
         }
@@ -86,7 +86,7 @@ namespace plexdb::pager {
 
             co_await wait_for_returning_writers(commits, pager.config, storage);
 
-            S64         started    = os::monotonic_us();
+            S64         started    = storage.io->now_us();
             CommitBatch batch      = move(commits.open);
             commits.open           = CommitBatch{};
             commits.open_first_seq = pager.marks.visible + 1;
@@ -119,7 +119,7 @@ namespace plexdb::pager {
             plugin::stat(stat_commit_batch_pages, length(batch.pages));
             coroutine::wake_all(commits.durable_waiters);
 
-            S64 now                 = os::monotonic_us();
+            S64 now                 = storage.io->now_us();
             commits.expected_tx     = commits.open.tx_count + batch.tx_count;
             commits.expect_until_us = now + (now - started) * S64(pager.config.group_commit_wait_percent) / 100;
 
