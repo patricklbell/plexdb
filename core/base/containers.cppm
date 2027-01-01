@@ -287,7 +287,7 @@ export namespace plexdb {
 
     template<typename T, U64 N>
     T& push_back(CappedArray<T, N>& array, const T& value) {
-        assert_true(array.cap < N, "array is full");
+        assert_true_always(array.cap < N, "array is full");
 
         array.values[array.cap] = value;
         array.cap++;
@@ -296,7 +296,7 @@ export namespace plexdb {
 
     template<typename T, U64 N, typename... Args>
     T& emplace_back(CappedArray<T, N>& array, Args&&... args) {
-        assert_true(array.cap < N, "array is full");
+        assert_true_always(array.cap < N, "array is full");
 
         array.values[array.cap] = T(forward<Args>(args)...);
         array.cap++;
@@ -803,7 +803,7 @@ export namespace plexdb {
     // @note the key must not already be present
     template<typename K, typename V, U64 C>
     V& insert(MapFixedChained<K, V, C>& map, const K& key) {
-        assert_true(map.free_head != map.NONE, "fixed chained map is full");
+        assert_true_always(map.free_head != map.NONE, "fixed chained map is full");
         U32   idx     = map.free_head;
         auto& node    = map.nodes[idx];
         map.free_head = node.next;
@@ -1038,7 +1038,7 @@ export namespace plexdb {
             slot_idx = (slot_idx + 1) % C;
         }
 
-        assert_true(false, "fixed sentinel map is full");
+        assert_true_always(false, "fixed sentinel map is full");
         return map.key_values[0].second;
     }
     template<typename K, typename V, U64 C, K S>

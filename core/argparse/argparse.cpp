@@ -25,7 +25,6 @@ namespace plexdb::argparse {
         str_copy(def.name, MAX_NAME_LEN, name);
         str_copy(def.description, MAX_DESC_LEN, description);
         def.optional = false;
-        assert_true_always(parser.positionals.cap < MAX_POSITIONAL, "argparse: too many positional arguments");
         push_back(parser.positionals, def);
         return parser.positionals.cap - 1;
     }
@@ -35,7 +34,6 @@ namespace plexdb::argparse {
         str_copy(def.name, MAX_NAME_LEN, name);
         str_copy(def.description, MAX_DESC_LEN, description);
         def.optional = true;
-        assert_true_always(parser.positionals.cap < MAX_POSITIONAL, "argparse: too many positional arguments");
         push_back(parser.positionals, def);
         return parser.positionals.cap - 1;
     }
@@ -45,7 +43,6 @@ namespace plexdb::argparse {
         str_copy(def.long_name, MAX_NAME_LEN, long_name);
         str_copy(def.short_name, 8, short_name);
         str_copy(def.description, MAX_DESC_LEN, description);
-        assert_true_always(parser.flags.cap < MAX_FLAGS, "argparse: too many flags");
         push_back(parser.flags, def);
         return parser.flags.cap - 1;
     }
@@ -56,7 +53,6 @@ namespace plexdb::argparse {
         str_copy(def.short_name, 8, short_name);
         str_copy(def.description, MAX_DESC_LEN, description);
         str_copy(def.default_value, MAX_VALUE_LEN, default_value);
-        assert_true_always(parser.options.cap < MAX_OPTIONS, "argparse: too many options");
         push_back(parser.options, def);
         return parser.options.cap - 1;
     }
