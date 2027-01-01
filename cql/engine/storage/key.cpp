@@ -141,4 +141,17 @@ namespace cql::key {
         take_bytes(key, sizeof(S64)); // the token
         return decode_components(tbl, tbl.partition_key_col_indices, key);
     }
+
+    static void fill_slots(DynamicArray<ColumnValue>& values, const DynamicArray<U64>& slots, DynamicArray<ColumnValue> decoded) {
+        for (U64 i = 0; i < decoded.length; i++) {
+            values[slots[i]] = move(decoded[i]);
+        }
+    }
+
+    void fill_key_slots(const schema::Table& tbl, TArrayView<const U8, U16> pk_bytes, TArrayView<const U8, U16> ck_bytes, DynamicArray<ColumnValue>& values) {
+        if (pk_bytes.length > 0) {
+            fill_slots(values, tbl.partition_key_col_indices, decode_partition_key(tbl, pk_bytes));
+        }
+        fill_slots(values, tbl.clustering_key_col_indices, decode_clustering(tbl, ck_bytes));
+    }
 }

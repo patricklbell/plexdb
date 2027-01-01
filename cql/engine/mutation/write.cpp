@@ -49,11 +49,11 @@ namespace cql::engine {
         const schema::Table& tbl, planner::InsertedValues values, bool clustering_row,
         const CellStamp& stamp
     ) {
-        PartitionWrite write{.pk = {}, .key_values = cells::empty_row(tbl.cols.length).values, .deletions = {}, .static_row = {}, .rows = {}};
+        DynamicArray<ColumnValue> key_values = cells::empty_row(tbl.cols.length).values;
         for (U64 ci : tbl.partition_key_col_indices) {
-            write.key_values[ci] = *values[ci];
+            key_values[ci] = *values[ci];
         }
-        write.pk = key::encode_partition_key(tbl, write.key_values);
+        PartitionWrite write{.pk = key::encode_partition_key(tbl, key_values), .deletions = {}, .static_row = {}, .rows = {}};
 
         DynamicArray<U8> ck  = clustering_row ? clustering_key(tbl, values) : DynamicArray<U8>{};
         cells::Row       row = cells::empty_row(tbl.cols.length);
@@ -283,15 +283,6 @@ namespace cql::engine {
     // ========================================================================
     // applying
     // ========================================================================
-    static DynamicArray<ColumnValue> partition_key_values(const schema::Table& tbl, const DynamicArray<U8>& pk) {
-        DynamicArray<ColumnValue> values  = cells::empty_row(tbl.cols.length).values;
-        DynamicArray<ColumnValue> decoded = key::decode_partition_key(tbl, pk);
-        for (U64 i = 0; i < decoded.length; i++) {
-            values[tbl.partition_key_col_indices[i]] = move(decoded[i]);
-        }
-        return values;
-    }
-
     static void delete_range(PartitionWrite& write, const schema::Table& tbl, const KeyBounds& range, cells::Deletion deletion) {
         if (range.is_equality) {
             cells::Row row = cells::empty_row(tbl.cols.length);
@@ -344,7 +335,7 @@ namespace cql::engine {
     ) {
         for (const DynamicArray<U8>& pk : *mutation.locator.partitions) {
             for (const KeyBounds& ck : mutation.locator.clustering) {
-                PartitionWrite write{.pk = pk, .key_values = partition_key_values(*tbl, pk), .deletions = {}, .static_row = {}, .rows = {}};
+                PartitionWrite write{.pk = pk, .deletions = {}, .static_row = {}, .rows = {}};
                 if (type_matches_tag<planner::DeleteRows>(mutation.change)) {
                     delete_range(write, *tbl, ck, stamped_deletion(stamp));
                 } else if (Optional<AutoString8> error = co_await update_row(tx, write, *tbl, ck, get<DynamicArray<planner::ColumnUpdate>>(mutation.change), stamp)) {

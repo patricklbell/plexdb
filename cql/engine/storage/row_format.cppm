@@ -13,7 +13,6 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 // A stored row is, in order:
-//   the partition key's columns, where RowPlace says so
 //   its RowHeader
 //   U64 column count, then a bit per column in U64 words, set for each column stored
 //   each stored column: its elements when multi-cell, otherwise its CellHeader and any value
@@ -44,23 +43,20 @@ export namespace cql::io {
 }
 
 export namespace cql::engine {
-    enum class RowPlace : U8 {
-        RowBlob,         // the partition key comes first when the table has no clustering keys
-        StaticBlob,      // the partition key comes first, and nothing follows it without static cells
-        DeletionsRecord, // no partition key
-    };
-
     // the parts of a stored row, pointing into it
     struct RowParts {
-        ByteReader           key; // the partition key's columns, empty when not stored
         io::RowHeader        header;
         U64                  column_count = 0;
         TArrayView<const U8> mask{nullptr, 0};
         ByteReader           cells; // the stored columns, and whatever comes after the row
     };
 
-    // empty when `stored` ends before the cells start, as the first page of a longer blob may
-    Optional<RowParts> split_row(ByteReader stored, const schema::Table* tbl, RowPlace place);
+    RowParts split_row(ByteReader stored, const schema::Table* tbl);
+    // the most bytes a stored row has before its cells
+    U64 max_bytes_before_cells(const schema::Table* tbl);
+
+    // moves `r` past the header a stored row starts with
+    io::RowHeader take_row_header(ByteReader& r);
 
     // what a reader wants of a column, as bits
     enum SlotUse : U8 {
@@ -90,8 +86,6 @@ export namespace cql::engine {
     // `with_elements`.
     void take_cells(RowParts& parts, const schema::Table* tbl, S64 now_ms, bool with_elements, SlotReads reads, cells::Row& row);
 
-    void put_partition_key(DynamicArray<U8>& out, const schema::Table* tbl, const DynamicArray<ColumnValue>& values);
-
-    // everything after the partition key, with the cells of `row` in the slots `stored` accepts
+    // the row with the cells of `row` in the slots `stored` accepts
     void put_row(DynamicArray<U8>& out, const schema::Table* tbl, const cells::Row& row, const io::RowHeader& header, bool (*stored)(const schema::Table*, U64));
 }

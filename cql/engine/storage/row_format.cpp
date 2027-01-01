@@ -29,15 +29,6 @@ namespace cql::engine {
     // ========================================================================
     // header
     // ========================================================================
-    static U64 header_size(U8 flags) {
-        U64 fields = 0;
-        fields += (flags & io::ROW_EXPIRES) != 0;
-        fields += (flags & io::ROW_HAS_MARKER) != 0;
-        fields += (flags & io::ROW_MARKER_EXPIRES) != 0;
-        fields += (flags & io::ROW_HAS_DELETION) != 0 ? 2 : 0;
-        return sizeof(U8) + fields * sizeof(S64);
-    }
-
     static void put_header(DynamicArray<U8>& out, const io::RowHeader& h) {
         put(out, h.flags);
         if ((h.flags & io::ROW_EXPIRES) != 0) {
@@ -54,7 +45,7 @@ namespace cql::engine {
         }
     }
 
-    static io::RowHeader take_header(ByteReader& r) {
+    io::RowHeader take_row_header(ByteReader& r) {
         io::RowHeader h{.flags = take<U8>(r), .expiry_ms = 0, .marker = {}, .deletion = {}};
         if ((h.flags & io::ROW_EXPIRES) != 0) {
             h.expiry_ms = take<S64>(r);
@@ -86,34 +77,20 @@ namespace cql::engine {
     // ========================================================================
     // read
     // ========================================================================
-    Optional<RowParts> split_row(ByteReader stored, const schema::Table* tbl, RowPlace place) {
+    RowParts split_row(ByteReader stored, const schema::Table* tbl) {
         RowParts parts;
-        bool     has_key = place == RowPlace::StaticBlob || (place == RowPlace::RowBlob && !schema::has_clustering_keys(*tbl));
-        if (has_key) {
-            parts.key = stored;
-            for (U64 slot : tbl->partition_key_col_indices) {
-                if (!codec::try_take_stored(stored, tbl->cols[slot].type)) {
-                    return {};
-                }
-            }
-            parts.key.end = stored.ptr;
-        }
-        if (place == RowPlace::StaticBlob && remaining(stored) == 0) {
-            return parts;
-        }
-        if (remaining(stored) == 0 || remaining(stored) < header_size(*stored.ptr) + sizeof(U64)) {
-            return {};
-        }
-        parts.header       = take_header(stored);
+        parts.header       = take_row_header(stored);
         parts.column_count = take<U64>(stored);
         // @note a row stores only the columns the table had when it was written
         assert_true_always(parts.column_count <= tbl->cols.length, "a stored row has more columns than its table");
-        if (remaining(stored) < mask_size(parts.column_count)) {
-            return {};
-        }
         parts.mask  = take_bytes(stored, mask_size(parts.column_count));
         parts.cells = stored;
         return parts;
+    }
+
+    U64 max_bytes_before_cells(const schema::Table* tbl) {
+        constexpr U64 MAX_HEADER_BYTES = sizeof(U8) + 3 * sizeof(S64) + sizeof(cells::Deletion);
+        return MAX_HEADER_BYTES + sizeof(U64) + mask_size(tbl->cols.length);
     }
 
     static U8 uses_of(SlotReads reads, U64 slot) {
@@ -202,13 +179,6 @@ namespace cql::engine {
     // ========================================================================
     // write
     // ========================================================================
-    void put_partition_key(DynamicArray<U8>& out, const schema::Table* tbl, const DynamicArray<ColumnValue>& values) {
-        for (U64 slot : tbl->partition_key_col_indices) {
-            assert_true(slot < values.length && !type_matches_tag<Null>(values[slot]), "a stored partition key needs all its columns");
-            io::write_column_value(out, values[slot], tbl->cols[slot].type);
-        }
-    }
-
     static void put_cell(DynamicArray<U8>& out, cells::CellHeader cell, const ColumnValue& value, const type::Type& type) {
         bool is_empty = !cells::is_tombstone(cell) && type_matches_tag<Empty>(value);
         cell.flags    = U8((cell.flags & ~cells::CELL_EMPTY) | (is_empty ? cells::CELL_EMPTY : 0));

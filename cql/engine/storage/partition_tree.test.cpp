@@ -9,6 +9,7 @@
 import plexdb.base;
 import plexdb.btree;
 import plexdb.btree.types;
+import plexdb.coroutine;
 import plexdb.dynamic.containers;
 import plexdb.os;
 import plexdb.pager;
@@ -19,6 +20,7 @@ import cql.engine.schema;
 import cql.engine.storage.clustering_compare;
 import cql.engine.storage.key;
 import cql.engine.storage.partition_tree;
+import cql.engine.storage.records;
 import cql.language.types;
 import cql.language.statements;
 
@@ -39,6 +41,19 @@ namespace {
         os::memory_copy(key.ptr + at, component.ptr, component.length);
         return key;
     }
+}
+
+static DynamicArray<U8> to_array(const std::string& bytes) {
+    DynamicArray<U8> out;
+    resize(out, U64(bytes.size()));
+    os::memory_copy(out.ptr, bytes.data(), bytes.size());
+    return out;
+}
+
+static coroutine::Task<bool> holds(pager::ReadHandle tx, engine::StoredRecord stored, std::string expected) {
+    DynamicArray<U8>     buffer;
+    TArrayView<const U8> bytes = co_await engine::load_record(tx, stored, buffer);
+    co_return bytes.length == expected.size() && os::memory_compare(bytes.ptr, expected.data(), bytes.length) == 0;
 }
 
 PAGER_TEST_CASE("partitions sharing tokens match a map", "[cql.partition_tree]") {
@@ -65,8 +80,8 @@ PAGER_TEST_CASE("partitions sharing tokens match a map", "[cql.partition_tree]")
     partition_tree::Tree<pager::WriteHandle> tree{tx.handle, page, btree::FixedKeyPolicy<schema::PartitionKey>{}, btree::VarlenValuePolicy{}};
 
     using Key = std::pair<S64, std::string>;
-    std::map<Key, U64> oracle;
-    auto               random_key = [&] {
+    std::map<Key, std::string> oracle;
+    auto                       random_key = [&] {
         S64 token  = S64(below(5)) - 2;
         U64 length = below(10) == 0 ? 900 + below(6000) : 1 + below(3);
         return Key{token, std::string(length - 1, 'k') + char('a' + below(8))};
@@ -75,26 +90,28 @@ PAGER_TEST_CASE("partitions sharing tokens match a map", "[cql.partition_tree]")
         Key              key   = random_key();
         DynamicArray<U8> bytes = key_of(key.first, key.second);
         if (below(3) != 0) {
-            co_await partition_tree::put(tree, tbl, bytes, U64(step));
-            oracle[key] = U64(step);
+            // short, around the longest a leaf holds, or longer than a page
+            U64 lengths[] = {below(50), 950 + below(60), below(9000)};
+            oracle[key]   = std::string(lengths[below(3)], char('0' + step % 10));
+            co_await partition_tree::put(tree, tbl, bytes, to_array(oracle[key]));
         } else {
-            bool removed = co_await partition_tree::remove<U64>(tree, tbl, bytes);
+            bool removed = co_await partition_tree::remove(tree, tbl, bytes);
             REQUIRE(removed == (oracle.erase(key) == 1));
         }
     }
     REQUIRE(co_await btree::size(tree) == oracle.size());
 
-    auto it = co_await btree::begin<U64>(tree);
+    auto it = co_await btree::begin<engine::KeyView>(tree);
     for (const auto& [key, value] : oracle) {
-        REQUIRE(it != btree::end<U64>(tree));
+        REQUIRE(it != btree::end<engine::KeyView>(tree));
         REQUIRE(partition_tree::key_of(it) == key_of(key.first, key.second));
-        REQUIRE(partition_tree::entry_of(it) == value);
+        REQUIRE(co_await holds(tx.handle, partition_tree::stored_record(*it), value));
         co_await it.advance();
     }
-    REQUIRE(it == btree::end<U64>(tree));
+    REQUIRE(it == btree::end<engine::KeyView>(tree));
 
     auto check_at = [&](const auto& it, auto expected) {
-        REQUIRE((it == btree::end<U64>(tree)) == (expected == oracle.end()));
+        REQUIRE((it == btree::end<engine::KeyView>(tree)) == (expected == oracle.end()));
         if (expected != oracle.end()) {
             REQUIRE(partition_tree::key_of(it) == key_of(expected->first.first, expected->first.second));
         }
@@ -102,17 +119,18 @@ PAGER_TEST_CASE("partitions sharing tokens match a map", "[cql.partition_tree]")
     for (int i = 0; i < 300; i++) {
         Key              key   = random_key();
         DynamicArray<U8> bytes = key_of(key.first, key.second);
-        auto             found = co_await partition_tree::find<U64>(tree, tbl, bytes);
-        REQUIRE(found.has_value() == oracle.contains(key));
-        if (found) {
-            REQUIRE(*found == oracle.at(key));
+        UniquePtr<U8>    overflow;
+        auto             found = co_await partition_tree::find(tree, tbl, bytes, overflow);
+        REQUIRE((found.length > 0) == oracle.contains(key));
+        if (found.length > 0) {
+            REQUIRE(co_await holds(tx.handle, found, oracle.at(key)));
         }
-        check_at(co_await partition_tree::seek<U64, SearchStrategy::RequireEquality>(tree, tbl, bytes), oracle.find(key));
-        check_at(co_await partition_tree::seek<U64, SearchStrategy::FirstGreaterEqual>(tree, tbl, bytes), oracle.lower_bound(key));
-        check_at(co_await partition_tree::seek<U64, SearchStrategy::FirstGreater>(tree, tbl, bytes), oracle.upper_bound(key));
+        check_at(co_await partition_tree::seek<SearchStrategy::RequireEquality>(tree, tbl, bytes), oracle.find(key));
+        check_at(co_await partition_tree::seek<SearchStrategy::FirstGreaterEqual>(tree, tbl, bytes), oracle.lower_bound(key));
+        check_at(co_await partition_tree::seek<SearchStrategy::FirstGreater>(tree, tbl, bytes), oracle.upper_bound(key));
     }
     // a token without columns is before every key with that token
-    check_at(co_await partition_tree::seek<U64, SearchStrategy::FirstGreaterEqual>(tree, tbl, key::encode_token_prefix(1)), oracle.lower_bound({1, ""}));
+    check_at(co_await partition_tree::seek<SearchStrategy::FirstGreaterEqual>(tree, tbl, key::encode_token_prefix(1)), oracle.lower_bound({1, ""}));
 
     co_await pager::commit(move(tx));
     co_await close_test_pager(pager);

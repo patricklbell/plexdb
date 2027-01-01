@@ -19,7 +19,8 @@ import plexdb.btree.node;
 
 export namespace plexdb::btree {
     // ========================================================================
-    // Iterator<BT, T> — T is the value type returned by operator*
+    // Iterator<BT, T> — T is the value type returned by operator*, or a byte view of the
+    // value, valid until the iterator moves or its transaction ends
     // ========================================================================
     template<BTree BT, typename T>
     struct Iterator {
@@ -42,10 +43,14 @@ export namespace plexdb::btree {
 
         T operator*() const {
             auto v = iterator_value(impl);
-            assert_true_always(v.length == sizeof(T), "the value does not have the size of T");
-            T val;
-            os::memory_copy(&val, v.ptr, sizeof(T));
-            return val;
+            if constexpr (SameAs<T, TArrayView<const U8, U16>>) {
+                return v;
+            } else {
+                assert_true_always(v.length == sizeof(T), "the value does not have the size of T");
+                T val;
+                os::memory_copy(&val, v.ptr, sizeof(T));
+                return val;
+            }
         }
 
         BTreeKeyType<BT> key() const {
@@ -65,6 +70,7 @@ export namespace plexdb::btree {
     // ========================================================================
     // Raw byte interface — key is BTreeKeyType<BT>, value is a byte view
     // ========================================================================
+    // adds an entry, or replaces the value of the one whose key compares equal
     template<BTree BT>
     coroutine::Task<void> insert(BT& t, BTreeKeyType<BT> key, TArrayView<const U8, U16> value) {
         co_await insert_impl(t, key, value);
@@ -81,6 +87,19 @@ export namespace plexdb::btree {
     template<BTree BT>
     coroutine::Task<bool> find(BT& t, BTreeKeyType<BT> key, U8* out_value, U16 max_size, U16* out_size = nullptr) {
         co_return co_await find_impl(t, key, out_value, max_size, out_size);
+    }
+
+    // The value where its leaf holds it, or read into `overflow` when it is in overflow pages.
+    // @note valid until the tree is next written or the transaction ends
+    template<BTree BT>
+    coroutine::Task<Optional<TArrayView<const U8, U16>>> find_view(BT& t, BTreeKeyType<BT> key, UniquePtr<U8>& overflow) {
+        return find_view_impl(t, key, overflow);
+    }
+
+    // the longest value a leaf holds without overflow pages
+    template<BTree BT>
+    U16 max_leaf_value_bytes(const BT& t) {
+        return cell_limits(node_size(t), key_policy(t), value_policy(t)).value;
     }
 
     // ========================================================================

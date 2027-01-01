@@ -10,8 +10,8 @@ import plexdb.btree.policy;
 export namespace plexdb::btree {
     template<KeyPolicy KP, ValuePolicy VP>
     struct IteratorImpl {
-        UniquePtr<U8>            leaf_buf{};     // owned copy of current leaf page; null = end
-        const Node*              leaf = nullptr; // points into leaf_buf.ptr
+        const Node*              leaf = nullptr; // the current leaf, or `leaf_buf` when the tree can change; null = end
+        UniquePtr<U8>            leaf_buf{};
         UniquePtr<U8>            overflow_key{}; // of the current entry, null when stored in the leaf
         UniquePtr<U8>            overflow_value{};
         NodeRef                  ref       = 0;
@@ -23,8 +23,8 @@ export namespace plexdb::btree {
         IteratorImpl() = default;
 
         IteratorImpl(IteratorImpl&& o) noexcept
-            : leaf_buf(plexdb::move(o.leaf_buf))
-            , leaf(o.leaf)
+            : leaf(o.leaf)
+            , leaf_buf(plexdb::move(o.leaf_buf))
             , overflow_key(plexdb::move(o.overflow_key))
             , overflow_value(plexdb::move(o.overflow_value))
             , ref(o.ref)

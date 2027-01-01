@@ -373,10 +373,6 @@ namespace cql::schema::store {
         }
     }
 
-    static coroutine::Task<U64> create_partition_btree(pager::WriteHandle tx) {
-        co_return co_await btree::create_paged(tx, btree::FixedKeyPolicy<PartitionKey>{}, btree::VarlenValuePolicy{});
-    }
-
     coroutine::Task<void> open(pager::WriteHandle tx) {
         co_await directory::ensure(tx);
         U64           hash         = builtin_hash();
@@ -898,11 +894,7 @@ namespace cql::schema::store {
         const Table& index_info = builtin_table(schema, spec::system::IndexInfo::TABLE);
         const Table& storage    = builtin_table(schema, ss::plexdb_storage::TABLE);
 
-        DynamicArray<clustering_compare::ClusteringColumnSpec> key_specs = make_index_key_specs(table, col_idx, kind);
-        U64                                                    page      = co_await btree::create_paged(
-            tx, ClusteringKeyPolicy{clustering_compare::ClusteringKeyComparator{{key_specs.ptr, key_specs.length}}}, btree::FixedValuePolicy<sizeof(IndexEntry)>{}
-        );
-        co_await put_storage_page(tx, storage, keyspace, table.name, STORAGE_INDEX, name, page);
+        co_await put_storage_page(tx, storage, keyspace, table.name, STORAGE_INDEX, name, co_await create_record_btree(tx));
 
         Row           row         = key_of(indexes, keyspace, String8(table.name), name);
         AutoString8   target      = index_target(table, col_idx, kind);

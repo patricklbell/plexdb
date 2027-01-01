@@ -5,6 +5,7 @@ module cql.engine.storage.row_iterator;
 
 import plexdb.base;
 import plexdb.coroutine;
+import plexdb.os;
 import plexdb.pager;
 import plexdb.btree;
 import plexdb.btree.types;
@@ -14,6 +15,13 @@ import cql.engine.storage.clustering_compare;
 import cql.engine.storage.key;
 import cql.engine.storage.partition_tree;
 import cql.engine.schema;
+
+namespace cql::engine {
+    // @note the page comes first in the record
+    coroutine::Task<U64> clustering_page(pager::ReadHandle tx, StoredRecord partition) {
+        co_return os::memory_cast<U64>((co_await load_record_head(tx, partition)).ptr);
+    }
+}
 
 namespace cql {
     // iterators moved along with their trees must point at the destination's copies
@@ -71,21 +79,25 @@ namespace cql {
         return it.clustering_it.key();
     }
 
-    engine::RowLocation row_location(const RowIterator& it) {
-        schema::PartitionEntry entry = engine::partition_tree::entry_of(it.partition_it);
+    engine::RowSource row_source(const RowIterator& it) {
+        namespace partition_tree     = engine::partition_tree;
+        engine::KeyView      value   = *it.partition_it;
+        engine::KeyView      columns = partition_tree::stored_columns(value);
+        engine::StoredRecord record  = partition_tree::stored_record(value);
         if (!schema::has_clustering_keys(*it.table)) {
-            return {.row_page = entry.data_page};
+            return {.partition_columns = columns, .row = record};
         }
-        return {
-            .row_page    = it.static_only_row ? 0 : *it.clustering_it,
-            .static_page = entry.static_page,
-            .clustering  = clustering_key(it),
-        };
+        engine::RowSource source{.partition_columns = columns, .partition = record};
+        if (!it.static_only_row) {
+            source.clustering_key = it.clustering_it.key();
+            source.row            = *it.clustering_it;
+        }
+        return source;
     }
 
     static coroutine::Task<void> leave_partition(RowIterator& it) {
         if (it.single_partition) {
-            it.partition_it = btree::end<schema::PartitionEntry>(it.partition_btree);
+            it.partition_it = btree::end<engine::KeyView>(it.partition_btree);
         } else {
             co_await it.partition_it.advance();
         }
@@ -96,55 +108,55 @@ namespace cql {
     }
 
     static void leave_range(RowIterator& it) {
-        it.clustering_it     = btree::end<U64>(it.clustering_btree);
-        it.clustering_end_it = btree::end<U64>(it.clustering_btree);
+        it.clustering_it     = btree::end<engine::StoredRecord>(it.clustering_btree);
+        it.clustering_end_it = btree::end<engine::StoredRecord>(it.clustering_btree);
     }
 
     static coroutine::Task<void> enter_range(RowIterator& it) {
         using btree::SearchStrategy;
         const engine::KeyBounds& range = current_range(it);
-        ClusteringBTree&         tree  = it.clustering_btree;
+        RecordBTree&             tree  = it.clustering_btree;
         if (range.is_equality) {
-            it.clustering_it     = co_await btree::find_it<U64, SearchStrategy::RequireEquality>(tree, range.begin);
-            it.clustering_end_it = btree::end<U64>(tree);
+            it.clustering_it     = co_await btree::find_it<engine::StoredRecord, SearchStrategy::RequireEquality>(tree, range.begin);
+            it.clustering_end_it = btree::end<engine::StoredRecord>(tree);
             co_return;
         }
         if (it.reverse_clustering) {
             if (!range.has_end) {
-                it.clustering_it = co_await btree::rbegin<U64>(tree);
+                it.clustering_it = co_await btree::rbegin<engine::StoredRecord>(tree);
             } else if (range.end_inclusive) {
-                it.clustering_it = co_await btree::find_it<U64, SearchStrategy::LastLessEqual>(tree, range.end);
+                it.clustering_it = co_await btree::find_it<engine::StoredRecord, SearchStrategy::LastLessEqual>(tree, range.end);
             } else {
-                it.clustering_it = co_await btree::find_it<U64, SearchStrategy::LastLess>(tree, range.end);
+                it.clustering_it = co_await btree::find_it<engine::StoredRecord, SearchStrategy::LastLess>(tree, range.end);
             }
             if (!range.has_begin) {
-                it.clustering_end_it = btree::rend<U64>(tree);
+                it.clustering_end_it = btree::rend<engine::StoredRecord>(tree);
             } else if (range.begin_inclusive) {
-                it.clustering_end_it = co_await btree::find_it<U64, SearchStrategy::LastLess>(tree, range.begin);
+                it.clustering_end_it = co_await btree::find_it<engine::StoredRecord, SearchStrategy::LastLess>(tree, range.begin);
             } else {
-                it.clustering_end_it = co_await btree::find_it<U64, SearchStrategy::LastLessEqual>(tree, range.begin);
+                it.clustering_end_it = co_await btree::find_it<engine::StoredRecord, SearchStrategy::LastLessEqual>(tree, range.begin);
             }
             it.clustering_it.reverse     = true;
             it.clustering_end_it.reverse = true;
         } else {
             if (!range.has_begin) {
-                it.clustering_it = co_await btree::begin<U64>(tree);
+                it.clustering_it = co_await btree::begin<engine::StoredRecord>(tree);
             } else if (range.begin_inclusive) {
-                it.clustering_it = co_await btree::find_it<U64, SearchStrategy::FirstGreaterEqual>(tree, range.begin);
+                it.clustering_it = co_await btree::find_it<engine::StoredRecord, SearchStrategy::FirstGreaterEqual>(tree, range.begin);
             } else {
-                it.clustering_it = co_await btree::find_it<U64, SearchStrategy::FirstGreater>(tree, range.begin);
+                it.clustering_it = co_await btree::find_it<engine::StoredRecord, SearchStrategy::FirstGreater>(tree, range.begin);
             }
             if (!range.has_end) {
-                it.clustering_end_it = btree::end<U64>(tree);
+                it.clustering_end_it = btree::end<engine::StoredRecord>(tree);
             } else if (range.end_inclusive) {
-                it.clustering_end_it = co_await btree::find_it<U64, SearchStrategy::FirstGreater>(tree, range.end);
+                it.clustering_end_it = co_await btree::find_it<engine::StoredRecord, SearchStrategy::FirstGreater>(tree, range.end);
             } else {
-                it.clustering_end_it = co_await btree::find_it<U64, SearchStrategy::FirstGreaterEqual>(tree, range.end);
+                it.clustering_end_it = co_await btree::find_it<engine::StoredRecord, SearchStrategy::FirstGreaterEqual>(tree, range.end);
             }
         }
         // bounds that cross select nothing, though the start then lies past the end
         const clustering_compare::ClusteringKeyComparator compare = schema::make_clustering_key_policy(*it.table).comparator;
-        if (it.clustering_it == btree::end<U64>(tree) || !engine::within(range, it.clustering_it.key(), compare)) {
+        if (it.clustering_it == btree::end<engine::StoredRecord>(tree) || !engine::within(range, it.clustering_it.key(), compare)) {
             leave_range(it);
         }
     }
@@ -163,18 +175,15 @@ namespace cql {
             co_return;
         }
         while (it != stop) {
-            const schema::PartitionEntry entry = engine::partition_tree::entry_of(it.partition_it);
-            it.clustering_btree                = ClusteringBTree{
-                it.tx, entry.data_page, schema::make_clustering_key_policy(*it.table), btree::FixedValuePolicy<sizeof(U64)>{}
-            };
-            it.ranges_done     = 0;
-            it.static_only_row = false;
+            it.clustering_btree = schema::clustering_btree(*it.table, it.tx, co_await engine::clustering_page(it.tx, engine::partition_tree::stored_record(*it.partition_it)));
+            it.ranges_done      = 0;
+            it.static_only_row  = false;
             co_await enter_next_range(it);
             if (it.clustering_it != it.clustering_end_it) {
                 co_return;
             }
             // @note a static row has no clustering key, so no restriction of the key selects it
-            if (it.ranges.length == 1 && !engine::is_bounded(it.ranges[0]) && entry.static_page != 0) {
+            if (it.ranges.length == 1 && !engine::is_bounded(it.ranges[0])) {
                 it.static_only_row = true;
                 co_return;
             }
@@ -211,7 +220,7 @@ namespace cql {
         it.tx              = tx;
         it.partition_btree = schema::partition_btree(*table, tx);
         it.table           = table;
-        it.partition_it    = btree::end<schema::PartitionEntry>(it.partition_btree);
+        it.partition_it    = btree::end<engine::KeyView>(it.partition_btree);
         return it;
     }
 }

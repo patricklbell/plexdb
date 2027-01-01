@@ -163,6 +163,14 @@ namespace plexdb::pager {
     // ========================================================================
     // page accesses
     // ========================================================================
+    bool is_snapshot(ReadHandle tx) {
+        return tx.slot != WRITER_SLOT;
+    }
+
+    bool is_snapshot(WriteHandle) {
+        return false;
+    }
+
     coroutine::Task<const U8*> rpage(WriteHandle tx, U64 idx) {
         check_writer(tx);
         Pager& pager = *tx.pager;

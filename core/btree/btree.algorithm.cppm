@@ -244,6 +244,23 @@ export namespace plexdb::btree {
         co_return true;
     }
 
+    template<BTree BT>
+    coroutine::Task<Optional<TArrayView<const U8, U16>>> find_view_impl(BT& t, BTreeKeyType<BT> key, UniquePtr<U8>& overflow) {
+        ZoneScopedN("btree::find_view");
+        Position at = co_await find_key(t, key);
+        if (!at.found) {
+            co_return Optional<TArrayView<const U8, U16>>{};
+        }
+        auto page = leaf_page(co_await read_node(t, at.leaf), node_size(t), key_policy(t), value_policy(t));
+        Cell cell = cell_at(page, at.idx);
+        if (has_overflow_value(page, cell)) {
+            overflow = UniquePtr<U8>{os::allocate(cell.value_length), cell.value_length};
+            co_await read_overflow(t, os::memory_cast<NodeRef>(cell.value), overflow.ptr, cell.value_length);
+            co_return TArrayView<const U8, U16>{overflow.ptr, cell.value_length};
+        }
+        co_return TArrayView<const U8, U16>{cell.value, cell.value_length};
+    }
+
     // @note compiled out unless PLEXDB_DEBUG, and skips keys in overflow pages
     template<KeyPolicy KP, ValuePolicy VP>
     void assert_sorted(const Node* node, U32 ns, KP kp, VP vp, bool is_leaf) {
@@ -420,6 +437,8 @@ export namespace plexdb::btree {
 
         Path     path;
         Position at = co_await find_key(t, key, &path);
+        // @note keys that compare equal can differ in bytes, and the one that is stored stays
+        UniquePtr<U8> stored_key{};
         if (at.found) {
             auto page = leaf_page(co_await update_node(t, at.leaf), ns, kp, vp);
             Cell cell = cell_at(page, at.idx);
@@ -427,7 +446,15 @@ export namespace plexdb::btree {
                 co_await overwrite_value(t, at.leaf, at.idx, value);
                 co_return false;
             }
-            co_await free_cell(t, page, cell);
+            if constexpr (!KP::is_fixed_size) {
+                U16 stored_bytes = has_overflow_key(page, cell) ? U16(sizeof(NodeRef)) : cell.key_length;
+                stored_key       = UniquePtr<U8>{os::allocate(stored_bytes), stored_bytes};
+                os::memory_copy(stored_key.ptr, cell.key, stored_bytes);
+                key_length = cell.key_length;
+            }
+            if (has_overflow_value(page, cell)) {
+                co_await free_overflow(t, os::memory_cast<NodeRef>(cell.value));
+            }
             remove(page, at.idx);
         }
 
@@ -447,7 +474,9 @@ export namespace plexdb::btree {
         NodeRef value_ref = 0;
         if constexpr (!KP::is_fixed_size || !BTreeVP<BT>::is_fixed_size) {
             CellLimits limits = cell_limits(ns, kp, vp);
-            if (key_length > limits.key) {
+            if (stored_key.ptr != nullptr) {
+                cell.key = stored_key.ptr;
+            } else if (key_length > limits.key) {
                 key_ref  = co_await write_overflow(t, {cell.key, key_length});
                 cell.key = reinterpret_cast<const U8*>(&key_ref);
             }
@@ -732,17 +761,22 @@ export namespace plexdb::btree {
         return !has_overflow_key(page, cell) && !has_overflow_value(page, cell);
     }
 
+    // @profile only a tree that can change needs its leaf copied
     template<BTree BT>
-    void copy_leaf(BT& t, IteratorOf<BT>& it, NodeRef ref, const Node* node) {
+    void enter_leaf(BT& t, IteratorOf<BT>& it, NodeRef ref, const Node* node) {
+        it.ref       = ref;
+        it.node_size = node_size(t);
+        it.kp        = key_policy(t);
+        it.vp        = value_policy(t);
+        it.leaf      = node;
+        if (has_immutable_nodes(t)) {
+            return;
+        }
         if (it.leaf_buf.ptr == nullptr) {
-            it.node_size = node_size(t);
-            it.leaf_buf  = UniquePtr<U8>{os::allocate(it.node_size), it.node_size};
-            it.leaf      = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
-            it.kp        = key_policy(t);
-            it.vp        = value_policy(t);
+            it.leaf_buf = UniquePtr<U8>{os::allocate(it.node_size), it.node_size};
         }
         os::memory_copy(it.leaf_buf.ptr, node, it.node_size);
-        it.ref = ref;
+        it.leaf = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
     }
 
     // moves to the first entry of the leaf `ref`, or to the end when there is none
@@ -753,7 +787,7 @@ export namespace plexdb::btree {
             reset(it);
             co_return;
         }
-        copy_leaf(t, it, ref, node);
+        enter_leaf(t, it, ref, node);
         if (!set_position(it, 0)) {
             co_await load_overflow(t, it);
         }
@@ -766,7 +800,7 @@ export namespace plexdb::btree {
             reset(it);
             co_return;
         }
-        copy_leaf(t, it, ref, node);
+        enter_leaf(t, it, ref, node);
         if (!set_position(it, static_cast<CountType>(it.leaf->key_count - 1))) {
             co_await load_overflow(t, it);
         }
@@ -849,7 +883,7 @@ export namespace plexdb::btree {
         } else if (!is_last && idx == node->key_count) {
             co_await enter_leaf_start(t, it, node->next);
         } else {
-            copy_leaf(t, it, ref, node);
+            enter_leaf(t, it, ref, node);
             if (!set_position(it, static_cast<CountType>(is_last ? idx - 1 : idx))) {
                 co_await load_overflow(t, it);
             }

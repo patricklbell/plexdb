@@ -73,15 +73,8 @@ namespace cql::engine {
     static DynamicArray<ColumnValue> values_with_keys(
         const schema::Table& tbl, cells::Row row, const DynamicArray<U8>& pk, const DynamicArray<U8>& ck
     ) {
-        DynamicArray<ColumnValue> values    = move(row.values);
-        DynamicArray<ColumnValue> pk_values = key::decode_partition_key(tbl, pk);
-        DynamicArray<ColumnValue> ck_values = ck.length > 0 ? key::decode_clustering(tbl, ck) : DynamicArray<ColumnValue>{};
-        for (U64 i = 0; i < pk_values.length; i++) {
-            values[tbl.partition_key_col_indices[i]] = move(pk_values[i]);
-        }
-        for (U64 i = 0; i < ck_values.length; i++) {
-            values[tbl.clustering_key_col_indices[i]] = move(ck_values[i]);
-        }
+        DynamicArray<ColumnValue> values = move(row.values);
+        key::fill_key_slots(tbl, pk, ck, values);
         return values;
     }
 

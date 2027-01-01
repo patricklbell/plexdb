@@ -536,3 +536,34 @@ PAGER_TEST_CASE("reading a value as a type of another size asserts", "[plexdb.bt
     REQUIRE(*co_await tfind<U32>(t, 1) == 7);
     REQUIRE(co_await asserts([&] { return tfind<U64>(t, 1); }));
 }
+
+namespace {
+    // orders by length alone, so keys with different bytes can compare equal
+    struct ByLength {
+        Ordering operator()(TArrayView<const U8, U16> a, TArrayView<const U8, U16> b) const noexcept {
+            return Ordering(S8(a.length > b.length) - S8(a.length < b.length));
+        }
+    };
+}
+
+PAGER_TEST_CASE("a replaced value keeps the key that was stored", "[plexdb.btree.in-memory]") {
+    // in the leaf, and in overflow pages
+    U16 key_length   = GENERATE(U16(5), U16(300));
+    U16 value_length = GENERATE(U16(8), U16(3), U16(300));
+    CAPTURE(key_length, value_length);
+    BTreeInMemory             t(VarlenKeyPolicy<ByLength>{}, VarlenValuePolicy{}, 512u);
+    std::vector<U8>           first(key_length, 'a');
+    std::vector<U8>           second(key_length, 'b');
+    std::vector<U8>           value(value_length, 'v');
+    TArrayView<const U8, U16> old_value{first.data(), 5};
+
+    co_await insert(t, {first.data(), key_length}, old_value);
+    co_await insert(t, {second.data(), key_length}, {value.data(), value_length});
+    REQUIRE(co_await size(t) == 1);
+    auto it = co_await begin<TArrayView<const U8, U16>>(t);
+    REQUIRE(it.key().length == key_length);
+    CHECK(os::memory_compare(it.key().ptr, first.data(), key_length) == 0);
+    REQUIRE((*it).length == value_length);
+    CHECK(os::memory_compare((*it).ptr, value.data(), value_length) == 0);
+    REQUIRE(co_await remove(t, {second.data(), key_length}));
+}

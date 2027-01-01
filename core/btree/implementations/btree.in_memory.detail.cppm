@@ -40,6 +40,10 @@ export namespace plexdb::btree {
         return b.node_bytes;
     }
     template<KeyPolicy KP, ValuePolicy VP>
+    bool has_immutable_nodes(const BTreeInMemory<KP, VP>&) noexcept {
+        return false;
+    }
+    template<KeyPolicy KP, ValuePolicy VP>
     coroutine::Task<const Header*> read_header(BTreeInMemory<KP, VP>& b) {
         return coroutine::finished_task<const Header*>(&b.header);
     }
