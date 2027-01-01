@@ -12,7 +12,9 @@ import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
 import cql.column_types;
+import cql.language.codec;
 import cql.language.column_value;
+import cql.language.types;
 import cql.parsers;
 
 using namespace cql::column_types;
@@ -27,11 +29,19 @@ namespace cql::test {
         }
     }
 
-    static void collect_row(void* context, TArrayView<const ColumnValue> values) {
+    static void collect_row(void* context, TArrayView<const engine::ResultValue> values) {
         auto&                     rows = *static_cast<CollectedRows*>(context);
         DynamicArray<AutoString8> texts;
         for (U64 i = 0; i < values.length; i++) {
-            push_back(texts, to_str(values[i], rows.columns[i].type));
+            const type::Type& type  = rows.columns[i].type;
+            ColumnValue       value = engine::value_of(values[i], type);
+            if (values[i].value == nullptr) {
+                DynamicArray<U8> sent, encoded;
+                codec::append_value(sent, values[i].body);
+                codec::append_value(encoded, value, type);
+                CHECK(sent == encoded);
+            }
+            push_back(texts, to_str(value, type));
         }
         push_back(rows.rows, join(texts, ", "));
     }
@@ -46,7 +56,7 @@ namespace cql::test {
 
     static void ignore_begin(void*, const engine::ResultSpec&) {
     }
-    static void ignore_row(void*, TArrayView<const ColumnValue>) {
+    static void ignore_row(void*, TArrayView<const engine::ResultValue>) {
     }
     static void ignore_warning(void*, String8) {
     }

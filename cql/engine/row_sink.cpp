@@ -1,6 +1,9 @@
 module cql.engine.row_sink;
 
+import plexdb.dynamic.containers;
 import xxhash;
+
+import cql.language.codec;
 
 namespace cql::engine {
     U64 result_metadata_id(const ResultSpec& spec) {
@@ -17,5 +20,18 @@ namespace cql::engine {
             h.add(type.c_str, type.length);
         }
         return h.hash();
+    }
+
+    ColumnValue value_of(const ResultValue& result, const type::Type& type) {
+        return result.value != nullptr ? *result.value : codec::decode_body(result.body.ptr, result.body.length, type);
+    }
+
+    void send_row(const RowSink& sink, TArrayView<const ColumnValue> values) {
+        DynamicArray<ResultValue> results;
+        reserve(results, values.length);
+        for (const ColumnValue& value : values) {
+            push_back(results, ResultValue{.value = &value});
+        }
+        sink.row(sink.context, {results.ptr, results.length});
     }
 }

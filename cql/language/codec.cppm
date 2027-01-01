@@ -59,6 +59,8 @@ export namespace cql::codec {
     void append_stored(DynamicArray<U8>& out, const ColumnValue& v, const type::Type& t);
     // a native [bytes] value: an [int] length, -1 for null, then the body
     void append_value(DynamicArray<U8>& out, const ColumnValue& v, const type::Type& t);
+    // the same from its body
+    void append_value(DynamicArray<U8>& out, TArrayView<const U8> body);
 
     // reads the [bytes] value at `p`, which ends by `end`, and moves `p` past it
     // @note asserts on a malformed value
@@ -71,6 +73,7 @@ export namespace cql::codec {
     // the stored value `r` starts with; the first is empty, and takes nothing, when `r` ends before it does
     Optional<TArrayView<const U8>> try_take_stored(ByteReader& r, const type::Type& t);
     TArrayView<const U8>           take_stored(ByteReader& r, const type::Type& t);
+    TArrayView<const U8>           stored_body(TArrayView<const U8> stored, const type::Type& t);
 
     // @note asserts on a malformed body; validate untrusted bytes first
     ColumnValue decode_body(const U8* p, U64 len, type::Basic b);

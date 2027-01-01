@@ -293,7 +293,7 @@ namespace cql::engine {
         DynamicArray<ColumnValue> values;
         push_back(values, ColumnValue{U8(applied)});
         if (rows.length == 0) {
-            sink.row(sink.context, values);
+            send_row(sink, values);
             return 1;
         }
         for (const ReadRow& row : rows) {
@@ -301,7 +301,7 @@ namespace cql::engine {
             for (U64 ci : cols) {
                 push_back(values, row.values[ci]);
             }
-            sink.row(sink.context, values);
+            send_row(sink, values);
         }
         return rows.length;
     }

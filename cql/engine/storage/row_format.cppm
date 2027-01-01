@@ -61,16 +61,25 @@ export namespace cql::engine {
     // empty when `stored` ends before the cells start, as the first page of a longer blob may
     Optional<RowParts> split_row(ByteReader stored, const schema::Table* tbl, RowPlace place);
 
-    // one per table column: whether to decode it; no entries stands for every column
-    using WantedSlots = TArrayView<const bool>;
+    // what a reader wants of a column, as bits
+    enum SlotUse : U8 {
+        SLOT_VALUE = 0x01, // its decoded value
+        SLOT_BODY  = 0x02, // its native protocol body as stored, which a multi-cell column does not have
+    };
 
-    // decodes the values of `columns`, or as many as `key` holds, into their slots of `row`
-    void take_key_columns(ByteReader key, const schema::Table* tbl, const DynamicArray<U64>& columns, WantedSlots wanted, cells::Row& row);
+    // how to read the columns of a row
+    struct SlotReads {
+        TArrayView<const U8>             uses{nullptr, 0};   // SlotUse bits per table column; no entries reads every value
+        TArrayView<TArrayView<const U8>> bodies{nullptr, 0}; // per table column, set for live SLOT_BODY values
+    };
 
-    // Decodes the stored columns into their slots of `row` and moves `parts.cells` past them. Cells
+    // reads the values of `columns`, or as many as `key` holds, into their slots
+    void take_key_columns(ByteReader key, const schema::Table* tbl, const DynamicArray<U64>& columns, SlotReads reads, cells::Row& row);
+
+    // Reads the stored columns into their slots and moves `parts.cells` past them. Cells
     // dead at `now_ms` read as Null and keep their CellHeader. `row.elements` is filled only
     // `with_elements`.
-    void take_cells(RowParts& parts, const schema::Table* tbl, S64 now_ms, bool with_elements, WantedSlots wanted, cells::Row& row);
+    void take_cells(RowParts& parts, const schema::Table* tbl, S64 now_ms, bool with_elements, SlotReads reads, cells::Row& row);
 
     void put_partition_key(DynamicArray<U8>& out, const schema::Table* tbl, const DynamicArray<ColumnValue>& values);
 

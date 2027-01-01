@@ -15,6 +15,9 @@ Statements and value types come from `cql.language`, shared with the parser and 
 A request reaches the engine through `cql.prepared` (parse, type and bind the values) and is answered by
 `cql.native` (decodes requests, encodes results and maps failures to protocol error codes).
 
+A column that a SELECT only outputs is not decoded. Its stored bytes are its native protocol body, so
+the sink gets a view of them (`ResultValue`). Filters and expressions read decoded values.
+
 | Folder      | Contents                                                                        |
 |-------------|---------------------------------------------------------------------------------|
 | `.`         | `execute`, `Database`, results, the row sink, tracing                           |

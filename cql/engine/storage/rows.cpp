@@ -35,29 +35,43 @@ namespace cql::engine {
     }
 
     static io::RowHeader take_blob(
-        TArrayView<const U8> bytes, RowPlace place, const schema::Table* tbl, S64 now_ms, bool with_elements, WantedSlots wanted, cells::Row& row
+        TArrayView<const U8> bytes, RowPlace place, const schema::Table* tbl, S64 now_ms, bool with_elements, SlotReads reads, cells::Row& row
     ) {
         Optional<RowParts> parts = split_row(reader_of(bytes), tbl, place);
         assert_true_always(parts.has_value(), "a stored row is cut short");
-        take_key_columns(parts->key, tbl, tbl->partition_key_col_indices, wanted, row);
-        take_cells(*parts, tbl, now_ms, with_elements, wanted, row);
+        take_key_columns(parts->key, tbl, tbl->partition_key_col_indices, reads, row);
+        take_cells(*parts, tbl, now_ms, with_elements, reads, row);
         return parts->header;
     }
 
-    coroutine::Task<io::RowHeader> read_row(
-        pager::ReadHandle tx, const schema::Table* tbl, const RowLocation& at, S64 now_ms, cells::Row& row, bool with_elements, WantedSlots wanted
+    static coroutine::Task<io::RowHeader> read_row_into(
+        pager::ReadHandle tx, const schema::Table* tbl, RowLocation at, S64 now_ms, bool with_elements, SlotReads reads, cells::Row& row, RowBuffers& buffers
     ) {
         clear_slots(row, tbl->cols.length);
-        take_key_columns(reader_of({at.clustering.ptr, at.clustering.length}), tbl, tbl->clustering_key_col_indices, wanted, row);
-
-        DynamicArray<U8> buffer;
+        for (TArrayView<const U8>& body : reads.bodies) {
+            body = {nullptr, 0};
+        }
+        take_key_columns(reader_of({at.clustering.ptr, at.clustering.length}), tbl, tbl->clustering_key_col_indices, reads, row);
         if (at.static_page != 0) {
-            take_blob(co_await blob::read_all(tx, at.static_page, buffer), RowPlace::StaticBlob, tbl, now_ms, with_elements, wanted, row);
+            take_blob(co_await blob::read_all(tx, at.static_page, buffers.static_cells), RowPlace::StaticBlob, tbl, now_ms, with_elements, reads, row);
         }
         if (at.row_page == 0) {
             co_return io::RowHeader{};
         }
-        co_return take_blob(co_await blob::read_all(tx, at.row_page, buffer), RowPlace::RowBlob, tbl, now_ms, with_elements, wanted, row);
+        co_return take_blob(co_await blob::read_all(tx, at.row_page, buffers.cells), RowPlace::RowBlob, tbl, now_ms, with_elements, reads, row);
+    }
+
+    coroutine::Task<io::RowHeader> read_row(
+        pager::ReadHandle tx, const schema::Table* tbl, const RowLocation& at, S64 now_ms, cells::Row& row, bool with_elements
+    ) {
+        RowBuffers buffers;
+        co_return co_await read_row_into(tx, tbl, at, now_ms, with_elements, {}, row, buffers);
+    }
+
+    coroutine::Task<io::RowHeader> read_row_slots(
+        pager::ReadHandle tx, const schema::Table* tbl, const RowLocation& at, S64 now_ms, SlotReads reads, cells::Row& row, RowBuffers& buffers
+    ) {
+        return read_row_into(tx, tbl, at, now_ms, false, reads, row, buffers);
     }
 
     coroutine::Task<io::RowHeader> read_row_header(pager::ReadHandle tx, const schema::Table* tbl, const RowLocation& at) {

@@ -269,6 +269,12 @@ namespace cql::codec {
         end_length(out, at);
     }
 
+    void append_value(DynamicArray<U8>& out, TArrayView<const U8> body) {
+        assert_true(body.length <= U64(MAX_S32), "value longer than a native [bytes] length can hold");
+        append_be(out, S32(body.length));
+        put_bytes(out, body.ptr, body.length);
+    }
+
     // ========================================================================
     // decode
     // ========================================================================
@@ -304,6 +310,11 @@ namespace cql::codec {
         U64 size = whole_stored_size(r, t);
         assert_true_always(size != 0, "a stored value exceeds its record");
         return take_bytes(r, size);
+    }
+
+    TArrayView<const U8> stored_body(TArrayView<const U8> stored, const type::Type& t) {
+        U64 prefix = fixed_width(t) != 0 ? 0 : LENGTH_PREFIX_BYTES;
+        return {stored.ptr + prefix, stored.length - prefix};
     }
 
     static VarInt decode_varint(const U8* p, U64 len) {
@@ -481,8 +492,8 @@ namespace cql::codec {
     }
 
     ColumnValue decode_stored(const U8* p, U64 size, const type::Type& t) {
-        U64 prefix = fixed_width(t) != 0 ? 0 : LENGTH_PREFIX_BYTES;
-        return decode_body(p + prefix, size - prefix, t);
+        TArrayView<const U8> body = stored_body({p, size}, t);
+        return decode_body(body.ptr, body.length, t);
     }
 
     // ========================================================================

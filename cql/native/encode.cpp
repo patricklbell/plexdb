@@ -370,10 +370,14 @@ namespace cql::native {
         append_be_s32(f, 0);
     }
 
-    static void append_row(void* context, TArrayView<const ColumnValue> values) {
+    static void append_row(void* context, TArrayView<const engine::ResultValue> values) {
         RowsFrame& rows = *static_cast<RowsFrame*>(context);
         for (U64 i = 0; i < values.length; i++) {
-            append_cql_value(*rows.frame, values[i], rows.columns[i].type);
+            if (values[i].value != nullptr) {
+                append_cql_value(*rows.frame, *values[i].value, rows.columns[i].type);
+            } else {
+                codec::append_value(rows.frame->body, values[i].body);
+            }
         }
         rows.count++;
     }

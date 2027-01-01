@@ -280,13 +280,13 @@ namespace cql::engine {
 
     static void send_name(Description& d, const schema::Keyspace& ks, String8 type, String8 name) {
         const ColumnValue values[]{quote_identifier(ks.name), AutoString8(type), quote_identifier(name)};
-        d.sink.row(d.sink.context, {values, 3});
+        send_row(d.sink, {values, 3});
         d.rows++;
     }
 
     static void send(Description& d, const schema::Keyspace& ks, String8 type, String8 name, AutoString8 statement) {
         const ColumnValue values[]{quote_identifier(ks.name), AutoString8(type), quote_identifier(name), move(statement)};
-        d.sink.row(d.sink.context, {values, 4});
+        send_row(d.sink, {values, 4});
         d.rows++;
     }
 
@@ -413,7 +413,7 @@ namespace cql::engine {
         sink.begin(sink.context, {
                                      .keyspace = "system", .table = "describe", .columns = {columns, shown}
         });
-        sink.row(sink.context, {values, shown});
+        send_row(sink, {values, shown});
         return Rows{.count = 1};
     }
 
