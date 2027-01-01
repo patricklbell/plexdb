@@ -32,7 +32,11 @@ export {
         Rng1U64 sync   = {};
     };
 
-    using SimOpFilter = AutoFunctor<bool(const SimOp&)>;
+    using SimOpFilter  = AutoFunctor<bool(const SimOp&)>;
+    using SimOpResults = AutoFunctor<S64(const SimOp&)>;
+
+    // what an operation that did all it was asked returns
+    S64 complete_result(const SimOp& op);
 
     struct SimParked {
         U64              op     = 0; // index into SimHistory::ops
@@ -42,17 +46,20 @@ export {
         const void*      in     = nullptr; // write data
         bool             raced  = false;   // overlapped by a write
         coroutine::Waker waker{};
+        S64*             result = nullptr;
     };
 
     // without latency, operations complete when issued unless held; with it, sim_run completes them
     // @note a read racing with a write returns garbage, racing writes assert
     // @note several may use one disk, one at a time
     struct SimIo {
-        SimDisk*                disk = nullptr;
-        SimLatency              latency{};
-        SimRng                  rng{};
-        S64                     now_us = 0;
-        SimOpFilter             holds{};  // held until sim_finish or sim_release
+        SimDisk*    disk = nullptr;
+        SimLatency  latency{};
+        SimRng      rng{};
+        S64         now_us = 0;
+        SimOpFilter holds{}; // held until sim_finish or sim_release
+        // @note the disk keeps an operation that fails as in flight, for the process must stop
+        SimOpResults            results{};
         DynamicArray<SimParked> parked{}; // in issue order
         SimHistory              history{};
         bool                    forgets = false; // drops history when idle

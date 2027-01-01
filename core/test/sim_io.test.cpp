@@ -13,6 +13,19 @@ import plexdb.test.sim_disk;
 
 using namespace plexdb;
 
+S64 complete_result(const SimOp& op) {
+    switch (op.kind) {
+        case SimOpKind::Read:
+        case SimOpKind::Write:
+            return S64(op.range.end - op.range.start);
+        case SimOpKind::Sync:
+        case SimOpKind::Resize:
+        case SimOpKind::Delay:
+            return 0;
+    }
+    return 0;
+}
+
 static bool is_access(SimOpKind kind) {
     return kind == SimOpKind::Read || kind == SimOpKind::Write;
 }
@@ -49,8 +62,12 @@ static U64 begin(SimIo& io, SimOp op) {
     return n;
 }
 
-static void end(SimIo& io, const SimParked& p) {
-    const SimOp& op = io.history.ops[p.op];
+static S64 end(SimIo& io, const SimParked& p) {
+    const SimOp& op     = io.history.ops[p.op];
+    S64          result = io.results ? io.results(op) : complete_result(op);
+    if (result != complete_result(op)) {
+        return result;
+    }
     record(io, p.op, true);
     complete(*io.disk, op);
     U64 length = op.range.end - op.range.start;
@@ -63,6 +80,7 @@ static void end(SimIo& io, const SimParked& p) {
     if (op.kind == SimOpKind::Write && p.in && length > 0) {
         assert_true_always(os::memory_compare(p.in, op.bytes.ptr, length) == 0, "a buffer changed while its write was in flight");
     }
+    return result;
 }
 
 static bool has_latency(const SimIo& io) {
@@ -85,16 +103,17 @@ static SimParked* find_parked(SimIo& io, U64 op) {
     return nullptr;
 }
 
-static coroutine::Task<> run_op(SimIo* io, SimOp op, void* out, const void* in) {
-    SimParked parked{.op = begin(*io, move(op)), .held = false, .due_us = 0, .out = out, .in = in, .raced = false, .waker = {}};
+static coroutine::Task<S64> run_op(SimIo* io, SimOp op, void* out, const void* in) {
+    SimParked parked{.op = begin(*io, move(op)), .held = false, .due_us = 0, .out = out, .in = in, .raced = false, .waker = {}, .result = nullptr};
     parked.raced  = races(*io, io->history.ops[parked.op]);
     parked.held   = io->holds && io->holds(io->history.ops[parked.op]);
     parked.due_us = io->now_us + S64(duration(*io, io->history.ops[parked.op]));
     if (!parked.held && !has_latency(*io)) {
         io->now_us = parked.due_us;
-        end(*io, parked);
-        co_return;
+        co_return end(*io, parked);
     }
+    S64 result    = 0;
+    parked.result = &result;
     push_back(io->parked, parked);
     co_await coroutine::Awaitable{
         [io, op = parked.op](coroutine::Waker w) { find_parked(*io, op)->waker = w; },
@@ -102,12 +121,14 @@ static coroutine::Task<> run_op(SimIo* io, SimOp op, void* out, const void* in) 
         // @note the kernel would complete it too
         [io, op = parked.op]() {
             if (SimParked* p = find_parked(*io, op)) {
-                p->waker = {};
-                p->out   = nullptr;
-                p->in    = nullptr;
+                p->waker  = {};
+                p->out    = nullptr;
+                p->in     = nullptr;
+                p->result = nullptr;
             }
         }
     };
+    co_return result;
 }
 
 aio::FileIOContext sim_io_context(SimIo* io) {
@@ -116,20 +137,20 @@ aio::FileIOContext sim_io_context(SimIo* io) {
         return io->disk->files[f.u64[0]].current.length;
     };
     return aio::FileIOContext{
-        aio::FileReadFunctor{[io, size_of](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
+        aio::FileReadFunctor{[io, size_of](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<S64> {
             assert_true_always(rng.end <= size_of(f), "read past the end of a simulated file");
-            co_await run_op(io, SimOp{.kind = SimOpKind::Read, .file = f.u64[0], .range = rng, .bytes = {}}, out, nullptr);
+            co_return co_await run_op(io, SimOp{.kind = SimOpKind::Read, .file = f.u64[0], .range = rng, .bytes = {}}, out, nullptr);
         }},
-        aio::FileWriteFunctor{[io, size_of](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
+        aio::FileWriteFunctor{[io, size_of](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<S64> {
             size_of(f);
             SimOp op{.kind = SimOpKind::Write, .file = f.u64[0], .range = rng, .bytes = {}};
             resize(op.bytes, rng.end - rng.start);
             os::memory_copy(op.bytes.ptr, in, op.bytes.length);
-            co_await run_op(io, move(op), nullptr, in);
+            co_return co_await run_op(io, move(op), nullptr, in);
         }},
-        aio::FileSyncFunctor{[io, size_of](os::Handle f) -> coroutine::Task<> {
+        aio::FileSyncFunctor{[io, size_of](os::Handle f) -> coroutine::Task<S64> {
             size_of(f);
-            co_await run_op(io, SimOp{.kind = SimOpKind::Sync, .file = f.u64[0], .range = {}, .bytes = {}}, nullptr, nullptr);
+            co_return co_await run_op(io, SimOp{.kind = SimOpKind::Sync, .file = f.u64[0], .range = {}, .bytes = {}}, nullptr, nullptr);
         }},
         aio::FileResizeFunctor{[io, size_of](os::Handle f, U64 byte_count) {
             size_of(f);
@@ -137,7 +158,7 @@ aio::FileIOContext sim_io_context(SimIo* io) {
                 .kind = SimOpKind::Resize, .file = f.u64[0], .range = {.start = 0, .end = byte_count},
                         .bytes = {}
             };
-            end(*io, SimParked{.op = begin(*io, move(op))});
+            return end(*io, SimParked{.op = begin(*io, move(op))});
         }},
         aio::FileSizeFunctor{size_of},
         aio::DelayFunctor{[io](U64 microseconds) {
@@ -167,7 +188,12 @@ void sim_finish(SimIo& io, U64 nth) {
         io.parked[i] = io.parked[i + 1];
     }
     pop_back(io.parked);
-    end(io, p);
+    S64 result = end(io, p);
+    if (p.result == nullptr) {
+        os::check_io("unawaited operation", result, complete_result(io.history.ops[p.op]));
+        return;
+    }
+    *p.result = result;
     coroutine::wake(p.waker);
 }
 

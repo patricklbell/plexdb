@@ -2,7 +2,18 @@
 
 #include <plexdb/test_macros/test_macros.h>
 
+#include <cerrno>
 #include <coroutine>
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#include <sanitizer/lsan_interface.h>
+#define IGNORE_LEAKS_IN_SCOPE() __lsan::ScopedDisabler ignore_leaks
+#endif
+#endif
+#ifndef IGNORE_LEAKS_IN_SCOPE
+#define IGNORE_LEAKS_IN_SCOPE() (void)0
+#endif
 
 import plexdb.base;
 import plexdb.aio;
@@ -419,6 +430,38 @@ TEST_CASE("every failure at every event leaves every answered commit", "[plexdb.
         if (problem.length > 0) {
             FAIL(s.name << ": " << problem.c_str);
         }
+    }
+}
+
+// the failures above assume both: that the process stops, and that it answers nobody first
+TEST_CASE("an operation that fails stops the process before it answers a commit", "[plexdb.pager.faults][directed]") {
+    SimDisk        disk = empty_disk();
+    const Workload w{
+        .seed = 3, .writers = 3, .txs_per_writer = 3, .latency = {.access = {.start = 1, .end = 50}, .sync = {.start = 1, .end = 500}}
+    };
+    Life life;
+    run_life(life, disk, w, Promise{}, 0);
+    REQUIRE(life.problem == "");
+
+    for (U64 at = 0; at < life.io.history.events.length; at++) {
+        const SimEvent& event = life.io.history.events[at];
+        const SimOp&    op    = life.io.history.ops[event.op];
+        if (!event.completes || op.kind == SimOpKind::Delay) {
+            continue;
+        }
+        SimDisk failed_disk = empty_disk();
+        Life    failed;
+        failed.io.results = [id = op.id](const SimOp& other) {
+            return other.id == id ? -S64(EIO) : complete_result(other);
+        };
+        {
+            // a stopped pager is never closed
+            IGNORE_LEAKS_IN_SCOPE();
+            run_life(failed, failed_disk, w, Promise{}, 0);
+        }
+        INFO(describe(disk, op).c_str);
+        CHECK(contains(failed.problem, "failed: Input/output error"));
+        CHECK((failed.commits.length == 0 || newest_acked(failed) <= promise_at(life, Promise{}, at).acked));
     }
 }
 

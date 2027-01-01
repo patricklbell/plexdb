@@ -4,6 +4,15 @@
 operations on such a disk in simulated time. `io_backends` runs one test on every real backend and
 on the simulator.
 
+The simulator is an `aio::FileIOContext` like the real backends:
+
+- **A new operation** is a new constructor argument of `FileIOContext`, and a new `SimOpKind` is
+  missing from every `switch`. Neither compiles until the simulator handles it.
+- **An error** is the result an operation returns. `aio::file_*` checks it for every backend and stops
+  the process on all of them alike, so no list of errors is needed. `SimIo::results` returns any.
+- **What a disk keeps after a failure** is a model no compiler can check against a real one. When
+  an assumption in `sim_disk` changes, or `os::file_*` promises something else, change the other.
+
 | To test | Write | Example |
 | --- | --- | --- |
 | one interleaving you can name | `[directed]`: park operations with `SimIo::holds`, finish them with `sim_finish` | `core/pager/pager.test.cpp` |

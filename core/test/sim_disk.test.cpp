@@ -45,21 +45,29 @@ os::Handle sim_file(SimDisk& disk, const char* name) {
 
 void issue(SimDisk& disk, const SimOp& op) {
     disk.op_count = max(disk.op_count, op.id + 1);
-    if (op.kind == SimOpKind::Write) {
-        push_back(disk.unsynced, SimWrite{.op = op, .completed = false});
-    } else if (op.kind == SimOpKind::Resize) {
-        for (const SimWrite& w : disk.unsynced) {
-            assert_true_always(w.completed || w.op.file != op.file, "a file is resized while a write to it is in flight");
-        }
-        push_back(disk.unsynced, SimWrite{.op = op, .completed = false});
-    } else if (op.kind == SimOpKind::Sync) {
-        SimSync sync{.id = op.id, .file = op.file, .covers = {}};
-        for (const SimWrite& w : disk.unsynced) {
-            if (w.completed && w.op.file == op.file) {
-                push_back(sync.covers, w.op.id);
+    switch (op.kind) {
+        case SimOpKind::Read:
+        case SimOpKind::Delay:
+            break;
+        case SimOpKind::Write:
+            push_back(disk.unsynced, SimWrite{.op = op, .completed = false});
+            break;
+        case SimOpKind::Resize:
+            for (const SimWrite& w : disk.unsynced) {
+                assert_true_always(w.completed || w.op.file != op.file, "a file is resized while a write to it is in flight");
             }
+            push_back(disk.unsynced, SimWrite{.op = op, .completed = false});
+            break;
+        case SimOpKind::Sync: {
+            SimSync sync{.id = op.id, .file = op.file, .covers = {}};
+            for (const SimWrite& w : disk.unsynced) {
+                if (w.completed && w.op.file == op.file) {
+                    push_back(sync.covers, w.op.id);
+                }
+            }
+            push_back(disk.syncs, move(sync));
+            break;
         }
-        push_back(disk.syncs, move(sync));
     }
 }
 
@@ -100,13 +108,20 @@ static void settle(SimDisk& disk, const SimSync& sync, auto&& reaches_disk) {
 }
 
 void complete(SimDisk& disk, const SimOp& op) {
-    if (op.kind == SimOpKind::Write || op.kind == SimOpKind::Resize) {
-        apply(disk.files[op.file].current, op);
-        for (SimWrite& w : disk.unsynced) {
-            w.completed |= w.op.id == op.id;
-        }
-    } else if (op.kind == SimOpKind::Sync) {
-        settle(disk, take_sync(disk, op.id), [](U64) { return true; });
+    switch (op.kind) {
+        case SimOpKind::Read:
+        case SimOpKind::Delay:
+            break;
+        case SimOpKind::Write:
+        case SimOpKind::Resize:
+            apply(disk.files[op.file].current, op);
+            for (SimWrite& w : disk.unsynced) {
+                w.completed |= w.op.id == op.id;
+            }
+            break;
+        case SimOpKind::Sync:
+            settle(disk, take_sync(disk, op.id), [](U64) { return true; });
+            break;
     }
 }
 
@@ -293,12 +308,21 @@ static const SimSync& sync_of(const SimDisk& disk, U64 id) {
     return disk.syncs[0];
 }
 
-// @note a partial write is covered by the process ending
 static U64 failed_op_count(const SimDisk& before, const SimOp* completing) {
-    if (!completing || completing->kind != SimOpKind::Sync) {
+    if (!completing) {
         return 0;
     }
-    return 1 + sync_of(before, completing->id).covers.length;
+    switch (completing->kind) {
+        // leave nothing that the process ending does not
+        case SimOpKind::Read:
+        case SimOpKind::Write:
+        case SimOpKind::Resize:
+        case SimOpKind::Delay:
+            return 0;
+        case SimOpKind::Sync:
+            return 1 + sync_of(before, completing->id).covers.length;
+    }
+    return 0;
 }
 
 // the sync persisted none of its writes, or all but one
@@ -344,10 +368,7 @@ SimDisk after_failure(const SimDisk& before, const SimOp* completing, SimFailure
 // text
 // ============================================================================
 AutoString8 describe(const SimDisk& disk, const SimOp& op) {
-    if (op.kind == SimOpKind::Delay) {
-        return fmt("#%llu delay %llu us", op.id, op.range.end);
-    }
-    const char* name = disk.files[op.file].name;
+    const char* name = op.kind == SimOpKind::Delay ? "" : disk.files[op.file].name;
     switch (op.kind) {
         case SimOpKind::Read:
             return fmt("#%llu read  %s [%llu, %llu)", op.id, name, op.range.start, op.range.end);
@@ -355,9 +376,12 @@ AutoString8 describe(const SimDisk& disk, const SimOp& op) {
             return fmt("#%llu write %s [%llu, %llu)", op.id, name, op.range.start, op.range.end);
         case SimOpKind::Resize:
             return fmt("#%llu resize %s to %llu", op.id, name, op.range.end);
-        default:
+        case SimOpKind::Sync:
             return fmt("#%llu sync  %s", op.id, name);
+        case SimOpKind::Delay:
+            return fmt("#%llu delay %llu us", op.id, op.range.end);
     }
+    return {};
 }
 
 static AutoString8 describe_power_loss(const SimDisk& before, U64 outcome) {

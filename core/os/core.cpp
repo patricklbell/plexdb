@@ -170,20 +170,36 @@ namespace plexdb::os {
         int err = unlink(path.c_str());
         assert_true(err == 0, "file delete error");
     }
-    void file_read(Handle file, Rng1U64 rng, void* out) {
+    static S64 try_seek(Handle file, U64 offset) {
+        assert_true(static_cast<U64>((S64)offset) == offset, "range overflow");
+        return result_of(lseek(handle_to_fd(file), off_t{(S64)offset}, SEEK_SET));
+    }
+
+    S64 file_try_read(Handle file, Rng1U64 rng, void* out) {
         assert_true(rng.end > rng.start, "non-positive range");
-        file_seek(file, rng.start);
-        S64 count = S64(rng.end - rng.start);
-        check_io("file read", result_of(read(handle_to_fd(file), out, size_t(count))), count);
+        S64 at = try_seek(file, rng.start);
+        return at < 0 ? at : result_of(read(handle_to_fd(file), out, size_t(rng.end - rng.start)));
+    }
+    S64 file_try_write(Handle file, Rng1U64 rng, const void* in) {
+        assert_true(rng.end > rng.start, "non-positive range");
+        S64 at = try_seek(file, rng.start);
+        return at < 0 ? at : result_of(write(handle_to_fd(file), in, size_t(rng.end - rng.start)));
+    }
+    S64 file_try_sync(Handle file) {
+        return result_of(fdatasync(handle_to_fd(file)));
+    }
+    S64 file_try_resize_zero(Handle file, U64 new_byte_count) {
+        assert_true(static_cast<U64>((S64)new_byte_count) == new_byte_count, "range overflow");
+        return result_of(ftruncate(handle_to_fd(file), off_t{(S64)new_byte_count}));
+    }
+    void file_read(Handle file, Rng1U64 rng, void* out) {
+        check_io("file read", file_try_read(file, rng, out), S64(rng.end - rng.start));
     }
     void file_write(Handle file, Rng1U64 rng, const void* in) {
-        assert_true(rng.end > rng.start, "non-positive range");
-        file_seek(file, rng.start);
-        S64 count = S64(rng.end - rng.start);
-        check_io("file write", result_of(write(handle_to_fd(file), in, size_t(count))), count);
+        check_io("file write", file_try_write(file, rng, in), S64(rng.end - rng.start));
     }
     void file_sync(Handle file) {
-        check_io("file sync", result_of(fdatasync(handle_to_fd(file))), 0);
+        check_io("file sync", file_try_sync(file), 0);
     }
     bool file_try_lock(Handle file) {
         return ::flock(handle_to_fd(file), LOCK_EX | LOCK_NB) == 0;
@@ -209,12 +225,10 @@ namespace plexdb::os {
         return err == 0;
     }
     void file_seek(Handle file, U64 offset) {
-        assert_true(static_cast<U64>((S64)offset) == offset, "range overflow");
-        check_io("file seek", result_of(lseek(handle_to_fd(file), off_t{(S64)offset}, SEEK_SET)), S64(offset));
+        check_io("file seek", try_seek(file, offset), S64(offset));
     }
     void file_resize_zero(Handle file, U64 new_byte_count) {
-        assert_true(static_cast<U64>((S64)new_byte_count) == new_byte_count, "range overflow");
-        check_io("file resize", result_of(ftruncate(handle_to_fd(file), off_t{(S64)new_byte_count})), 0);
+        check_io("file resize", file_try_resize_zero(file, new_byte_count), 0);
     }
     bool file_try_disable_cow(Handle file) {
         int fd    = handle_to_fd(file);

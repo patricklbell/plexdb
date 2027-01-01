@@ -94,11 +94,14 @@ export namespace plexdb::aio {
     // ========================================================================
     // File I/O
     // ========================================================================
-    using FileReadFunctor  = AutoFunctor<coroutine::Task<>(os::Handle, Rng1U64 rng, void* out)>;
-    using FileWriteFunctor = AutoFunctor<coroutine::Task<>(os::Handle, Rng1U64 rng, const void* in)>;
-    using FileSyncFunctor  = AutoFunctor<coroutine::Task<>(os::Handle)>;
+    // operations return the bytes done (0 for sync and resize) or a negated errno. The functions
+    // below stop the process on any result but the complete one, so their callers never see a failure
+    // @invariant a backend stops the process itself when an operation nobody waits for any more fails
+    using FileReadFunctor  = AutoFunctor<coroutine::Task<S64>(os::Handle, Rng1U64 rng, void* out)>;
+    using FileWriteFunctor = AutoFunctor<coroutine::Task<S64>(os::Handle, Rng1U64 rng, const void* in)>;
+    using FileSyncFunctor  = AutoFunctor<coroutine::Task<S64>(os::Handle)>;
     // @note resize and size are synchronous: they change or read file metadata only
-    using FileResizeFunctor = AutoFunctor<void(os::Handle, U64 byte_count)>;
+    using FileResizeFunctor = AutoFunctor<S64(os::Handle, U64 byte_count)>;
     using FileSizeFunctor   = AutoFunctor<U64(os::Handle)>;
     using DelayFunctor      = AutoFunctor<coroutine::Task<>(U64 microseconds)>;
     using ClockFunctor      = AutoFunctor<S64()>;
@@ -111,9 +114,15 @@ export namespace plexdb::aio {
         FileSizeFunctor   size;
         // @optional
         // @note at most one pending
-        DelayFunctor delay{};
+        DelayFunctor delay;
         // microseconds, same clock as `delay`
-        ClockFunctor now_us{&os::monotonic_us};
+        ClockFunctor now_us;
+
+        // @note no defaults: a backend that lacks an operation does not compile
+        FileIOContext(
+            FileReadFunctor read, FileWriteFunctor write, FileSyncFunctor sync, FileResizeFunctor resize, FileSizeFunctor size, DelayFunctor delay,
+            ClockFunctor now_us
+        );
     };
 
     coroutine::Task<> file_read(FileIOContext& ctx, os::Handle file, Rng1U64 rng, void* out);

@@ -20,6 +20,8 @@ import plexdb.aio;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.test.io_backends;
+import plexdb.test.sim_disk;
+import plexdb.test.sim_io;
 import plexdb.test.throwing_asserts;
 
 using namespace plexdb;
@@ -33,7 +35,8 @@ namespace {
         ShortWrite,   // file may not grow over the whole range
         WriteRefused, // the handle is not open for writing
         DeviceFull,
-        SyncRefused, // handle cannot be synced
+        SyncRefused,   // handle cannot be synced
+        ResizeRefused, // the handle is not open for writing
     };
 
     // caps file growth of this process while alive
@@ -86,6 +89,11 @@ namespace {
                 co_await aio::file_sync(ctx, unsyncable.read);
                 break;
             }
+            case Fault::ResizeRefused: {
+                os::File file{os::file_open(path, os::READ)};
+                aio::file_resize(ctx, file, BYTES);
+                break;
+            }
         }
     }
 
@@ -109,24 +117,64 @@ namespace {
         os::file_delete(path);
         return reason;
     }
+
+    AutoString8 simulated_failure_of(Fault fault, S64 result) {
+        SimStorage storage;
+        os::Handle file = sim_file(storage.disk);
+        U8         bytes[BYTES]{};
+        coroutine::run(aio::file_write(storage.ctx, file, {.start = 0, .end = BYTES}, bytes));
+        storage.io.results = [result](const SimOp&) {
+            return result;
+        };
+
+        ThrowingAsserts throwing;
+        try {
+            switch (fault) {
+                case Fault::ShortRead:
+                case Fault::ReadRefused:
+                    coroutine::run(aio::file_read(storage.ctx, file, {.start = 0, .end = BYTES}, bytes));
+                    break;
+                case Fault::ShortWrite:
+                case Fault::WriteRefused:
+                case Fault::DeviceFull:
+                    coroutine::run(aio::file_write(storage.ctx, file, {.start = 0, .end = BYTES}, bytes));
+                    break;
+                case Fault::SyncRefused:
+                    coroutine::run(aio::file_sync(storage.ctx, file));
+                    break;
+                case Fault::ResizeRefused:
+                    aio::file_resize(storage.ctx, file, BYTES);
+                    break;
+            }
+        } catch (const AssertFailed& failed) {
+            return AutoString8(failed.message);
+        }
+        return {};
+    }
 }
 
 // @invariant an operation that did not do all it was asked never completes: no caller checks
 TEST_CASE("a file operation that fails or is cut short stops the process", "[plexdb.aio][directed][faults]") {
     struct Case {
         Fault       fault;
+        S64         result; // what the simulator returns in its place
         const char* reason;
     };
     Case c = GENERATE(
-        Case{Fault::ShortRead, "file read was cut short: 2048 of 4096 bytes"},
-        Case{Fault::ReadRefused, "file read failed: Bad file descriptor (errno 9)"},
-        Case{Fault::ShortWrite, "file write was cut short: 2048 of 4096 bytes"},
-        Case{Fault::WriteRefused, "file write failed: Bad file descriptor (errno 9)"},
-        Case{Fault::DeviceFull, "file write failed: No space left on device (errno 28)"},
-        Case{Fault::SyncRefused, "file sync failed: Invalid argument (errno 22)"}
+        Case{Fault::ShortRead, 2048, "file read was cut short: 2048 of 4096 bytes"},
+        Case{Fault::ReadRefused, -EBADF, "file read failed: Bad file descriptor (errno 9)"},
+        Case{Fault::ShortWrite, 2048, "file write was cut short: 2048 of 4096 bytes"},
+        Case{Fault::WriteRefused, -EBADF, "file write failed: Bad file descriptor (errno 9)"},
+        Case{Fault::DeviceFull, -ENOSPC, "file write failed: No space left on device (errno 28)"},
+        Case{Fault::SyncRefused, -EINVAL, "file sync failed: Invalid argument (errno 22)"},
+        Case{Fault::ResizeRefused, -EINVAL, "file resize failed: Invalid argument (errno 22)"}
     );
-    IoBackend backend = GENERATE(IoBackend::Sync, IoBackend::Aio, IoBackend::Uring);
+    IoBackend backend = GENERATE(IoBackend::Sync, IoBackend::Aio, IoBackend::Uring, IoBackend::Sim);
     INFO(name_of(backend));
+    if (backend == IoBackend::Sim) {
+        CHECK(simulated_failure_of(c.fault, c.result) == c.reason);
+        return;
+    }
     if (backend == IoBackend::Aio && c.fault == Fault::DeviceFull) {
         SKIP("Linux AIO refuses devices");
     }

@@ -149,8 +149,13 @@ export namespace plexdb::os {
     Handle file_tmp(bool delete_on_close = true);
     void   file_close(Handle file);
     void   file_delete(String8 path);
-    void   file_read(Handle file, Rng1U64 rng, void* out);
-    void   file_write(Handle file, Rng1U64 rng, const void* in);
+    // what the operation returned, or its negated errno; see check_io
+    S64  file_try_read(Handle file, Rng1U64 rng, void* out);
+    S64  file_try_write(Handle file, Rng1U64 rng, const void* in);
+    S64  file_try_sync(Handle file);
+    S64  file_try_resize_zero(Handle file, U64 new_byte_count);
+    void file_read(Handle file, Rng1U64 rng, void* out);
+    void file_write(Handle file, Rng1U64 rng, const void* in);
     // the file's contents and size survive power loss once it returns
     // @note until then, any part of a write or resize may have been kept, in any order
     // @note contents and size, not timestamps
