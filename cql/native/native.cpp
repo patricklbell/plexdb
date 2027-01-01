@@ -9,6 +9,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.dynamic.containers;
 import plexdb.coroutine;
+import plexdb.pager;
 import plexdb.tcp;
 
 import cql.engine;
@@ -28,9 +29,8 @@ namespace cql::native {
     // ========================================================================
     // connection state
     // ========================================================================
-    // @note requests and event sends run in the server's task set and may outlive the connection's
-    // coroutine, which tcp cancels when the socket closes. The state is freed once the coroutine
-    // has ended and neither is running.
+    // @note requests and event sends run in the server's task set, and event sends may outlive the
+    // connection's coroutine. The state is freed once it has ended and neither is running.
     struct ConnectionState {
         Connection                transport;
         Session                   session;
@@ -46,13 +46,13 @@ namespace cql::native {
     static void free_if_unused(ConnectionState* c) {
         if (c->closed && c->requests == 0 && c->events == 0) {
             c->~ConnectionState();
-            os::deallocate(c);
+            os::deallocate(c, sizeof(*c));
         }
     }
 
     // Counts one task that uses the state.
     // @note pass it as a task parameter: it is counted when the task is created and released with
-    // the task's frame, even when the task is cancelled before it starts
+    // the task's frame
     struct ConnectionUse {
         ConnectionState* c = nullptr;
         U64 ConnectionState::* counter;
@@ -105,7 +105,7 @@ namespace cql::native {
         for (ConnectionState* c : subscribers) {
             if (!c->transport.write_failed) {
                 engine::SchemaChanged copy = change;
-                coroutine::spawn(tasks, send_schema_change(ConnectionUse{c, &ConnectionState::events}, move(copy)));
+                coroutine::start(tasks, send_schema_change(ConnectionUse{c, &ConnectionState::events}, move(copy)));
             }
         }
     }
@@ -250,11 +250,11 @@ namespace cql::native {
         ConnectionState& c, engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
         SchemaChangeSubscribers& subscribers, RequestTasks& tasks, TArrayView<const U8> envelope
     ) {
-        log::native_info(fmt("RX frame: op=%02x(%s) version=%d stream=%d body_len=%llu", envelope.ptr[4], (const char*)op_codes_to_str(envelope.ptr[4]), (int)(envelope.ptr[0] & 0x7Fu), (int)read_be_s16(envelope.ptr + 2), (unsigned long long)(envelope.length - V4_FRAME_HEADER_BYTE_COUNT)));
+        if (log::listening()) {
+            log::native_info(fmt("RX frame: op=%02x(%s) version=%d stream=%d body_len=%llu", envelope.ptr[4], (const char*)op_codes_to_str(envelope.ptr[4]), (int)(envelope.ptr[0] & 0x7Fu), (int)read_be_s16(envelope.ptr + 2), (unsigned long long)(envelope.length - V4_FRAME_HEADER_BYTE_COUNT)));
+        }
         if (!runs_concurrently(c.session, envelope.ptr[4])) {
-            while (c.requests > 0) {
-                co_await coroutine::wait(c.requests_changed);
-            }
+            co_await coroutine::wait(c.requests_changed, [&c] { return c.requests == 0; });
             if (c.closing) {
                 co_return false;
             }
@@ -262,16 +262,14 @@ namespace cql::native {
         }
 
         U64 limit = max(config.max_in_flight_per_connection, U64(1));
-        while (c.requests >= limit) {
-            co_await coroutine::wait(c.requests_changed);
-        }
+        co_await coroutine::wait(c.requests_changed, [&c, limit] { return c.requests < limit; });
         if (c.closing || c.transport.write_failed) {
             co_return false;
         }
         DynamicArray<U8> copy{};
         resize(copy, envelope.length);
         os::memory_copy(copy.ptr, envelope.ptr, envelope.length);
-        coroutine::spawn(
+        coroutine::start(
             tasks,
             run_request(ConnectionUse{&c, &ConnectionState::requests}, database, cache, subscribers, tasks, move(copy), AutoString8(c.session.keyspace), c.session.user)
         );
@@ -369,29 +367,6 @@ namespace cql::native {
         }
     }
 
-    // Ends the connection's use of its state, including when tcp cancels the coroutine.
-    struct ConnectionClose {
-        ConnectionState*         c;
-        SchemaChangeSubscribers* subscribers;
-
-        ConnectionClose(ConnectionState* in, SchemaChangeSubscribers* in_subscribers)
-            : c(in)
-            , subscribers(in_subscribers) {
-        }
-        ConnectionClose(const ConnectionClose&)            = delete;
-        ConnectionClose& operator=(const ConnectionClose&) = delete;
-        ~ConnectionClose() {
-            unsubscribe(*subscribers, c);
-            c->transport.write_failed = true;
-            if (c->secure) {
-                c->secure->closed = true;
-            }
-            c->closing = true;
-            c->closed  = true;
-            free_if_unused(c);
-        }
-    };
-
     coroutine::Task<void> create_login_roles(engine::Database& database, const ServerConfig& config) {
         for (const AuthCredential& credential : config.credentials) {
             co_await engine::create_superuser_if_missing(database, credential.username, credential.password);
@@ -402,18 +377,24 @@ namespace cql::native {
         engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
         SchemaChangeSubscribers& subscribers, RequestTasks& tasks, const tcp::Request& req
     ) {
+        ZoneScopedN("request");
         auto* c          = new (os::allocate_zero(sizeof(ConnectionState))) ConnectionState{};
         c->transport.req = &req;
         if (config.tls != nullptr) {
             c->secure.emplace(req, *config.tls);
             c->transport.req = &c->secure->secured;
         }
-        ConnectionClose close{c, &subscribers};
 
         co_await connection_loop(*c, database, cache, config, subscribers, tasks);
         c->closing = true;
-        while (c->requests > 0) {
-            co_await coroutine::wait(c->requests_changed);
+        co_await coroutine::wait(c->requests_changed, [c] { return c->requests == 0; });
+
+        unsubscribe(subscribers, c);
+        c->transport.write_failed = true;
+        if (c->secure) {
+            c->secure->closed = true;
         }
+        c->closed = true;
+        free_if_unused(c);
     }
 }

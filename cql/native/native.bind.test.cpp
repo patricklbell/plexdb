@@ -10,7 +10,6 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.test.pager_helpers;
-import plexdb.aio;
 import plexdb.test.server_helpers;
 import plexdb.dynamic.containers;
 

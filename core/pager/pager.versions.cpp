@@ -10,7 +10,6 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.plugin;
 import plexdb.aio;
-import plexdb.threads;
 import plexdb.arena;
 import plexdb.coroutine;
 import plexdb.pager.wal;
@@ -22,7 +21,9 @@ namespace plexdb::pager {
     static plugin::Stat stat_cache_pages{&pager_producer, "cache.pages"};
     static plugin::Stat stat_cache_versions{&pager_producer, "cache.versions"};
 
-    static constexpr U64 MAX_SPARE_PAGES = 1024;
+    static constexpr U64 MAX_SPARE_PAGES            = 1024;
+    static constexpr U64 EVICT_BASE_INSPECTIONS     = 64;
+    static constexpr U64 EVICT_INSPECTIONS_PER_PAGE = 4;
 
     VersionNode* alloc_version(PageVersions& versions, U64 seq, bool zero) {
         VersionNode* node = versions.free.top;
@@ -50,16 +51,16 @@ namespace plexdb::pager {
         if (versions.spare_pages < MAX_SPARE_PAGES) {
             versions.spare_pages++;
         } else {
-            os::deallocate(node->value.data);
+            os::deallocate(node->value.data, versions.page_size);
             node->value.data = nullptr;
         }
         push_front(versions.free, node);
         versions.count--;
     }
 
-    static void deallocate_pages(VersionChain& chain) {
+    static void deallocate_pages(VersionChain& chain, U64 page_size) {
         for (VersionNode* node = chain.top; node; node = node->next) {
-            os::deallocate(node->value.data);
+            os::deallocate(node->value.data, page_size);
             node->value.data = nullptr;
         }
     }
@@ -107,73 +108,64 @@ namespace plexdb::pager {
 
     void release_retired(PageVersions& versions, const Readers& readers) {
         U64 oldest = readers.active.length > 0 ? readers.active.head->value->ticket : MAX_U64;
-        for (U64 i = 0; i < versions.retired.length;) {
-            if (versions.retired[i].ticket < oldest) {
-                free_chain(versions, versions.retired[i].versions);
-                versions.retired[i] = versions.retired[versions.retired.length - 1];
-                pop_back(versions.retired);
-            } else {
-                i++;
+        while (RetiredVersions* retired = front(versions.retired)) {
+            if (retired->ticket >= oldest) {
+                break;
             }
+            free_chain(versions, retired->versions);
+            pop_front(versions.retired);
         }
     }
 
-    // sweeps the cache down to 7/8 of its limit; a referenced page gets a second chance
+    // clock sweep: pages referenced since the last pass are kept once
+    // @note bounded per call, so the cache can exceed its limit while pages are pinned
     void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const WriteState& writer, const CheckpointState& checkpoint) {
-        U64 limit = versions.limit;
-        if (length(versions.pages) <= limit) {
+        if (length(versions.pages) <= versions.limit) {
             return;
         }
         ZoneScopedN("pager::evict");
-        U64 target     = limit - limit / 8;
-        U64 oldest     = horizon(readers, marks);
-        U64 page_count = length(versions.pages);
-
-        threads::Scope sc    = threads::scratch();
-        U64*           evict = arena::push_array_no_zero<U64>(*sc.arena, page_count);
-
-        for (U64 pass = 0; pass < 2 && length(versions.pages) > target; pass++) {
-            U64 evict_count = 0;
-            U64 remaining   = length(versions.pages);
-            for (auto& pair : versions.pages) {
-                if (remaining - evict_count <= target) {
-                    break;
-                }
-                CachedPage& page = pair.second;
-                trim(versions, page, page_horizon(checkpoint, oldest, pair.first));
-                bool pinned = page.versions.length > 1 || page.versions.top->value.seq > oldest || find(writer.pages, pair.first) != nullptr
-                           || checkpoint_holds(checkpoint, pair.first);
-                if (pinned) {
-                    continue;
-                }
-                if (page.referenced) {
-                    page.referenced = false;
-                    continue;
-                }
-                evict[evict_count++] = pair.first;
+        U64 oldest  = horizon(readers, marks);
+        U64 excess  = length(versions.pages) - versions.limit;
+        U64 evicted = 0;
+        for (U64 left = EVICT_BASE_INSPECTIONS + excess * EVICT_INSPECTIONS_PER_PAGE; left > 0 && evicted < excess; left--) {
+            if (versions.clock_hand >= length(versions.pages)) {
+                versions.clock_hand = 0;
             }
-            for (U64 i = 0; i < evict_count; i++) {
-                CachedPage* page = find(versions.pages, evict[i]);
-                retire(versions, readers, page->versions);
-                remove(versions.pages, evict[i]);
+            auto&       pair = versions.pages.entries[versions.clock_hand];
+            U64         idx  = pair.first;
+            CachedPage& page = pair.second;
+            if (page.referenced) {
+                page.referenced = false;
+                versions.clock_hand++;
+                continue;
             }
-            plugin::stat(stat_cache_evicted, evict_count);
+            trim(versions, page, page_horizon(checkpoint, oldest, idx));
+            bool pinned = page.versions.length > 1 || page.versions.top->value.seq > oldest || find(writer.pages, idx) != nullptr
+                       || checkpoint_holds(checkpoint, idx);
+            if (pinned) {
+                versions.clock_hand++;
+                continue;
+            }
+            retire(versions, readers, page.versions);
+            remove(versions.pages, idx);
+            evicted++;
         }
+        plugin::stat(stat_cache_evicted, evicted);
         plugin::stat(stat_cache_pages, length(versions.pages));
         plugin::stat(stat_cache_versions, versions.count);
     }
 
     void free_all(PageVersions& versions, WriteState& writer) {
         for (auto& pair : writer.pages) {
-            os::deallocate(pair.second.node->value.data);
+            os::deallocate(pair.second.node->value.data, versions.page_size);
         }
         for (RetiredVersions& retired : versions.retired) {
-            deallocate_pages(retired.versions);
+            deallocate_pages(retired.versions, versions.page_size);
         }
         for (auto& pair : versions.pages) {
-            deallocate_pages(pair.second.versions);
+            deallocate_pages(pair.second.versions, versions.page_size);
         }
-        deallocate_pages(versions.free);
+        deallocate_pages(versions.free, versions.page_size);
         clear(writer.pages);
         clear(versions.retired);
         clear(versions.pages);
@@ -182,26 +174,46 @@ namespace plexdb::pager {
         versions.count       = 0;
     }
 
+    // a version in no chain yet, freed unless taken
+    struct LoadingVersion {
+        PageVersions& versions;
+        VersionNode*  node;
+
+        explicit LoadingVersion(PageVersions& v)
+            : versions(v)
+            , node(alloc_version(v, 0, false)) {
+        }
+        LoadingVersion(const LoadingVersion&)            = delete;
+        LoadingVersion& operator=(const LoadingVersion&) = delete;
+        ~LoadingVersion() {
+            if (node) {
+                free_version(versions, node);
+            }
+        }
+    };
+
+    static VersionNode* take(LoadingVersion& loading) {
+        VersionNode* node = loading.node;
+        loading.node      = nullptr;
+        return node;
+    }
+
     // @note the durable copy is correct for every active snapshot: a page is only evicted once
     // nothing newer than the oldest snapshot exists, and a WAL's index only holds durable frames
-    coroutine::Task<> ensure_cached(PageVersions& versions, Storage& storage, U64 idx) {
-        if (find(versions.pages, idx)) {
-            plugin::stat(stat_cache_hit, 1);
-            co_return;
-        }
+    static coroutine::Task<CachedPage*> load_page(PageVersions& versions, Storage& storage, U64 idx) {
         plugin::stat(stat_cache_miss, 1);
         ZoneScopedNC("pager::page_miss", 0xC0A040);
         ZoneValue(idx);
 
-        VersionNode* node   = alloc_version(versions, 0, false);
-        U8*          data   = node->value.data;
-        bool         loaded = false;
+        LoadingVersion loading{versions};
+        U8*            data   = loading.node->value.data;
+        bool           loaded = false;
         // the active WAL holds newer frames than one being checkpointed, the only other with any
         for (U32 i = 0; i < storage.wals.cap && !loaded; i++) {
             U32  w   = U32((storage.active + i) % storage.wals.cap);
             Wal& wal = storage.wals[w];
             if (wal::FrameRef* ref = find(wal.wal_index, idx)) {
-                // @note counted so a checkpoint does not reset the WAL under an in-flight read
+                // keeps a checkpoint from resetting the WAL under the read
                 storage.reads_in_flight[w]++;
                 co_await wal::read_frame(wal, *storage.io, idx, *ref, data);
                 storage.reads_in_flight[w]--;
@@ -217,11 +229,19 @@ namespace plexdb::pager {
         }
 
         // @note a concurrent load of the same page may have finished first
-        if (find(versions.pages, idx)) {
-            free_version(versions, node);
-            co_return;
+        if (CachedPage* page = find(versions.pages, idx)) {
+            co_return page;
         }
-        CachedPage& page = insert(versions.pages, idx, CachedPage{});
-        push_front(page.versions, node);
+        CachedPage* page = insert(versions.pages, idx, CachedPage{});
+        push_front(page->versions, take(loading));
+        co_return page;
+    }
+
+    coroutine::Task<CachedPage*> cached_page(PageVersions& versions, Storage& storage, U64 idx) {
+        if (CachedPage* page = find(versions.pages, idx)) {
+            plugin::stat(stat_cache_hit, 1);
+            return coroutine::finished_task(page);
+        }
+        return load_page(versions, storage, idx);
     }
 }

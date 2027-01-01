@@ -1,10 +1,14 @@
+module;
+#include <coroutine>
+
 export module plexdb.tcp;
 
 import plexdb.os;
 import plexdb.os.uring;
-import plexdb.aio;
 import plexdb.base;
 import plexdb.arena;
+import plexdb.coroutine;
+import plexdb.event_loop;
 import plexdb.plugin;
 import plexdb.tagged_union;
 
@@ -19,10 +23,10 @@ namespace plexdb::tcp {
 }
 
 export namespace plexdb::tcp {
-    // @note non-movable: EventConsumer holds raw pointers into state
+    // @note non-movable: callbacks point into its state
     struct TcpServer {
+        os::Socket                                           socket; // once listen() succeeds
         TaggedUnion<UringListenerState, SocketListenerState> state;
-        aio::EventConsumer                                   consumer;
         Stats*                                               stats;
 
         TcpServer(const TcpServer&)            = delete;
@@ -30,42 +34,46 @@ export namespace plexdb::tcp {
         TcpServer(TcpServer&&)                 = delete;
         TcpServer& operator=(TcpServer&&)      = delete;
 
-        TcpServer(UringListenerState s, const ConnectionHandler auto* in_handler, os::Poll& poll)
+        TcpServer(UringListenerState s, const ConnectionHandler auto* in_handler, EventLoop& loop)
             : state(move(s)) {
-            consumer = listen_uring_start(&get<UringListenerState>(state), in_handler, poll);
-            stats    = &get<UringListenerState>(state).stats;
+            attach(&get<UringListenerState>(state), in_handler, loop);
+            stats = &get<UringListenerState>(state).stats;
         }
 
-        TcpServer(SocketListenerState s, const ConnectionHandler auto* in_handler, os::Poll& poll)
+        TcpServer(SocketListenerState s, const ConnectionHandler auto* in_handler, EventLoop& loop)
             : state(move(s)) {
-            consumer = listen_socket_start(&get<SocketListenerState>(state), in_handler, poll);
-            stats    = &get<SocketListenerState>(state).stats;
+            attach(&get<SocketListenerState>(state), in_handler, loop);
+            stats = &get<SocketListenerState>(state).stats;
         }
     };
 
+    // binds to the address and starts serving connections, or returns why it cannot
+    Optional<String8> listen(TcpServer& server, os::IPv4Address address, U16 port);
+
+    // refuses new connections, fails the receives and sends of open ones and returns once their
+    // handlers have
+    coroutine::Task<> close(TcpServer& server);
+
+    // accepts nothing before listen()
     // @note relies on copy elision
     TcpServer create_tcp_server(
-        os::Handle                    socket,
         const ConnectionHandler auto* in_handler,
-        os::Poll&                     poll,
+        EventLoop&                    loop,
         bool                          try_uring        = true,
         uring::IOBudgetOverride       network_override = {}
     ) {
         if (try_uring) {
             uring::NetworkIOBudget budget = uring::compute_network_io_budget(network_override);
             if (budget.buffer_count > 0 && budget.buffer_size > 0) {
-                uring::Ring ring{socket, budget.queue_depth, budget.buffer_size, budget.buffer_count, uring::RingBuffers::Provided};
+                uring::Ring ring{os::zero_handle(), budget.queue_depth, budget.buffer_size, budget.buffer_count, uring::RingBuffers::Provided};
                 if (ring && !os::is_zero_handle(ring.event_fd)) {
-                    return TcpServer{UringListenerState{move(ring)}, in_handler, poll};
+                    return TcpServer{UringListenerState{move(ring)}, in_handler, loop};
                 }
             }
         }
 
         plugin::message(producer, plugin::Level::Warn, "io_uring not available, falling back to async sockets");
-        return TcpServer{
-            SocketListenerState{socket, &poll},
-            in_handler, poll
-        };
+        return TcpServer{SocketListenerState{}, in_handler, loop};
     }
 }
 

@@ -9,7 +9,7 @@ import plexdb.dynamic.containers;
 import plexdb.pager;
 
 import cql.column_types;
-import cql.engine.storage.io;
+export import cql.engine.storage.row_format;
 export import cql.engine.storage.records;
 export import cql.engine.storage.row_iterator;
 import cql.engine.storage.locator;
@@ -19,31 +19,27 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 export namespace cql::engine {
-    // Reads a row and its partition's static cells into `row`, which may be reused from row to
-    // row: every slot is written, key slots with the keys' values. Cells dead at `now_ms` read as
-    // Null and keep their CellHeader. `row.elements` is filled only `with_elements`.
+    // Reads a row and its partition's static cells into `row`, which may be reused from
+    // row to row: every slot is written, key slots with the key's values. Cells dead at `now_ms`
+    // read as Null and keep their CellHeader. `row.elements` is filled only `with_elements`.
+    // Slots that are not `wanted` stay unwritten.
     coroutine::Task<io::RowHeader> read_row(
-        pager::ReadHandle tx, const schema::Table* tbl, const RowSource& source, S64 now_ms, cells::Row& row, bool with_elements = false
+        pager::ReadHandle tx, const schema::Table* tbl, const RowSource& source, S64 now_ms, cells::Row& row, bool with_elements = false,
+        WantedSlots wanted = WantedSlots{}
     );
 
     // Only the row's header, an empty one when there is no row.
     coroutine::Task<io::RowHeader> read_row_header(pager::ReadHandle tx, const RowSource& source);
 
     // Looks up a row and its partition; what is not stored is empty in the result.
-    coroutine::Task<RowSource> find_row(pager::ReadHandle tx, const schema::Table& tbl, KeyView partition_key, KeyView clustering_key);
-
-    // Decodes what write_row_cells wrote at `p` into the slots of `row` it stored, and moves `p`
-    // past it.
-    io::RowHeader take_row_cells(const U8*& p, const schema::Table* tbl, S64 now_ms, cells::Row& row, bool with_elements);
+    // @note valid until `overflow`, which holds the partition when its key is long, or the trees change
+    coroutine::Task<RowSource> find_row(pager::ReadHandle tx, const schema::Table& tbl, KeyView partition_key, KeyView clustering_key, UniquePtr<U8>& overflow);
 
     // The slots a clustering row or a static row stores.
     bool is_regular_slot(const schema::Table* tbl, U64 slot);
     bool is_static_slot(const schema::Table* tbl, U64 slot);
     // The slots whose live cells keep a row alive: regular columns that are not dropped.
     DynamicArray<U64> liveness_slots(const schema::Table* tbl);
-
-    // Appends a row header, column mask and the cells of `row` in the slots `stored` accepts.
-    void write_row_cells(DynamicArray<U8>& out, const schema::Table* tbl, const cells::Row& row, const io::RowHeader& header, bool (*stored)(const schema::Table*, U64));
 
     // the record of a row: its regular cells. Its keys are stored only in the trees' keys
     DynamicArray<U8> encode_row(const schema::Table* tbl, const cells::Row& row, const io::RowHeader& header);

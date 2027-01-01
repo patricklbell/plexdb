@@ -6,6 +6,7 @@ export module plexdb.test.pager_helpers;
 import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.pager;
 import plexdb.pager.wal;
 import plexdb.coroutine;
@@ -14,11 +15,7 @@ using namespace plexdb;
 
 export {
     extern aio::FileIOContext g_test_sync_file_io_ctx;
-    extern aio::EventConsumer g_test_sync_consumer;
-    extern os::Poll           g_test_poll;
-
-    // the synchronous context with its read, write and sync replaced
-    aio::FileIOContext test_io_context(aio::FileReadFunctor read, aio::FileWriteFunctor write, aio::FileSyncFunctor sync);
+    extern EventLoop          g_test_loop;
 
     // @note checkpoints after every commit, so tests observe the db file directly
     // @note small WALs keep the zero-fill on create cheap
@@ -30,11 +27,11 @@ export {
 
     // opens an existing database
     coroutine::Task<> open_test_pager(Pager & p, os::Handle f, os::Handle wal);
-    coroutine::Task<> open_test_pager(Pager & p, pager::PagerOptions options);
+    coroutine::Task<> open_test_pager(Pager & p, pager::PagerOptions options, aio::FileIOContext& io = g_test_sync_file_io_ctx);
 
     // formats an empty file
     coroutine::Task<> create_test_pager(Pager & p, os::Handle f, os::Handle wal, U64 page_size);
-    coroutine::Task<> create_test_pager(Pager & p, pager::PagerOptions options);
+    coroutine::Task<> create_test_pager(Pager & p, pager::PagerOptions options, aio::FileIOContext& io = g_test_sync_file_io_ctx);
 
     coroutine::Task<> close_test_pager(Pager & p);
 
@@ -45,7 +42,7 @@ export {
     // Runs a test coroutine to completion from a plain test body.
     template<typename T>
     T run_test_task(coroutine::Task<T> task) {
-        return aio::run(g_test_poll, move(task), g_test_sync_consumer);
+        return event_loop::run(g_test_loop, move(task));
     }
 
     // Lets every coroutine woken so far run, and whatever they wake in turn, before the

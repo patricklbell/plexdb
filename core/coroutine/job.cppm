@@ -12,22 +12,19 @@ import plexdb.coroutine.fiber;
 import :sync;
 
 export namespace plexdb::coroutine {
-    struct Job;
     struct JobSet;
 }
 
 namespace plexdb::coroutine::detail {
     // ========================================================================
     // JobFrame
-    //   Runs a started task as its own root: scheduled when started, then reports to its
-    //   owner once the task has finished and its frame is parked at its end.
+    //   the outermost coroutine of a job: awaits the task, then leaves its set and frees itself
     // ========================================================================
     struct JobFrame {
         struct promise_type {
-            Job*          job      = nullptr;
-            JobSet*       set      = nullptr;
-            promise_type* set_prev = nullptr;
-            promise_type* set_next = nullptr;
+            JobSet*       set   = nullptr;
+            promise_type* older = nullptr; // neighbours in the set's list of running jobs
+            promise_type* newer = nullptr;
             Waiter        start;
 #ifdef PLEXDB_EXCEPTIONS
             std::exception_ptr exception;
@@ -76,102 +73,102 @@ namespace plexdb::coroutine::detail {
 
 export namespace plexdb::coroutine {
     // ========================================================================
-    // Job
-    //   Owns at most one started task, which runs on its own, scheduled rather than run
-    //   inside start(). join() waits for it and frees it; a joiner is woken through the
-    //   scheduler, so it runs once the task's frame is parked at its end and may free the
-    //   task's owner.
-    //
-    //   @note never cancel() or ~Job a job from inside its own task
-    //   @note movable only while not running: the task points back at it
-    // ========================================================================
-    struct Job {
-        std::coroutine_handle<detail::JobFrame::promise_type> frame{};
-        WaitQueue                                             done;
-
-        Job() = default;
-        Job(Job&& other);
-        Job& operator=(Job&& other);
-        Job(const Job&)            = delete;
-        Job& operator=(const Job&) = delete;
-        // asserts it is not running: join() or cancel() it first
-        ~Job();
-    };
-
-    void   start(Job& job, Task<> task);
-    bool   running(const Job& job);
-    Task<> join(Job& job);
-    // destroys the task wherever it is suspended
-    void cancel(Job& job);
-
-    // ========================================================================
     // JobSet
-    //   Any number of started tasks. Each frees itself when it finishes, so the set only
-    //   counts what is still running. `changed` is woken whenever one finishes.
-    //   Destroying the set cancels whatever is still running.
-    //   @note never cancel_all() or ~JobSet from inside one of its own tasks
+    //   Jobs: tasks that run on their own, next to the coroutine that started them. Each is
+    //   scheduled rather than run inside start(), and frees itself when it finishes.
+    //   @invariant a job runs to its end, unless an exception destroys its set. That destroys
+    //   the jobs still running, newest first, as the scope they were started in unwinds
+    //   @note movable only while empty: its jobs point back at it
     // ========================================================================
     struct JobSet {
-        detail::JobFrame::promise_type* head  = nullptr;
-        U64                             count = 0;
-        WaitQueue                       changed;
+        U64                             count  = 0;
+        detail::JobFrame::promise_type* newest = nullptr;
+        WaitQueue                       changed; // woken whenever a job finishes
 #ifdef PLEXDB_EXCEPTIONS
-        std::exception_ptr exception; // the first a task threw
+        std::exception_ptr exception; // the first a job threw, until join()
 #endif
 
-        JobSet()                         = default;
+        JobSet() = default;
+        JobSet(JobSet&& other);
+        JobSet& operator=(JobSet&& other);
         JobSet(const JobSet&)            = delete;
         JobSet& operator=(const JobSet&) = delete;
+        // asserts that none is running: join() them first
         ~JobSet();
     };
 
-    void spawn(JobSet& set, Task<> task);
-    // rethrows the first exception a task threw
-    Task<> join_all(JobSet& set);
-    void   cancel_all(JobSet& set);
-
-    // ========================================================================
-    // when_all
-    //   Runs tasks at once and waits for every one of them, then rethrows the first exception
-    //   one threw. Only for independent tasks: they interleave wherever they suspend
-    // ========================================================================
-    // runs fn(item) for every item
-    template<typename Item, typename Fn>
-    Task<> when_all(TArrayView<Item> items, Fn fn) {
-        JobSet set;
-        for (Item& item : items) {
-            spawn(set, fn(item));
-        }
-        co_await join_all(set);
-    }
-
-    template<SameAs<Task<>>... Tasks>
-        requires(sizeof...(Tasks) >= 2)
-    Task<> when_all(Tasks... tasks) {
-        JobSet set;
-        (spawn(set, move(tasks)), ...);
-        co_await join_all(set);
-    }
+    void start(JobSet& jobs, Task<> task);
+    bool running(const JobSet& jobs);
+    // waits until none is running, then rethrows the first exception one threw
+    Task<> join(JobSet& jobs);
 }
 
 namespace plexdb::coroutine::detail {
+    void rethrow_failure(JobSet& jobs);
+
     template<typename T>
     Task<> store_result(Task<T> task, Optional<T>* out) {
         out->emplace(co_await task);
     }
 
-    void finish_root(Job& root);
+    template<typename A, typename B>
+    Task<Pair<A, B>> when_both(Task<A> a, Task<B> b) {
+        Optional<A> first;
+        Optional<B> second;
+        JobSet      jobs;
+        start(jobs, store_result(move(a), &first));
+        start(jobs, store_result(move(b), &second));
+        co_await join(jobs);
+        co_return Pair<A, B>{move(*first), move(*second)};
+    }
+}
 
+export namespace plexdb::coroutine {
+    // ========================================================================
+    // when_all
+    //   Runs tasks at once and waits for every one of them, then rethrows the first exception
+    //   one threw. Only for independent tasks: they interleave wherever they suspend
+    // ========================================================================
+    // runs fn(item) for every item, @note the items must not move meanwhile
+    template<typename Item, typename Fn>
+    Task<> when_all(TArrayView<Item> items, Fn fn) {
+        JobSet jobs;
+        for (Item& item : items) {
+            start(jobs, fn(item));
+        }
+        co_await join(jobs);
+    }
+
+    template<SameAs<Task<>>... Tasks>
+        requires(sizeof...(Tasks) >= 2)
+    Task<> when_all(Tasks... tasks) {
+        JobSet jobs;
+        (start(jobs, move(tasks)), ...);
+        co_await join(jobs);
+    }
+
+    // auto [a, b] = co_await when_all(read_a(), read_b());
+    template<typename A, typename B>
+        requires(!SameAs<A, void> && !SameAs<B, void>)
+    Task<Pair<A, B>> when_all(Task<A> a, Task<B> b) {
+        return detail::when_both(move(a), move(b));
+    }
+}
+
+namespace plexdb::coroutine::detail {
     template<typename Block>
-    void run_root(Scheduler& s, Job& root, Block& block) {
+    void run_main(Scheduler& s, Task<> task, Block& block) {
+        JobSet main;
+        start(main, move(task));
         while (true) {
             run_ready(s);
-            if (!running(root)) {
+            if (!running(main)) {
                 break;
             }
-            assert_true_always(block(), "coroutine::run: the root task waits on nothing that can wake it");
+            assert_true_always(block(), "coroutine::run: the main task waits on nothing that can wake it");
         }
-        finish_root(root);
+        rethrow_failure(main);
+        assert_true(s.unfinished_jobs == 0, "coroutine::run: the main task ended before a job: join it first");
     }
 
     struct NoBlock {
@@ -184,25 +181,21 @@ namespace plexdb::coroutine::detail {
 export namespace plexdb::coroutine {
     // ========================================================================
     // run
-    //   runs `task` as the root job on a fresh scheduler and returns its result
+    //   runs `task`, the main task, on this thread's scheduler and returns its result
     //   @precondition not called from inside a coroutine
+    //   @invariant no job outlives it: the main task joins every job before it ends
     //
     //   Block: bool(), called when no coroutine is ready, waits for something that wakes one
     //   and returns true, or false when nothing can (asserts)
-    //
-    //   @note other jobs may outlive the root, their owners join or cancel them
     // ========================================================================
     template<typename T, typename Block = detail::NoBlock>
     T run(Task<T> task, Block block = {}) {
         detail::RunScope scope;
-        Job              root;
         if constexpr (SameAs<T, void>) {
-            start(root, move(task));
-            detail::run_root(*scope.scheduler, root, block);
+            detail::run_main(*scope.scheduler, move(task), block);
         } else {
             Optional<T> result;
-            start(root, detail::store_result(move(task), &result));
-            detail::run_root(*scope.scheduler, root, block);
+            detail::run_main(*scope.scheduler, detail::store_result(move(task), &result), block);
             return move(result.value());
         }
     }

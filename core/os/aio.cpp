@@ -13,6 +13,8 @@ module;
 
 module plexdb.os.aio;
 
+import plexdb.os.errors;
+
 import plexdb.base;
 import plexdb.os;
 
@@ -51,9 +53,8 @@ namespace plexdb::os {
         }
 
         ctx_ptr    = reinterpret_cast<void*>(raw_ctx);
-        slots_ptr  = ::operator new(sizeof(iocb) * max_ops);
-        in_use_ptr = new bool[max_ops]();
-        ::memset(slots_ptr, 0, sizeof(iocb) * max_ops);
+        slots_ptr  = allocate_zero(sizeof(iocb) * max_ops);
+        in_use_ptr = reinterpret_cast<bool*>(allocate_zero(sizeof(bool) * max_ops));
     }
 
     AIOContext::~AIOContext() {
@@ -62,11 +63,11 @@ namespace plexdb::os {
             ctx_ptr = nullptr;
         }
         if (slots_ptr) {
-            ::operator delete(slots_ptr);
+            deallocate(slots_ptr, sizeof(iocb) * max_ops);
             slots_ptr = nullptr;
         }
         if (in_use_ptr) {
-            delete[] in_use_ptr;
+            deallocate(in_use_ptr, sizeof(bool) * max_ops);
             in_use_ptr = nullptr;
         }
     }
@@ -150,7 +151,7 @@ namespace plexdb::os {
             ctx.in_use_ptr[slot] = false;
             // @note only a completion makes the caller try again
             if (error != EAGAIN || !aio_in_flight(ctx)) {
-                check_io(operation_name(*cbp), -error, 0);
+                check_io(operation_name(*cbp), to_file_result(-error), 0);
             }
             return false;
         }
@@ -227,7 +228,7 @@ namespace plexdb::os {
             for (long i = 0; i < n; i++) {
                 U32         slot = static_cast<U32>(events[i].data);
                 const iocb& cb   = *slot_ptr(ctx, slot);
-                check_io(operation_name(cb), events[i].res, S64(cb.aio_nbytes));
+                check_io(operation_name(cb), to_file_result(events[i].res), cb.aio_nbytes);
                 ctx.in_use_ptr[slot]    = false;
                 out[collected + U32(i)] = slot;
             }

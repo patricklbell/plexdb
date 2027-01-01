@@ -20,6 +20,8 @@ import plexdb.pager.types;
 // the file I/O queue stays mostly free for WAL writes.
 namespace plexdb::pager {
     static plugin::Stat stat_checkpoint{&pager_producer, "checkpoint.executed", plugin::StatType::Counter};
+    static plugin::Stat stat_checkpoint_us{&pager_producer, "checkpoint.duration_us"};
+    static plugin::Stat stat_checkpoint_pages{&pager_producer, "checkpoint.pages"};
 
     struct CheckpointPage {
         U64           page_idx;
@@ -93,6 +95,7 @@ namespace plexdb::pager {
         Wal&             wal       = storage.wals[segment];
         U64              page_size = storage.page_size;
         U64              snap      = state.snap;
+        S64              started   = os::monotonic_us();
 
         // @note heap, not scratch: other transactions run while this suspends
         DynamicArray<CheckpointPage> pages;
@@ -123,30 +126,31 @@ namespace plexdb::pager {
 
         U64 worker_count = min(max(pager.config.checkpoint_max_writes_in_flight, 1_u64), runs.length);
         if (worker_count > 0) {
-            UniquePtr<U8>     buffers{os::allocate(worker_count * max_run_pages * page_size)};
+            U64               byte_count = worker_count * max_run_pages * page_size;
+            UniquePtr<U8>     buffers{os::allocate(byte_count), byte_count};
             coroutine::JobSet workers;
             U64               next_run = 0;
             for (U64 i = 0; i < worker_count; i++) {
-                coroutine::spawn(workers, checkpoint_worker(&storage, &wal, TArrayView<const CheckpointPage>{pages.ptr, pages.length}, TArrayView<const CheckpointRun>{runs.ptr, runs.length}, &next_run, buffers.ptr + i * max_run_pages * page_size));
+                coroutine::start(workers, checkpoint_worker(&storage, &wal, TArrayView<const CheckpointPage>{pages.ptr, pages.length}, TArrayView<const CheckpointRun>{runs.ptr, runs.length}, &next_run, buffers.ptr + i * max_run_pages * page_size));
             }
-            co_await coroutine::join_all(workers);
+            co_await coroutine::join(workers);
         }
 
         // the db file now holds the extent as of the checkpoint's snapshot
-        aio::file_resize(*storage.io, storage.db, co_await read_extent(storage) * page_size);
+        os::file_resize_zero(storage.db, co_await read_extent(storage) * page_size);
         co_await aio::file_sync(*storage.io, storage.db);
         // later misses read the db file, which now holds every page of the WAL; wait out reads
         // already in flight against it before its frames can be discarded
         state.pages = nullptr;
         clear(wal.wal_index);
-        while (storage.reads_in_flight[segment] > 0) {
-            co_await coroutine::wait(storage.read_waiters);
-        }
-        co_await wal::reset(wal, *storage.io, next_generation(storage));
+        co_await coroutine::wait(storage.read_waiters, [&storage, segment] { return storage.reads_in_flight[segment] == 0; });
+        co_await wal::reset(wal, *storage.io, next_generation(storage), pager.writer.timestamp);
 
         state.in_progress        = false;
         pager.marks.checkpointed = snap;
         plugin::stat(stat_checkpoint, 1);
+        plugin::stat(stat_checkpoint_us, os::monotonic_us() - started);
+        plugin::stat(stat_checkpoint_pages, pages.length);
         coroutine::wake_all(state.done_waiters);
     }
 
@@ -160,7 +164,8 @@ namespace plexdb::pager {
                 co_await coroutine::wait(state.done_waiters);
             } else if (!coroutine::running(pager.commits.flusher)) {
                 started = true;
-                co_await checkpoint_segment(pager, begin_checkpoint(pager));
+                start_background_checkpoint(pager);
+                co_await coroutine::join(state.job);
             } else {
                 // the flusher starts it after its current commit, so this need not wait for it to go idle
                 started         = true;

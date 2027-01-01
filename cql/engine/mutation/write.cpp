@@ -8,12 +8,9 @@ import plexdb.dynamic.containers;
 import plexdb.dynamic.tagged_union;
 
 import cql.column_types;
-import cql.engine.execute.json;
 import cql.engine.execute.name_resolution;
 import cql.engine.mutation.column_updates;
-import cql.engine.plan.values;
 import cql.engine.storage.cells;
-import cql.engine.storage.io;
 import cql.engine.storage.key;
 import cql.engine.storage.rows;
 import cql.language.column_value;
@@ -22,14 +19,6 @@ import cql.language.types;
 using namespace cql::column_types;
 
 namespace cql::engine {
-    // @note names Cassandra's limit when the key exceeds it, and the storage's otherwise
-    static Optional<AutoString8> key_length_error(U64 length, U64 stored_limit) {
-        if (length <= stored_limit) {
-            return {};
-        }
-        return "Key length of "_as + plexdb::to_str(length) + " is longer than maximum of " + plexdb::to_str(length > io::MAX_CQL_KEY_VALUE_BYTES ? io::MAX_CQL_KEY_VALUE_BYTES : stored_limit);
-    }
-
     // the cells of `row` in the slots `keep` accepts, or empty when it has none there
     static Optional<cells::Row> cells_in_slots(const schema::Table& tbl, const cells::Row& row, bool (*keep)(const schema::Table*, U64)) {
         cells::Row out = cells::empty_row(tbl.cols.length);
@@ -48,168 +37,16 @@ namespace cql::engine {
     // ========================================================================
     // INSERT
     // ========================================================================
-    static bool names_column(const DynamicArray<ColumnName>& names, String8 column) {
-        for (const ColumnName& name : names) {
-            if (name.identifier == column) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // an INSERT that names only the partition key and static columns writes no clustering row
-    static bool writes_clustering_row(const schema::Table& tbl, const DynamicArray<ColumnName>& names) {
-        for (const ColumnName& name : names) {
-            const schema::Column& col = tbl.cols[*schema::find_column(tbl, name.identifier)];
-            if (col.key_kind != schema::KeyKind::PartitionKey && !col.is_static) {
-                return true;
-            }
-        }
-        return !schema::has_clustering_keys(tbl);
-    }
-
-    static Optional<AutoString8> missing_key_part(
-        const schema::Table& tbl, const DynamicArray<U64>& key, const DynamicArray<ColumnName>& names
-    ) {
-        for (U64 ci : key) {
-            if (!names_column(names, tbl.cols[ci].name)) {
-                return "Missing mandatory PRIMARY KEY part "_as + tbl.cols[ci].name;
-            }
-        }
-        return {};
-    }
-
-    static Optional<AutoString8> column_list_error(const schema::Table& tbl, const DynamicArray<ColumnName>& names, U64 value_count) {
-        if (names.length != value_count) {
-            return "Column count does not match value count"_as;
-        }
-        for (U64 i = 0; i < names.length; i++) {
-            if (!schema::find_column(tbl, names[i].identifier)) {
-                return "Undefined column name "_as + names[i].identifier;
-            }
-            for (U64 j = 0; j < i; j++) {
-                if (names[j].identifier == names[i].identifier) {
-                    return "Multiple definitions of identifier "_as + names[i].identifier;
-                }
-            }
-        }
-        return {};
-    }
-
-    static Optional<AutoString8> missing_key_error(const schema::Table& tbl, const DynamicArray<ColumnName>& names) {
-        if (auto error = missing_key_part(tbl, tbl.partition_key_col_indices, names)) {
-            return error;
-        }
-        return writes_clustering_row(tbl, names) ? missing_key_part(tbl, tbl.clustering_key_col_indices, names) : Optional<AutoString8>{};
-    }
-
-    Optional<Failure> insert_prepare_failure(const schema::Schema& schema, const Insert& stmt, String8 session_keyspace) {
-        if (!type_matches_tag<Insert::NamesValues>(stmt.insert_clause)) {
-            return {};
-        }
-        ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::Write);
-        if (resolved.failure) {
-            return move(resolved.failure);
-        }
-        const auto&           columns = get<Insert::NamesValues>(stmt.insert_clause);
-        Optional<AutoString8> error   = column_list_error(*resolved.table, columns.names, columns.values.length);
-        if (!error) {
-            error = missing_key_error(*resolved.table, columns.names);
-        }
-        return error ? Optional<Failure>{invalid(move(*error))} : Optional<Failure>{};
-    }
-
-    static Expected<Insert::NamesValues, AutoString8> columns_from_json(
-        const Insert::JsonClause& clause, const schema::Table& tbl, const EvalContext& ctx
-    ) {
-        Optional<ColumnValue> text = io::resolve_evaluated(evaluate(clause.value, ctx), type::create_basic(type::Basic::text), ctx);
-        if (!text || !type_matches_tag<AutoString8>(*text)) {
-            return Unexpected<AutoString8>{"Got null for INSERT JSON values"_as};
-        }
-        return json::parse_inserted_object(get<AutoString8>(*text), tbl, clause.default_ == Insert::JsonClause::Default::NUL);
-    }
-
-    // @note a string constant for a tuple column is the tuple's string form; in parentheses it is a
-    // tuple of one string
-    static Expected<Evaluated, AutoString8> evaluate_inserted(const Term& term, const schema::Column& col, const EvalContext& ctx) {
-        const Literal* literal = type_matches_tag<Literal>(term.value) ? &get<Literal>(term.value) : nullptr;
-        if (!literal || !type_matches_tag<AutoString8>(literal->value) || !type_matches_tag<type::Tuple>(col.type.value) || term.parentheses > 0) {
-            return evaluate(term, ctx);
-        }
-        auto tuple = json::term_from_tuple_string(get<AutoString8>(literal->value), col.type);
-        if (!tuple) {
-            return Unexpected<AutoString8>{move(tuple.error())};
-        }
-        return evaluate(*tuple, ctx);
-    }
-
-    static U64 text_or_blob_length(const ColumnValue& value) {
-        if (type_matches_tag<AutoString8>(value)) {
-            return get<AutoString8>(value).length;
-        }
-        return type_matches_tag<Blob>(value) ? get<Blob>(value).value.length : 0;
-    }
-
-    static Optional<AutoString8> inserted_key_error(const schema::Table& tbl, const schema::Column& col, const ColumnValue& value) {
-        if (Optional<AutoString8> error = planner::key_value_error(col, value)) {
-            return error;
-        }
-        if (col.key_kind != schema::KeyKind::PartitionKey) {
-            return {};
-        }
-        bool has_length = type_matches_tag<AutoString8>(value) || type_matches_tag<Blob>(value);
-        if (has_length && tbl.partition_key_col_indices.length == 1 && text_or_blob_length(value) == 0) {
-            return "Key may not be empty"_as;
-        }
-        return key_length_error(text_or_blob_length(value), io::MAX_CQL_KEY_VALUE_BYTES);
-    }
-
-    // the value given to each table column; empty for one the statement does not name or leaves
-    // unset
-    static Expected<DynamicArray<Optional<ColumnValue>>, AutoString8> inserted_values(
-        const schema::Table& tbl, const Insert::NamesValues& columns, const EvalContext& ctx
-    ) {
-        DynamicArray<Optional<ColumnValue>> values;
-        resize(values, tbl.cols.length);
-        for (U64 i = 0; i < columns.names.length; i++) {
-            U64                   ci     = *schema::find_column(tbl, columns.names[i].identifier);
-            const schema::Column& col    = tbl.cols[ci];
-            bool                  is_key = col.key_kind != schema::KeyKind::None;
-            if (Optional<AutoString8> error = planner::type_hint_error(outer_type_hint_basic(columns.values[i]), col)) {
-                return Unexpected<AutoString8>{move(*error)};
-            }
-            auto evaluated = evaluate_inserted(columns.values[i], col, ctx);
-            if (!evaluated) {
-                return Unexpected<AutoString8>{move(evaluated.error())};
-            }
-            if (is_unset(*evaluated)) {
-                if (is_key) {
-                    return Unexpected<AutoString8>{"Invalid unset value for column "_as + col.name};
-                }
-                continue;
-            }
-            auto value = planner::resolve_value(*evaluated, col.name, col.type, ctx);
-            if (!value) {
-                return Unexpected<AutoString8>{move(value.error())};
-            }
-            if (Optional<AutoString8> error = is_key ? inserted_key_error(tbl, col, *value) : Optional<AutoString8>{}) {
-                return Unexpected<AutoString8>{move(*error)};
-            }
-            values[ci] = move(*value);
-        }
-        return values;
-    }
-
-    static DynamicArray<U8> clustering_key(const schema::Table& tbl, const DynamicArray<Optional<ColumnValue>>& values) {
-        DynamicArray<Evaluated> key;
+    static DynamicArray<U8> clustering_key(const schema::Table& tbl, const planner::InsertedValues& values) {
+        DynamicArray<ColumnValue> key;
         for (U64 ci : tbl.clustering_key_col_indices) {
-            push_back(key, Evaluated{*values[ci]});
+            push_back(key, *values[ci]);
         }
         return key::encode_clustering(tbl, key);
     }
 
     static PartitionWrite inserted_row(
-        const schema::Table& tbl, DynamicArray<Optional<ColumnValue>> values, bool clustering_row,
+        const schema::Table& tbl, planner::InsertedValues values, bool clustering_row,
         const CellStamp& stamp
     ) {
         DynamicArray<ColumnValue> key_values = cells::empty_row(tbl.cols.length).values;
@@ -236,119 +73,211 @@ namespace cql::engine {
         return write;
     }
 
-    WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Insert& stmt
+    static Expected<PartitionWrite, AutoString8> bind_partition(const WritePlan& plan, const CellStamp& stamp, const EvalContext& ctx) {
+        const schema::Table& tbl = *plan.table;
+        if (type_matches_tag<const Insert::JsonClause*>(plan.change)) {
+            auto inserted = planner::bind_insert_json(*get<const Insert::JsonClause*>(plan.change), tbl, ctx);
+            if (!inserted) {
+                return Unexpected<AutoString8>{move(inserted.error())};
+            }
+            return inserted_row(tbl, move(inserted->values), inserted->writes_clustering_row, stamp);
+        }
+        const auto& insert = get<planner::InsertPlan>(plan.change);
+        auto        values = planner::bind_insert(insert, tbl, ctx);
+        if (!values) {
+            return Unexpected<AutoString8>{move(values.error())};
+        }
+        return inserted_row(tbl, move(*values), insert.writes_clustering_row, stamp);
+    }
+
+    // ========================================================================
+    // planning
+    // ========================================================================
+    bool is_conditional(const WritePlan& plan) {
+        return plan.check.has_value();
+    }
+
+    static Expected<WritePlan, Failure> plan_table_write(
+        const schema::Schema& schema, const TableName& name, String8 session_keyspace, const UsingParameters& params, bool conditional
     ) {
-        ZoneScopedN("engine::plan_insert");
-        ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::Write);
+        ResolvedTable resolved = resolve_table(schema, name, session_keyspace, Access::Write);
         if (resolved.failure) {
             return Unexpected<Failure>{move(*resolved.failure)};
         }
-        const schema::Table& tbl = *resolved.table;
-        if (schema::has_counters(tbl)) {
+        const bool counters = schema::has_counters(*resolved.table);
+        if (counters && has_timestamp(params)) {
+            return fail("Cannot provide custom timestamp for counter updates"_as);
+        }
+        if (conditional && has_timestamp(params)) {
+            return fail("Cannot provide custom timestamp for conditional updates"_as);
+        }
+        if (conditional && counters) {
+            return fail("Conditional updates are not supported on counter tables"_as);
+        }
+        return WritePlan{
+            .keyspace         = resolved.keyspace,
+            .table            = resolved.table,
+            .using_parameters = &params,
+            .default_ttl_ms   = resolved.table->options.default_ttl_ms,
+            .change           = {},
+            .check            = {},
+        };
+    }
+
+    Expected<WritePlan, Failure> plan_write(const schema::Schema& schema, const Insert& stmt, String8 session_keyspace) {
+        auto plan = plan_table_write(schema, stmt.table, session_keyspace, stmt.using_parameters, stmt.if_not_exists);
+        if (!plan) {
+            return plan;
+        }
+        if (schema::has_counters(*plan->table)) {
             return fail("INSERT statements are not allowed on counter tables, use UPDATE instead"_as);
         }
-
-        Insert::NamesValues        from_json;
-        const Insert::NamesValues* columns = &from_json;
+        if (stmt.if_not_exists) {
+            plan->check = CheckPlan{IfRowNotExists{}};
+        }
         if (type_matches_tag<Insert::JsonClause>(stmt.insert_clause)) {
-            auto parsed = columns_from_json(get<Insert::JsonClause>(stmt.insert_clause), tbl, ctx);
-            if (!parsed) {
-                return fail(move(parsed.error()));
+            plan->change = &get<Insert::JsonClause>(stmt.insert_clause);
+            return plan;
+        }
+        auto insert = planner::plan_insert(get<Insert::NamesValues>(stmt.insert_clause), *plan->table);
+        if (!insert) {
+            return fail(move(insert.error()));
+        }
+        plan->change = move(*insert);
+        return plan;
+    }
+
+    static bool checks_regular_column(const CheckPlan& check, const schema::Table& tbl) {
+        if (type_matches_tag<IfAllHoldPlan>(check)) {
+            for (const PlannedCondition& condition : get<IfAllHoldPlan>(check)) {
+                if (!tbl.cols[condition.col_idx].is_static) {
+                    return true;
+                }
             }
-            from_json = move(*parsed);
-        } else {
-            columns = &get<Insert::NamesValues>(stmt.insert_clause);
         }
-        if (auto error = column_list_error(tbl, columns->names, columns->values.length)) {
-            return fail(move(*error));
-        }
-        auto values = inserted_values(tbl, *columns, ctx);
-        if (!values) {
-            return fail(move(values.error()));
-        }
-        if (auto error = missing_key_error(tbl, columns->names)) {
-            return fail(move(*error));
-        }
-        if (auto error = parameters_error(tbl, params)) {
-            return fail(move(*error));
-        }
-
-        CellStamp      stamp  = cell_stamp(params, tbl.options.default_ttl_ms, time);
-        PartitionWrite write  = inserted_row(tbl, move(*values), writes_clustering_row(tbl, columns->names), stamp);
-        U64            length = max(write.pk.length, write.rows.length > 0 ? write.rows[0].ck.length : 0);
-        if (auto error = key_length_error(length, max_stored_key_bytes(tx))) {
-            return fail(move(*error));
-        }
-        return PlannedWrite{.keyspace = resolved.keyspace_name, .table = resolved.table, .stamp = stamp, .change = move(write)};
+        return false;
     }
 
-    // ========================================================================
-    // UPDATE and DELETE
-    // ========================================================================
-    static Optional<AutoString8> longest_key_error(const planner::MutatedRows& rows, U64 stored_limit) {
-        U64 longest = 0;
-        for (const DynamicArray<U8>& pk : rows.partitions) {
-            longest = max(longest, pk.length);
+    // why IF cannot apply to the row of `mutation`, or empty
+    // @note `kind` is "updates" or "deletions"
+    static Optional<AutoString8> checked_rows_error(const planner::MutationPlan& mutation, const CheckPlan& check, const schema::Table& tbl, String8 kind) {
+        if (mutation.rows.lists_partitions) {
+            return "IN on the partition key is not supported with conditional "_as + kind;
         }
-        for (const KeyBounds& range : rows.clustering) {
-            longest = max(longest, max(range.begin.length, range.end.length));
+        if (mutation.rows.lists_clustering) {
+            return "IN on the clustering key columns is not supported with conditional "_as + kind;
         }
-        return key_length_error(longest, stored_limit);
+        if (mutation.rows.names_rows) {
+            return {};
+        }
+        const bool deletes = kind == "deletions";
+        if (type_matches_tag<planner::DeleteRows>(mutation.change)) {
+            return "DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to delete non static columns"_as;
+        }
+        if (!checks_regular_column(check, tbl)) {
+            return {};
+        }
+        return deletes ? "DELETE statements must restrict all PRIMARY KEY columns with equality relations in order to use IF conditions on non static columns"_as
+                       : "Some clustering keys are missing: "_as + tbl.cols[tbl.clustering_key_col_indices[0]].name;
     }
 
-    static WriteResult planned_mutation(
-        const ResolvedTable& resolved, pager::ReadHandle tx, Expected<planner::MutationPlan, AutoString8> plan,
-        const CellStamp& stamp
+    static Expected<WritePlan, Failure> plan_mutation(
+        const schema::Schema& schema, const auto& stmt, String8 session_keyspace, auto&& plan_change, String8 kind
     ) {
+        auto plan = plan_table_write(schema, stmt.table, session_keyspace, stmt.using_parameters, stmt.if_.has_value());
         if (!plan) {
-            return fail(move(plan.error()));
+            return plan;
         }
-        if (auto error = longest_key_error(plan->rows, max_stored_key_bytes(tx))) {
-            return fail(move(*error));
+        const schema::Table& tbl = *plan->table;
+        if (stmt.if_) {
+            auto check = plan_check(*stmt.if_, tbl);
+            if (!check) {
+                return Unexpected<Failure>{move(check.error())};
+            }
+            plan->check = move(*check);
         }
-        return PlannedWrite{.keyspace = resolved.keyspace_name, .table = resolved.table, .stamp = stamp, .change = move(*plan)};
+        Expected<planner::MutationPlan, AutoString8> mutation = plan_change(stmt, tbl);
+        if (!mutation) {
+            return fail(move(mutation.error()));
+        }
+        if (plan->check) {
+            if (Optional<AutoString8> error = checked_rows_error(*mutation, *plan->check, tbl, kind)) {
+                return fail(move(*error));
+            }
+        }
+        plan->change = move(*mutation);
+        return plan;
     }
 
-    WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Update& stmt
-    ) {
-        ZoneScopedN("engine::plan_update");
-        ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::Write);
-        if (resolved.failure) {
-            return Unexpected<Failure>{move(*resolved.failure)};
-        }
-        if (auto error = parameters_error(*resolved.table, params)) {
-            return fail(move(*error));
-        }
-        return planned_mutation(
-            resolved, tx, planner::plan_update(stmt, *resolved.table, ctx),
-            cell_stamp(params, resolved.table->options.default_ttl_ms, time)
-        );
+    Expected<WritePlan, Failure> plan_write(const schema::Schema& schema, const Update& stmt, String8 session_keyspace) {
+        return plan_mutation(schema, stmt, session_keyspace, planner::plan_update, "updates");
     }
 
-    WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Delete& stmt
-    ) {
-        ZoneScopedN("engine::plan_delete");
-        for (const UpdateParameter& parameter : params) {
+    Expected<WritePlan, Failure> plan_write(const schema::Schema& schema, const Delete& stmt, String8 session_keyspace) {
+        for (const UpdateParameter& parameter : stmt.using_parameters) {
             if (parameter.kind == UpdateParameter::Kind::TTL) {
                 return Unexpected<Failure>{
                     Failure{.kind = FailureKind::SyntaxError, .message = "DELETE takes USING TIMESTAMP, not TTL"_as}
                 };
             }
         }
-        ResolvedTable resolved = resolve_table(schema, stmt.table, session_keyspace, Access::Write);
-        if (resolved.failure) {
-            return Unexpected<Failure>{move(*resolved.failure)};
+        auto plan = plan_mutation(schema, stmt, session_keyspace, planner::plan_delete, "deletions");
+        if (plan) {
+            plan->default_ttl_ms = 0;
         }
-        if (auto error = parameters_error(*resolved.table, params)) {
+        return plan;
+    }
+
+    // ========================================================================
+    // binding
+    // ========================================================================
+    static U64 longest_key(const PartitionWrite& write) {
+        return max(write.pk.length, write.rows.length > 0 ? write.rows[0].ck.length : 0);
+    }
+
+    static U64 longest_key(const planner::BoundMutation& mutation) {
+        U64 longest = 0;
+        for (const DynamicArray<U8>& pk : *mutation.locator.partitions) {
+            longest = max(longest, pk.length);
+        }
+        for (const KeyBounds& range : mutation.locator.clustering) {
+            longest = max(longest, max(range.begin.length, range.end.length));
+        }
+        return longest;
+    }
+
+    Expected<BoundWrite, Failure> bind_write(
+        const WritePlan& plan, const EvalContext& ctx, WriteTime time, Optional<S64> batch_timestamp_us
+    ) {
+        ZoneScopedN("engine::bind_write");
+        auto params = bind_parameters(*plan.using_parameters, ctx);
+        if (!params) {
+            return fail(move(params.error()));
+        }
+        if (batch_timestamp_us) {
+            params->timestamp_us = batch_timestamp_us;
+        }
+        if (Optional<AutoString8> error = parameters_error(*plan.table, *params)) {
             return fail(move(*error));
         }
-        return planned_mutation(resolved, tx, planner::plan_delete(stmt, *resolved.table, ctx), cell_stamp(params, 0, time));
+        BoundWrite write{.keyspace = plan.keyspace->name, .table = plan.table, .stamp = cell_stamp(*params, plan.default_ttl_ms, time), .change = {}};
+        auto       bind_change = [&](auto change) -> Optional<AutoString8> {
+            if (!change) {
+                return move(change.error());
+            }
+            if (Optional<AutoString8> error = key_length_error(longest_key(*change))) {
+                return error;
+            }
+            write.change = move(*change);
+            return {};
+        };
+        Optional<AutoString8> error = type_matches_tag<planner::MutationPlan>(plan.change)
+                                        ? bind_change(planner::bind_mutation(get<planner::MutationPlan>(plan.change), *plan.table, ctx))
+                                        : bind_change(bind_partition(plan, write.stamp, ctx));
+        if (error) {
+            return fail(move(*error));
+        }
+        return write;
     }
 
     // ========================================================================
@@ -394,7 +323,7 @@ namespace cql::engine {
     static coroutine::Task<Optional<AutoString8>> apply_partition(
         pager::WriteHandle tx, schema::Table* tbl, const PartitionWrite& write, S64 now_ms
     ) {
-        if (Optional<AutoString8> error = oversized_key_error(tx, tbl, write)) {
+        if (Optional<AutoString8> error = oversized_key_error(tbl, write)) {
             co_return error;
         }
         co_await apply_partition_write(tx, tbl, write, now_ms);
@@ -402,14 +331,14 @@ namespace cql::engine {
     }
 
     static coroutine::Task<Optional<AutoString8>> apply_mutation(
-        pager::WriteHandle tx, schema::Table* tbl, const planner::MutationPlan& plan, const CellStamp& stamp
+        pager::WriteHandle tx, schema::Table* tbl, const planner::BoundMutation& mutation, const CellStamp& stamp
     ) {
-        for (const DynamicArray<U8>& pk : plan.rows.partitions) {
-            for (const KeyBounds& ck : plan.rows.clustering) {
+        for (const DynamicArray<U8>& pk : *mutation.locator.partitions) {
+            for (const KeyBounds& ck : mutation.locator.clustering) {
                 PartitionWrite write{.pk = pk, .deletions = {}, .static_row = {}, .rows = {}};
-                if (type_matches_tag<planner::DeleteRows>(plan.change)) {
+                if (type_matches_tag<planner::DeleteRows>(mutation.change)) {
                     delete_range(write, *tbl, ck, stamped_deletion(stamp));
-                } else if (Optional<AutoString8> error = co_await update_row(tx, write, *tbl, ck, get<DynamicArray<planner::ColumnUpdate>>(plan.change), stamp)) {
+                } else if (Optional<AutoString8> error = co_await update_row(tx, write, *tbl, ck, get<DynamicArray<planner::ColumnUpdate>>(mutation.change), stamp)) {
                     co_return error;
                 }
                 if (Optional<AutoString8> error = co_await apply_partition(tx, tbl, write, stamp.now_ms)) {
@@ -420,13 +349,13 @@ namespace cql::engine {
         co_return Optional<AutoString8>{};
     }
 
-    coroutine::Task<Optional<Failure>> apply_write(pager::WriteHandle tx, const PlannedWrite& write) {
+    coroutine::Task<Optional<Failure>> apply_write(pager::WriteHandle tx, const BoundWrite& write) {
         ZoneScopedN("engine::apply_write");
         Optional<AutoString8> error;
         if (type_matches_tag<PartitionWrite>(write.change)) {
             error = co_await apply_partition(tx, write.table, get<PartitionWrite>(write.change), write.stamp.now_ms);
         } else {
-            error = co_await apply_mutation(tx, write.table, get<planner::MutationPlan>(write.change), write.stamp);
+            error = co_await apply_mutation(tx, write.table, get<planner::BoundMutation>(write.change), write.stamp);
         }
         co_return error ? Optional<Failure>{invalid(move(*error))} : Optional<Failure>{};
     }

@@ -13,6 +13,7 @@ import plexdb.dynamic.containers;
 
 import cql.engine.storage.clustering_compare;
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.engine.schema;
 
 namespace cql::engine {
@@ -79,10 +80,14 @@ namespace cql {
     }
 
     engine::RowSource row_source(const RowIterator& it) {
+        namespace partition_tree     = engine::partition_tree;
+        engine::KeyView      value   = *it.partition_it;
+        engine::KeyView      columns = partition_tree::stored_columns(value);
+        engine::StoredRecord record  = partition_tree::stored_record(value);
         if (!schema::has_clustering_keys(*it.table)) {
-            return {.partition_key = it.partition_it.key(), .row = *it.partition_it};
+            return {.partition_columns = columns, .row = record};
         }
-        engine::RowSource source{.partition_key = it.partition_it.key(), .partition = *it.partition_it};
+        engine::RowSource source{.partition_columns = columns, .partition = record};
         if (!it.static_only_row) {
             source.clustering_key = it.clustering_it.key();
             source.row            = *it.clustering_it;
@@ -92,7 +97,7 @@ namespace cql {
 
     static coroutine::Task<void> leave_partition(RowIterator& it) {
         if (it.single_partition) {
-            it.partition_it = btree::end<engine::StoredRecord>(it.partition_btree);
+            it.partition_it = btree::end<engine::KeyView>(it.partition_btree);
         } else {
             co_await it.partition_it.advance();
         }
@@ -170,7 +175,7 @@ namespace cql {
             co_return;
         }
         while (it != stop) {
-            it.clustering_btree = schema::clustering_btree(*it.table, it.tx, co_await engine::clustering_page(it.tx, *it.partition_it));
+            it.clustering_btree = schema::clustering_btree(*it.table, it.tx, co_await engine::clustering_page(it.tx, engine::partition_tree::stored_record(*it.partition_it)));
             it.ranges_done      = 0;
             it.static_only_row  = false;
             co_await enter_next_range(it);
@@ -215,7 +220,7 @@ namespace cql {
         it.tx              = tx;
         it.partition_btree = schema::partition_btree(*table, tx);
         it.table           = table;
-        it.partition_it    = btree::end<engine::StoredRecord>(it.partition_btree);
+        it.partition_it    = btree::end<engine::KeyView>(it.partition_btree);
         return it;
     }
 }

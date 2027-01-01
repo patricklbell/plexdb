@@ -9,7 +9,7 @@ import plexdb.coroutine;
 
 namespace plexdb::tcp {
     void complete(IOWaiter& w, Error error, U32 count, const U8* received) {
-        if (!w.waker) {
+        if (coroutine::empty(w.waiter)) {
             return;
         }
         w.result->error = error;
@@ -24,10 +24,10 @@ namespace plexdb::tcp {
         }
         w.result = nullptr;
         w.out    = nullptr;
-        coroutine::wake(w.waker);
+        coroutine::wake_all(w.waiter);
     }
 
     bool still_open(const Connection& conn, U32 generation) {
-        return !conn.closed && conn.generation == generation;
+        return !conn.closed && !conn.closing && conn.generation == generation;
     }
 }

@@ -115,6 +115,7 @@ namespace plexdb::pager {
         check_writer(tx.handle);
         Pager& pager = *tx.handle.pager;
         tx.handle    = {};
+        co_await wait_for_room(pager.commits, pager.config, pager.storage.page_size);
         co_return co_await commit_transaction(pager);
     }
 
@@ -144,6 +145,13 @@ namespace plexdb::pager {
         return tx.handle.pager->marks.visible + 1;
     }
 
+    S64 next_timestamp(const WriteTx& tx) {
+        check_writer(tx.handle);
+        WriteState& writer = tx.handle.pager->writer;
+        writer.timestamp   = max(os::unix_us_now(), writer.timestamp + 1);
+        return writer.timestamp;
+    }
+
     U64 oldest_snapshot(const Pager& pager) {
         return horizon(pager.readers, pager.marks);
     }
@@ -159,41 +167,41 @@ namespace plexdb::pager {
         check_writer(tx);
         Pager& pager = *tx.pager;
         assert_true(idx > 0 && idx < pager.writer.extent, "page out of range");
-        co_return co_await writer_page(pager.writer, pager.versions, pager.storage, idx, false);
+        return coroutine::map_result(writer_page(pager.writer, pager.versions, pager.storage, idx, false), [](const U8* data) { return data; });
     }
 
     coroutine::Task<const U8*> rpage(ReadHandle tx, U64 idx) {
         if (tx.slot == WRITER_SLOT) {
-            co_return co_await rpage(WriteHandle{.pager = tx.pager, .generation = tx.generation}, idx);
+            return rpage(WriteHandle{.pager = tx.pager, .generation = tx.generation}, idx);
         }
         Pager& pager = *tx.pager;
         assert_true(idx > 0, "page index must be > 0");
         U64 snap = reader_at(pager.readers, tx.slot, tx.generation).snap;
-        co_await ensure_cached(pager.versions, pager.storage, idx);
-        CachedPage* page = find(pager.versions.pages, idx);
-        page->referenced = true;
-        VersionNode* v   = version_at(*page, snap);
-        assert_true(v != nullptr, "no page version visible to reader snapshot");
-        co_return v->value.data;
+        return coroutine::map_result(cached_page(pager.versions, pager.storage, idx), [snap](CachedPage* page) -> const U8* {
+            page->referenced = true;
+            VersionNode* v   = version_at(*page, snap);
+            assert_true(v != nullptr, "no page version visible to reader snapshot");
+            return v->value.data;
+        });
     }
 
     coroutine::Task<U8*> rwpage(WriteHandle tx, U64 idx) {
         check_writer(tx);
         Pager& pager = *tx.pager;
         assert_true(idx > 0 && idx < pager.writer.extent, "page out of range");
-        co_return co_await writer_page(pager.writer, pager.versions, pager.storage, idx, true);
+        return writer_page(pager.writer, pager.versions, pager.storage, idx, true);
     }
 
     coroutine::Task<U64> new_page(WriteHandle tx) {
         check_writer(tx);
         Pager& pager = *tx.pager;
-        co_return co_await allocate_page(pager.writer, pager.versions, pager.storage);
+        return allocate_page(pager.writer, pager.versions, pager.storage);
     }
 
     coroutine::Task<> delete_page(WriteHandle tx, U64 idx) {
         check_writer(tx);
         Pager& pager = *tx.pager;
-        co_await free_page(pager.writer, pager.versions, pager.storage, idx);
+        return free_page(pager.writer, pager.versions, pager.storage, idx);
     }
 
     // ========================================================================

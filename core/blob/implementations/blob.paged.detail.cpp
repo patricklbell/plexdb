@@ -39,21 +39,21 @@ namespace plexdb::blob {
         U64 page_idx       = address / page_size;
         U64 offset_in_page = address % page_size;
 
-        B* data;
+        auto block = [=](B* page) {
+            return TArrayView<B>(page + offset_in_page, page_size - offset_in_page);
+        };
         if constexpr (IsConst<B>) {
-            data = co_await pager::rpage(blob.tx, blob.pages[page_idx]);
+            return coroutine::map_result(pager::rpage(blob.tx, blob.pages[page_idx]), block);
         } else {
-            data = co_await pager::rwpage(blob.tx, blob.pages[page_idx]);
+            return coroutine::map_result(pager::rwpage(blob.tx, blob.pages[page_idx]), block);
         }
-
-        co_return TArrayView<B>(data + offset_in_page, page_size - offset_in_page);
     }
     template<pager::Handle H>
     coroutine::Task<TArrayView<const U8>> rblock(BlobStaticPaged<H>& blob, U64 offset) {
-        co_return co_await r_or_rw_block<const U8>(blob, offset);
+        return r_or_rw_block<const U8>(blob, offset);
     }
     coroutine::Task<TArrayView<U8>> rwblock(BlobStaticPaged<pager::WriteHandle>& blob, U64 offset) {
-        co_return co_await r_or_rw_block<U8>(blob, offset);
+        return r_or_rw_block<U8>(blob, offset);
     }
 
     coroutine::Task<void> remove_impl(BlobStaticPaged<pager::WriteHandle>& blob) {
@@ -87,21 +87,21 @@ namespace plexdb::blob {
             length -= sizeof(U64);
         }
 
-        B* data;
+        auto block = [=](B* page) {
+            return TArrayView<B>(page + offset_in_page, length);
+        };
         if constexpr (IsConst<B>) {
-            data = co_await pager::rpage(blob.tx, blob.data_pages[page_idx]);
+            return coroutine::map_result(pager::rpage(blob.tx, blob.data_pages[page_idx]), block);
         } else {
-            data = co_await pager::rwpage(blob.tx, blob.data_pages[page_idx]);
+            return coroutine::map_result(pager::rwpage(blob.tx, blob.data_pages[page_idx]), block);
         }
-
-        co_return TArrayView<B>(data + offset_in_page, length);
     }
     template<pager::Handle H>
     coroutine::Task<TArrayView<const U8>> rblock(BlobDynamicPaged<H>& blob, U64 offset) {
-        co_return co_await r_or_rw_block<const U8>(blob, offset);
+        return r_or_rw_block<const U8>(blob, offset);
     }
     coroutine::Task<TArrayView<U8>> rwblock(BlobDynamicPaged<pager::WriteHandle>& blob, U64 offset) {
-        co_return co_await r_or_rw_block<U8>(blob, offset);
+        return r_or_rw_block<U8>(blob, offset);
     }
 
     coroutine::Task<void> remove_impl(BlobDynamicPaged<pager::WriteHandle>& blob) {
@@ -249,10 +249,11 @@ namespace plexdb::blob {
         assert_true(new_header_pages.length == new_header_page_count, "header page view matches calculation");
 
         // @note data_pages and header_pages share a single allocation rooted at data_pages.ptr
-        os::deallocate(blob.data_pages.ptr);
+        os::deallocate(blob.data_pages.ptr, sizeof(U64) * blob.page_capacity);
 
-        blob.data_pages   = new_data_pages;
-        blob.header_pages = new_header_pages;
+        blob.data_pages    = new_data_pages;
+        blob.header_pages  = new_header_pages;
+        blob.page_capacity = new_total_page_count;
     }
 
     template U64                                   size(const BlobStaticPaged<pager::ReadHandle>&);

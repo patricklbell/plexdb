@@ -11,20 +11,14 @@ import plexdb.pager;
 
 import cql.engine.execute.evaluator;
 import cql.engine.mutation.conditions;
-import cql.engine.mutation.using_parameters;
 import cql.engine.mutation.write;
 import cql.engine.result;
 import cql.engine.row_sink;
 import cql.engine.schema;
-import cql.language.statements;
 
 using namespace plexdb;
 
 export namespace cql::engine {
-    bool is_conditional(const Insert& stmt);
-    bool is_conditional(const Update& stmt);
-    bool is_conditional(const Delete& stmt);
-
     // the CQL row a conditional write checks
     struct CheckedRow {
         DynamicArray<U8> pk;
@@ -35,25 +29,13 @@ export namespace cql::engine {
     };
 
     struct ConditionalWrite {
-        PlannedWrite       write;
+        BoundWrite         write;
         CheckedRow         row;
         Optional<RowCheck> check; // empty for an unconditional statement of a conditional batch
     };
 
-    using ConditionalResult = Expected<ConditionalWrite, Failure>;
-
-    ConditionalResult plan_conditional(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Insert& stmt
-    );
-    ConditionalResult plan_conditional(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Update& stmt
-    );
-    ConditionalResult plan_conditional(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
-        String8 session_keyspace, const UsingParameters& params, const Delete& stmt
-    );
+    // `plan` may be unconditional
+    Expected<ConditionalWrite, Failure> bind_conditional(const WritePlan& plan, const EvalContext& ctx, WriteTime time);
 
     enum class ConditionalForm : U8 {
         Statement,

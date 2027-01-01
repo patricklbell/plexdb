@@ -15,6 +15,7 @@ import plexdb.dynamic.containers;
 import cql.column_types;
 import cql.engine.storage.io;
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.engine.storage.rows;
 import cql.language.types;
 
@@ -38,11 +39,11 @@ namespace cql::engine {
                 for (const auto& e : v) {
                     push_back(out, CollectionIndexEntry{e, NestedColumnValue{}, false});
                 }
-            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedSet<NestedColumnValue>>) {
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     push_back(out, CollectionIndexEntry{*it, NestedColumnValue{}, false});
                 }
-            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>) {
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     push_back(out, CollectionIndexEntry{(*it).first, (*it).second, true});
                 }
@@ -72,24 +73,24 @@ namespace cql::engine {
         switch (kind) {
             case schema::IndexKind::Values: {
                 if (type_matches_tag<type::List>(col_type.value)) {
-                    return key::encode_index_prefix_from_cv(e.key.value, get<type::List>(col_type.value).element);
+                    return key::encode_index_prefix(e.key.value, get<type::List>(col_type.value).element);
                 }
                 if (type_matches_tag<type::Vector>(col_type.value)) {
-                    return key::encode_index_prefix_from_cv(e.key.value, get<type::Vector>(col_type.value).element);
+                    return key::encode_index_prefix(e.key.value, get<type::Vector>(col_type.value).element);
                 }
                 if (type_matches_tag<type::Set>(col_type.value)) {
-                    return key::encode_index_prefix_from_cv(e.key.value, get<type::Set>(col_type.value).key);
+                    return key::encode_index_prefix(e.key.value, get<type::Set>(col_type.value).key);
                 }
                 // Map<K,V>: index the value half.
-                return key::encode_index_prefix_from_cv(e.map_value.value, get<type::Map>(col_type.value).value);
+                return key::encode_index_prefix(e.map_value.value, get<type::Map>(col_type.value).value);
             }
             case schema::IndexKind::Keys: {
-                return key::encode_index_prefix_from_cv(e.key.value, get<type::Map>(col_type.value).key);
+                return key::encode_index_prefix(e.key.value, get<type::Map>(col_type.value).key);
             }
             case schema::IndexKind::Entries: {
                 const auto&      m       = get<type::Map>(col_type.value);
-                DynamicArray<U8> out     = key::encode_index_prefix_from_cv(e.key.value, m.key);
-                DynamicArray<U8> val_buf = key::encode_index_prefix_from_cv(e.map_value.value, m.value);
+                DynamicArray<U8> out     = key::encode_index_prefix(e.key.value, m.key);
+                DynamicArray<U8> val_buf = key::encode_index_prefix(e.map_value.value, m.value);
                 for (U64 i = 0; i < val_buf.length; i++) {
                     push_back(out, val_buf[i]);
                 }
@@ -118,7 +119,7 @@ namespace cql::engine {
         const type::Type&  col_type = tbl->cols[idx.col_idx].type;
         U64                prefix   = 0;
         if (schema::indexes_whole_value(col_type, idx.kind)) {
-            prefix = key::encode_index_prefix_from_cv(cv, col_type).length;
+            prefix = key::encode_index_prefix(cv, col_type).length;
         } else {
             for (const auto& e : enumerate_collection_entries(cv)) {
                 prefix = max(prefix, encode_collection_index_prefix(e, idx.kind, col_type).length);
@@ -170,11 +171,17 @@ namespace cql::engine {
         bool had = is_indexed(idx, old_values);
         bool has = is_indexed(idx, new_values);
         if (schema::indexes_whole_value(col_type, idx.kind)) {
+            DynamicArray<U8> old_prefix = had ? key::encode_index_prefix(old_values[idx.col_idx], col_type) : DynamicArray<U8>{};
+            DynamicArray<U8> new_prefix = has ? key::encode_index_prefix(new_values[idx.col_idx], col_type) : DynamicArray<U8>{};
+            // @profile an update that leaves the value as it was leaves the index as it was
+            if (had && has && old_prefix == new_prefix) {
+                co_return;
+            }
             if (had) {
-                co_await drop(key::encode_index_prefix_from_cv(old_values[idx.col_idx], col_type));
+                co_await drop(old_prefix);
             }
             if (has) {
-                co_await add(key::encode_index_prefix_from_cv(new_values[idx.col_idx], col_type));
+                co_await add(new_prefix);
             }
             co_return;
         }
@@ -203,45 +210,47 @@ namespace cql::engine {
     }
 
     static coroutine::Task<Optional<AutoString8>> backfill_row(
-        pager::WriteHandle tx, const schema::Table* tbl, const schema::Index& idx, const RowSource& source, S64 now_ms, U64 max_key_bytes
+        pager::WriteHandle tx, const schema::Table* tbl, const schema::Index& idx, KeyView pk, const RowSource& source, S64 now_ms
     ) {
         cells::Row row;
         co_await read_row(tx, tbl, source, now_ms, row);
-        U64 pk_length = source.partition_key.length;
         U64 ck_length = source.clustering_key.length;
-        U64 length    = index_key_length(tbl, idx, row.values, pk_length, ck_length);
-        if (length > max_key_bytes) {
+        U64 length    = index_key_length(tbl, idx, row.values, pk.length, ck_length);
+        if (length > MAX_STORED_KEY_BYTES) {
             co_return fmt(
                 "Cannot index value of size %llu for index %s (maximum allowed size=%llu)",
-                (unsigned long long)(length - pk_length - ck_length), idx.name.c_str,
-                (unsigned long long)(max(max_key_bytes, pk_length + ck_length) - pk_length - ck_length)
+                (unsigned long long)(length - pk.length - ck_length), idx.name.c_str,
+                (unsigned long long)(max(MAX_STORED_KEY_BYTES, pk.length + ck_length) - pk.length - ck_length)
             );
         }
-        co_await update_index(tx, tbl, idx, source.partition_key, source.clustering_key, {}, row.values);
+        co_await update_index(tx, tbl, idx, pk, source.clustering_key, {}, row.values);
         co_return Optional<AutoString8>{};
     }
 
     coroutine::Task<Optional<AutoString8>> backfill_index(
-        pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx, U64 max_key_bytes
+        pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx
     ) {
         S64  now_ms     = S64(os::unix_ms_now());
         bool clustered  = schema::has_clustering_keys(*tbl);
         auto partitions = schema::partition_btree(*tbl, tx);
-        for (auto it = co_await btree::begin<StoredRecord>(partitions); it != btree::end<StoredRecord>(partitions); co_await it.advance()) {
-            RowSource source{.partition_key = it.key()};
-            (clustered ? source.partition : source.row) = *it;
+        for (auto it = co_await btree::begin<KeyView>(partitions); it != btree::end<KeyView>(partitions); co_await it.advance()) {
+            DynamicArray<U8> key    = partition_tree::key_of(it);
+            StoredRecord     record = partition_tree::stored_record(*it);
+            KeyView          pk{key.ptr, U16(key.length)};
+            RowSource        source{.partition_columns = partition_tree::stored_columns(*it)};
+            (clustered ? source.partition : source.row) = record;
             // @note a static column is indexed once per partition, under an empty clustering key
             if (!clustered || tbl->cols[idx.col_idx].is_static) {
-                if (Optional<AutoString8> error = co_await backfill_row(tx, tbl, idx, source, now_ms, max_key_bytes)) {
+                if (Optional<AutoString8> error = co_await backfill_row(tx, tbl, idx, pk, source, now_ms)) {
                     co_return error;
                 }
                 continue;
             }
-            auto rows = schema::clustering_btree(*tbl, tx, co_await clustering_page(tx, *it));
+            auto rows = schema::clustering_btree(*tbl, tx, co_await clustering_page(tx, record));
             for (auto row_it = co_await btree::begin<StoredRecord>(rows); row_it != btree::end<StoredRecord>(rows); co_await row_it.advance()) {
                 source.clustering_key = row_it.key();
                 source.row            = *row_it;
-                if (Optional<AutoString8> error = co_await backfill_row(tx, tbl, idx, source, now_ms, max_key_bytes)) {
+                if (Optional<AutoString8> error = co_await backfill_row(tx, tbl, idx, pk, source, now_ms)) {
                     co_return error;
                 }
             }

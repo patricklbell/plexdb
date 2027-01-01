@@ -1,0 +1,71 @@
+export module cql.engine.storage.row_format;
+
+import plexdb.base;
+import plexdb.bytes;
+import plexdb.dynamic.containers;
+
+import cql.column_types;
+import cql.engine.schema;
+export import cql.engine.storage.cells;
+
+using namespace plexdb;
+using namespace cql::column_types;
+
+// A stored row is, in order:
+//   its RowHeader
+//   U64 column count, then a bit per column in U64 words, set for each column stored
+//   each stored column: its elements when multi-cell, otherwise its CellHeader and any value
+export namespace cql::io {
+    enum RowFlags : U8 {
+        // Its marker and every live cell expire by expiry_ms.
+        ROW_EXPIRES        = 0x01,
+        ROW_HAS_MARKER     = 0x02,
+        ROW_MARKER_EXPIRES = 0x04,
+        ROW_HAS_DELETION   = 0x08,
+    };
+
+    // @note the stored fields follow `flags` only when a flag says so
+    struct RowHeader {
+        U8 flags = 0;
+        // Server time the row stops being live. Unused unless ROW_EXPIRES is set.
+        S64 expiry_ms = 0;
+        // Unwritten unless ROW_HAS_MARKER is set.
+        cells::RowMarker marker;
+        // Unwritten unless ROW_HAS_DELETION is set.
+        cells::Deletion deletion;
+    };
+
+    bool row_is_expired(const RowHeader& h, S64 now_ms);
+
+    // The header for `row`: its marker and deletion, and when it stops being live.
+    RowHeader make_row_header(const cells::Row& row, cells::Liveness liveness);
+}
+
+export namespace cql::engine {
+    // the parts of a stored row, pointing into it
+    struct RowParts {
+        io::RowHeader        header;
+        U64                  column_count = 0;
+        TArrayView<const U8> mask{nullptr, 0};
+        ByteReader           cells; // the stored columns, and whatever comes after the row
+    };
+
+    RowParts split_row(ByteReader stored, const schema::Table* tbl);
+
+    // moves `r` past the header a stored row starts with
+    io::RowHeader take_row_header(ByteReader& r);
+
+    // one per table column: whether to decode it; no entries stands for every column
+    using WantedSlots = TArrayView<const bool>;
+
+    // decodes the values of `columns`, or as many as `key` holds, into their slots of `row`
+    void take_key_columns(ByteReader key, const schema::Table* tbl, const DynamicArray<U64>& columns, WantedSlots wanted, cells::Row& row);
+
+    // Decodes the stored columns into their slots of `row` and moves `parts.cells` past them. Cells
+    // dead at `now_ms` read as Null and keep their CellHeader. `row.elements` is filled only
+    // `with_elements`.
+    void take_cells(RowParts& parts, const schema::Table* tbl, S64 now_ms, bool with_elements, WantedSlots wanted, cells::Row& row);
+
+    // the row with the cells of `row` in the slots `stored` accepts
+    void put_row(DynamicArray<U8>& out, const schema::Table* tbl, const cells::Row& row, const io::RowHeader& header, bool (*stored)(const schema::Table*, U64));
+}

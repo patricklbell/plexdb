@@ -132,7 +132,7 @@ namespace cql::engine {
         return {};
     }
 
-    using OptionMap = DynamicMap<NestedColumnValue, NestedColumnValue>;
+    using OptionMap = DynamicTaggedMap<NestedColumnValue, NestedColumnValue>;
 
     static Optional<String8> sub_option(const OptionMap& options, String8 name) {
         const NestedColumnValue* value = find(options, NestedColumnValue{ColumnValue{AutoString8(name)}});
@@ -1123,7 +1123,7 @@ namespace cql::engine {
         co_await store::create_index(tx, schema, ks_name, tbl, index_name, *col_idx, kind);
         schema::Table updated = co_await store::load_table(tx, schema, ks_name, tbl.name);
         const U64*    index   = find(updated.indexes_by_name, String8(index_name));
-        if (Optional<AutoString8> error = co_await backfill_index(tx, &updated, updated.indexes[*index], max_stored_key_bytes(tx))) {
+        if (Optional<AutoString8> error = co_await backfill_index(tx, &updated, updated.indexes[*index])) {
             co_return invalid(move(*error));
         }
         store::mark_table(changes, ks_name, tbl.name);

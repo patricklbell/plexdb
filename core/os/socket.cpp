@@ -47,6 +47,10 @@ namespace plexdb::os {
         ::close(fd);
     }
 
+    void socket_shutdown(Handle socket) {
+        ::shutdown(handle_to_fd(socket), SHUT_RDWR);
+    }
+
     bool socket_set_option(Handle socket, SocketOption option, bool enable) {
         int fd  = handle_to_fd(socket);
         int opt = enable ? 1 : 0;
@@ -70,8 +74,10 @@ namespace plexdb::os {
                 return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) == 0;
             }
             case SocketOption::Reuse: {
-                bool ok = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0;
-                return ok & (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) == 0);
+                return setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0;
+            }
+            case SocketOption::ReusePort: {
+                return setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) == 0;
             }
         }
         return false;
@@ -252,6 +258,10 @@ namespace plexdb::os {
         ::closesocket(s);
     }
 
+    void socket_shutdown(Handle socket) {
+        ::shutdown(handle_to_sock(socket), SD_BOTH);
+    }
+
     bool socket_set_option(Handle socket, SocketOption option, bool enabled) {
         SOCKET s   = handle_to_sock(socket);
         int    opt = enabled ? 1 : 0;
@@ -265,6 +275,10 @@ namespace plexdb::os {
                 return setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&opt, sizeof(opt)) == 0;
             }
             case SocketOption::Reuse: {
+                // @note the default here, SO_REUSEADDR would share the port with other listeners
+                return true;
+            }
+            case SocketOption::ReusePort: {
                 return setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt)) == 0;
             }
         }

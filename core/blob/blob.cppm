@@ -15,6 +15,31 @@ import plexdb.dynamic.containers;
 import plexdb.coroutine;
 import plexdb.pager;
 
+namespace plexdb::blob {
+    // `first` is the block at `offset`
+    coroutine::Task<void> update_blocks(Blob auto& blob, coroutine::Task<TArrayView<U8>> first, const U8* in_value, U64 size, U64 offset) {
+        TArrayView<U8> block = co_await first;
+        os::memory_copy(block.ptr, in_value, min(block.length, size));
+        U64 value_offset = block.length;
+        while (value_offset < size) {
+            block = co_await rwblock(blob, offset + value_offset);
+            os::memory_copy(block.ptr, in_value + value_offset, min(block.length, size - value_offset));
+            value_offset += block.length;
+        }
+    }
+
+    coroutine::Task<void> get_blocks(ReadableBlob auto& blob, coroutine::Task<TArrayView<const U8>> first, U8* out_value, U64 size, U64 offset) {
+        TArrayView<const U8> block = co_await first;
+        os::memory_copy(out_value, block.ptr, min(block.length, size));
+        U64 value_offset = block.length;
+        while (value_offset < size) {
+            block = co_await rblock(blob, offset + value_offset);
+            os::memory_copy(out_value + value_offset, block.ptr, min(block.length, size - value_offset));
+            value_offset += block.length;
+        }
+    }
+}
+
 export namespace plexdb::blob {
     // ========================================================================
     // reading a dynamic blob's bytes, valid until the transaction ends
@@ -33,33 +58,39 @@ export namespace plexdb::blob {
     // ========================================================================
     coroutine::Task<void> update(Blob auto& blob, const U8* in_value, U64 size, U64 offset = 0) {
         assert_true(offset + size <= blob.size_bytes, "update fits in blob");
-
-        U64 value_offset = 0;
-        while (value_offset < size) {
-            TArrayView<U8> block = co_await rwblock(blob, offset + value_offset);
-            os::memory_copy(block.ptr, in_value + value_offset, min(block.length, size - value_offset));
-            value_offset += block.length;
+        if (size == 0) {
+            return coroutine::finished_task();
         }
+        coroutine::Task<TArrayView<U8>> first = rwblock(blob, offset);
+        Optional<TArrayView<U8>>        block = coroutine::finished_result(first);
+        if (block && block->length >= size) {
+            os::memory_copy(block->ptr, in_value, size);
+            return coroutine::finished_task();
+        }
+        return update_blocks(blob, move(first), in_value, size, offset);
     }
 
     coroutine::Task<void> get(ReadableBlob auto& blob, U8* out_value, U64 size, U64 offset = 0) {
         assert_true(offset + size <= blob.size_bytes, "gets fits in blob");
-
-        U64 value_offset = 0;
-        while (value_offset < size) {
-            TArrayView<const U8> block = co_await rblock(blob, offset + value_offset);
-            os::memory_copy(out_value + value_offset, block.ptr, min(block.length, size - value_offset));
-            value_offset += block.length;
+        if (size == 0) {
+            return coroutine::finished_task();
         }
+        coroutine::Task<TArrayView<const U8>> first = rblock(blob, offset);
+        Optional<TArrayView<const U8>>        block = coroutine::finished_result(first);
+        if (block && block->length >= size) {
+            os::memory_copy(out_value, block->ptr, size);
+            return coroutine::finished_task();
+        }
+        return get_blocks(blob, move(first), out_value, size, offset);
     }
 
     coroutine::Task<void> remove(Blob auto& blob) {
-        co_await remove_impl(blob);
+        return remove_impl(blob);
     }
 
     coroutine::Task<void> resize(Blob auto& blob, U64 new_size) {
         static_assert(!SameAs<Decay<decltype(blob)>, BlobStaticPaged<pager::WriteHandle>>, "cannot resize static blob");
-        co_await resize_impl(blob, new_size);
+        return resize_impl(blob, new_size);
     }
 
     coroutine::Task<void> append(Blob auto& blob, const U8* in_value, U64 size) {
@@ -81,7 +112,7 @@ export namespace plexdb::blob {
     template<typename T>
         requires TriviallyCopyable<T>
     coroutine::Task<void> tupdate(Blob auto& blob, const T* in_value) {
-        co_await update(blob, reinterpret_cast<const U8*>(in_value), sizeof(T), 0);
+        return update(blob, reinterpret_cast<const U8*>(in_value), sizeof(T), 0);
     }
 
     template<typename T>
@@ -94,7 +125,7 @@ export namespace plexdb::blob {
     template<typename T>
         requires TriviallyCopyable<T>
     coroutine::Task<void> tget(ReadableBlob auto& blob, T* out_value) {
-        co_await get(blob, reinterpret_cast<U8*>(out_value), sizeof(T), 0);
+        return get(blob, reinterpret_cast<U8*>(out_value), sizeof(T), 0);
     }
 
     template<typename T>
@@ -107,6 +138,6 @@ export namespace plexdb::blob {
     template<typename T>
         requires TriviallyCopyable<T>
     coroutine::Task<void> tinsert(Blob auto& blob, const T* in_value) {
-        co_await insert(blob, reinterpret_cast<const U8*>(in_value), sizeof(T));
+        return insert(blob, reinterpret_cast<const U8*>(in_value), sizeof(T));
     }
 }

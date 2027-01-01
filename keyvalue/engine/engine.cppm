@@ -110,7 +110,7 @@ export namespace keyvalue::engine {
 
     struct InMemoryEngine {
         btree::BTreeInMemory<IndexKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>> index;
-        DynamicMap<U64, blob::BlobInMemory>                                        blobs;
+        DynamicTaggedMap<U64, blob::BlobInMemory>                                  blobs;
         U64                                                                        next_blob_id = 0;
 
         InMemoryEngine()
@@ -132,15 +132,17 @@ export namespace keyvalue::engine {
     // Opens database 0 of `pager`, creating its index on first use.
     coroutine::Task<void> open(PagedEngine& engine, Pager& pager);
 
-    coroutine::Task<AutoString8> read_key(Engine auto& engine, U64 id);
+    coroutine::Task<AutoString8> read_key(InMemoryEngine& engine, U64 id);
+    coroutine::Task<AutoString8> read_value(InMemoryEngine& engine, U64 id);
+    coroutine::Task<void>        write_entry(InMemoryEngine& engine, U64 id, String8 key, String8 value);
+    coroutine::Task<U64>         alloc_blob(InMemoryEngine& engine);
+    coroutine::Task<void>        free_blob(InMemoryEngine& engine, U64 id);
 
-    coroutine::Task<AutoString8> read_value(Engine auto& engine, U64 id);
-
-    coroutine::Task<void> write_entry(Engine auto& engine, U64 id, String8 key, String8 value);
-
-    coroutine::Task<U64> alloc_blob(Engine auto& engine);
-
-    coroutine::Task<void> free_blob(Engine auto& engine, U64 id);
+    coroutine::Task<AutoString8> read_key(PagedEngine& engine, U64 id);
+    coroutine::Task<AutoString8> read_value(PagedEngine& engine, U64 id);
+    coroutine::Task<void>        write_entry(PagedEngine& engine, U64 id, String8 key, String8 value);
+    coroutine::Task<U64>         alloc_blob(PagedEngine& engine);
+    coroutine::Task<void>        free_blob(PagedEngine& engine, U64 id);
 
     coroutine::Task<ExecutionResult> execute(Engine auto& engine, const Statement& statement);
 }
@@ -158,60 +160,9 @@ namespace keyvalue::engine {
 }
 
 // ============================================================================
-// engine blob access helpers
+// index access helpers
 // ============================================================================
 export namespace keyvalue::engine {
-    coroutine::Task<AutoString8> read_key(Engine auto& engine, U64 id) {
-        if constexpr (SameAs<Decay<decltype(engine)>, InMemoryEngine>) {
-            co_return co_await blob_read_key(*find(engine.blobs, id));
-        } else {
-            blob::BlobDynamicPaged<pager::WriteHandle> b;
-            co_await blob::load(b, engine.index.tx, id);
-            co_return co_await blob_read_key(b);
-        }
-    }
-
-    coroutine::Task<AutoString8> read_value(Engine auto& engine, U64 id) {
-        if constexpr (SameAs<Decay<decltype(engine)>, InMemoryEngine>) {
-            co_return co_await blob_read_value(*find(engine.blobs, id));
-        } else {
-            blob::BlobDynamicPaged<pager::WriteHandle> b;
-            co_await blob::load(b, engine.index.tx, id);
-            co_return co_await blob_read_value(b);
-        }
-    }
-
-    coroutine::Task<void> write_entry(Engine auto& engine, U64 id, String8 key, String8 value) {
-        if constexpr (SameAs<Decay<decltype(engine)>, InMemoryEngine>) {
-            co_await write_blob(*find(engine.blobs, id), key, value);
-        } else {
-            blob::BlobDynamicPaged<pager::WriteHandle> b;
-            co_await blob::load(b, engine.index.tx, id);
-            co_await write_blob(b, key, value);
-        }
-    }
-
-    coroutine::Task<U64> alloc_blob(Engine auto& engine) {
-        if constexpr (SameAs<Decay<decltype(engine)>, InMemoryEngine>) {
-            U64 id = engine.next_blob_id++;
-            insert(engine.blobs, id, blob::BlobInMemory{});
-            co_return id;
-        } else {
-            co_return co_await blob::create_paged_dynamic(engine.index.tx);
-        }
-    }
-
-    coroutine::Task<void> free_blob(Engine auto& engine, U64 id) {
-        if constexpr (SameAs<Decay<decltype(engine)>, InMemoryEngine>) {
-            remove(engine.blobs, id);
-            co_return;
-        } else {
-            blob::BlobDynamicPaged<pager::WriteHandle> b;
-            co_await blob::load(b, engine.index.tx, id);
-            co_await blob::remove(b);
-        }
-    }
-
     coroutine::Task<Optional<IndexKey>> lookup(Engine auto& engine, String8 key) {
         U64  key_hash = hash(key);
         auto it       = co_await btree::find_it<U64, btree::SearchStrategy::FirstGreaterEqual>(engine.index, IndexKey{key_hash, 0});

@@ -5,6 +5,7 @@ module;
 module cql.native.framing;
 
 import plexdb.base;
+import plexdb.bytes;
 import plexdb.dynamic.containers;
 import plexdb.os;
 import plexdb.coroutine;
@@ -32,15 +33,9 @@ namespace cql::native {
         }
     }
 
-    static void append_raw(DynamicArray<U8>& out, const U8* data, U64 len) {
-        U64 old = out.length;
-        resize(out, old + len);
-        os::memory_copy(out.ptr + old, data, len);
-    }
-
     static void append_short(DynamicArray<U8>& out, U16 v) {
         U8 bytes[2] = {U8(v >> 8), U8(v)};
-        append_raw(out, bytes, 2);
+        put_bytes(out, bytes, 2);
     }
 
     // [string list]: a [short] count, then each [string] as a [short] length and its bytes
@@ -49,7 +44,7 @@ namespace cql::native {
         for (U64 i = 0; i < min(warnings.length, U64(MAX_U16)); i++) {
             U16 length = U16(min(warnings[i].length, U64(MAX_U16)));
             append_short(out, length);
-            append_raw(out, reinterpret_cast<const U8*>(warnings[i].c_str), length);
+            put_bytes(out, warnings[i].c_str, length);
         }
     }
 
@@ -89,9 +84,9 @@ namespace cql::native {
                 };
                 U32 pcrc       = crc::crc32(payload, payload_len, crc::CRC32_CQL_V5_INIT);
                 U8  trailer[4] = {U8(pcrc), U8(pcrc >> 8), U8(pcrc >> 16), U8(pcrc >> 24)};
-                append_raw(out, hdr, sizeof(hdr));
-                append_raw(out, payload, payload_len);
-                append_raw(out, trailer, 4);
+                put_bytes(out, hdr, sizeof(hdr));
+                put_bytes(out, payload, payload_len);
+                put_bytes(out, trailer, 4);
             } else {
                 U32 pl      = U32(chunk);
                 U8  bits[3] = {
@@ -105,9 +100,9 @@ namespace cql::native {
                 };
                 U32 pcrc       = crc::crc32(data + offset, chunk, crc::CRC32_CQL_V5_INIT);
                 U8  trailer[4] = {U8(pcrc), U8(pcrc >> 8), U8(pcrc >> 16), U8(pcrc >> 24)};
-                append_raw(out, hdr, sizeof(hdr));
-                append_raw(out, data + offset, chunk);
-                append_raw(out, trailer, 4);
+                put_bytes(out, hdr, sizeof(hdr));
+                put_bytes(out, data + offset, chunk);
+                put_bytes(out, trailer, 4);
             }
 
             offset += chunk;
@@ -121,7 +116,7 @@ namespace cql::native {
         // <tracing id><[string list] warnings>
         DynamicArray<U8> prefix_bytes{};
         if (f.tracing_id != nullptr) {
-            append_raw(prefix_bytes, &f.tracing_id->value[0], column_types::UUID::length);
+            put_bytes(prefix_bytes, &f.tracing_id->value[0], column_types::UUID::length);
         }
         bool warned = f.warnings != nullptr && f.warnings->length > 0 && c.version >= 4;
         if (warned) {
@@ -146,7 +141,9 @@ namespace cql::native {
             U8(body_len >> 24), U8(body_len >> 16), U8(body_len >> 8), U8(body_len)
         };
 
-        log::native_info(fmt("TX frame: op=%02x(%s) stream=%d body_len=%u", f.op, (const char*)op_codes_to_str(f.op), (int)f.stream, body_len));
+        if (log::listening()) {
+            log::native_info(fmt("TX frame: op=%02x(%s) stream=%d body_len=%u", f.op, (const char*)op_codes_to_str(f.op), (int)f.stream, body_len));
+        }
 
         DynamicArray<U8> env{};
         resize(env, V4_FRAME_HEADER_BYTE_COUNT + body_len);
@@ -166,7 +163,7 @@ namespace cql::native {
 
         if (!coroutine::try_lock(c.write_lock)) {
             ZoneScopedNC("conn::write_lock_wait", 0xC04040);
-            co_await coroutine::lock(c.write_lock);
+            coroutine::leave_locked(co_await coroutine::lock(c.write_lock));
         }
         coroutine::LockGuard guard{&c.write_lock};
         co_await send_bytes(c, out.ptr, out.length);

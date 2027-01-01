@@ -6,6 +6,7 @@ module plexdb.test.pager_helpers;
 import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.pager;
 import plexdb.pager.types;
 import plexdb.pager.wal;
@@ -14,19 +15,10 @@ import plexdb.coroutine;
 using namespace plexdb;
 
 aio::FileIOContext g_test_sync_file_io_ctx = aio::create_sync_file_io_context();
-aio::EventConsumer g_test_sync_consumer{};
-os::Poll           g_test_poll{};
+EventLoop          g_test_loop;
 
-aio::FileIOContext test_io_context(aio::FileReadFunctor read, aio::FileWriteFunctor write, aio::FileSyncFunctor sync) {
-    aio::FileIOContext ctx = aio::create_sync_file_io_context();
-    ctx.read               = move(read);
-    ctx.write              = move(write);
-    ctx.sync               = move(sync);
-    return ctx;
-}
-
-coroutine::Task<> open_test_pager(Pager& p, pager::PagerOptions options) {
-    bool created = co_await pager::open(p, g_test_sync_file_io_ctx, move(options));
+coroutine::Task<> open_test_pager(Pager& p, pager::PagerOptions options, aio::FileIOContext& io) {
+    bool created = co_await pager::open(p, io, move(options));
     assert_true(!created, "expected an existing database");
 }
 
@@ -34,8 +26,8 @@ coroutine::Task<> open_test_pager(Pager& p, os::Handle f, os::Handle wal) {
     co_await open_test_pager(p, {.db = f, .wal = {wal}, .config = TEST_PAGER_CONFIG});
 }
 
-coroutine::Task<> create_test_pager(Pager& p, pager::PagerOptions options) {
-    bool created = co_await pager::open(p, g_test_sync_file_io_ctx, move(options));
+coroutine::Task<> create_test_pager(Pager& p, pager::PagerOptions options, aio::FileIOContext& io) {
+    bool created = co_await pager::open(p, io, move(options));
     assert_true(created, "expected an empty file");
 }
 

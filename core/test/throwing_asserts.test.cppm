@@ -10,7 +10,7 @@ export {
     };
 
     // The first failed assert throws AssertFailed instead of failing the test.
-    // @note later ones are ignored: unwinding destroys jobs that are still running
+    // @note later ones are ignored: destructors then find things left unfinished
     struct ThrowingAsserts {
         AssertHandler previous = g_assert_handler;
 
@@ -19,4 +19,8 @@ export {
         ThrowingAsserts& operator=(const ThrowingAsserts&) = delete;
         ~ThrowingAsserts();
     };
+
+    // message of the assert thrown in the current ThrowingAsserts, or nullptr
+    // @note not set by jobs that are never joined
+    const char* first_failed_assert();
 }

@@ -6,6 +6,21 @@ export module plexdb.dynamic.containers;
 import plexdb.base;
 import plexdb.os.core;
 
+namespace plexdb::detail {
+    template<typename T>
+    void copy_construct(T* dst, const T* src, U64 count) {
+        if constexpr (TriviallyCopyable<T>) {
+            if (count > 0) {
+                os::memory_copy(static_cast<void*>(dst), src, count * sizeof(T));
+            }
+        } else {
+            for (U64 i = 0; i < count; ++i) {
+                new (dst + i) T(src[i]);
+            }
+        }
+    }
+}
+
 export namespace plexdb {
     // ========================================================================
     // array
@@ -50,9 +65,7 @@ export namespace plexdb {
             , capacity(0) {
             if (other.length > 0) {
                 reserve(*this, other.length);
-                for (Size i = 0; i < other.length; ++i) {
-                    new (ptr + i) T(other.ptr[i]);
-                }
+                detail::copy_construct(ptr, other.ptr, other.length);
                 length = other.length;
             }
         }
@@ -70,9 +83,7 @@ export namespace plexdb {
             if (this != &other) {
                 clear(*this);
                 reserve(*this, other.length);
-                for (Size i = 0; i < other.length; ++i) {
-                    new (ptr + i) T(other.ptr[i]);
-                }
+                detail::copy_construct(ptr, other.ptr, other.length);
                 length = other.length;
             }
             return *this;
@@ -82,7 +93,7 @@ export namespace plexdb {
             if (this != &other) {
                 clear(*this);
                 if (ptr) {
-                    os::deallocate(ptr);
+                    os::deallocate(ptr, capacity * sizeof(T));
                 }
 
                 ptr      = other.ptr;
@@ -99,7 +110,7 @@ export namespace plexdb {
         ~DynamicArray() {
             clear(*this);
             if (ptr) {
-                os::deallocate(ptr);
+                os::deallocate(ptr, capacity * sizeof(T));
                 ptr      = nullptr;
                 capacity = 0;
             }
@@ -171,16 +182,18 @@ export namespace plexdb {
             return;
         }
 
-        Size bytes   = new_capacity * sizeof(T);
-        T*   new_ptr = reinterpret_cast<T*>(os::allocate(bytes));
+        T* new_ptr = reinterpret_cast<T*>(os::allocate(new_capacity * sizeof(T)));
 
-        // move-construct into new memory
-        for (Size i = 0; i < arr.length; ++i) {
-            new (new_ptr + i) T(move(arr.ptr[i]));
-            arr.ptr[i].~T();
+        if constexpr (TriviallyCopyable<T>) {
+            detail::copy_construct(new_ptr, arr.ptr, arr.length);
+        } else {
+            for (Size i = 0; i < arr.length; ++i) {
+                new (new_ptr + i) T(move(arr.ptr[i]));
+                arr.ptr[i].~T();
+            }
         }
 
-        os::deallocate(arr.ptr);
+        os::deallocate(arr.ptr, arr.capacity * sizeof(T));
 
         arr.ptr      = new_ptr;
         arr.capacity = new_capacity;
@@ -208,6 +221,9 @@ export namespace plexdb {
         arr.length = new_length;
     }
 
+}
+
+namespace plexdb::detail {
     template<typename T, typename Size>
     void reserve_for_push(DynamicArray<T, Size>& arr) {
         if (arr.length == arr.capacity) {
@@ -215,10 +231,12 @@ export namespace plexdb {
             reserve(arr, new_capacity);
         }
     }
+}
 
+export namespace plexdb {
     template<typename T, typename Size>
     T& push_back(DynamicArray<T, Size>& arr, const T& value) {
-        reserve_for_push(arr);
+        detail::reserve_for_push(arr);
         T* location = arr.ptr + arr.length;
 
         new (location) T(value);
@@ -229,7 +247,7 @@ export namespace plexdb {
 
     template<typename T, typename Size>
     T& push_back(DynamicArray<T, Size>& arr, T&& value) {
-        reserve_for_push(arr);
+        detail::reserve_for_push(arr);
         T* location = arr.ptr + arr.length;
 
         new (location) T(move(value));
@@ -240,7 +258,7 @@ export namespace plexdb {
 
     template<typename T, typename Size, typename... Args>
     T& emplace_back(DynamicArray<T, Size>& arr, Args&&... args) {
-        reserve_for_push(arr);
+        detail::reserve_for_push(arr);
         T* location = arr.ptr + arr.length;
 
         new (location) T(forward<Args>(args)...);
@@ -261,8 +279,10 @@ export namespace plexdb {
 
     template<typename T, typename Size>
     void clear(DynamicArray<T, Size>& arr) {
-        for (Size i = 0; i < arr.length; ++i) {
-            arr.ptr[i].~T();
+        if constexpr (!TriviallyCopyable<T>) {
+            for (Size i = 0; i < arr.length; ++i) {
+                arr.ptr[i].~T();
+            }
         }
 
         arr.length = 0;
@@ -298,9 +318,9 @@ export namespace plexdb {
     // @warn @perf requires shifting all subsequent entries by copy constructing each time, generally use a linked list instead
     template<typename T, typename Size, typename... Args>
         requires TriviallyCopyable<T>
-    T& insert(DynamicArray<T, Size>& arr, U64 idx, Args&&... args) {
+    T* insert(DynamicArray<T, Size>& arr, U64 idx, Args&&... args) {
         // @todo avoid unnecessary double move construct
-        reserve_for_push(arr);
+        detail::reserve_for_push(arr);
 
         ++arr.length;
         for (Size i = arr.length - 1; i > idx; --i) {
@@ -310,7 +330,7 @@ export namespace plexdb {
 
         new (arr.ptr + idx) T(forward<Args>(args)...);
 
-        return *(arr.ptr + idx);
+        return arr.ptr + idx;
     }
 
     template<typename T, typename Size>
@@ -327,565 +347,259 @@ export namespace plexdb {
     }
 
     // ========================================================================
-    // map
+    // tagged map
+    //   Contiguous entries behind a tagged index. Removing moves the last entry into the gap.
+    //   @note insert and remove invalidate iterators and pointers; MapFixedChained does not
     // ========================================================================
-    constexpr U64 DYNAMIC_MAP_MAX_PAIRS_PER_SLOT = 4;
-    constexpr U64 DYNAMIC_MAP_INITIAL_SLOTS      = 4;
-    constexpr U64 DYNAMIC_MAP_SLOT_GROWTH_RATE   = 2;
-
     template<typename K, typename V>
-    struct DynamicMap;
-
-    template<typename K, typename V>
-    bool find_slot_and_pair(const DynamicMap<K, V>& map, const K& key, U64& slot_idx, U64& pair_idx);
-
-    template<typename K, typename V>
-    void reserve_for_push(DynamicMap<K, V>& map);
+    struct DynamicTaggedMap;
 
     template<typename K, typename V, typename KArgs, typename VArgs>
-    V& insert(DynamicMap<K, V>& map, KArgs&& key, VArgs&& value);
+    V* insert(DynamicTaggedMap<K, V>& map, KArgs&& key, VArgs&& value);
 
     template<typename K, typename V>
-    struct DynamicMap {
+    struct DynamicTaggedMap {
         using Key   = K;
         using Value = V;
 
-        DynamicArray<DynamicArray<Pair<K, V>>> slots;
+        DynamicArray<Pair<K, V>> entries;
+        DynamicArray<TaggedCell> cells;
 
-        DynamicMap() = default;
+        DynamicTaggedMap() = default;
 
-        struct Iterator {
-            DynamicMap<K, V>* map      = nullptr;
-            U64               slot_idx = 0;
-            U64               pair_idx = 0;
-
-            bool operator==(const Iterator&) const = default;
-
-            Pair<K, V>& operator*() {
-                return map->slots[slot_idx][pair_idx];
-            }
-
-            Iterator& operator++() {
-                if (!map) {
-                    return *this;
-                }
-                pair_idx++;
-                while (slot_idx < map->slots.length && pair_idx >= map->slots[slot_idx].length) {
-                    slot_idx++;
-                    pair_idx = 0;
-                }
-                if (slot_idx >= map->slots.length) {
-                    map      = nullptr;
-                    slot_idx = 0;
-                }
-                return *this;
-            }
-        };
-        struct ConstIterator {
-            const DynamicMap<K, V>* map      = nullptr;
-            U64                     slot_idx = 0;
-            U64                     pair_idx = 0;
-
-            bool operator==(const ConstIterator&) const = default;
-
-            const Pair<K, V>& operator*() const {
-                return map->slots[slot_idx][pair_idx];
-            }
-
-            ConstIterator& operator++() {
-                if (!map) {
-                    return *this;
-                }
-                pair_idx++;
-                while (slot_idx < map->slots.length && pair_idx >= map->slots[slot_idx].length) {
-                    slot_idx++;
-                    pair_idx = 0;
-                }
-                if (slot_idx >= map->slots.length) {
-                    map      = nullptr;
-                    slot_idx = 0;
-                }
-                return *this;
-            }
-        };
-
-        Iterator begin() {
-            U64 s = 0;
-            while (s < slots.length && slots[s].length == 0) {
-                s++;
-            }
-            if (s >= slots.length) {
-                return Iterator{.map = nullptr};
-            }
-            return Iterator{.map = this, .slot_idx = s, .pair_idx = 0};
-        }
-
-        Iterator end() {
-            return Iterator{.map = nullptr};
-        }
-
-        ConstIterator begin() const {
-            U64 s = 0;
-            while (s < slots.length && slots[s].length == 0) {
-                s++;
-            }
-            if (s >= slots.length) {
-                return ConstIterator{.map = nullptr};
-            }
-            return ConstIterator{.map = this, .slot_idx = s, .pair_idx = 0};
-        }
-
-        ConstIterator end() const {
-            return ConstIterator{.map = nullptr};
-        }
-
-        Iterator operator[](const K& key) noexcept {
-            U64 slot_idx, pair_idx;
-            if (find_slot_and_pair(*this, key, slot_idx, pair_idx)) {
-                return Iterator{.map = this, .slot_idx = slot_idx, .pair_idx = pair_idx};
-            }
-
-            reserve_for_push(*this);
-            slot_idx                         = hash(key) % slots.length;
-            DynamicArray<Pair<K, V>>& bucket = slots[slot_idx];
-            push_back(bucket, Pair<K, V>(key, V{}));
-            pair_idx = bucket.length - 1;
-            return Iterator{.map = this, .slot_idx = slot_idx, .pair_idx = pair_idx};
-        }
-
-        ConstIterator operator[](const K& key) const noexcept {
-            U64  slot_idx, pair_idx;
-            bool found = find_slot_and_pair(*this, key, slot_idx, pair_idx);
-            assert_true(found, "cannot insert key into const map");
-            return ConstIterator{.map = const_cast<DynamicMap*>(this), .slot_idx = slot_idx, .pair_idx = pair_idx};
-        }
-
-        DynamicMap(std::initializer_list<Pair<K, V>> init) {
+        DynamicTaggedMap(std::initializer_list<Pair<K, V>> init) {
             for (const Pair<K, V>& p : init) {
                 insert(*this, p.first, p.second);
             }
         }
+
+        Pair<K, V>* begin() noexcept {
+            return entries.begin();
+        }
+        Pair<K, V>* end() noexcept {
+            return entries.end();
+        }
+        const Pair<K, V>* begin() const noexcept {
+            return entries.begin();
+        }
+        const Pair<K, V>* end() const noexcept {
+            return entries.end();
+        }
     };
 
-    template<typename K, typename V>
-    void rehash(DynamicMap<K, V>& map, U64 new_slot_count) {
-        assert_true(new_slot_count != 0, "zero rehash not allowed");
-
-        DynamicArray<DynamicArray<Pair<K, V>>> old_slots = move(map.slots);
-
-        DynamicArray<DynamicArray<Pair<K, V>>> new_slots;
-        resize(new_slots, new_slot_count);
-        for (U64 i = 0; i < new_slot_count; i++) {
-            reserve(new_slots[i], DYNAMIC_MAP_MAX_PAIRS_PER_SLOT);
-        }
-
-        for (U64 i = 0; i < old_slots.length; i++) {
-            DynamicArray<Pair<K, V>>& bucket = old_slots[i];
-            for (U64 j = 0; j < bucket.length; j++) {
-                U64 new_idx = hash(bucket[j].first) % new_slot_count;
-                push_back(new_slots[new_idx], plexdb::move(bucket[j]));
-            }
-        }
-
-        map.slots = move(new_slots);
-    }
-
-    template<typename K, typename V>
-    void reserve_for_push(DynamicMap<K, V>& map) {
-        if (map.slots.length == 0) {
-            resize(map.slots, DYNAMIC_MAP_INITIAL_SLOTS);
-            return;
-        }
-
-        for (U64 i = 0; i < map.slots.length; i++) {
-            if (map.slots[i].length > DYNAMIC_MAP_MAX_PAIRS_PER_SLOT) {
-                U64 new_slot_count = map.slots.length * DYNAMIC_MAP_SLOT_GROWTH_RATE + 1;
-                rehash(map, new_slot_count);
-                break;
-            }
-        }
-    }
-
-    template<typename K, typename V>
-    bool find_slot_and_pair(const DynamicMap<K, V>& map, const K& key, U64& slot_idx, U64& pair_idx) {
-        if (map.slots.length == 0) {
-            return false;
-        }
-        slot_idx                               = hash(key) % map.slots.length;
-        const DynamicArray<Pair<K, V>>& bucket = map.slots[slot_idx];
-        for (U64 i = 0; i < bucket.length; i++) {
-            if (bucket[i].first == key) {
-                pair_idx = i;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    template<typename K, typename V>
-    U64 length(const DynamicMap<K, V>& map) {
-        U64 n = 0;
-        for (U64 i = 0; i < map.slots.length; i++) {
-            n += map.slots[i].length;
-        }
-        return n;
-    }
-
-    template<typename K, typename V>
-    typename DynamicMap<K, V>::Iterator find_it(DynamicMap<K, V>& map, const K& key) {
-        U64 slot_idx, pair_idx;
-        if (!find_slot_and_pair(map, key, slot_idx, pair_idx)) {
-            return map.end();
-        }
-        return typename DynamicMap<K, V>::Iterator{.map = &map, .slot_idx = slot_idx, .pair_idx = pair_idx};
-    }
-
-    template<typename K, typename V>
-    typename DynamicMap<K, V>::ConstIterator find_it(const DynamicMap<K, V>& map, const K& key) {
-        U64 slot_idx, pair_idx;
-        if (!find_slot_and_pair(map, key, slot_idx, pair_idx)) {
-            return map.end();
-        }
-        return typename DynamicMap<K, V>::ConstIterator{.map = &map, .slot_idx = slot_idx, .pair_idx = pair_idx};
-    }
-
-    template<typename K, typename V>
-    V* find(DynamicMap<K, V>& map, const K& key) {
-        U64 slot_idx, pair_idx;
-        if (!find_slot_and_pair(map, key, slot_idx, pair_idx)) {
-            return nullptr;
-        }
-        return &map.slots[slot_idx][pair_idx].second;
-    }
-
-    template<typename K, typename V>
-    const V* find(const DynamicMap<K, V>& map, const K& key) {
-        U64 slot_idx, pair_idx;
-        if (!find_slot_and_pair(map, key, slot_idx, pair_idx)) {
-            return nullptr;
-        }
-        return &map.slots[slot_idx][pair_idx].second;
-    }
-
-    // the value of `key`, default constructed if there was none
-    template<typename K, typename V>
-    V& find_or_insert(DynamicMap<K, V>& map, const K& key) {
-        V* found = find(map, key);
-        return found != nullptr ? *found : insert(map, key, V{});
-    }
-
-    template<typename K, typename V>
-    bool remove(DynamicMap<K, V>& map, const K& key) {
-        U64 slot_idx, pair_idx;
-        if (!find_slot_and_pair(map, key, slot_idx, pair_idx)) {
-            return false;
-        }
-        DynamicArray<Pair<K, V>>& bucket = map.slots[slot_idx];
-        bucket[pair_idx]                 = move(bucket[bucket.length - 1]);
-        pop_back(bucket);
-        return true;
-    }
-
-    template<typename K, typename V, typename KArgs, typename VArgs>
-    V& insert(DynamicMap<K, V>& map, KArgs&& key, VArgs&& value) {
-        U64 slot_idx, pair_idx;
-        if (find_slot_and_pair(map, key, slot_idx, pair_idx)) {
-            map.slots[slot_idx][pair_idx].second = forward<VArgs>(value);
-            return map.slots[slot_idx][pair_idx].second;
-        }
-
-        reserve_for_push(map);
-        slot_idx                         = hash(key) % map.slots.length;
-        DynamicArray<Pair<K, V>>& bucket = map.slots[slot_idx];
-        emplace_back(bucket, forward<KArgs>(key), forward<VArgs>(value));
-        return bucket[bucket.length - 1].second;
-    }
-
-    template<typename K, typename V>
-    const K& extract_key(const Pair<K, V>& p) {
-        return p.first;
-    }
-
-    template<typename K, typename V>
-    const K& extract_key(const K& key, const V&) {
-        return key;
-    }
-
-    template<typename K, typename V>
-    const K& extract_key(const K& key) {
-        return key;
-    }
-
-    template<typename K, typename V, typename... Args>
-    V& emplace(DynamicMap<K, V>& map, Args&&... args) {
-        U64 slot_idx, pair_idx;
-        if (find_slot_and_pair(map, extract_key(forward<Args>(args)...), slot_idx, pair_idx)) {
-            return map.slots[slot_idx][pair_idx].second;
-        }
-
-        reserve_for_push(map);
-        slot_idx                         = hash(extract_key(forward<Args>(args)...)) % map.slots.length;
-        DynamicArray<Pair<K, V>>& bucket = map.slots[slot_idx];
-        emplace_back(bucket, forward<Args>(args)...);
-        return bucket[bucket.length - 1].second;
-    }
-
-    template<typename K, typename V>
-    typename DynamicMap<K, V>::Iterator clear(DynamicMap<K, V>& map) {
-        for (U64 i = 0; i < map.slots.length; i++) {
-            clear(map.slots[i]);
-        }
-        return map.end();
-    }
-
-    template<typename K, typename V>
-    void reserve(DynamicMap<K, V>& map, U64 count) {
-        reserve(map.slots, 1 + count / DYNAMIC_MAP_MAX_PAIRS_PER_SLOT);
-        for (U64 i = 0; i < map.slots.length; i++) {
-            reserve(map.slots[i], DYNAMIC_MAP_MAX_PAIRS_PER_SLOT);
-        }
-    }
-
     // ========================================================================
-    // set
+    // tagged set
+    //   Same order and invalidation as DynamicTaggedMap.
     // ========================================================================
-    constexpr U64 DYNAMIC_SET_MAX_KEYS_PER_SLOT = 4;
-    constexpr U64 DYNAMIC_SET_INITIAL_SLOTS     = 4;
-    constexpr U64 DYNAMIC_SET_SLOT_GROWTH_RATE  = 2;
+    template<typename K>
+    struct DynamicTaggedSet;
 
     template<typename K>
-    struct DynamicSet;
+    const K* insert(DynamicTaggedSet<K>& set, const K& key);
 
     template<typename K>
-    bool find_slot(const DynamicSet<K>& set, const K& key, U64& slot_idx, U64& key_idx);
-
-    template<typename K>
-    void reserve_for_push(DynamicSet<K>& set);
-
-    template<typename K>
-    bool insert(DynamicSet<K>& set, const K& key);
-
-    template<typename K>
-    struct DynamicSet {
+    struct DynamicTaggedSet {
         using Key = K;
-        DynamicArray<DynamicArray<K>> slots;
 
-        DynamicSet() = default;
+        DynamicArray<K>          entries;
+        DynamicArray<TaggedCell> cells;
 
-        struct Iterator {
-            DynamicSet<K>* set      = nullptr;
-            U64            slot_idx = 0;
-            U64            key_idx  = 0;
+        DynamicTaggedSet() = default;
 
-            bool operator==(const Iterator&) const = default;
-
-            K& operator*() {
-                return set->slots[slot_idx][key_idx];
-            }
-
-            Iterator& operator++() {
-                if (!set) {
-                    return *this;
-                }
-                key_idx++;
-                while (slot_idx < set->slots.length && key_idx >= set->slots[slot_idx].length) {
-                    slot_idx++;
-                    key_idx = 0;
-                }
-                if (slot_idx >= set->slots.length) {
-                    set      = nullptr;
-                    slot_idx = 0;
-                }
-                return *this;
-            }
-        };
-
-        struct ConstIterator {
-            const DynamicSet<K>* set      = nullptr;
-            U64                  slot_idx = 0;
-            U64                  key_idx  = 0;
-
-            bool operator==(const ConstIterator&) const = default;
-
-            const K& operator*() const {
-                return set->slots[slot_idx][key_idx];
-            }
-
-            ConstIterator& operator++() {
-                if (!set) {
-                    return *this;
-                }
-                key_idx++;
-                while (slot_idx < set->slots.length && key_idx >= set->slots[slot_idx].length) {
-                    slot_idx++;
-                    key_idx = 0;
-                }
-                if (slot_idx >= set->slots.length) {
-                    set      = nullptr;
-                    slot_idx = 0;
-                }
-                return *this;
-            }
-        };
-
-        Iterator begin() {
-            U64 s = 0;
-            while (s < slots.length && slots[s].length == 0) {
-                s++;
-            }
-            if (s >= slots.length) {
-                return Iterator{nullptr};
-            }
-            return Iterator{this, s, 0};
-        }
-
-        Iterator end() {
-            return Iterator{nullptr};
-        }
-
-        ConstIterator begin() const {
-            U64 s = 0;
-            while (s < slots.length && slots[s].length == 0) {
-                s++;
-            }
-            if (s >= slots.length) {
-                return ConstIterator{nullptr};
-            }
-            return ConstIterator{const_cast<DynamicSet*>(this), s, 0};
-        }
-
-        ConstIterator end() const {
-            return ConstIterator{.set = nullptr};
-        }
-
-        Iterator operator[](const K& key) {
-            U64 slot_idx, key_idx;
-            if (find_slot(*this, key, slot_idx, key_idx)) {
-                return Iterator{this, slot_idx, key_idx};
-            }
-
-            reserve_for_push(*this);
-            slot_idx                = hash(key) % slots.length;
-            DynamicArray<K>& bucket = slots[slot_idx];
-            push_back(bucket, key);
-            key_idx = bucket.length - 1;
-            return Iterator{this, slot_idx, key_idx};
-        }
-
-        ConstIterator operator[](const K& key) const {
-            U64  slot_idx, key_idx;
-            bool found = find_slot(*this, key, slot_idx, key_idx);
-            assert_true(found, "cannot insert key into const map");
-            return ConstIterator{const_cast<DynamicSet*>(this), slot_idx, key_idx};
-        }
-
-        DynamicSet(std::initializer_list<K> init) {
+        DynamicTaggedSet(std::initializer_list<K> init) {
             for (const K& k : init) {
                 insert(*this, k);
             }
         }
-    };
 
+        K* begin() noexcept {
+            return entries.begin();
+        }
+        K* end() noexcept {
+            return entries.end();
+        }
+        const K* begin() const noexcept {
+            return entries.begin();
+        }
+        const K* end() const noexcept {
+            return entries.end();
+        }
+    };
+}
+
+namespace plexdb::detail {
+    DynamicArray<TaggedCell> cells_for(U64 entry_count);
+    bool                     is_oversized(U64 cell_count, U64 entry_count);
+
+    template<typename K, typename V>
+    const K& key_of(const DynamicTaggedMap<K, V>& map, U64 position) {
+        return map.entries.ptr[position].first;
+    }
     template<typename K>
-    bool find_slot(const DynamicSet<K>& set, const K& key, U64& slot_idx, U64& key_idx) {
-        if (set.slots.length == 0) {
-            return false;
-        }
-        slot_idx                      = hash(key) % set.slots.length;
-        const DynamicArray<K>& bucket = set.slots[slot_idx];
-        for (U64 i = 0; i < bucket.length; i++) {
-            if (bucket[i] == key) {
-                key_idx = i;
-                return true;
-            }
-        }
-        return false;
+    const K& key_of(const DynamicTaggedSet<K>& set, U64 position) {
+        return set.entries.ptr[position];
     }
 
-    template<typename K>
-    void reserve_for_push(DynamicSet<K>& set) {
-        if (set.slots.length == 0) {
-            resize(set.slots, DYNAMIC_SET_INITIAL_SLOTS);
+    template<typename Table>
+    TaggedIndex index_of(const Table& table) {
+        return TaggedIndex{.cells = table.cells.ptr, .cell_count = table.cells.length};
+    }
+
+    template<typename Table>
+    TaggedCell* find_cell(const Table& table, const typename Table::Key& key) {
+        return find(index_of(table), hash(key), [&](U64 position) { return key_of(table, position) == key; });
+    }
+
+    template<typename Table>
+    void reserve_cells(Table& table, U64 count) {
+        if (count <= capacity(index_of(table))) {
             return;
         }
-
-        for (U64 i = 0; i < set.slots.length; i++) {
-            if (set.slots[i].length > DYNAMIC_SET_MAX_KEYS_PER_SLOT) {
-                U64 new_slot_count = set.slots.length * DYNAMIC_SET_SLOT_GROWTH_RATE + 1;
-                rehash(set, new_slot_count);
-                break;
-            }
+        table.cells       = cells_for(count);
+        TaggedIndex index = index_of(table);
+        for (U64 i = 0; i < table.entries.length; i++) {
+            insert(index, hash(key_of(table, i)), i);
         }
     }
 
-    template<typename K>
-    void rehash(DynamicSet<K>& set, U64 new_slot_count) {
-        assert_true(new_slot_count != 0, "zero rehash not allowed");
-
-        DynamicArray<DynamicArray<K>> old_slots = move(set.slots);
-        DynamicArray<DynamicArray<K>> new_slots;
-        resize(new_slots, new_slot_count);
-
-        for (U64 i = 0; i < new_slot_count; i++) {
-            reserve(new_slots[i], DYNAMIC_SET_MAX_KEYS_PER_SLOT);
-        }
-
-        for (U64 i = 0; i < old_slots.length; i++) {
-            DynamicArray<K>& bucket = old_slots[i];
-            for (U64 j = 0; j < bucket.length; j++) {
-                const K& key = bucket[j];
-                U64      idx = hash(key) % new_slot_count;
-                push_back(new_slots[idx], key);
-            }
-        }
-
-        set.slots = move(new_slots);
+    template<typename Table, typename... Args>
+    auto& add_entry(Table& table, Args&&... args) {
+        U64 position = table.entries.length;
+        reserve_cells(table, position + 1);
+        emplace_back(table.entries, forward<Args>(args)...);
+        TaggedIndex index = index_of(table);
+        insert(index, hash(key_of(table, position)), position);
+        return table.entries[position];
     }
 
-    template<typename K>
-    U64 length(const DynamicSet<K>& set) {
-        U64 n = 0;
-        for (U64 i = 0; i < set.slots.length; i++) {
-            n += set.slots[i].length;
-        }
-        return n;
-    }
-
-    template<typename K>
-    bool contains(const DynamicSet<K>& set, const K& key) {
-        U64 slot_idx, key_idx;
-        return find_slot(set, key, slot_idx, key_idx);
-    }
-
-    template<typename K>
-    bool remove(DynamicSet<K>& set, const K& key) {
-        U64 slot_idx, key_idx;
-        if (!find_slot(set, key, slot_idx, key_idx)) {
+    template<typename Table>
+    bool try_remove_entry(Table& table, const typename Table::Key& key) {
+        TaggedCell* cell = find_cell(table, key);
+        if (cell == nullptr) {
             return false;
         }
-        DynamicArray<K>& bucket = set.slots[slot_idx];
-        bucket[key_idx]         = move(bucket[bucket.length - 1]);
-        pop_back(bucket);
+        TaggedIndex index    = index_of(table);
+        U64         position = cell->position;
+        U64         last     = table.entries.length - 1;
+        remove(index, cell);
+        if (position != last) {
+            TaggedCell* moved       = find(index, hash(key_of(table, last)), [&](U64 other) { return other == last; });
+            moved->position         = U32(position);
+            table.entries[position] = move(table.entries[last]);
+        }
+        pop_back(table.entries);
         return true;
     }
 
-    template<typename K>
-    bool insert(DynamicSet<K>& set, const K& key) {
-        U64 slot_idx, key_idx;
-        if (find_slot(set, key, slot_idx, key_idx)) {
-            return false;
+    template<typename Table>
+    void clear_entries(Table& table) {
+        if (is_oversized(table.cells.length, table.entries.length)) {
+            table = {};
+        } else if (table.entries.length > 0) {
+            TaggedIndex index = index_of(table);
+            clear(index);
+            clear(table.entries);
         }
-        reserve_for_push(set);
-        slot_idx = hash(key) % set.slots.length;
-        push_back(set.slots[slot_idx], key);
-        return true;
+    }
+}
+
+export namespace plexdb {
+    template<typename K, typename V>
+    U64 length(const DynamicTaggedMap<K, V>& map) {
+        return map.entries.length;
+    }
+
+    template<typename K, typename V>
+    V* find(DynamicTaggedMap<K, V>& map, const K& key) {
+        TaggedCell* cell = detail::find_cell(map, key);
+        return cell == nullptr ? nullptr : &map.entries[cell->position].second;
+    }
+
+    template<typename K, typename V>
+    const V* find(const DynamicTaggedMap<K, V>& map, const K& key) {
+        TaggedCell* cell = detail::find_cell(map, key);
+        return cell == nullptr ? nullptr : &map.entries[cell->position].second;
+    }
+
+    template<typename K, typename V, typename KArgs, typename VArgs>
+    V* insert(DynamicTaggedMap<K, V>& map, KArgs&& key, VArgs&& value) {
+        V* found = find(map, key);
+        if (found == nullptr) {
+            return &detail::add_entry(map, forward<KArgs>(key), forward<VArgs>(value)).second;
+        }
+        *found = forward<VArgs>(value);
+        return found;
+    }
+
+    template<typename K, typename V, typename KArgs, typename VArgs>
+    V* try_insert(DynamicTaggedMap<K, V>& map, KArgs&& key, VArgs&& value) {
+        return find(map, key) != nullptr ? nullptr : &detail::add_entry(map, forward<KArgs>(key), forward<VArgs>(value)).second;
+    }
+
+    // default constructs a missing value
+    template<typename K, typename V>
+    V* find_or_insert(DynamicTaggedMap<K, V>& map, const K& key) {
+        V* found = find(map, key);
+        return found != nullptr ? found : insert(map, key, V{});
+    }
+
+    template<typename K, typename V>
+    bool try_remove(DynamicTaggedMap<K, V>& map, const K& key) {
+        return detail::try_remove_entry(map, key);
+    }
+
+    template<typename K, typename V>
+    void remove(DynamicTaggedMap<K, V>& map, const K& key) {
+        [[maybe_unused]] bool removed = try_remove(map, key);
+        assert_true(removed, "attempting to remove key which is not present");
+    }
+
+    template<typename K, typename V>
+    void clear(DynamicTaggedMap<K, V>& map) {
+        detail::clear_entries(map);
+    }
+
+    template<typename K, typename V>
+    void reserve(DynamicTaggedMap<K, V>& map, U64 count) {
+        reserve(map.entries, count);
+        detail::reserve_cells(map, count);
     }
 
     template<typename K>
-    void clear(DynamicSet<K>& set) {
-        for (U64 i = 0; i < set.slots.length; i++) {
-            clear(set.slots[i]);
-        }
+    U64 length(const DynamicTaggedSet<K>& set) {
+        return set.entries.length;
+    }
+
+    template<typename K>
+    bool contains(const DynamicTaggedSet<K>& set, const K& key) {
+        return detail::find_cell(set, key) != nullptr;
+    }
+
+    template<typename K>
+    const K* insert(DynamicTaggedSet<K>& set, const K& key) {
+        TaggedCell* cell = detail::find_cell(set, key);
+        return cell != nullptr ? &set.entries[cell->position] : &detail::add_entry(set, key);
+    }
+
+    template<typename K>
+    const K* try_insert(DynamicTaggedSet<K>& set, const K& key) {
+        return contains(set, key) ? nullptr : &detail::add_entry(set, key);
+    }
+
+    template<typename K>
+    bool try_remove(DynamicTaggedSet<K>& set, const K& key) {
+        return detail::try_remove_entry(set, key);
+    }
+
+    template<typename K>
+    void remove(DynamicTaggedSet<K>& set, const K& key) {
+        [[maybe_unused]] bool removed = try_remove(set, key);
+        assert_true(removed, "attempting to remove key which is not present");
+    }
+
+    template<typename K>
+    void clear(DynamicTaggedSet<K>& set) {
+        detail::clear_entries(set);
     }
 
     // ========================================================================
@@ -893,24 +607,26 @@ export namespace plexdb {
     // ========================================================================
     template<typename T>
     struct UniquePtr {
-        T* ptr = nullptr;
+        T*  ptr        = nullptr;
+        U64 byte_count = 0;
 
         UniquePtr() = default;
-        explicit UniquePtr(T* p)
-            : ptr(p) {
+        explicit UniquePtr(T* ptr, U64 byte_count)
+            : ptr(ptr)
+            , byte_count(byte_count) {
         }
         UniquePtr(UniquePtr&& other) noexcept
-            : ptr(other.ptr) {
-            other.ptr = nullptr;
+            : ptr(exchange(other.ptr, nullptr))
+            , byte_count(exchange(other.byte_count, 0)) {
         }
         UniquePtr& operator=(UniquePtr&& other) noexcept {
             if (this != &other) {
                 if (ptr) {
                     ptr->~T();
-                    os::deallocate(ptr);
+                    os::deallocate(ptr, byte_count);
                 }
-                ptr       = other.ptr;
-                other.ptr = nullptr;
+                ptr        = exchange(other.ptr, nullptr);
+                byte_count = exchange(other.byte_count, 0);
             }
             return *this;
         }
@@ -919,7 +635,7 @@ export namespace plexdb {
         ~UniquePtr() {
             if (ptr) {
                 ptr->~T();
-                os::deallocate(ptr);
+                os::deallocate(ptr, byte_count);
             }
         }
 
@@ -1081,7 +797,7 @@ export namespace plexdb {
         pop_front(deque.deque);
 
         node->~Node();
-        os::deallocate(node);
+        os::deallocate(node, sizeof(*node));
     }
 
     template<typename T>
@@ -1091,7 +807,7 @@ export namespace plexdb {
         pop_back(deque.deque);
 
         node->~Node();
-        os::deallocate(node);
+        os::deallocate(node, sizeof(*node));
     }
 
     template<typename T>
@@ -1099,7 +815,7 @@ export namespace plexdb {
         remove(deque.deque, node);
 
         node->~Node();
-        os::deallocate(node);
+        os::deallocate(node, sizeof(*node));
     }
 
     template<typename T>
@@ -1110,7 +826,7 @@ export namespace plexdb {
             auto* next = node->next;
 
             node->~Node();
-            os::deallocate(node);
+            os::deallocate(node, sizeof(*node));
 
             node = next;
         }
@@ -1134,7 +850,7 @@ export namespace plexdb {
         static constexpr bool value = false;
     };
     template<typename T>
-    struct IsDynamicSetHelper<DynamicSet<T>> {
+    struct IsDynamicSetHelper<DynamicTaggedSet<T>> {
         static constexpr bool value = true;
     };
     template<typename T>
@@ -1142,7 +858,7 @@ export namespace plexdb {
         static constexpr bool value = false;
     };
     template<typename U, typename V>
-    struct IsDynamicMapHelper<DynamicMap<U, V>> {
+    struct IsDynamicMapHelper<DynamicTaggedMap<U, V>> {
         static constexpr bool value = true;
     };
 
@@ -1171,7 +887,7 @@ export namespace plexdb {
 
     template<typename K, typename... Vs>
     struct ExpandDynamicMapValuesHelper<K, TypeList<Vs...>> {
-        using type = TypeList<DynamicMap<K, Vs>...>;
+        using type = TypeList<DynamicTaggedMap<K, Vs>...>;
     };
 
     template<typename Ks, typename Vs>
@@ -1201,7 +917,7 @@ export namespace plexdb {
 
     template<typename... Ts>
     struct ExpandDynamicSetHelper<TypeList<Ts...>> {
-        using type = TypeList<DynamicSet<Ts>...>;
+        using type = TypeList<DynamicTaggedSet<Ts>...>;
     };
 
     template<typename Ts>

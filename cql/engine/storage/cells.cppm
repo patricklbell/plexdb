@@ -1,6 +1,7 @@
 export module cql.engine.storage.cells;
 
 import plexdb.base;
+import plexdb.bytes;
 import plexdb.dynamic.containers;
 
 import cql.language.column_value;
@@ -53,6 +54,11 @@ export namespace cql::cells {
     bool is_live(const CellHeader& c, S64 now_ms);
     // whether value bytes follow the cell's header in a stored row
     bool has_stored_value(const CellHeader& c);
+
+    void       put_deletion(DynamicArray<U8>& out, const Deletion& d);
+    Deletion   take_deletion(ByteReader& r);
+    void       put_cell_header(DynamicArray<U8>& out, const CellHeader& c);
+    CellHeader take_cell_header(ByteReader& r);
 
     CellHeader live_cell(S64 ts_us, S64 expiry_ms = 0);
     CellHeader tombstone_cell(S64 ts_us, S64 now_ms);
@@ -122,10 +128,9 @@ export namespace cql::cells {
 
     // Appends `elements` as a row stores them, behind their size in bytes.
     void append_elements(DynamicArray<U8>& out, const Elements& elements, const type::Type& type);
-    // Byte size of the stored elements at `p`, which must hold ELEMENTS_SIZE_BYTES.
-    constexpr U64 ELEMENTS_SIZE_BYTES = 4;
-    U64           stored_elements_size(const U8* p);
-    Elements      decode_elements(const U8* p, const type::Type& type);
+    // The stored elements `r` starts with, without their size.
+    ByteReader take_elements(ByteReader& r);
+    Elements   decode_elements(ByteReader stored, const type::Type& type);
 
     // The value and header that a column's elements amount to.
     struct Assembled {
@@ -134,7 +139,7 @@ export namespace cql::cells {
     };
     Assembled assemble_elements(const Elements& elements, const type::Type& type, S64 now_ms);
     // The same from their stored form, without building the elements.
-    Assembled assemble_stored_elements(const U8* p, const type::Type& type, S64 now_ms);
+    Assembled assemble_stored_elements(ByteReader stored, const type::Type& type, S64 now_ms);
 
     // Whether write `a` of a slot wins over write `b` under last-write-wins: the higher timestamp;
     // at equal timestamps a tombstone, then the later deletion, then the greater value, then the

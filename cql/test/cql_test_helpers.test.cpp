@@ -5,7 +5,6 @@ module cql.test_helpers;
 
 import plexdb.base;
 import plexdb.os;
-import plexdb.aio;
 import plexdb.pager;
 import plexdb.coroutine;
 import plexdb.dynamic.containers;
@@ -59,7 +58,7 @@ namespace cql::test {
         assert_true(!is_zero_handle(f.db_file) && !is_zero_handle(f.wal_file), "open_server failed to create temp files");
         co_await create_test_pager(f.pager, f.db_file, f.wal_file, f.page_size);
         co_await engine::create_database(f.pager);
-        f.database = engine::Database{.pager = &f.pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        f.database = engine::Database{.pager = &f.pager, .schemas = {}, .roles = {}, .node = {}, .traces = {}};
         co_await engine::load_database(f.database);
     }
 
@@ -241,7 +240,7 @@ namespace cql::test {
         S32 body_len = S32((U32(hdr[5]) << 24) | (U32(hdr[6]) << 16) | (U32(hdr[7]) << 8) | hdr[8]);
 
         DynamicArray<U8> envelope;
-        resize(envelope, 9 + U64(body_len > 0 ? body_len : 0));
+        resize(envelope, 9 + U64(max(body_len, 0)));
         memory_copy(envelope.ptr, hdr, 9);
         if (body_len > 0 && !recv_all(socket, envelope.ptr + 9, U64(body_len))) {
             return Frame{};

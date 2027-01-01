@@ -3,17 +3,18 @@ module;
 
 module cql.engine.storage.partition;
 
+import plexdb.bytes;
 import plexdb.btree;
 import plexdb.btree.types;
 import plexdb.os;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
-import cql.language.codec;
 import cql.language.types;
 import cql.engine.storage.indexes;
 import cql.engine.storage.io;
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.engine.storage.rows;
 
 namespace cql::engine {
@@ -59,19 +60,9 @@ namespace cql::engine {
         return cells::deletes_nothing(d.deletions) && !d.static_row && d.rows.length == 0;
     }
 
-    template<typename T>
-    static void put(DynamicArray<U8>& out, const T& v) {
-        const U8* p = reinterpret_cast<const U8*>(&v);
-        for (U64 i = 0; i < sizeof(T); i++) {
-            push_back(out, p[i]);
-        }
-    }
-
     static void put_key(DynamicArray<U8>& out, const DynamicArray<U8>& key) {
         put(out, static_cast<U16>(key.length));
-        for (U8 b : key) {
-            push_back(out, b);
-        }
+        put_bytes(out, key.ptr, key.length);
     }
 
     static void put_bound(DynamicArray<U8>& out, const cells::ClusteringBound& b) {
@@ -86,77 +77,67 @@ namespace cql::engine {
         flags |= d.static_row ? RECORD_HAS_STATIC : 0;
         put(out, flags);
         if (cells::is_written(d.deletions.partition)) {
-            put(out, d.deletions.partition.ts_us);
-            put(out, d.deletions.partition.deleted_at_ms);
+            cells::put_deletion(out, d.deletions.partition);
         }
         put(out, static_cast<U32>(d.deletions.ranges.length));
         for (const cells::RangeTombstone& rt : d.deletions.ranges) {
             put_bound(out, rt.start);
             put_bound(out, rt.end);
-            put(out, rt.deletion.ts_us);
-            put(out, rt.deletion.deleted_at_ms);
+            cells::put_deletion(out, rt.deletion);
         }
         if (d.static_row) {
-            write_row_cells(out, tbl, *d.static_row, io::RowHeader{}, is_static_slot);
+            put_row(out, tbl, *d.static_row, io::RowHeader{}, is_static_slot);
         }
         put(out, static_cast<U32>(d.rows.length));
         for (const DeadRow& r : d.rows) {
             put_key(out, r.ck);
-            write_row_cells(out, tbl, r.row, io::make_row_header(r.row, cells::Liveness{}), is_regular_slot);
+            put_row(out, tbl, r.row, io::make_row_header(r.row, cells::Liveness{}), is_regular_slot);
         }
         return out;
     }
 
-    template<typename T>
-    static T take(const U8*& p) {
-        T v = os::memory_cast<T>(p);
-        p += sizeof(T);
-        return v;
+    static DynamicArray<U8> take_key(ByteReader& r) {
+        U16                  length = take<U16>(r);
+        TArrayView<const U8> bytes  = take_bytes(r, length);
+        return copy_key(KeyView(bytes.ptr, length));
     }
 
-    static DynamicArray<U8> take_key(const U8*& p) {
-        U16              length = take<U16>(p);
-        DynamicArray<U8> key    = copy_key(KeyView(p, length));
-        p += length;
-        return key;
+    static cells::ClusteringBound take_bound(ByteReader& r) {
+        U8 bits = take<U8>(r);
+        return {.present = (bits & 1) != 0, .inclusive = (bits & 2) != 0, .key = take_key(r)};
     }
 
-    static cells::ClusteringBound take_bound(const U8*& p) {
-        U8 bits = take<U8>(p);
-        return {.present = (bits & 1) != 0, .inclusive = (bits & 2) != 0, .key = take_key(p)};
-    }
-
-    static cells::Row take_row(const U8*& p, const schema::Table* tbl, S64 now_ms) {
-        cells::Row row = cells::empty_row(tbl->cols.length);
-        take_row_cells(p, tbl, now_ms, row, true);
+    static cells::Row take_row(ByteReader& r, const schema::Table* tbl, S64 now_ms) {
+        RowParts   parts = split_row(r, tbl);
+        cells::Row row   = cells::empty_row(tbl->cols.length);
+        take_cells(parts, tbl, now_ms, true, WantedSlots{}, row);
+        r = parts.cells;
         return row;
     }
 
-    static StoredDeletions decode_deletions_record(const schema::Table* tbl, const U8* p, S64 now_ms) {
+    static StoredDeletions decode_deletions_record(const schema::Table* tbl, ByteReader r, S64 now_ms) {
         StoredDeletions d;
-        U8              flags = take<U8>(p);
+        U8              flags = take<U8>(r);
         if ((flags & RECORD_PARTITION_DELETED) != 0) {
-            d.deletions.partition.ts_us         = take<S64>(p);
-            d.deletions.partition.deleted_at_ms = take<S64>(p);
+            d.deletions.partition = cells::take_deletion(r);
         }
-        U32 range_count = take<U32>(p);
+        U32 range_count = take<U32>(r);
         for (U32 i = 0; i < range_count; i++) {
             cells::RangeTombstone rt;
-            rt.start                  = take_bound(p);
-            rt.end                    = take_bound(p);
-            rt.deletion.ts_us         = take<S64>(p);
-            rt.deletion.deleted_at_ms = take<S64>(p);
+            rt.start    = take_bound(r);
+            rt.end      = take_bound(r);
+            rt.deletion = cells::take_deletion(r);
             push_back(d.deletions.ranges, move(rt));
         }
         if ((flags & RECORD_HAS_STATIC) != 0) {
-            d.static_row = take_row(p, tbl, now_ms);
+            d.static_row = take_row(r, tbl, now_ms);
         }
-        U32 row_count = take<U32>(p);
+        U32 row_count = take<U32>(r);
         for (U32 i = 0; i < row_count; i++) {
-            DeadRow r;
-            r.ck  = take_key(p);
-            r.row = take_row(p, tbl, now_ms);
-            push_back(d.rows, move(r));
+            DeadRow dead;
+            dead.ck  = take_key(r);
+            dead.row = take_row(r, tbl, now_ms);
+            push_back(d.rows, move(dead));
         }
         return d;
     }
@@ -247,10 +228,26 @@ namespace cql::engine {
         return values;
     }
 
+    // the partition's record, or its row in a table without clustering keys
+    static coroutine::Task<StoredRecord> find_partition(const PartitionState& p, UniquePtr<U8>& overflow) {
+        auto partitions = schema::partition_btree(*p.tbl, p.tx);
+        co_return co_await partition_tree::find(partitions, *p.tbl, key_view(p.pk), overflow);
+    }
+
+    static coroutine::Task<void> put_partition(const PartitionState& p, const DynamicArray<U8>& record) {
+        auto partitions = schema::partition_btree(*p.tbl, p.tx);
+        co_await partition_tree::put(partitions, *p.tbl, key_view(p.pk), record);
+    }
+
+    static coroutine::Task<void> remove_partition(const PartitionState& p) {
+        auto partitions = schema::partition_btree(*p.tbl, p.tx);
+        co_await partition_tree::remove(partitions, *p.tbl, key_view(p.pk));
+    }
+
     static coroutine::Task<void> load_partition(PartitionState& p) {
+        UniquePtr<U8> overflow;
         if (schema::has_clustering_keys(*p.tbl)) {
-            auto         partitions = schema::partition_btree(*p.tbl, p.tx);
-            StoredRecord partition  = co_await find_record(partitions, key_view(p.pk));
+            StoredRecord partition = co_await find_partition(p, overflow);
             if (partition.length > 0) {
                 p.clustering_page = co_await clustering_page(p.tx, partition);
             }
@@ -259,20 +256,19 @@ namespace cql::engine {
             co_return;
         }
         auto         deletions = schema::deletions_btree(*p.tbl, p.tx);
-        StoredRecord record    = co_await find_record(deletions, key_view(p.pk));
+        StoredRecord record    = co_await partition_tree::find(deletions, *p.tbl, key_view(p.pk), overflow);
         if (record.length > 0) {
             DynamicArray<U8> buffer;
-            p.deleted = decode_deletions_record(p.tbl, (co_await load_record(p.tx, record, buffer)).ptr, p.now_ms);
+            p.deleted = decode_deletions_record(p.tbl, reader_of(co_await load_record(p.tx, record, buffer)), p.now_ms);
         }
     }
 
-    static coroutine::Task<void> store_partition(PartitionState& p, const cells::Row& static_row) {
-        auto partitions = schema::partition_btree(*p.tbl, p.tx);
-        co_await put_record(partitions, key_view(p.pk), encode_partition(p.tbl, *p.clustering_page, static_row));
+    static coroutine::Task<void> store_partition(const PartitionState& p, const cells::Row& static_row) {
+        co_await put_partition(p, encode_partition(p.tbl, *p.clustering_page, static_row));
     }
 
     static coroutine::Task<void> create_partition(PartitionState& p) {
-        p.clustering_page = co_await schema::create_btree(p.tx);
+        p.clustering_page = co_await schema::create_record_btree(p.tx);
         co_await store_partition(p, cells::empty_row(p.tbl->cols.length));
     }
 
@@ -296,20 +292,18 @@ namespace cql::engine {
     static coroutine::Task<void> reconcile_and_store_row(PartitionState& p, KeyView ck, Optional<cells::Row> update) {
         schema::Table* tbl     = p.tbl;
         bool           ck_less = !schema::has_clustering_keys(*tbl);
+        UniquePtr<U8>  overflow;
+        StoredRecord   record{nullptr, 0};
         // @note a table without clustering keys keeps its rows in the partition tree
-        KeyView key  = ck_less ? key_view(p.pk) : ck;
-        auto    tree = [&] {
-            return ck_less ? schema::partition_btree(*tbl, p.tx) : clustering_tree(p);
-        };
-        bool stored = false;
-
-        cells::Row row = cells::empty_row(tbl->cols.length);
-        if (ck_less || p.clustering_page) {
-            auto         rows   = tree();
-            StoredRecord record = co_await find_record(rows, key);
-            stored              = record.length > 0;
-            co_await read_row(p.tx, tbl, {.row = record}, p.now_ms, row, true);
+        if (ck_less) {
+            record = co_await find_partition(p, overflow);
+        } else if (p.clustering_page) {
+            auto rows = clustering_tree(p);
+            record    = co_await find_record(rows, ck);
         }
+        bool       stored = record.length > 0;
+        cells::Row row;
+        co_await read_row(p.tx, tbl, {.row = record}, p.now_ms, row, true);
         DynamicArray<ColumnValue> old_values;
         if (stored) {
             old_values = indexed_values(p, key_view(p.pk), ck, row, is_regular_slot);
@@ -329,15 +323,24 @@ namespace cql::engine {
             if (!ck_less && !p.clustering_page) {
                 co_await create_partition(p);
             }
-            auto rows = tree();
-            co_await put_record(rows, key, encode_row(tbl, row, io::make_row_header(row, alive)));
+            DynamicArray<U8> updated = encode_row(tbl, row, io::make_row_header(row, alive));
+            if (ck_less) {
+                co_await put_partition(p, updated);
+            } else {
+                auto rows = clustering_tree(p);
+                co_await put_record(rows, ck, updated);
+            }
             co_await update_indexes(p.tx, tbl, key_view(p.pk), ck, old_values, indexed_values(p, key_view(p.pk), ck, row, is_regular_slot));
             co_return;
         }
         if (stored) {
             p.row_removed = true;
-            auto rows     = tree();
-            co_await remove_record(rows, key);
+            if (ck_less) {
+                co_await remove_partition(p);
+            } else {
+                auto rows = clustering_tree(p);
+                co_await remove_record(rows, ck);
+            }
             co_await update_indexes(p.tx, tbl, key_view(p.pk), ck, old_values, {});
         }
         if (cells::has_tombstones(row)) {
@@ -358,12 +361,11 @@ namespace cql::engine {
     // Reconciles `update` with the static row (or only purges it), then decides whether the partition
     // still has anything live.
     static coroutine::Task<void> reconcile_and_store_static(PartitionState& p, Optional<cells::Row> update) {
-        schema::Table* tbl        = p.tbl;
-        auto           partitions = schema::partition_btree(*tbl, p.tx);
-        cells::Row     row        = cells::empty_row(tbl->cols.length);
-        if (p.clustering_page) {
-            co_await read_row(p.tx, tbl, {.partition = co_await find_record(partitions, key_view(p.pk))}, p.now_ms, row, true);
-        }
+        schema::Table* tbl = p.tbl;
+        UniquePtr<U8>  overflow;
+        StoredRecord   stored = p.clustering_page ? co_await find_partition(p, overflow) : StoredRecord(nullptr, 0);
+        cells::Row     row;
+        co_await read_row(p.tx, tbl, {.partition = stored}, p.now_ms, row, true);
         DynamicArray<ColumnValue> old_values = indexed_values(p, KeyView{}, KeyView{}, row, is_static_slot);
         if (p.deleted.static_row) {
             cells::reconcile_row(row, move(*p.deleted.static_row), slot_types(p), p.now_ms);
@@ -389,7 +391,7 @@ namespace cql::engine {
         if (live || has_rows) {
             co_await store_partition(p, row);
         } else if (p.clustering_page) {
-            co_await remove_record(partitions, key_view(p.pk));
+            co_await remove_partition(p);
             p.clustering_page = {};
         }
         if (!live && !has_rows && cells::has_tombstones(row)) {
@@ -436,9 +438,9 @@ namespace cql::engine {
         }
         auto tree = schema::deletions_btree(*p.tbl, p.tx);
         if (is_empty(p.deleted)) {
-            co_await remove_record(tree, key_view(p.pk));
+            co_await partition_tree::remove(tree, *p.tbl, key_view(p.pk));
         } else {
-            co_await put_record(tree, key_view(p.pk), encode_deletions_record(p.tbl, p.deleted));
+            co_await partition_tree::put(tree, *p.tbl, key_view(p.pk), encode_deletions_record(p.tbl, p.deleted));
         }
     }
 
@@ -518,54 +520,50 @@ namespace cql::engine {
         };
     }
 
-    U64 max_stored_key_bytes(pager::ReadHandle tx) {
-        return min(io::MAX_CQL_KEY_VALUE_BYTES, max_record_key_bytes(tx));
-    }
-
-    // @note names Cassandra's limit when the key exceeds it, and the storage's otherwise
-    static AutoString8 key_length_error(U64 length, U64 limit) {
+    Optional<AutoString8> key_length_error(U64 length, U64 limit) {
+        if (length <= limit) {
+            return {};
+        }
         U64 named = length > io::MAX_CQL_KEY_VALUE_BYTES ? io::MAX_CQL_KEY_VALUE_BYTES : limit;
         return fmt("Key length of %llu is longer than maximum of %llu", (unsigned long long)length, (unsigned long long)named);
     }
 
     static Optional<AutoString8> oversized_index_key(
-        const schema::Table* tbl, const PartitionWrite& write, const cells::Row& row, TArrayView<const U8, U16> ck,
-        U64 limit
+        const schema::Table* tbl, const PartitionWrite& write, const cells::Row& row, TArrayView<const U8, U16> ck
     ) {
         DynamicArray<ColumnValue> values = row.values;
         key::fill_key_slots(*tbl, key_view(write.pk), ck, values);
         IndexKeyLength longest = longest_index_key(tbl, values, write.pk.length, ck.length);
-        if (longest.length <= limit) {
+        if (longest.length <= MAX_STORED_KEY_BYTES) {
             return {};
         }
         U64 value_length = longest.length - write.pk.length - ck.length;
         return fmt(
             "Cannot index value of size %llu for index %s (maximum allowed size=%llu)",
             (unsigned long long)value_length, longest.index->name.c_str,
-            (unsigned long long)(max(limit, write.pk.length + ck.length) - write.pk.length - ck.length)
+            (unsigned long long)(max(MAX_STORED_KEY_BYTES, write.pk.length + ck.length) - write.pk.length - ck.length)
         );
     }
 
-    Optional<AutoString8> oversized_key_error(pager::ReadHandle tx, const schema::Table* tbl, const PartitionWrite& write) {
-        U64 limit = max_stored_key_bytes(tx);
-        if (write.pk.length > limit) {
-            return key_length_error(write.pk.length, limit);
+    Optional<AutoString8> oversized_key_error(const schema::Table* tbl, const PartitionWrite& write) {
+        if (Optional<AutoString8> error = key_length_error(write.pk.length)) {
+            return error;
         }
         for (const RowWrite& rw : write.rows) {
-            if (rw.ck.length > limit) {
-                return key_length_error(rw.ck.length, limit);
+            if (Optional<AutoString8> error = key_length_error(rw.ck.length)) {
+                return error;
             }
         }
         if (tbl->indexes.length == 0) {
             return {};
         }
         for (const RowWrite& rw : write.rows) {
-            if (Optional<AutoString8> error = oversized_index_key(tbl, write, rw.row, {rw.ck.ptr, U16(rw.ck.length)}, limit)) {
+            if (Optional<AutoString8> error = oversized_index_key(tbl, write, rw.row, {rw.ck.ptr, U16(rw.ck.length)})) {
                 return error;
             }
         }
         if (write.static_row) {
-            return oversized_index_key(tbl, write, *write.static_row, TArrayView<const U8, U16>(nullptr, 0), limit);
+            return oversized_index_key(tbl, write, *write.static_row, TArrayView<const U8, U16>(nullptr, 0));
         }
         return {};
     }
@@ -576,15 +574,17 @@ namespace cql::engine {
     }
 
     coroutine::Task<cells::Row> read_live_row(pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, TArrayView<const U8, U16> ck, S64 now_ms) {
-        cells::Row row;
-        co_await read_row(tx, tbl, co_await find_row(tx, *tbl, pk, ck), now_ms, row, true);
+        cells::Row    row;
+        UniquePtr<U8> overflow;
+        co_await read_row(tx, tbl, co_await find_row(tx, *tbl, pk, ck, overflow), now_ms, row, true);
         co_return row;
     }
 
     coroutine::Task<Optional<LiveRow>> read_first_live_row(
         pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, S64 now_ms
     ) {
-        RowSource source = co_await find_row(tx, *tbl, pk, KeyView{});
+        UniquePtr<U8> overflow;
+        RowSource     source = co_await find_row(tx, *tbl, pk, KeyView{}, overflow);
         if (source.partition.length == 0) {
             co_return Optional<LiveRow>{};
         }
@@ -606,15 +606,15 @@ namespace cql::engine {
         DynamicArray<DynamicArray<U8>> keys;
         {
             auto partitions = schema::partition_btree(*tbl, tx);
-            for (auto it = co_await btree::begin<StoredRecord>(partitions); it != btree::end<StoredRecord>(partitions); co_await it.advance()) {
-                push_back(keys, copy_key(it.key()));
+            for (auto it = co_await btree::begin<KeyView>(partitions); it != btree::end<KeyView>(partitions); co_await it.advance()) {
+                push_back(keys, partition_tree::key_of(it));
             }
         }
         // @note a partition in both trees is rewritten twice, which changes nothing the second time
         if (tbl->deletions_page != 0) {
             auto deletions = schema::deletions_btree(*tbl, tx);
-            for (auto it = co_await btree::begin<StoredRecord>(deletions); it != btree::end<StoredRecord>(deletions); co_await it.advance()) {
-                push_back(keys, copy_key(it.key()));
+            for (auto it = co_await btree::begin<KeyView>(deletions); it != btree::end<KeyView>(deletions); co_await it.advance()) {
+                push_back(keys, partition_tree::key_of(it));
             }
         }
         for (DynamicArray<U8>& pk : keys) {

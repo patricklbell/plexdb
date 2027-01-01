@@ -4,6 +4,10 @@ import plexdb.base;
 import plexdb.plugin;
 
 namespace cql::log {
+    bool listening() {
+        return plexdb::plugin::listening();
+    }
+
     plexdb::plugin::Producer cql_parser_cql_producer{"cql::parser::cql"};
 
     void cql_parse_error(const plexdb::String8& error) {

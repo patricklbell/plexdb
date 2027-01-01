@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <coroutine>
 #include <string>
 
 #include <plexdb/macros/macros.h>
@@ -7,10 +8,10 @@
 #include <cql/test_macros/test_macros.h>
 
 import plexdb.base;
+import plexdb.coroutine;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.test.pager_helpers;
-import plexdb.aio;
 import plexdb.test.server_helpers;
 import plexdb.dynamic.containers;
 
@@ -76,6 +77,24 @@ CQL_NATIVE_TEST_CASE("Pipelined requests on one connection all complete with the
         check_pipelined_inserts(client, 48);
         signal_notify_safe(interrupt);
     });
+}
+
+CQL_NATIVE_TEST_CASE("Stopping with pipelined writes unanswered leaves nothing running or locked", "[cql.native][concurrency]") {
+    run_native_server_with_handshake(fixture, [](Socket& client, Notifier& interrupt) {
+        create_table(client);
+        DynamicArray<DynamicArray<U8>> frames{};
+        for (S32 i = 0; i < 100; i++) {
+            AutoString8 q;
+            push_back(frames, build_query(insert_query(q, i), S16(i + 1)));
+        }
+        send_pipelined(client, frames);
+        signal_notify_safe(interrupt);
+    });
+    pager::validate(fixture.pager);
+    run_test_task([](Pager* pager) -> coroutine::Task<> {
+        pager::WriteTx tx = co_await pager::begin_write(*pager);
+        pager::rollback(tx);
+    }(&fixture.pager));
 }
 
 CQL_NATIVE_TEST_CASE("A query pipelined behind STARTUP runs after READY", "[cql.native][concurrency]") {

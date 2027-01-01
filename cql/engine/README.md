@@ -1,6 +1,6 @@
 # cql engine
 
-`execute(database, statement, keyspace, sink)` runs one statement in the transaction its kind
+`execute(database, bound statement, keyspace, sink)` runs one statement, with the values bound to it, in the transaction its kind
 needs:
 
 | Statement                   | Transaction                                          |
@@ -12,24 +12,40 @@ needs:
 | roles and permissions       | write; publishes the next principals. LIST reads     |
 
 Statements and value types come from `cql.language`, shared with the parser and the protocol.
-A request reaches the engine through `cql.prepared` (parse, type and bind the values) and is answered by
-`cql.native` (decodes requests, encodes results and maps failures to protocol error codes).
+A request reaches the engine through `cql.prepared` (parses and prepares statements, numbers and types their
+markers) and is answered by `cql.native` (decodes requests, encodes results and maps failures to protocol
+error codes).
 
 | Folder      | Contents                                                                        |
 |-------------|---------------------------------------------------------------------------------|
-| `.`         | `execute`, `Database`, results, the row sink, tracing                           |
+| `.`         | `execute`, `Database`, statement plans, results, the row sink, tracing          |
 | `auth/`     | roles, permissions on resources, authorization, the statements that manage them |
-| `plan/`     | what a WHERE clause may say, the keys and indexes that find its rows, the plans of SELECT, UPDATE and DELETE |
+| `plan/`     | what a WHERE clause may say, the keys and indexes that find its rows, the plans of SELECT, INSERT, UPDATE and DELETE |
 | `mutation/` | writes: INSERT, UPDATE, DELETE, conditional statements and batches              |
 | `execute/`  | SELECT and DDL, name resolution, expression evaluation and generated tables     |
 | `schema/`   | the in-memory schema, its store in the system_schema tables, the built-in tables |
 | `storage/`  | key encoding, row records, B-tree iteration, indexes, whole-row access          |
 | `tests/`    | statements run against a whole engine; a unit's own tests are beside it         |
 
-A statement is planned before anything is written. Planning resolves every value to its column's
-type and every WHERE clause to exact keys and key ranges, or fails; `plan/` and
-`mutation/write` do not read rows. A batch plans all of its statements before it applies the first,
-and a conditional statement reads the rows it checks between the two steps.
+## Planning and binding
+
+```
+plan(schema, statement) -> plan      once for a prepared statement, else once per request
+bind(plan, values)      -> keys, key ranges and typed values, once per request
+execute                              reads or writes rows
+```
+
+A plan holds everything that does not depend on a request's values: resolved columns, which
+relations of WHERE find rows and which filter them, constants converted to their column's type. It
+fails on whatever is wrong for any values, so PREPARE reports it. Binding evaluates the remaining
+terms, those with a marker or a function call, and never changes the plan. Neither step reads rows.
+A batch binds all of its statements before it applies the first, and a conditional statement reads
+the rows it checks between binding and writing.
+
+A plan points into its statement and into the schema version it was made for. `cql.prepared` keeps
+the statement and plan together, and a request holds both until it has been answered. A transaction
+uses a plan only when it was made for the schema version the transaction sees, and otherwise plans
+the statement again.
 
 ## Published versions
 
@@ -70,9 +86,10 @@ A table is a tree of partitions, and each of its indexes is a tree. All map a ty
 | index                    | value, token, partition key, clustering key | empty: a hit looks the row up by its key   |
 | deletions                | token, partition key                     | the partition's deletions, which reads never see |
 
-A record lies in its leaf beside its key, so reading a small row reads no further page. One that
-would take more than a quarter of a page with its key goes to a blob instead, and the leaf holds
-the blob's page. Key columns are stored only in the keys.
+A record lies in its leaf beside its key, so reading a small row reads no further page. One too
+long for a leaf, about a quarter of a page in the partitions tree and an eighth in a clustering
+tree, goes to a blob instead, and the leaf holds the blob's page. Key columns are stored only in the
+keys. Partitions are keyed by token; `storage/partition_tree` keeps those that share one apart.
 
 ## Reloading what a DDL changed
 

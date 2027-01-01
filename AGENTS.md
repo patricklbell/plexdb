@@ -13,11 +13,13 @@
 - Never reference specific tasks, fixes, callers, or changes in comments. No "added for X", "changed to Y", "round-trip:", "old/new path:", or any annotation that will rot as the code evolves.
 
 ## Coroutines
-- `core/coroutine/README.md` lists what to use when. Never write an awaiter by hand: wrap an external event in `coroutine::Awaitable`, which also keeps Tracy captures and async stacks correct.
+- `core/coroutine/README.md` lists what to use when. Never write an awaiter by hand: keep a `coroutine::WaitQueue` for the external event and wake it, which also keeps Tracy captures and async stacks correct.
 - To wait for several independent operations at once use `when_all`. Await one after the other when their order matters, e.g. writes that must reach the WAL in sequence.
-- Wakes are deferred: `wake`, `wake_one`, `wake_all`, `set` and `unlock` only queue the coroutine, which runs later from the scheduler, never on the waker's stack. Store an operation's result where the waiting coroutine can read it (its own frame) before waking it, and do not rely on shared state still being valid when it runs. Waiting is Mesa-style: re-check the condition in a loop (`while (!ready) co_await wait(q);`).
-- `Task` is lazy and only ever `co_await`ed. To run work alongside the caller, start it in a `Job` (`start`/`join`/`cancel`) or spawn it into a `JobSet` (`spawn`/`join_all`); nothing runs inside `start`/`spawn`. Join or cancel a `Job` before it is destroyed, and never cancel a job from inside its own task.
-- `coroutine::run` (or `aio::run` with an event loop) is the only bridge from plain code into coroutines: call it from plain code, never from inside a coroutine (it asserts when nested). Tests that need `co_await` use `PAGER_TEST_CASE`/`IO_TEST_CASE`; inside a test coroutine, `co_await settle()` lets everything already woken run. A test that starts a server (which runs its own event loop) is a plain `TEST_CASE` that does its async setup and teardown through `run_test_task`.
+- Wakes are deferred: `wake_one`, `wake_all` and `unlock` only queue the coroutine, which runs later from the scheduler, never on the waker's stack. Store an operation's result where the waiting coroutine can read it (its own frame) before waking it, and do not rely on shared state still being valid when it runs. Wait for a condition with `co_await wait(q, [&] { return ready; })`, which checks it again after every wake.
+- `Task` is only ever `co_await`ed, once. To run work alongside the caller, `start` it in a `JobSet`; nothing runs inside `start`. No job outlives the main task given to `run`: `join` it first (asserted).
+- A started coroutine always runs to its end; destroying one while it waits asserts. Never add a way to cancel at an arbitrary `co_await`: whether a wait can end early, and with what result, is part of what is waited on.
+- Never hold `threads::scratch()` memory across a `co_await`: other coroutines reset the same arena. Use an owned array.
+- `coroutine::run` (or `event_loop::run` with events to wait for) is the only bridge from plain code into coroutines: call it from plain code, never from inside a coroutine (it asserts when nested). Tests that need `co_await` use `PAGER_TEST_CASE`/`IO_TEST_CASE`; inside a test coroutine, `co_await settle()` lets everything already woken run. A test that starts a server (which runs its own event loop) is a plain `TEST_CASE` that does its async setup and teardown through `run_test_task`.
 - Coroutine parameters: the C++20 coroutine frame copies reference parameters as references (not their referents). A `const T&` parameter whose referent is a temporary will dangle after the first suspension point. Pass by value for any parameter whose address is captured or reinterpreted inside the coroutine body (e.g. as a byte span), or whenever the coroutine may outlive the call site.
 
 ## Dev environment
@@ -31,8 +33,8 @@ Module layers: `cql.parsers` → `cql.engine` (see `cql/engine/README.md`) → `
 
 Non-obvious invariants:
 - Tables with clustering keys use a two-level BTree: a partition's record holds the root page of its clustering BTree, then its static cells, and rows are the records of that tree. Tables without clustering keys store the row itself as the partition's record.
-- A tree's value is a record (`storage/records`): the bytes themselves, or the page of a blob when they and their key would take more than a quarter page. Read and write tree values only through it.
-- Partition, clustering and index keys are compared per component (`clustering_compare::ClusteringKeyComparator`), not by `memcmp`. A partition key is its token followed by its columns. Any change to stored key or record layout must bump `schema::SCHEMA_FORMAT_VERSION`.
+- A tree's value holds a record (`storage/records`): its bytes, or the page of a blob when they are too long for the leaf. Key columns are stored only in the keys.
+- Partition, clustering and index keys are compared per component (`clustering_compare::ClusteringKeyComparator`), not by `memcmp`. A partition key is its token followed by its columns, but the partition and deletions BTrees are keyed by the token and a tie, with the columns in the value: use `partition_tree`. Any change to stored key or record layout must bump `schema::SCHEMA_FORMAT_VERSION`.
 - Row count from `btree::size` is incorrect for filtered or range queries; always count from actual iteration.
 
 ## Guarantees

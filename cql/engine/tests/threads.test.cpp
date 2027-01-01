@@ -5,6 +5,7 @@
 import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.pager;
 import plexdb.pager.types;
 import plexdb.threads;
@@ -46,7 +47,7 @@ namespace {
                 record(succeeded(co_await execute(database, "SELECT * FROM system_schema.tables;", discard_rows())));
             }
         }
-        record(type_matches_tag<prepared::Prepared>(prepared::prepare(cache, database, "SELECT v FROM ks.t WHERE k = ?;", "")));
+        record(type_matches_tag<prepared::PreparedHandle>(prepared::prepare(cache, database, "SELECT v FROM ks.t WHERE k = ?;", "")));
     }
 
     // One complete database, with its own file, pager, schema and event loop.
@@ -54,26 +55,25 @@ namespace {
         threads::Context context{.arenas = {}, .is_main = false};
         threads::equip(&context);
 
-        auto               io = aio::create_sync_file_io_context();
-        aio::EventConsumer consumer{};
-        os::Poll           poll{};
+        auto      io = aio::create_sync_file_io_context();
+        EventLoop loop;
 
         os::Handle file = os::file_tmp();
         os::Handle wal  = os::file_tmp();
         Pager      p;
-        aio::run(poll, pager::open(p, io, {.db = file, .wal = {wal}, .config = TEST_PAGER_CONFIG}), consumer);
-        aio::run(poll, engine::create_database(p), consumer);
+        event_loop::run(loop, pager::open(p, io, {.db = file, .wal = {wal}, .config = TEST_PAGER_CONFIG}));
+        event_loop::run(loop, engine::create_database(p));
 
         // @note heap: the prepared cache is large for a thread stack
         auto*            cache = new (os::allocate_zero(sizeof(prepared::PreparedCache))) prepared::PreparedCache{};
-        engine::Database database{.pager = &p, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
-        aio::run(poll, engine::load_database(database), consumer);
-        aio::run(poll, workload(database, *cache, out), consumer);
+        engine::Database database{.pager = &p, .schemas = {}, .roles = {}, .node = {}, .traces = {}};
+        event_loop::run(loop, engine::load_database(database));
+        event_loop::run(loop, workload(database, *cache, out));
 
         database = engine::Database{};
         cache->~PreparedCache();
-        os::deallocate(cache);
-        aio::run(poll, pager::close(p), consumer);
+        os::deallocate(cache, sizeof(*cache));
+        event_loop::run(loop, pager::close(p));
         os::file_close(file);
         os::file_close(wal);
     }

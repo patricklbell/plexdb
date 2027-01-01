@@ -69,15 +69,15 @@ namespace cql::schema::store {
     }
 
     static String8 text_map_get(const ColumnValue& v, String8 key) {
-        if (!type_matches_tag<DynamicMap<NestedColumnValue, NestedColumnValue>>(v)) {
+        if (!type_matches_tag<DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>(v)) {
             return {};
         }
-        const NestedColumnValue* found = find(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(v), nested(key));
+        const NestedColumnValue* found = find(get<DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>(v), nested(key));
         return found != nullptr ? text_of(found->value) : String8{};
     }
 
     static ColumnValue text_map(TArrayView<const String8, U64> keys_and_values) {
-        DynamicMap<NestedColumnValue, NestedColumnValue> m;
+        DynamicTaggedMap<NestedColumnValue, NestedColumnValue> m;
         for (U64 i = 0; i + 1 < keys_and_values.length; i += 2) {
             insert(m, nested(keys_and_values[i]), nested(keys_and_values[i + 1]));
         }
@@ -287,7 +287,7 @@ namespace cql::schema::store {
         const Table& tables = builtin_table(schema, ss::tables::TABLE);
         Row          row    = key_of(tables, keyspace, name);
         row[ss::tables::id] = ColumnValue{id};
-        DynamicSet<NestedColumnValue> flags{};
+        DynamicTaggedSet<NestedColumnValue> flags{};
         insert(flags, nested("compound"));
         row[ss::tables::flags] = ColumnValue{move(flags)};
         for (const spec::TableOptionSpec& o : spec::TABLE_OPTIONS) {
@@ -385,7 +385,7 @@ namespace cql::schema::store {
                 co_return;
             }
         } else {
-            storage_page = co_await create_btree(tx);
+            storage_page = co_await create_partition_btree(tx);
             co_await directory::set(tx, cstr(STORAGE_ENTRY), *storage_page);
             co_await directory::set(tx, cstr(FORMAT_ENTRY), SCHEMA_FORMAT_VERSION);
         }
@@ -401,7 +401,7 @@ namespace cql::schema::store {
             }
             if (builtin_table(schema, i).partition_page == 0) {
                 Keyspace ks = *read_keyspace(schema, cstr(t.keyspace)).value;
-                put_table(ks, make_builtin_table(i, co_await create_btree(tx), ks.types));
+                put_table(ks, make_builtin_table(i, co_await create_partition_btree(tx), ks.types));
                 put_keyspace(schema, move(ks));
             }
             co_await put_storage_page(tx, storage, cstr(t.keyspace), cstr(t.name), STORAGE_TABLE, "", builtin_table(schema, i).partition_page);
@@ -495,11 +495,11 @@ namespace cql::schema::store {
     };
 
     static Table build_table(String8 keyspace, const TableRows& rows, const Shared<UserTypes>& types) {
-        DynamicMap<String8, U64> slots;
-        DynamicMap<String8, U64> index_pages;
-        U64                      slot_count     = 0;
-        U64                      partition_page = 0;
-        U64                      deletions_page = 0;
+        DynamicTaggedMap<String8, U64> slots;
+        DynamicTaggedMap<String8, U64> index_pages;
+        U64                            slot_count     = 0;
+        U64                            partition_page = 0;
+        U64                            deletions_page = 0;
         for (const Row* row : rows.storage) {
             String8 kind = text_of((*row)[ss::plexdb_storage::kind]);
             String8 name = text_of((*row)[ss::plexdb_storage::name]);
@@ -818,8 +818,8 @@ namespace cql::schema::store {
             co_await put_row(tx, column_table, describe_column(column_table, keyspace, name, columns[slot]));
             co_await put_storage_slot(tx, storage, keyspace, name, columns[slot].name, slot);
         }
-        co_await put_storage_page(tx, storage, keyspace, name, STORAGE_TABLE, "", co_await create_btree(tx));
-        co_await put_storage_page(tx, storage, keyspace, name, STORAGE_DELETIONS, "", co_await create_btree(tx));
+        co_await put_storage_page(tx, storage, keyspace, name, STORAGE_TABLE, "", co_await create_partition_btree(tx));
+        co_await put_storage_page(tx, storage, keyspace, name, STORAGE_DELETIONS, "", co_await create_partition_btree(tx));
     }
 
     coroutine::Task<Row> read_keyspace_row(pager::ReadHandle tx, const Schema& schema, String8 keyspace) {
@@ -894,7 +894,7 @@ namespace cql::schema::store {
         const Table& index_info = builtin_table(schema, spec::system::IndexInfo::TABLE);
         const Table& storage    = builtin_table(schema, ss::plexdb_storage::TABLE);
 
-        co_await put_storage_page(tx, storage, keyspace, table.name, STORAGE_INDEX, name, co_await create_btree(tx));
+        co_await put_storage_page(tx, storage, keyspace, table.name, STORAGE_INDEX, name, co_await create_record_btree(tx));
 
         Row           row         = key_of(indexes, keyspace, String8(table.name), name);
         AutoString8   target      = index_target(table, col_idx, kind);

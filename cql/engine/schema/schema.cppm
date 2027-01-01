@@ -22,21 +22,30 @@ using namespace plexdb;
 using namespace cql::column_types;
 
 export namespace cql::schema {
-    // Keys of typed components compared per component; used by the partition, clustering and
-    // index BTrees
-    using ClusteringKeyPolicy = btree::VarlenKeyPolicy<NumericLimits<U16>::max(), clustering_compare::ClusteringKeyComparator>;
+    // Keys of typed components compared per component; used by the clustering and index BTrees
+    using ClusteringKeyPolicy = btree::VarlenKeyPolicy<clustering_compare::ClusteringKeyComparator>;
 
-    // Every tree of a table and its indexes maps a key to a record, read and written through
-    // cql.engine.storage.records. `H` is the handle the tree is accessed through.
+    struct PartitionKey {
+        S64 token;
+        U64 tie; // tells apart partitions that share a token
+
+        friend auto operator<=>(const PartitionKey&, const PartitionKey&) = default;
+    };
+
+    // Every tree of a table and its indexes maps a key to a record; see cql.engine.storage.records.
+    // `H` is the handle the tree is accessed through.
     //   partitions  partition key → the row, or in a table with clustering keys the page of the
     //               partition's clustering tree and its static cells
-    //   clustering  clustering key → the row
-    //   index       index key → nothing: the key holds the row's
     //   deletions   partition key → the partition's deletions, kept apart from its live rows so
     //               that reads never see them
-    // A partition key is ordered by its token, then its columns; see key::encode_partition_key.
+    //   clustering  clustering key → the row
+    //   index       index key → nothing: the key holds the row's
+    // @note partitions and deletions are ordered by token, then key, as Cassandra orders partitions,
+    // and read and written through cql.engine.storage.partition_tree
     template<pager::Handle H>
-    using RecordBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::VarlenValuePolicy<>, H>;
+    using PartitionBTree = btree::BTreePaged<btree::FixedKeyPolicy<PartitionKey>, btree::VarlenValuePolicy, H>;
+    template<pager::Handle H>
+    using RecordBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::VarlenValuePolicy, H>;
 }
 
 // ============================================================================
@@ -44,7 +53,7 @@ export namespace cql::schema {
 // ============================================================================
 export namespace cql::schema {
     // The layout of stored keys, rows and schema rows.
-    constexpr U64 SCHEMA_FORMAT_VERSION = 10;
+    constexpr U64 SCHEMA_FORMAT_VERSION = 11;
 
     enum class KeyKind : U8 {
         None = 0,
@@ -111,9 +120,9 @@ export namespace cql::schema {
 
     // A keyspace's user-defined types. Column types point at their `udt`.
     struct UserTypes {
-        AutoString8                     keyspace;
-        DynamicDeque<UserType>          types; // stable addresses
-        DynamicMap<String8, type::UDT*> by_name;
+        AutoString8                           keyspace;
+        DynamicDeque<UserType>                types; // stable addresses
+        DynamicTaggedMap<String8, type::UDT*> by_name;
     };
 
     constexpr U16 NOT_BUILTIN = MAX_U16;
@@ -149,31 +158,31 @@ export namespace cql::schema {
         DynamicArray<U64>                                      static_col_indices;  // sorted alphabetically by name
         DynamicArray<U64>                                      regular_col_indices; // sorted alphabetically by name
         // Cassandra SELECT * ordering: partition, clustering, static (alphabetical), regular (alphabetical).
-        DynamicArray<U64>        select_star_col_indices;
-        DynamicArray<Index>      indexes;
-        DynamicMap<String8, U64> cols_by_name;
-        DynamicMap<String8, U64> indexes_by_name;
-        U64                      partition_page = 0;
-        U64                      deletions_page = 0;
-        TableOptions             options;
-        Shared<UserTypes>        types;
+        DynamicArray<U64>              select_star_col_indices;
+        DynamicArray<Index>            indexes;
+        DynamicTaggedMap<String8, U64> cols_by_name;
+        DynamicTaggedMap<String8, U64> indexes_by_name;
+        U64                            partition_page = 0;
+        U64                            deletions_page = 0;
+        TableOptions                   options;
+        Shared<UserTypes>              types;
     };
 
     struct Keyspace {
-        AutoString8                 name;
-        bool                        builtin    = false;
-        bool                        is_virtual = false;
-        SharedList<Table>           tbls;
-        DynamicMap<String8, Table*> tbls_by_name;
-        Shared<UserTypes>           types;
-        ReplicationClass            replication_class  = ReplicationClass::Unknown;
-        U64                         replication_factor = 0;
-        bool                        do_durable_writes  = false;
+        AutoString8                       name;
+        bool                              builtin    = false;
+        bool                              is_virtual = false;
+        SharedList<Table>                 tbls;
+        DynamicTaggedMap<String8, Table*> tbls_by_name;
+        Shared<UserTypes>                 types;
+        ReplicationClass                  replication_class  = ReplicationClass::Unknown;
+        U64                               replication_factor = 0;
+        bool                              do_durable_writes  = false;
     };
 
     struct Schema {
-        SharedList<Keyspace>           keyspaces;
-        DynamicMap<String8, Keyspace*> keyspaces_by_name;
+        SharedList<Keyspace>                 keyspaces;
+        DynamicTaggedMap<String8, Keyspace*> keyspaces_by_name;
         // @note in-memory schema epoch: monotonic counter bumped on every publish.
         U64 version = 0;
         // Changes with the stored schema; reported as Cassandra's schema version.
@@ -197,15 +206,16 @@ export namespace cql::schema {
 
     // the trees of a table and its indexes, accessed through `tx`
     template<pager::Handle H>
-    RecordBTree<H> partition_btree(const Table& tbl, H tx);
+    PartitionBTree<H> partition_btree(const Table& tbl, H tx);
     template<pager::Handle H>
     RecordBTree<H> clustering_btree(const Table& tbl, H tx, U64 page);
     template<pager::Handle H>
     RecordBTree<H> index_btree(const Index& idx, H tx);
     template<pager::Handle H>
-    RecordBTree<H> deletions_btree(const Table& tbl, H tx);
-    // the page of an empty one
-    coroutine::Task<U64> create_btree(pager::WriteHandle tx);
+    PartitionBTree<H> deletions_btree(const Table& tbl, H tx);
+    // the page of an empty tree, of partitions or deletions, or of rows or index entries
+    coroutine::Task<U64> create_partition_btree(pager::WriteHandle tx);
+    coroutine::Task<U64> create_record_btree(pager::WriteHandle tx);
 
     bool                has_clustering_keys(const Table& tbl);
     bool                has_counters(const Table& tbl);

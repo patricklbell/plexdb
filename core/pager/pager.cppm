@@ -24,6 +24,8 @@ export namespace plexdb::pager {
     coroutine::Task<bool> open(Pager& pager, aio::FileIOContext& io, PagerOptions options);
     // ends the write transaction, if any, and waits for background work; no reader may be active
     coroutine::Task<> close(Pager& pager);
+    // waits until no commit is being written and no checkpoint runs in the background
+    coroutine::Task<> wait_idle(Pager& pager);
 
     // copies every durable commit into the db file and empties the WAL
     coroutine::Task<> checkpoint(Pager& pager);
@@ -99,6 +101,9 @@ export namespace plexdb::pager {
     void                    end(ReadTx& tx); // no-op when already ended
 
     coroutine::Task<WriteTx> begin_write(Pager& pager);
+    // microseconds of the clock, but always above every timestamp of an earlier committed transaction,
+    // also across restarts
+    S64 next_timestamp(const WriteTx& tx);
     // returns once the transaction is durable, with the seq of the state it is part of
     coroutine::Task<U64> commit(WriteTx&& tx);
     void                 rollback(WriteTx& tx); // no-op when already ended

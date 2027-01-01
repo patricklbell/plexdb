@@ -19,12 +19,11 @@ import plexdb.os.core;
 // code runs must be the one its zones were opened in. Otherwise the capture stops with
 // "Zone is ended twice." or "Invalid order of zone begin and end events.".
 //
-// A coroutine started on its own (a Job or JobSet task, including run()'s root) gets its own
-// fiber. A coroutine that is co_awaited runs in its caller's fiber: the caller waits for it
-// to finish, so their zones nest.
+// Each job, run()'s main task among them, gets its own fiber. A coroutine that is co_awaited
+// runs in its caller's fiber: the caller waits for it to finish, so their zones nest.
 //
 // Coroutine types report each step of a coroutine's life through the hooks exported below,
-// one call per step. Build new suspension points from coroutine::Awaitable, which already
+// one call per step. Build new suspension points from coroutine::WaitQueue, which already
 // does this.
 // ============================================================================
 namespace plexdb::coroutine::fiber {
@@ -95,9 +94,9 @@ export namespace plexdb::coroutine::fiber {
     // addresses, so the table stays bounded by the peak number of live frames.
     inline const char* name_for(const void* frame) noexcept {
         // "0x" + hex digits for pointer + NUL
-        constexpr int                                     n     = static_cast<int>(sizeof(void*)) * 2;
-        static thread_local DynamicMap<U64, const char*>* names = new DynamicMap<U64, const char*>{};
-        U64                                               key   = reinterpret_cast<uintptr_t>(frame);
+        constexpr int                                           n     = static_cast<int>(sizeof(void*)) * 2;
+        static thread_local DynamicTaggedMap<U64, const char*>* names = new DynamicTaggedMap<U64, const char*>{};
+        U64                                                     key   = reinterpret_cast<uintptr_t>(frame);
         if (const char** found = find(*names, key)) {
             return *found;
         }
@@ -182,24 +181,6 @@ export namespace plexdb::coroutine::fiber {
         enter(parked.fiber);
     }
     inline void unpark(const EmptyParked&) noexcept {
-    }
-
-    // Destroying a paused frame ends its open zones, and those of the frames it owns, so
-    // it is done in the fiber they began in.
-    template<typename Promise>
-    void destroy(std::coroutine_handle<Promise> h) noexcept {
-        if constexpr (enabled) {
-            // a coroutine that never started has no fiber and no zones
-            const char* f = h.promise().fiber_state.runs_in;
-            if (!h.done() && f) {
-                const char* prev = g_current;
-                switch_to(f);
-                h.destroy();
-                switch_to(prev);
-                return;
-            }
-        }
-        h.destroy();
     }
 
     inline const char* current() noexcept {

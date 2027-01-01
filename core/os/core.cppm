@@ -29,15 +29,16 @@ export namespace plexdb::os {
     // ========================================================================
     // memory
     // ========================================================================
-    U8*  allocate(U64 bytes);
-    U8*  allocate_zero(U64 bytes);
-    void deallocate(void* ptr);
+    U8* allocate(U64 byte_count);
+    U8* allocate_zero(U64 byte_count);
+    // @precondition `byte_count` matches the allocation
+    void deallocate(void* ptr, U64 byte_count);
 
-    void* memory_copy(void* dst, const void* src, U64 bytes) noexcept;
-    void* memory_move(void* dst, const void* src, U64 bytes) noexcept;
-    void* memory_zero(void* dst, U64 bytes) noexcept;
-    void* memory_set(void* dst, U8 value, U64 bytes) noexcept;
-    S32   memory_compare(const void* a, const void* b, U64 bytes) noexcept;
+    void* memory_copy(void* dst, const void* src, U64 byte_count) noexcept;
+    void* memory_move(void* dst, const void* src, U64 byte_count) noexcept;
+    void* memory_zero(void* dst, U64 byte_count) noexcept;
+    void* memory_set(void* dst, U8 value, U64 byte_count) noexcept;
+    S32   memory_compare(const void* a, const void* b, U64 byte_count) noexcept;
 
     template<class To>
         requires(TriviallyCopyable<To> && TriviallyConstructible<To>)
@@ -139,11 +140,35 @@ export namespace plexdb::os {
         U64 byte_count;
     };
 
-    // Stops the process unless an operation did all it was asked. `result` is what it returned, or
-    // a negated errno.
+    enum class FileError {
+        None,
+        InvalidHandle,
+        InvalidArgument,
+        Device, // the storage failed
+        NoSpace,
+        QuotaExceeded,
+        TooLarge,
+        ReadOnly,
+        NotPermitted,
+        NotFound,
+        OutOfMemory,
+        WouldBlock,
+        Interrupted,
+        Unsupported,
+        Other,
+    };
+
+    struct FileResult {
+        U64       byte_count = 0;
+        FileError error      = FileError::None;
+
+        bool operator==(const FileResult&) const = default;
+    };
+
+    // stops the process unless an operation did all it was asked
     // @note after a failed sync the kernel may have dropped the dirty pages, so neither trying again
     // nor reporting the data durable is safe
-    void check_io(const char* operation, S64 result, S64 expected, std::source_location loc = std::source_location::current());
+    void check_io(const char* operation, FileResult result, U64 expected_bytes, std::source_location loc = std::source_location::current());
 
     Handle file_open(String8 path, AccessFlags flags = AccessFlags(READ | WRITE));
     Handle file_tmp(bool delete_on_close = true);
@@ -153,6 +178,7 @@ export namespace plexdb::os {
     void   file_write(Handle file, Rng1U64 rng, const void* in);
     // the file's contents and size survive power loss once it returns
     // @note until then, any part of a write or resize may have been kept, in any order
+    // @note contents and size, not timestamps
     void file_sync(Handle file);
     // exclusive advisory lock held until the file is closed; false if another open file holds it
     bool file_try_lock(Handle file);

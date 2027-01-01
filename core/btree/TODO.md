@@ -3,7 +3,6 @@
 Prefix compression and separator truncation are in the top-level `TODO.md`, with their tradeoffs.
 
 - [ ] Keep the header out of a page of its own
-- [ ] Overflow pages for huge keys
 - [ ] Duplicate-key deduplication
 - [ ] Optional page-level compression
 - [ ] Configurable split bias, with append-left and append-right for sorted inserts

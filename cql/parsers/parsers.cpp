@@ -265,8 +265,7 @@ namespace cql::parsers {
                             ++src; // skip escaped quote
                         }
                     }
-                    result.length    = wi;
-                    result.c_str[wi] = '\0';
+                    resize(result, wi);
                     return result;
                 }
             );
@@ -440,15 +439,6 @@ namespace cql::parsers {
             }();
             static constexpr auto value = lexy::callback<Literal>(
                 [](auto lex) -> Literal {
-                    auto hex_val = [](char c) -> U8 {
-                        if (c >= '0' && c <= '9') {
-                            return U8(c - '0');
-                        }
-                        if (c >= 'a' && c <= 'f') {
-                            return U8(c - 'a' + 10);
-                        }
-                        return U8(c - 'A' + 10);
-                    };
                     U64 n = U64(lex.size());
                     if (n % 2 != 0) {
                         // @note an odd digit count is no blob; a string constant is never a blob either
@@ -458,7 +448,7 @@ namespace cql::parsers {
                     resize(b.value, n / 2);
                     auto it = lex.begin();
                     for (U64 i = 0; i < n / 2; i++) {
-                        b.value[i] = U8(hex_val(it[2 * i]) << 4 | hex_val(it[2 * i + 1]));
+                        b.value[i] = U8(*hex_digit(it[2 * i]) << 4 | *hex_digit(it[2 * i + 1]));
                     }
                     return Literal{.value = move(b)};
                 }
@@ -494,22 +484,13 @@ namespace cql::parsers {
                     UUID uuid{};
                     U64  byte_idx = 0;
                     bool high     = true;
-                    auto hex_val  = [](char c) -> U8 {
-                        if (c >= '0' && c <= '9') {
-                            return static_cast<U8>(c - '0');
-                        }
-                        if (c >= 'a' && c <= 'f') {
-                            return static_cast<U8>(c - 'a' + 10);
-                        }
-                        return static_cast<U8>(c - 'A' + 10);
-                    };
-                    auto process = [&](auto lexeme) {
+                    auto process  = [&](auto lexeme) {
                         for (char c : lexeme) {
                             if (high) {
-                                uuid.value[byte_idx] = hex_val(c) << 4;
+                                uuid.value[byte_idx] = U8(*hex_digit(c) << 4);
                                 high                 = false;
                             } else {
-                                uuid.value[byte_idx] |= hex_val(c);
+                                uuid.value[byte_idx] |= *hex_digit(c);
                                 byte_idx++;
                                 high = true;
                             }
@@ -3289,7 +3270,9 @@ namespace cql::parsers {
         if (result.is_success()) {
             pr.statement = result.value();
         }
-        log::db_query_text(recorded_text(bytes, pr.statement ? &*pr.statement : nullptr));
+        if (log::listening()) {
+            log::db_query_text(recorded_text(bytes, pr.statement ? &*pr.statement : nullptr));
+        }
         if (pr.statement) {
             return pr;
         }

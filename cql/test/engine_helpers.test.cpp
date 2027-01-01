@@ -64,7 +64,7 @@ namespace cql::test {
     }
 
     static void load(Database& d) {
-        d.database = engine::Database{.pager = &d.pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        d.database = engine::Database{.pager = &d.pager, .schemas = {}, .roles = {}, .node = {}, .traces = {}, .worker = &d.worker};
         run_test_task(engine::load_database(d.database));
     }
 
@@ -73,7 +73,8 @@ namespace cql::test {
     }
 
     Database::Database(const pager::Config& config) {
-        run_test_task(create_test_pager(pager, {.db = db, .wal = {wal}, .config = config}));
+        storage.io.forgets = true;
+        run_test_task(create_test_pager(pager, {.db = db, .wal = {wal}, .config = config}, storage.ctx));
         run_test_task(engine::create_database(pager));
         load(*this);
     }
@@ -88,7 +89,7 @@ namespace cql::test {
         run_test_task(close_test_pager(d.pager));
         d.pager.~Pager();
         new (&d.pager) Pager{};
-        run_test_task(open_test_pager(d.pager, static_cast<os::Handle>(d.db), static_cast<os::Handle>(d.wal)));
+        run_test_task(open_test_pager(d.pager, {.db = d.db, .wal = {d.wal}, .config = TEST_PAGER_CONFIG}, d.storage.ctx));
         load(d);
     }
 
@@ -97,7 +98,7 @@ namespace cql::test {
         if (!parsed.statement) {
             co_return engine::Failure{.kind = engine::FailureKind::SyntaxError, .message = AutoString8("cannot parse: ") + cql};
         }
-        co_return co_await engine::execute(database, *parsed.statement, "", sink, options);
+        co_return co_await engine::execute(database, {.statement = &*parsed.statement}, "", sink, options);
     }
 
     bool succeeded(const engine::ExecutionResult& result) {
@@ -106,6 +107,18 @@ namespace cql::test {
 
     engine::ExecutionResult run(Database& d, String8 cql, engine::RowSink sink, String8 user) {
         return run_test_task(execute(d.database, cql, sink, {.timestamp_us = {}, .user = user.length > 0 ? Optional<String8>{user} : Optional<String8>{}, .page = {}}));
+    }
+
+    engine::ExecutionResult run_prepared(Database& d, const prepared::PreparedStatement& prepared, const DynamicArray<Term>& values, engine::RowSink sink) {
+        return run_test_task(engine::execute(d.database, {.statement = &prepared.statement, .plan = &prepared.plan, .values = values}, "", sink));
+    }
+
+    engine::ExecutionResult run_prepared(Database& d, prepared::PreparedCache& cache, String8 cql, const DynamicArray<Term>& values, engine::RowSink sink) {
+        prepared::PrepareResult prepared = prepared::prepare(cache, d.database, cql, "");
+        if (type_matches_tag<engine::Failure>(prepared)) {
+            return move(get<engine::Failure>(prepared));
+        }
+        return run_prepared(d, *get<prepared::PreparedHandle>(prepared), values, sink);
     }
 
     engine::ExecutionResult run_page(Database& d, String8 cql, engine::PageRequest page, engine::RowSink sink) {

@@ -5,7 +5,7 @@ export module keyvalue.resp;
 
 import plexdb.base;
 import plexdb.os;
-import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.tcp;
 import plexdb.coroutine;
 import plexdb.dynamic.containers;
@@ -27,8 +27,8 @@ export namespace keyvalue::resp {
         Engine auto&        engine,
         const OnReady auto& on_ready_callback,
         bool                use_uring,
-        aio::Interrupt&     interrupt,
-        os::Poll&           io_poll
+        os::Notifier&       interrupt,
+        EventLoop&          loop
     ) {
         S64 active_connections = 0;
 
@@ -67,7 +67,7 @@ export namespace keyvalue::resp {
                 bool keep_alive = protocol::encode_result(result, write_buf);
 
                 if (write_buf.length > 0) {
-                    co_await tcp::send(req, write_buf.ptr, write_buf.length);
+                    keep_alive &= co_await tcp::send(req, write_buf.ptr, write_buf.length) == Error::None;
                 }
 
                 U64 remaining = read_buf.length - consumed;
@@ -83,27 +83,17 @@ export namespace keyvalue::resp {
             }
         };
 
-        {
-            os::Socket socket{os::socket_open()};
-            if (!socket) {
-                return {"failed to open server socket"};
+        auto tcp_server = tcp::create_tcp_server(&connection_handler, loop, use_uring);
+        auto serve      = [&]() -> coroutine::Task<Optional<String8>> {
+            auto error = tcp::listen(tcp_server, address, port);
+            if (!error) {
+                log::db_connection_max(128);
+                on_ready_callback();
+                co_await event_loop::wait(loop, interrupt);
+                co_await tcp::close(tcp_server);
             }
-            if (!os::socket_set_option(socket, os::SocketOption::Reuse, true)) {
-                return {"failed to set reuse on server socket"};
-            }
-            if (!os::socket_bind(socket, address, port)) {
-                return {"failed to bind server socket"};
-            }
-            if (!os::socket_listen(socket, 128)) {
-                return {"failed to listen on server socket"};
-            }
-            log::db_connection_max(128);
-
-            auto tcp_server = tcp::create_tcp_server(socket, &connection_handler, io_poll, use_uring);
-            on_ready_callback();
-            aio::run(io_poll, coroutine::wait(interrupt.fired), interrupt.consumer, tcp_server.consumer);
-        }
-
-        return {};
+            co_return error;
+        };
+        return event_loop::run(loop, serve());
     }
 }

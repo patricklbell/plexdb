@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 import plexdb.base;
+import plexdb.bytes;
 import plexdb.dynamic.containers;
 import plexdb.os;
 import plexdb.tagged_union;
@@ -179,9 +180,11 @@ TEST_CASE("elements survive being stored", "[cql][cells]") {
         cells::Elements  elements = random_row(r).elements[MAP];
         DynamicArray<U8> stored;
         cells::append_elements(stored, elements, reconcile.map_type);
-        CHECK(cells::stored_elements_size(stored.ptr) == stored.length);
-        CHECK(same_elements(cells::decode_elements(stored.ptr, reconcile.map_type), elements));
-        cells::Assembled assembled = cells::assemble_stored_elements(stored.ptr, reconcile.map_type, NOW_MS);
+        ByteReader r    = reader_of({stored.ptr, stored.length});
+        ByteReader body = cells::take_elements(r);
+        CHECK(remaining(r) == 0);
+        CHECK(same_elements(cells::decode_elements(body, reconcile.map_type), elements));
+        cells::Assembled assembled = cells::assemble_stored_elements(body, reconcile.map_type, NOW_MS);
         CHECK(same_header(assembled.cell, cells::assemble_elements(elements, reconcile.map_type, NOW_MS).cell));
     }
 }
@@ -200,7 +203,7 @@ TEST_CASE("equal keys of a client's value become one element, the greater value"
     const type::Type decimal = type::create_basic(type::Basic::decimal);
     const type::Type map     = type::create_map(decimal, type::create_basic(type::Basic::int_));
     // a client may send both, 1.0 and 1.00
-    DynamicMap<NestedColumnValue, NestedColumnValue> sent;
+    DynamicTaggedMap<NestedColumnValue, NestedColumnValue> sent;
     insert(sent, NestedColumnValue{
                      Decimal{.scale = 1, .unscaled = {.magnitude = {10}}}
     },

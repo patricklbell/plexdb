@@ -8,6 +8,7 @@ project(plexdb_core)
 if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../core core)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/sort sort)
+  add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/tcmalloc tcmalloc)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/tracy tracy)
 endif()
 
@@ -35,7 +36,12 @@ add_library(plexdb::core ALIAS plexdb_core)
 
 target_compile_features(plexdb_core PUBLIC cxx_std_23)
 set_target_properties(plexdb_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(plexdb_core PRIVATE CORE_ENABLE_IO_URING=$<IF:$<BOOL:${PLEXDB_CORE_ENABLE_IO_URING}>,1,0>)
+target_compile_definitions(plexdb_core
+    PRIVATE
+        CORE_ENABLE_IO_URING=$<IF:$<BOOL:${PLEXDB_CORE_ENABLE_IO_URING}>,1,0>
+        CORE_ENABLE_TCMALLOC=$<IF:$<BOOL:${PLEXDB_ENABLE_TCMALLOC}>,1,0>
+        CORE_ENABLE_SHIMS=$<IF:$<BOOL:${PLEXDB_ENABLE_TESTS}>,1,0>
+)
 
 target_include_directories(plexdb_core
     PRIVATE
@@ -48,7 +54,6 @@ target_sources(plexdb_core
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
         FILES
             aio/aio.cppm
-            aio/worker.cppm
             argparse/argparse.cppm
             arena/arena.cppm
             base/base.cppm
@@ -76,6 +81,7 @@ target_sources(plexdb_core
             btree/btree.print.cppm
             btree/btree.slots.cppm
             btree/btree.types.cppm
+            bytes/bytes.cppm
             coroutine/base.cppm
             coroutine/coroutine.cppm
             coroutine/debug.cppm
@@ -90,9 +96,11 @@ target_sources(plexdb_core
             dynamic/shared_list.cppm
             dynamic/tagged_union.cppm
             net/ipv4.cppm
+            event_loop/event_loop.cppm
             expected/expected.cppm
             os/aio.cppm
             os/core.cppm
+            os/errors.cppm
             os/os.cppm
             os/signal.cppm
             os/socket.cppm
@@ -115,26 +123,31 @@ target_sources(plexdb_core
             tcp/tcp.detail.cppm
             tcp/tcp.cppm
             third_party/xxhash/xxhash.cppm
+            thread_worker/thread_worker.cppm
             threads/threads.cppm
     PRIVATE
         aio/aio.cpp
-        aio/worker.cpp
         coroutine/base.cpp
         coroutine/job.cpp
         coroutine/sync.cpp
+        event_loop/event_loop.cpp
         argparse/argparse.cpp
         arena/arena.cpp
+        base/containers.cpp
         base/math.cpp
         base/string.cpp
         base/types.cpp
         blob/blob.cpp
+        bytes/bytes.cpp
         blob/implementations/blob.paged.cpp
         blob/implementations/blob.paged.detail.cpp
         debug/debug.cpp
         directory/directory.cpp
+        dynamic/containers.cpp
         net/ipv4.cpp
         os/aio.cpp
         os/core.cpp
+        os/errors.cpp
         os/signal.cpp
         os/socket.cpp
         os/sysinfo.cpp
@@ -151,8 +164,11 @@ target_sources(plexdb_core
         pager/pager.write.cpp
         pager/pager.wal.cpp
         plugin/plugin.cpp
+        tcp/tcp.cpp
         tcp/tcp.types.cpp
+        tcp/tcp.cpp
         tcp/tcp.detail.cpp
+        thread_worker/thread_worker.cpp
         threads/threads.cpp
 )
 
@@ -162,6 +178,7 @@ target_link_libraries(plexdb_core
         plexdb::core::macros
         plexdb::core::plugin_abi
         plexdb::support::sort
+        plexdb::support::tcmalloc
         plexdb::support::tracy
         $<$<BOOL:${PLEXDB_CORE_ENABLE_IO_URING}>:PkgConfig::liburing>
         stdc++exp # std::stacktrace may require linking experimental c++ library
@@ -185,6 +202,16 @@ if(PLEXDB_ENABLE_TESTS)
     )
     FetchContent_MakeAvailable(Catch2)
   endif()
+
+  target_sources(plexdb_core
+      PUBLIC
+          FILE_SET CXX_MODULES TYPE CXX_MODULES
+          BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+          FILES
+              os/shims.cppm
+      PRIVATE
+          os/shims.cpp
+  )
 
   add_executable(core_tests)
 

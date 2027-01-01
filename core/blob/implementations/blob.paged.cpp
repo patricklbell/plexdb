@@ -69,7 +69,7 @@ namespace plexdb::blob {
     template<pager::Handle H>
     BlobStaticPaged<H>& BlobStaticPaged<H>::operator=(BlobStaticPaged&& other) {
         if (this != &other) {
-            os::deallocate(this->pages.ptr);
+            os::deallocate(this->pages.ptr, sizeof(U64) * this->pages.length);
 
             this->header_bytes = other.header_bytes;
             this->size_bytes   = other.size_bytes;
@@ -86,7 +86,7 @@ namespace plexdb::blob {
 
     template<pager::Handle H>
     BlobStaticPaged<H>::~BlobStaticPaged() {
-        os::deallocate(this->pages.ptr);
+        os::deallocate(this->pages.ptr, sizeof(U64) * this->pages.length);
     }
 
     coroutine::Task<U64> create_paged_static(pager::WriteHandle tx, U64 size) {
@@ -108,8 +108,9 @@ namespace plexdb::blob {
         U64 root;
 
         {
-            threads::Scope scratch = threads::scratch();
-            U64*           pages   = arena::push_array<U64>(*scratch.arena, total_page_count);
+            // @note heap, not scratch: others use the scratch arena while this suspends
+            DynamicArray<U64> pages;
+            resize(pages, max(total_page_count, 1 + h / sizeof(U64))); // the header may have unused entries
 
             for (U64 idx = 0; idx < total_page_count; idx++) {
                 // @todo bulk?
@@ -156,7 +157,8 @@ namespace plexdb::blob {
         assert_true(total_page_count > 0, "dynamic blob has at least one page");
         U64* pages_ptr = reinterpret_cast<U64*>(os::allocate(sizeof(U64) * total_page_count));
 
-        blob.data_pages = TArrayView(pages_ptr, 0_u64);
+        blob.data_pages    = TArrayView(pages_ptr, 0_u64);
+        blob.page_capacity = total_page_count;
         append_in_place(blob.data_pages, in_page);
 
         // @note done if no headers to traverse
@@ -195,19 +197,21 @@ namespace plexdb::blob {
         : tx(other.tx)
         , size_bytes(other.size_bytes)
         , header_pages(other.header_pages)
-        , data_pages(other.data_pages) {
+        , data_pages(other.data_pages)
+        , page_capacity(other.page_capacity) {
         other.data_pages.ptr = nullptr;
     }
 
     template<pager::Handle H>
     BlobDynamicPaged<H>& BlobDynamicPaged<H>::operator=(BlobDynamicPaged&& other) {
         if (this != &other) {
-            os::deallocate(this->data_pages.ptr);
+            os::deallocate(this->data_pages.ptr, sizeof(U64) * this->page_capacity);
 
-            this->size_bytes   = other.size_bytes;
-            this->tx           = other.tx;
-            this->header_pages = other.header_pages;
-            this->data_pages   = other.data_pages;
+            this->size_bytes    = other.size_bytes;
+            this->tx            = other.tx;
+            this->header_pages  = other.header_pages;
+            this->data_pages    = other.data_pages;
+            this->page_capacity = other.page_capacity;
 
             other.data_pages.ptr = nullptr;
         }
@@ -217,7 +221,7 @@ namespace plexdb::blob {
 
     template<pager::Handle H>
     BlobDynamicPaged<H>::~BlobDynamicPaged() {
-        os::deallocate(this->data_pages.ptr);
+        os::deallocate(this->data_pages.ptr, sizeof(U64) * this->page_capacity);
     }
 
     coroutine::Task<U64> create_paged_dynamic(pager::WriteHandle tx, U64 initial_size) {

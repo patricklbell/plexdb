@@ -7,6 +7,7 @@ import plexdb.btree;
 import plexdb.dynamic.containers;
 
 import cql.engine.storage.locator;
+import cql.engine.storage.partition_tree;
 import cql.engine.storage.records;
 import cql.engine.schema;
 
@@ -15,7 +16,7 @@ using namespace plexdb;
 export namespace cql::engine {
     // A row as its table's trees hold it. An empty key or record is not there, or not wanted.
     struct RowSource {
-        KeyView      partition_key{nullptr, 0};
+        KeyView      partition_columns{nullptr, 0}; // the partition key without its token
         KeyView      clustering_key{nullptr, 0};
         StoredRecord row{nullptr, 0};
         StoredRecord partition{nullptr, 0}; // in a table with clustering keys, for its static cells
@@ -26,6 +27,7 @@ export namespace cql::engine {
 }
 
 export namespace cql {
+    using PartitionBTree = schema::PartitionBTree<pager::ReadHandle>;
     using RecordBTree    = schema::RecordBTree<pager::ReadHandle>;
     using RecordIterator = btree::Iterator<RecordBTree, engine::StoredRecord>;
 
@@ -36,9 +38,9 @@ export namespace cql {
         pager::ReadHandle tx    = {};
         schema::Table*    table = nullptr;
 
-        RecordBTree    partition_btree;
-        RecordIterator partition_it;
-        bool           single_partition = false; // ends after the partition it starts at
+        PartitionBTree                                      partition_btree;
+        engine::partition_tree::Iterator<pager::ReadHandle> partition_it;
+        bool                                                single_partition = false; // ends after the partition it starts at
 
         // disjoint, in stored order, and read backwards when reversed
         // @note must outlive the iterator

@@ -13,7 +13,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.test.pager_helpers;
-import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.test.server_helpers;
 import plexdb.dynamic.containers;
 
@@ -678,7 +678,7 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
         Pager pager;
         run_test_task(create_test_pager(pager, db_file, db_file_wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .traces = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_database(database));
 
@@ -694,7 +694,7 @@ TEST_CASE("Native protocol data persists across restarts", "[cql.native]") {
     {
         Pager pager;
         run_test_task(open_test_pager(pager, db_file, db_file_wal));
-        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .traces = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_database(database));
 
@@ -730,7 +730,7 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
         Pager  pager;
         run_test_task(create_test_pager(pager, db, wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .traces = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_database(database));
 
@@ -750,7 +750,7 @@ TEST_CASE("Native protocol data persists across WAL-enabled restart", "[cql.nati
         Handle wal = file_open(wal_path);
         Pager  pager;
         run_test_task(open_test_pager(pager, db, wal));
-        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .traces = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_database(database));
 
@@ -792,7 +792,7 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
         Pager pager;
         run_test_task(create_test_pager(pager, db_file, wal_file, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .traces = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_database(database));
 
@@ -809,7 +809,7 @@ TEST_CASE("Static columns: persist across reopen", "[cql.native]") {
     Handle wal2 = file_open(wal_path);
     Pager  pager2;
     run_test_task(open_test_pager(pager2, db2, wal2));
-    engine::Database        database2{.pager = &pager2, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+    engine::Database        database2{.pager = &pager2, .schemas = {}, .roles = {}, .node = {}, .traces = {}};
     prepared::PreparedCache cache2;
     run_test_task(engine::load_database(database2));
 
@@ -864,14 +864,13 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
         Pager  pager;
         run_test_task(create_test_pager(pager, db, wal, 4_kb));
         run_test_task(init_database(pager));
-        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database        database{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .traces = {}};
         prepared::PreparedCache cache;
         run_test_task(engine::load_database(database));
 
-        Poll           poll{};
-        Notifier       interrupt{};
-        aio::Interrupt server_interrupt{interrupt, poll};
-        native::run(port1, database, cache, [&ready] { signal_notify_safe(ready); }, false, g_test_sync_consumer, server_interrupt, poll);
+        EventLoop loop;
+        Notifier  interrupt{};
+        serve(database, cache, port1, {}, [&ready] { signal_notify_safe(ready); }, interrupt, loop);
         process_exit(0);
     }
 
@@ -904,7 +903,7 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
     Handle wal = file_open(wal_path);
     Pager  pager;
     run_test_task(open_test_pager(pager, db, wal));
-    engine::Database        database2{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+    engine::Database        database2{.pager = &pager, .schemas = {}, .roles = {}, .node = {}, .traces = {}};
     prepared::PreparedCache cache2;
     run_test_task(engine::load_database(database2));
 
