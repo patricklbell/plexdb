@@ -13,6 +13,7 @@ import plexdb.tcp;
 
 import cql.native.connection;
 import cql.native.framing;
+import cql.native.request_slots;
 
 using namespace plexdb;
 using namespace cql::native;
@@ -114,9 +115,11 @@ TEST_CASE("responses that are ready together share a send", "[cql.native][framin
 }
 
 TEST_CASE("responses wait for the client only while too much is unsent", "[cql.native][framing]") {
-    SlowClient client;
-    Connection c;
+    SlowClient   client;
+    RequestSlots slots;
+    Connection   c;
     c.req         = &client.request;
+    c.slots       = &slots;
     client.accept = false;
 
     U64  returned = 0;
@@ -140,10 +143,12 @@ TEST_CASE("responses wait for the client only while too much is unsent", "[cql.n
         CHECK(client.sends.length == 1);
         // 1 MiB may wait for the client
         CHECK(returned == 4);
+        CHECK(slots.stalled == 6);
         client.accept = true;
         coroutine::wake_all(client.accepted);
         co_await coroutine::join(jobs);
         co_await finish_sending(c);
+        CHECK(slots.stalled == 0);
     };
     coroutine::run(test(), [] { return false; });
 

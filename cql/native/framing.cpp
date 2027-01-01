@@ -16,6 +16,7 @@ import cql.log;
 import cql.lz4;
 import cql.native.decode;
 import cql.native.protocol;
+import cql.native.request_slots;
 
 namespace cql::native {
     coroutine::Task<bool> try_append_tcp_read(const tcp::Request& req, DynamicArray<U8>& buf) {
@@ -140,7 +141,10 @@ namespace cql::native {
     coroutine::Task<> send_frame(Frame& f) {
         ZoneScopedN("send_frame");
         Connection& c = *f.conn;
-        co_await coroutine::wait(c.sent, [&c] { return c.unsent.length < MAX_UNSENT_BYTE_COUNT || c.write_failed; });
+        if (c.unsent.length >= MAX_UNSENT_BYTE_COUNT && !c.write_failed) {
+            StalledRequest stalled{*c.slots};
+            co_await coroutine::wait(c.sent, [&c] { return c.unsent.length < MAX_UNSENT_BYTE_COUNT || c.write_failed; });
+        }
         if (c.write_failed) {
             co_return;
         }

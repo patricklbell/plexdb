@@ -8,12 +8,15 @@ import plexdb.coroutine;
 import plexdb.dynamic.containers;
 import plexdb.tcp;
 
+import cql.native.request_slots;
+
 using namespace plexdb;
 
 export namespace cql::native {
     // The socket of one client and the wire format negotiated on it.
     struct Connection {
-        const tcp::Request* req = nullptr;
+        const tcp::Request* req   = nullptr;
+        RequestSlots*       slots = nullptr;
 
         U8   version      = 4;
         bool framed       = false; // v5 outer framing

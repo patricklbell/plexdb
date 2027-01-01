@@ -183,8 +183,9 @@ export namespace cql::test {
     ) {
         native::SchemaChangeSubscribers subscribers;
         native::RequestTasks            requests;
+        native::RequestSlots            slots{.limit = config.max_in_flight};
         auto                            handle_connection = [&](const tcp::Request& req) {
-            return native::handle_connection(database, cache, config, subscribers, requests, req);
+            return native::handle_connection(database, cache, config, subscribers, requests, slots, req);
         };
         auto         tcp_server = tcp::create_tcp_server(&handle_connection, loop, false);
         ThreadWorker worker{loop};
