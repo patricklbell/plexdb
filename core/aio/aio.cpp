@@ -140,7 +140,7 @@ namespace plexdb::aio {
         static constexpr U32 MAX_SYNC_SLOTS = 64;
 
         // @note the completion copies a read out and releases the buffer itself: the woken
-        // coroutine runs later, and may be destroyed before it does
+        // coroutine only runs later
         struct PendingOp {
             coroutine::WaitQueue completed;
             void*                dst;
@@ -276,8 +276,7 @@ namespace plexdb::aio {
                         if constexpr (SameAs<T, uring::FileReadEvent>) {
                             auto& op = state->ops[ev.buffer_idx];
                             os::check_io("file read", ev.result, op.byte_count);
-                            // nobody waits if the coroutine was destroyed in flight, and with it `dst`
-                            if (!coroutine::empty(op.completed) && op.dst) {
+                            if (op.dst) {
                                 os::memory_copy(op.dst, state->ring->buffers + U64(ev.buffer_idx) * state->buf_size, op.byte_count);
                             }
                             coroutine::wake_all(op.completed);

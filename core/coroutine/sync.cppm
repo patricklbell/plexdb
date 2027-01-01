@@ -24,7 +24,6 @@ namespace plexdb::coroutine::detail {
         }
         void await_suspend(std::coroutine_handle<> h);
         void await_resume();
-        ~WaitAwaiter();
     };
 
     struct [[nodiscard]] LockAwaiter {
@@ -34,7 +33,6 @@ namespace plexdb::coroutine::detail {
         bool      await_ready();
         void      await_suspend(std::coroutine_handle<> h);
         LockGuard await_resume();
-        ~LockAwaiter();
     };
 }
 
@@ -48,8 +46,6 @@ export namespace plexdb::coroutine {
     //   again: co_await wait(q, [&] { return done; }). Nothing else runs between the check and
     //   the wait, so no wake is lost.
     //
-    //   A waiter destroyed after wake_one() but before running passes its wake on to the next
-    //   @note so wake with wake_all() when the queue may be reused for something else meanwhile
     //   @note movable only while empty: waiters point back at it
     // ========================================================================
     struct WaitQueue {
@@ -92,11 +88,11 @@ export namespace plexdb::coroutine {
 
     // ========================================================================
     // Mutex
-    //   FIFO lock, held until the guard is destroyed, also when its coroutine is:
+    //   FIFO lock, held until the guard is destroyed:
     //     LockGuard guard = co_await lock(m);
     //
     //   unlock() passes ownership to the oldest waiter, so `held` stays true and no coroutine
-    //   arriving meanwhile can take it first. A waiter destroyed after that passes it on.
+    //   arriving meanwhile can take it first.
     // ========================================================================
     struct Mutex {
         bool      held = false;

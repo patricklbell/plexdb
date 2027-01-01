@@ -13,9 +13,7 @@ namespace plexdb::coroutine::detail {
     static thread_local Scheduler g_scheduler;
 
     Waiter::~Waiter() {
-        if (list) {
-            unlink(*this);
-        }
+        assert_true(list == nullptr, "a coroutine was destroyed while it waits");
     }
 
     void link_back(WaiterList& list, Waiter& waiter) {
@@ -74,7 +72,6 @@ namespace plexdb::coroutine::detail {
 
     void schedule(Waiter& waiter) {
         assert_true(waiter.handle && waiter.list == nullptr, "scheduled a waiter that is not suspended or already queued");
-        waiter.woken = true;
         link_back(g_scheduler.ready, waiter);
     }
 
@@ -101,7 +98,6 @@ namespace plexdb::coroutine::detail {
         if (!s.waiter.handle) {
             return;
         }
-        s.resumed = true;
         debug::restore_frame(s.saved_frame);
         fiber::unpark(s.parked);
     }

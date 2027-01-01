@@ -30,31 +30,6 @@ namespace plexdb::coroutine {
 #endif
     }
 
-    static void add_job(JobSet& jobs, JobPromise& p) {
-        p.set  = &jobs;
-        p.next = jobs.head;
-        if (jobs.head) {
-            jobs.head->prev = &p;
-        }
-        jobs.head = &p;
-        jobs.count++;
-        detail::thread_scheduler().unfinished_jobs++;
-    }
-
-    static void remove_job(JobPromise& p) {
-        JobSet& jobs = *p.set;
-        if (p.prev) {
-            p.prev->next = p.next;
-        } else {
-            jobs.head = p.next;
-        }
-        if (p.next) {
-            p.next->prev = p.prev;
-        }
-        jobs.count--;
-        detail::thread_scheduler().unfinished_jobs--;
-    }
-
     // @note the frame is suspended at its end here, so freeing it is safe
     std::coroutine_handle<> JobPromise::FinalAwaiter::await_suspend(JobHandle h) noexcept {
         JobPromise&             p    = h.promise();
@@ -65,7 +40,8 @@ namespace plexdb::coroutine {
             jobs.exception = p.exception;
         }
 #endif
-        remove_job(p);
+        jobs.count--;
+        detail::thread_scheduler().unfinished_jobs--;
         wake_all(jobs.changed);
         h.destroy();
         return next;
@@ -91,12 +67,14 @@ namespace plexdb::coroutine {
     }
 
     JobSet::~JobSet() {
-        cancel(*this);
+        assert_true_always(!running(*this), "job set destroyed with jobs running: join them first");
     }
 
     void start(JobSet& jobs, Task<> task) {
         JobPromise& p = job_frame(move(task)).handle.promise();
-        add_job(jobs, p);
+        p.set         = &jobs;
+        jobs.count++;
+        detail::thread_scheduler().unfinished_jobs++;
         detail::schedule(p.start);
     }
 
@@ -117,13 +95,5 @@ namespace plexdb::coroutine {
     Task<> join(JobSet& jobs) {
         co_await wait(jobs.changed, [&jobs] { return !running(jobs); });
         detail::rethrow_failure(jobs);
-    }
-
-    void cancel(JobSet& jobs) {
-        while (jobs.head) {
-            JobPromise& p = *jobs.head;
-            remove_job(p);
-            fiber::destroy(JobHandle::from_promise(p));
-        }
     }
 }

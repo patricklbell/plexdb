@@ -113,10 +113,9 @@ namespace plexdb::pager {
     coroutine::Task<U64> commit(WriteTx&& tx) {
         assert_true(active(tx), "transaction committed after it ended");
         check_writer(tx.handle);
-        Pager&  pager = *tx.handle.pager;
-        WriteTx owned = move(tx); // rolls back if cancelled while it waits for room
+        Pager& pager = *tx.handle.pager;
+        tx.handle    = {};
         co_await wait_for_room(pager.commits, pager.config, pager.storage.page_size);
-        owned.handle = {};
         co_return co_await commit_transaction(pager);
     }
 

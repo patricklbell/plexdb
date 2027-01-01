@@ -16,20 +16,15 @@ namespace plexdb::coroutine::detail {
     // ========================================================================
     // Waiter
     //   One suspended coroutine's place in a WaiterList: a WaitQueue, or the ready queue once
-    //   it has been woken. Lives in the suspended coroutine's frame, so destroying the frame
-    //   takes it off whichever list holds it.
+    //   it has been woken. Lives in the suspended coroutine's frame.
     // ========================================================================
     struct WaiterList;
 
     struct Waiter {
         std::coroutine_handle<> handle{};
-        Waiter*                 prev  = nullptr;
-        Waiter*                 next  = nullptr;
-        WaiterList*             list  = nullptr;
-        bool                    woken = false;
-        // woken alone (wake_one, a lock handoff): if destroyed before it runs, it passes the
-        // wake on so none is lost
-        bool pass_on = false;
+        Waiter*                 prev = nullptr;
+        Waiter*                 next = nullptr;
+        WaiterList*             list = nullptr;
 
         Waiter()                         = default;
         Waiter(const Waiter&)            = delete;
@@ -89,7 +84,6 @@ namespace plexdb::coroutine::detail {
     // ========================================================================
     struct Suspension {
         Waiter waiter;
-        bool   resumed = false;
 
         [[no_unique_address]]
         Conditional<k_debug, debug::FrameLink, debug::EmptyFrame> saved_frame{};
@@ -312,7 +306,7 @@ export namespace plexdb::coroutine {
         }
         void destroy() {
             if (handle) {
-                fiber::destroy(handle);
+                handle.destroy();
                 handle = nullptr;
             }
         }

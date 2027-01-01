@@ -51,8 +51,8 @@ export namespace plexdb::tcp {
     // binds to the address and starts accepting connections, or returns why it cannot
     Optional<String8> listen(TcpServer& server, os::IPv4Address address, U16 port);
 
-    // serves connections until the interrupt fires, then closes every connection. Their handlers
-    // are cancelled, and other coroutines waiting to send on one are told that it is closed
+    // serves connections until the interrupt fires, then refuses new ones, fails the receives and
+    // sends of every connection and returns once their handlers have
     coroutine::Task<> serve_until(TcpServer& server, aio::Interrupt& interrupt);
 
     // accepts nothing before listen()

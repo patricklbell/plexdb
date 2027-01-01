@@ -20,10 +20,8 @@ namespace plexdb::coroutine {
         return *this;
     }
 
-    // @note the waiters stay suspended until their frames are destroyed
     WaitQueue::~WaitQueue() {
-        while (unlink_front(waiters)) {
-        }
+        assert_true(waiters.length == 0, "wait queue destroyed with coroutines waiting in it");
     }
 
     void detail::WaitAwaiter::await_suspend(std::coroutine_handle<> h) {
@@ -35,19 +33,12 @@ namespace plexdb::coroutine {
         resumed(suspension);
     }
 
-    detail::WaitAwaiter::~WaitAwaiter() {
-        if (suspension.waiter.pass_on && !suspension.resumed) {
-            wake_one(*queue);
-        }
-    }
-
     detail::WaitAwaiter wait(WaitQueue& q) {
         return detail::WaitAwaiter{.queue = &q, .suspension = {}};
     }
 
     void wake_one(WaitQueue& q) {
         if (detail::Waiter* w = unlink_front(q.waiters)) {
-            w->pass_on = true;
             schedule(*w);
         }
     }
@@ -81,13 +72,6 @@ namespace plexdb::coroutine {
     LockGuard detail::LockAwaiter::await_resume() {
         resumed(suspension);
         return LockGuard{mutex};
-    }
-
-    // @note woken means unlock() handed it the lock
-    detail::LockAwaiter::~LockAwaiter() {
-        if (suspension.waiter.woken && !suspension.resumed) {
-            unlock(*mutex);
-        }
     }
 
     detail::LockAwaiter lock(Mutex& m) {

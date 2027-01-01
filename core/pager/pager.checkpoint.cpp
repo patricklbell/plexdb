@@ -159,7 +159,6 @@ namespace plexdb::pager {
                 co_await coroutine::wait(state.done_waiters);
             } else if (!coroutine::running(pager.commits.flusher)) {
                 started = true;
-                // @note as a job: it has to finish even if the caller is cancelled
                 start_background_checkpoint(pager);
                 co_await coroutine::join(state.job);
             } else {

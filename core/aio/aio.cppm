@@ -74,6 +74,9 @@ export namespace plexdb::aio {
                 }
             };
             (on_block(consumers), ...);
+            if (coroutine::has_ready()) {
+                return true;
+            }
 
             events_view.cap = 0;
             {
@@ -96,8 +99,6 @@ export namespace plexdb::aio {
 
     // ========================================================================
     // File I/O
-    //   @invariant once a coroutine waiting for an operation is destroyed, the operation no
-    //   longer uses the caller's memory, although it may still reach the file
     // ========================================================================
     using FileReadFunctor  = AutoFunctor<coroutine::Task<>(os::Handle, Rng1U64 rng, void* out)>;
     using FileWriteFunctor = AutoFunctor<coroutine::Task<>(os::Handle, Rng1U64 rng, const void* in)>;

@@ -56,6 +56,8 @@ export namespace plexdb::tcp {
         // distinguishes this connection from a previous one that held the same (since reused)
         // handle and entry
         U32 generation = 0;
+        // receives and sends fail from here on, so that the handler returns
+        bool closing = false;
         // closed, and removed from its listener once every coroutine it woke has run
         bool closed = false;
 
@@ -66,7 +68,7 @@ export namespace plexdb::tcp {
     // Hands a pending waiter its result and wakes it.
     void complete(IOWaiter& w, Error error, U32 count = 0, const U8* received = nullptr);
 
-    // Whether the connection a coroutine started using at `generation` is still open.
+    // Whether the connection a coroutine started using at `generation` still sends and receives.
     bool still_open(const Connection& conn, U32 generation);
 
     // Waits until at least one byte arrives and appends what arrived to `out`.
@@ -81,6 +83,7 @@ export namespace plexdb::tcp {
 
     // Serves one connection; the listener runs it as the connection's job and closes the
     // connection once it returns.
+    // @precondition returns soon after a receive or send fails: nothing else ends it
     template<typename F>
     concept ConnectionHandler = requires(F f, Request connection) {
         { f(connection) } -> SameAs<coroutine::Task<>>;

@@ -228,11 +228,11 @@ TEST_CASE("run asserts that no job outlives the main task", "[coroutine][schedul
     if constexpr (!k_debug) {
         SKIP("assert_true is compiled out");
     }
-    WaitQueue   never;
+    WaitQueue   parked;
     JobSet      jobs;
     const char* reason = "";
     auto        waits  = [&]() -> Task<> {
-        co_await wait(never);
+        co_await wait(parked);
     };
     auto body = [&]() -> Task<> {
         start(jobs, waits());
@@ -246,7 +246,8 @@ TEST_CASE("run asserts that no job outlives the main task", "[coroutine][schedul
             reason = failed.message;
         }
     }
-    cancel(jobs);
+    wake_all(parked);
+    run(join(jobs));
     CHECK(std::string_view(reason).starts_with("coroutine::run: the main task ended before a job"));
     run(finished_task());
 }
@@ -296,45 +297,6 @@ TEST_CASE("WaitQueue wakes in FIFO order, one or all", "[coroutine][sync]") {
         co_await join(set);
         REQUIRE(order == std::vector<int>{0, 1, 2});
         REQUIRE(empty(q));
-    };
-    run(body());
-}
-
-TEST_CASE("destroying a waiting coroutine takes it off the queue", "[coroutine][sync]") {
-    WaitQueue q;
-    auto      waiter = [&]() -> Task<> {
-        co_await wait(q);
-    };
-    auto body = [&]() -> Task<> {
-        JobSet set;
-        start(set, waiter());
-        start(set, waiter());
-        co_await settle();
-        REQUIRE(waiter_count(q) == 2);
-        cancel(set);
-        REQUIRE(empty(q));
-    };
-    run(body());
-}
-
-TEST_CASE("a waiter destroyed after wake_one passes the wake on", "[coroutine][sync]") {
-    WaitQueue        q;
-    std::vector<int> order;
-    auto             waiter = [&](int id) -> Task<> {
-        co_await wait(q);
-        order.push_back(id);
-    };
-    auto body = [&]() -> Task<> {
-        JobSet first;
-        JobSet second;
-        start(first, waiter(0));
-        start(second, waiter(1));
-        co_await settle();
-
-        wake_one(q);
-        cancel(first);
-        co_await join(second);
-        REQUIRE(order == std::vector<int>{1});
     };
     run(body());
 }
@@ -394,48 +356,6 @@ TEST_CASE("Mutex hands the lock to waiters in order", "[coroutine][sync]") {
     run(body());
 }
 
-TEST_CASE("LockGuard releases the lock when its coroutine is destroyed", "[coroutine][sync]") {
-    Mutex     m;
-    WaitQueue parked;
-    auto      holder = [&]() -> Task<> {
-        LockGuard guard = co_await lock(m);
-        co_await wait(parked);
-    };
-    auto body = [&]() -> Task<> {
-        JobSet job;
-        start(job, holder());
-        co_await settle();
-        REQUIRE(m.held);
-        cancel(job);
-        REQUIRE_FALSE(m.held);
-    };
-    run(body());
-}
-
-TEST_CASE("a lock waiter destroyed after the handoff passes the lock on", "[coroutine][sync]") {
-    Mutex            m;
-    std::vector<int> order;
-    auto             locker = [&](int id) -> Task<> {
-        LockGuard guard = co_await lock(m);
-        order.push_back(id);
-    };
-    auto body = [&]() -> Task<> {
-        leave_locked(co_await lock(m));
-        JobSet first;
-        JobSet second;
-        start(first, locker(1));
-        start(second, locker(2));
-        co_await settle();
-
-        unlock(m);
-        cancel(first);
-        co_await join(second);
-        REQUIRE(order == std::vector<int>{2});
-        REQUIRE_FALSE(m.held);
-    };
-    run(body());
-}
-
 // ============================================================================
 // JobSet
 // ============================================================================
@@ -473,34 +393,6 @@ TEST_CASE("join rethrows the job's exception", "[coroutine][job]") {
     run(body());
 }
 
-TEST_CASE("cancel destroys a job wherever it is suspended", "[coroutine][job]") {
-    struct Guard {
-        bool& flag;
-        ~Guard() {
-            flag = true;
-        }
-    };
-    bool      destroyed = false;
-    WaitQueue parked;
-    auto      inner = [&]() -> Task<> {
-        Guard g{destroyed};
-        co_await wait(parked);
-    };
-    auto outer = [&]() -> Task<> {
-        co_await inner();
-    };
-    auto body = [&]() -> Task<> {
-        JobSet job;
-        start(job, outer());
-        co_await settle();
-        REQUIRE_FALSE(destroyed);
-        cancel(job);
-        REQUIRE(destroyed);
-        REQUIRE_FALSE(running(job));
-    };
-    run(body());
-}
-
 TEST_CASE("JobSet jobs free themselves as they finish", "[coroutine][job]") {
     WaitQueue queues[2];
     auto      job_fn = [&](int idx) -> Task<> {
@@ -519,31 +411,6 @@ TEST_CASE("JobSet jobs free themselves as they finish", "[coroutine][job]") {
         wake_all(queues[0]);
         co_await join(set);
         REQUIRE(set.count == 0);
-    };
-    run(body());
-}
-
-TEST_CASE("destroying a JobSet cancels what is still running", "[coroutine][job]") {
-    struct Guard {
-        int& count;
-        ~Guard() {
-            count++;
-        }
-    };
-    int       destroyed = 0;
-    WaitQueue parked[2];
-    auto      job_fn = [&](int idx) -> Task<> {
-        Guard g{destroyed};
-        co_await wait(parked[idx]);
-    };
-    auto body = [&]() -> Task<> {
-        {
-            JobSet set;
-            start(set, job_fn(0));
-            start(set, job_fn(1));
-            co_await settle();
-        }
-        REQUIRE(destroyed == 2);
     };
     run(body());
 }
@@ -764,35 +631,6 @@ TEST_CASE("tracy fibers: when_all children with zones complete out of order", "[
     require_fiber_state_balanced();
 }
 
-TEST_CASE("tracy fibers: cancelling a suspended job ends its zones in its own fiber", "[coroutine][tracy]") {
-    WaitQueue parked{};
-
-    auto inner_fn = [&]() -> Task<> {
-        ZoneScopedN("victim::inner");
-        ZoneProbe probe;
-        co_await wait(parked);
-    };
-    auto victim_fn = [&]() -> Task<> {
-        ZoneScopedN("victim");
-        ZoneProbe probe;
-        co_await inner_fn();
-    };
-    auto body = [&]() -> Task<> {
-        JobSet victim;
-        start(victim, victim_fn());
-        co_await settle();
-        REQUIRE(!empty(parked));
-
-        ZoneScopedN("killer");
-        ZoneProbe probe;
-        cancel(victim);
-        ZoneNamedN(after_zone, "killer::after", true);
-        ZoneProbe after;
-    };
-    run(body());
-    require_fiber_state_balanced();
-}
-
 TEST_CASE("tracy fibers: a job started inside another coroutine", "[coroutine][tracy]") {
     WaitQueue parked{};
     JobSet    started;
@@ -867,37 +705,25 @@ TEST_CASE("Debug frames resolve concurrently from several threads", "[coroutine]
 
 TEST_CASE("tracy fibers: a fiber's name stays readable after its frame is freed", "[coroutine][tracy]") {
     if constexpr (fiber::enabled) {
-        WaitQueue   parked{};
-        const char* name  = nullptr;
-        const void* frame = nullptr;
-        auto        first = [&]() -> Task<> {
-            name = fiber::current();
-            co_await wait(parked);
-        };
-        auto again = [&]() -> Task<> {
-            co_await wait(parked);
+        const char* names[2]{};
+        auto        job_fn = [&](int idx) -> Task<> {
+            names[idx] = fiber::current();
+            co_return;
         };
         auto body = [&]() -> Task<> {
-            {
-                JobSet job;
-                start(job, first());
-                co_await settle();
-                // a task runs in its job's fiber
-                frame = std::coroutine_handle<std::remove_pointer_t<decltype(job.head)>>::from_promise(*job.head).address();
-                cancel(job);
-            }
-            REQUIRE(name != nullptr);
-            CHECK(name == fiber::name_for(frame));
-
             // a new frame of the same size usually reuses the freed address and its bytes
-            JobSet job;
-            start(job, again());
-            co_await settle();
-            CHECK(std::string_view(name).size() == 2 + sizeof(void*) * 2);
-            CHECK(std::string_view(name).starts_with("0x"));
-            cancel(job);
+            for (int idx = 0; idx < 2; idx++) {
+                JobSet job;
+                start(job, job_fn(idx));
+                co_await join(job);
+            }
         };
         run(body());
+        for (const char* name : names) {
+            REQUIRE(name != nullptr);
+            CHECK(std::string_view(name).size() == 2 + sizeof(void*) * 2);
+            CHECK(std::string_view(name).starts_with("0x"));
+        }
     }
     require_fiber_state_balanced();
 }

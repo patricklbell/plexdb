@@ -183,24 +183,6 @@ export namespace plexdb::coroutine::fiber {
     inline void unpark(const EmptyParked&) noexcept {
     }
 
-    // Destroying a paused frame ends its open zones, and those of the frames it owns, so
-    // it is done in the fiber they began in.
-    template<typename Promise>
-    void destroy(std::coroutine_handle<Promise> h) noexcept {
-        if constexpr (enabled) {
-            // a coroutine that never started has no fiber and no zones
-            const char* f = h.promise().fiber_state.runs_in;
-            if (!h.done() && f) {
-                const char* prev = g_current;
-                switch_to(f);
-                h.destroy();
-                switch_to(prev);
-                return;
-            }
-        }
-        h.destroy();
-    }
-
     inline const char* current() noexcept {
         return g_current;
     }

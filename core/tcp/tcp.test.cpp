@@ -427,13 +427,38 @@ TEST_CASE("echoes a payload much larger than one receive or send", "[cql.tcp]") 
     REQUIRE(tcp.stats->total_bytes_written == DATA_SIZE);
 }
 
+namespace {
+    // Lets another thread resume the handlers parked here.
+    struct Parking {
+        Notifier             release;
+        coroutine::WaitQueue parked;
+        aio::EventConsumer   consumer;
+
+        explicit Parking(Poll& poll) {
+            poll_unblock_on(poll, release);
+            consumer = aio::EventConsumer{
+                .max_events = 1,
+                .on_unblock = aio::OnUnblockFunctor{[this](const TArrayView<PollEvent>& events) {
+                    if (aio::has_event_for(events, release.read)) {
+                        drain_notifier(release);
+                        coroutine::wake_all(parked);
+                    }
+                }}
+            };
+        }
+        Parking(const Parking&)            = delete;
+        Parking& operator=(const Parking&) = delete;
+    };
+}
+
 // A connection with unread pipelined input while its handler is busy elsewhere
 // (e.g. waiting on a commit) must not wake the event loop until something changes.
 TEST_CASE("unread input on a busy connection does not spin the event loop", "[cql.tcp]") {
     bool       try_uring = GENERATE(false, true);
     TestServer server(free_port());
 
-    Notifier          release;
+    Poll              poll{};
+    Parking           parking{poll};
     std::atomic<bool> replied{false};
 
     threads::Thread client_thread = threads::launch("test-client", [&]() {
@@ -445,7 +470,7 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
                 sleep_ms(20);
                 socket_send_all(client, "TWO", 3);
                 sleep_ms(200);
-                signal_notify_safe(release);
+                signal_notify_safe(parking.release);
                 U8 reply[3]{};
                 replied = receive_exactly_before(client.handle, reply, 3, monotonic_us() + 5'000'000) && memcmp(reply, "TWO", 3) == 0;
             }
@@ -453,14 +478,13 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
         server.stop();
     });
 
-    coroutine::WaitQueue parked;
     // @note one read may return both requests, so they share one buffer
     auto handler = [&](Request req) -> coroutine::Task<> {
         DynamicArray<U8> received{};
         if (co_await tcp::receive(req, received) != Error::None) {
             co_return;
         }
-        co_await coroutine::wait(parked);
+        co_await coroutine::wait(parking.parked);
         while (received.length < 6) {
             if (co_await tcp::receive(req, received) != Error::None) {
                 co_return;
@@ -469,21 +493,9 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
         co_await tcp::send(req, received.ptr + 3, 3);
     };
 
-    Poll poll{};
     auto tcp = create_tcp_server(&handler, poll, try_uring);
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-
-    poll_unblock_on(poll, release);
-    aio::EventConsumer release_consumer{
-        .max_events = 1,
-        .on_unblock = aio::OnUnblockFunctor{[&](const TArrayView<PollEvent>& events) {
-            if (aio::has_event_for(events, release.read)) {
-                drain_notifier(release);
-                coroutine::wake_all(parked);
-            }
-        }}
-    };
 
     U64                wakeups = 0;
     aio::EventConsumer counter{
@@ -493,11 +505,108 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
         }}
     };
 
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer, release_consumer, counter);
+    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer, parking.consumer, counter);
     client_thread = {};
 
     REQUIRE(replied);
     // connect, two requests, release, reply, close and stop: a few dozen at most,
     // versus hundreds of thousands while the unread request sat in the socket
     CHECK(wakeups < 50);
+}
+
+TEST_CASE("a handler whose client is gone runs to its end", "[cql.tcp]") {
+    bool       try_uring = GENERATE(false, true);
+    TestServer server(free_port());
+    Poll       poll{};
+    Parking    parking{poll};
+
+    threads::Semaphore busy{0};
+    threads::Semaphore returned{0};
+
+    threads::Thread client_thread = threads::launch("test-client", [&]() {
+        server.listening.wait();
+        {
+            Socket client{socket_open()};
+            CHECK(socket_connect(client, "127.0.0.1", server.port));
+            socket_send_all(client, "ONE", 3);
+            busy.wait();
+        }
+        // @note closing with a reply unread resets the connection, which reports an error at once
+        sleep_ms(50);
+        signal_notify_safe(parking.release);
+        returned.wait();
+        server.stop();
+    });
+
+    Error after   = Error::None;
+    auto  handler = [&](Request req) -> coroutine::Task<> {
+        DynamicArray<U8> received{};
+        co_await tcp::receive(req, received);
+        co_await tcp::send(req, received.ptr, received.length);
+        busy.signal();
+        co_await coroutine::wait(parking.parked);
+        after = co_await tcp::receive(req, received);
+        returned.signal();
+    };
+    auto tcp = create_tcp_server(&handler, poll, try_uring);
+    server.listen(tcp);
+    aio::Interrupt interrupt{server.interrupt, poll};
+    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer, parking.consumer);
+    CHECK(after != Error::None);
+}
+
+TEST_CASE("a server stops once every handler has returned", "[cql.tcp]") {
+    bool       try_uring = GENERATE(false, true);
+    TestServer server(free_port());
+    Poll       poll{};
+    Parking    parking{poll};
+
+    constexpr U64      UNREAD_BYTES = 64_mb;
+    threads::Semaphore started{0};
+
+    threads::Thread client_thread = threads::launch("test-client", [&]() {
+        server.listening.wait();
+        Socket clients[3];
+        for (U64 i = 0; i < 3; i++) {
+            clients[i] = Socket{socket_open()};
+            CHECK(socket_connect(clients[i], "127.0.0.1", server.port));
+            socket_send_all(clients[i], &"RSP"[i], 1);
+            started.wait();
+        }
+        sleep_ms(50);
+        server.stop();
+        sleep_ms(50);
+        signal_notify_safe(parking.release);
+        U8 byte = 0;
+        CHECK(socket_receive(clients[0], &byte, 1).byte_count == 0);
+    });
+
+    U64  returned = 0;
+    auto handler  = [&](Request req) -> coroutine::Task<> {
+        DynamicArray<U8> received{};
+        co_await tcp::receive(req, received);
+        started.signal();
+        switch (received[0]) {
+            case 'R': // waits to receive
+                CHECK(co_await tcp::receive(req, received) != Error::None);
+                break;
+            case 'S': { // waits to send to a client that does not read
+                DynamicArray<U8> unread;
+                resize(unread, UNREAD_BYTES);
+                CHECK(co_await tcp::send(req, unread.ptr, unread.length) != Error::None);
+                break;
+            }
+            case 'P': // busy elsewhere
+                co_await coroutine::wait(parking.parked);
+                CHECK(co_await tcp::send(req, received.ptr, 1) == Error::ConnectionClosed);
+                break;
+        }
+        returned++;
+    };
+    auto tcp = create_tcp_server(&handler, poll, try_uring);
+    server.listen(tcp);
+    aio::Interrupt interrupt{server.interrupt, poll};
+    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer, parking.consumer);
+    CHECK(returned == 3);
+    CHECK(tcp.stats->active_connections == 0);
 }

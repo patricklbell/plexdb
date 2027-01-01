@@ -29,9 +29,8 @@ namespace cql::native {
     // ========================================================================
     // connection state
     // ========================================================================
-    // @note requests and event sends run in the server's task set and may outlive the connection's
-    // coroutine, which tcp cancels when the socket closes. The state is freed once the coroutine
-    // has ended and neither is running.
+    // @note requests and event sends run in the server's task set, and event sends may outlive the
+    // connection's coroutine. The state is freed once it has ended and neither is running.
     struct ConnectionState {
         Connection                transport;
         Session                   session;
@@ -53,7 +52,7 @@ namespace cql::native {
 
     // Counts one task that uses the state.
     // @note pass it as a task parameter: it is counted when the task is created and released with
-    // the task's frame, even when the task is cancelled before it starts
+    // the task's frame
     struct ConnectionUse {
         ConnectionState* c = nullptr;
         U64 ConnectionState::* counter;
@@ -366,29 +365,6 @@ namespace cql::native {
         }
     }
 
-    // Ends the connection's use of its state, including when tcp cancels the coroutine.
-    struct ConnectionClose {
-        ConnectionState*         c;
-        SchemaChangeSubscribers* subscribers;
-
-        ConnectionClose(ConnectionState* in, SchemaChangeSubscribers* in_subscribers)
-            : c(in)
-            , subscribers(in_subscribers) {
-        }
-        ConnectionClose(const ConnectionClose&)            = delete;
-        ConnectionClose& operator=(const ConnectionClose&) = delete;
-        ~ConnectionClose() {
-            unsubscribe(*subscribers, c);
-            c->transport.write_failed = true;
-            if (c->secure) {
-                c->secure->closed = true;
-            }
-            c->closing = true;
-            c->closed  = true;
-            free_if_unused(c);
-        }
-    };
-
     coroutine::Task<void> create_login_roles(engine::Database& database, const ServerConfig& config) {
         for (const AuthCredential& credential : config.credentials) {
             co_await engine::create_superuser_if_missing(database, credential.username, credential.password);
@@ -406,10 +382,17 @@ namespace cql::native {
             c->secure.emplace(req, *config.tls);
             c->transport.req = &c->secure->secured;
         }
-        ConnectionClose close{c, &subscribers};
 
         co_await connection_loop(*c, database, cache, config, subscribers, tasks);
         c->closing = true;
         co_await coroutine::wait(c->requests_changed, [c] { return c->requests == 0; });
+
+        unsubscribe(subscribers, c);
+        c->transport.write_failed = true;
+        if (c->secure) {
+            c->secure->closed = true;
+        }
+        c->closed = true;
+        free_if_unused(c);
     }
 }

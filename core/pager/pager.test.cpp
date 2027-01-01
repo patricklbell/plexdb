@@ -1194,55 +1194,6 @@ PAGER_TEST_CASE("checkpoint interval is honoured with a WAL", "[plexdb.pager.cac
     co_await close_test_pager(reopened);
 }
 
-PAGER_TEST_CASE("cancelling a page read from the WAL does not hold up its checkpoint", "[plexdb.pager.cache]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    Pager    p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64, .page_cache_pages = 2});
-    DynamicArray<U64> pages;
-    for (U64 i = 0; i < 8; i++) {
-        push_back(pages, co_await cache_test_write(p, 0, U8(0x10 + i)));
-    }
-    U64 evicted = MAX_U64;
-    for (U64 i = 0; i < pages.length; i++) {
-        if (!find(p.versions.pages, pages[i])) {
-            evicted = i;
-        }
-    }
-    REQUIRE(evicted != MAX_U64);
-
-    coroutine::WaitQueue parked;
-    aio::FileIOContext   stuck = test_io_context(
-        aio::FileReadFunctor{[&parked](os::Handle, Rng1U64, void*) -> coroutine::Task<> {
-            co_await coroutine::wait(parked);
-        }},
-        aio::FileWriteFunctor{[](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
-            os::file_write(f, rng, in);
-            co_return;
-        }},
-        aio::FileSyncFunctor{[](os::Handle f) -> coroutine::Task<> {
-            os::file_sync(f);
-            co_return;
-        }}
-    );
-    p.storage.io = &stuck;
-    auto read    = [](Pager* pager, U64 pidx) -> coroutine::Task<> {
-        pager::ReadTx tx = co_await pager::begin_read(*pager);
-        co_await rpage(tx.handle, pidx);
-    };
-    coroutine::JobSet reader;
-    coroutine::start(reader, read(&p, pages[evicted]));
-    co_await settle();
-    REQUIRE(!coroutine::empty(parked));
-    coroutine::cancel(reader);
-    p.storage.io = &g_test_sync_file_io_ctx;
-    CHECK(p.versions.count == length(p.versions.pages));
-
-    co_await pager::checkpoint(p);
-    REQUIRE(co_await cache_test_read(p, pages[evicted], Via::ReadTx) == U8(0x10 + evicted));
-    co_await close_test_pager(p);
-}
-
 // ============================================================================
 // Group commit
 // ============================================================================
@@ -1317,36 +1268,6 @@ namespace {
         }
         co_return pages;
     }
-}
-
-PAGER_TEST_CASE("group commit: cancelling a writer that waits for room in the batch releases the write lock", "[plexdb.pager.group_commit]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    Pager    p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64, .group_commit_max_batch_tx = 1});
-    auto pages = co_await gc_setup(p, 3);
-
-    GatedSync          gate{};
-    aio::FileIOContext gated = make_gated_sync_context(&gate);
-    p.storage.io             = &gated;
-
-    // one batch is being written and the next is full, so the third writer waits
-    coroutine::JobSet writers[3];
-    for (U64 i = 0; i < 3; i++) {
-        coroutine::start(writers[i], gc_write(&p, pages[i], U8(0x10 + i)));
-        co_await settle();
-    }
-    REQUIRE(p.writer.lock.held);
-    coroutine::cancel(writers[2]);
-    REQUIRE(!p.writer.lock.held);
-
-    co_await open_gate(gate);
-    co_await coroutine::join(writers[0]);
-    co_await coroutine::join(writers[1]);
-    p.storage.io = &g_test_sync_file_io_ctx;
-    REQUIRE(co_await cache_test_read(p, pages[1], Via::ReadTx) == 0x11);
-    REQUIRE(co_await cache_test_read(p, pages[2], Via::WriteTx) == 0x00);
-    co_await close_test_pager(p);
 }
 
 PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are not blocked", "[plexdb.pager.group_commit]") {

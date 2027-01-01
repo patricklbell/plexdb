@@ -18,7 +18,7 @@ namespace plexdb::tcp {
         complete(conn.write_waiter, Error::ConnectionClosed);
         conn.client = os::zero_handle();
         conn.closed = true;
-        coroutine::cancel(conn.task);
+        assert_true(!coroutine::running(conn.task), "connection closed while its handler runs");
         push_back(closed, client);
     }
 
@@ -27,21 +27,21 @@ namespace plexdb::tcp {
         s.stats.active_connections--;
         // @note cancels whatever is still in flight on the socket before closing it
         assert_true_always(uring::sqe_push_close(s.ring, client), "failed to submit io_uring close SQE");
-        // @note a send reads the sender's memory, which goes with its coroutine
+        // @note a send reads the memory of another coroutine, which wakes below
         if (!coroutine::empty(conn.write_waiter.waiter)) {
             uring::sqe_submit_non_blocking(s.ring);
         }
         mark_closed(conn, s.closed, client);
+        coroutine::wake_all(s.connection_closed);
     }
 
     void close_connection(SocketListenerState& s, Connection& conn) {
         os::Handle client = conn.client;
         os::poll_dont_unblock_on(*s.poll, client);
         os::socket_close(client);
-        if (s.stats.active_connections > 0) {
-            s.stats.active_connections--;
-        }
+        s.stats.active_connections--;
         mark_closed(conn, s.closed, client);
+        coroutine::wake_all(s.connection_closed);
     }
 
     void retire_closed(ConnectionMap& map, DynamicArray<os::Handle>& closed) {
@@ -66,15 +66,25 @@ namespace plexdb::tcp {
         os::poll_unblock_on(*s.poll, socket, SocketListenerState::LISTEN_EVENTS);
     }
 
+    // @note the kernel may still read a pending send's bytes: its completion wakes the sender
+    void hang_up(UringListenerState&, Connection& conn) {
+        conn.closing = true;
+        os::socket_shutdown(conn.client);
+    }
+
+    void hang_up(SocketListenerState&, Connection& conn) {
+        conn.closing = true;
+        os::socket_shutdown(conn.client);
+        complete(conn.read_waiter, Error::ConnectionClosed);
+        complete(conn.write_waiter, Error::ConnectionClosed);
+    }
+
     UringListenerState::~UringListenerState() {
-        if (ring) {
-            stop_accepting_and_close_all(*this);
-            uring::sqe_submit_non_blocking(ring);
-        }
+        assert_true(stats.active_connections == 0, "server destroyed with open connections: stop it through serve_until");
     }
 
     SocketListenerState::~SocketListenerState() {
-        stop_accepting_and_close_all(*this);
+        assert_true(stats.active_connections == 0, "server destroyed with open connections: stop it through serve_until");
     }
 }
 

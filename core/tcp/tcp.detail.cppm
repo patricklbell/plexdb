@@ -46,9 +46,11 @@ export namespace plexdb::tcp {
     // connection lifetime
     //   A connection's handler runs as the connection's job. When it returns, its handle is
     //   recorded in `finished` and the listener closes the connection in on_block, outside
-    //   any coroutine. Closing cancels the job and hands ConnectionClosed to whatever waits on
-    //   the connection; the entry is kept in `closed` until the next on_block, so the
-    //   coroutines that wake run while it is still valid.
+    //   any coroutine. Closing hands ConnectionClosed to whatever still waits on the
+    //   connection, such as another coroutine's send; the entry is kept in `closed` until the
+    //   next on_block, so the coroutines that wake run while it is still valid.
+    //   A connection that ends before its handler does is hung up: it keeps its handle, and
+    //   its receives and sends fail until the handler returns.
     // ========================================================================
     template<typename H>
     coroutine::Task<> serve_connection(const H* handler, Connection* conn, DynamicArray<os::Handle>* finished) {
@@ -72,6 +74,7 @@ export namespace plexdb::tcp {
         DynamicArray<os::Handle> finished;
         DynamicArray<os::Handle> closed;
         bool                     accepting = true;
+        coroutine::WaitQueue     connection_closed;
 
         UringListenerState(uring::Ring r)
             : ring(move(r)) {
@@ -103,6 +106,7 @@ export namespace plexdb::tcp {
         DynamicArray<os::Handle> finished;
         DynamicArray<os::Handle> closed;
         bool                     accepting = true;
+        coroutine::WaitQueue     connection_closed;
 
         SocketListenerState(os::Poll* p)
             : poll(p) {
@@ -123,7 +127,11 @@ export namespace plexdb::tcp {
         ~SocketListenerState();
     };
 
-    // @note never from the connection's own job, which it cancels
+    // makes the connection's receives and sends fail
+    void hang_up(UringListenerState& s, Connection& conn);
+    void hang_up(SocketListenerState& s, Connection& conn);
+
+    // @precondition the connection's handler has returned
     void close_connection(UringListenerState& s, Connection& conn);
     void close_connection(SocketListenerState& s, Connection& conn);
 
@@ -137,23 +145,26 @@ export namespace plexdb::tcp {
         clear(s.finished);
     }
 
+    // refuses new clients, hangs up every connection and returns once their handlers have
     template<typename S>
-    void stop_accepting_and_close_all(S& s) {
+    coroutine::Task<> close_all(S& s) {
         s.accepting = false;
         for (auto& it : s.client_to_connection) {
             if (!it.second.closed) {
-                close_connection(s, it.second);
+                hang_up(s, it.second);
             }
         }
+        co_await coroutine::wait(s.connection_closed, [&s] { return s.stats.active_connections == 0; });
     }
 
     template<typename S, typename H>
     void open_connection(S& s, const H* handler, os::Handle client) {
         // @note a handle closed earlier in this loop step may already be reused; its entry is
-        // closed and its job cancelled
+        // closed and its job finished
         Connection& conn  = find_or_insert(s.client_to_connection, client);
         conn.client       = client;
         conn.generation   = s.next_generation++;
+        conn.closing      = false;
         conn.closed       = false;
         conn.read_waiter  = {};
         conn.write_waiter = {};
@@ -182,6 +193,9 @@ export namespace plexdb::tcp {
         in_s->receive_fn = ReceiveFunctor{[in_s](Connection* conn, DynamicArray<U8>* out) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "receive on closed connection");
             assert_true(coroutine::empty(conn->read_waiter.waiter), "connection already has a receive pending");
+            if (conn->closing) {
+                co_return Error::ConnectionClosed;
+            }
 
             // @note the completion copies what arrived into `out` before recycling its buffer
             IOResult result;
@@ -195,6 +209,9 @@ export namespace plexdb::tcp {
         in_s->send_fn = SendFunctor{[in_s](Connection* conn, const U8* data, U64 byte_count) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "send on closed connection");
             assert_true(coroutine::empty(conn->write_waiter.waiter), "connection already has a send pending");
+            if (conn->closing) {
+                co_return Error::ConnectionClosed;
+            }
 
             // @note the sender may be another connection's coroutine
             U32 generation = conn->generation;
@@ -325,6 +342,9 @@ export namespace plexdb::tcp {
         in_s->receive_fn = ReceiveFunctor{[in_s](Connection* conn, DynamicArray<U8>* out) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "receive on closed connection");
             assert_true(coroutine::empty(conn->read_waiter.waiter), "connection already has a receive pending");
+            if (conn->closing) {
+                co_return Error::ConnectionClosed;
+            }
 
             while (true) {
                 auto result = os::socket_receive(conn->client, reserve_tail(*out, IO_CHUNK_BYTE_COUNT), IO_CHUNK_BYTE_COUNT);
@@ -362,6 +382,9 @@ export namespace plexdb::tcp {
         in_s->send_fn = SendFunctor{[in_s](Connection* conn, const U8* data, U64 byte_count) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "send on closed connection");
             assert_true(coroutine::empty(conn->write_waiter.waiter), "connection already has a send pending");
+            if (conn->closing) {
+                co_return Error::ConnectionClosed;
+            }
 
             // @note the sender may be another connection's coroutine
             U32 generation = conn->generation;
@@ -438,7 +461,7 @@ export namespace plexdb::tcp {
                         }
 
                         if (has_err || has_hup) {
-                            close_connection(*in_s, *conn);
+                            hang_up(*in_s, *conn);
                             continue;
                         }
 

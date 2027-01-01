@@ -44,6 +44,6 @@ namespace plexdb::tcp {
 
     coroutine::Task<> serve_until(TcpServer& server, aio::Interrupt& interrupt) {
         co_await aio::wait(interrupt);
-        visit(server.state, [](auto& state) { stop_accepting_and_close_all(state); });
+        co_await visit(server.state, [](auto& state) { return close_all(state); });
     }
 }

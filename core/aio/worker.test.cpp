@@ -28,23 +28,6 @@ namespace {
         }
         co_await coroutine::join(jobs);
     }
-
-    coroutine::Task<> cancel_while_it_runs(aio::Worker* worker, threads::Semaphore& started, threads::Semaphore& finish) {
-        coroutine::JobSet waiting;
-        coroutine::start(waiting, [](aio::Worker* w, threads::Semaphore* s, threads::Semaphore* f) -> coroutine::Task<> {
-            co_await aio::run_on<U64>(w, AutoFunctor<U64()>{[s, f] {
-                                          s->signal();
-                                          f->wait();
-                                          return U64(0);
-                                      }});
-        }(worker, &started, &finish));
-        co_await coroutine::yield();
-        started.wait();
-        coroutine::cancel(waiting);
-        finish.signal();
-        // the worker goes on to the next work
-        CHECK(co_await square(worker, 5) == 25);
-    }
 }
 
 TEST_CASE("a worker runs functions in order and returns their results", "[plexdb.aio][worker]") {
@@ -56,12 +39,4 @@ TEST_CASE("a worker runs functions in order and returns their results", "[plexdb
     for (U64 i = 0; i < squares.length; i++) {
         CHECK(squares[i] == i * i);
     }
-}
-
-TEST_CASE("a coroutine may be destroyed while its work runs or waits on a worker", "[plexdb.aio][worker]") {
-    threads::Semaphore started;
-    threads::Semaphore finish;
-    os::Poll           poll{};
-    aio::Worker        worker{poll};
-    aio::run(poll, cancel_while_it_runs(&worker, started, finish), worker.consumer);
 }

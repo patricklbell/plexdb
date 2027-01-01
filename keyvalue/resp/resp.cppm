@@ -67,7 +67,7 @@ export namespace keyvalue::resp {
                 bool keep_alive = protocol::encode_result(result, write_buf);
 
                 if (write_buf.length > 0) {
-                    co_await tcp::send(req, write_buf.ptr, write_buf.length);
+                    keep_alive &= co_await tcp::send(req, write_buf.ptr, write_buf.length) == Error::None;
                 }
 
                 U64 remaining = read_buf.length - consumed;

@@ -37,11 +37,13 @@ export namespace plexdb::os {
 
     Handle socket_open();
     void   socket_close(Handle socket);
-    bool   socket_set_option(Handle socket, SocketOption option, bool enabled);
-    bool   socket_set_timeout(Handle socket, int timeout_ms);
-    bool   socket_connect(Handle socket, const char* host, U16 port);
-    bool   socket_bind(Handle socket, IPv4Address address, U16 port);
-    bool   socket_listen(Handle socket, int backlog);
+    // ends both directions: pending and later sends and receives fail. Keeps the handle
+    void socket_shutdown(Handle socket);
+    bool socket_set_option(Handle socket, SocketOption option, bool enabled);
+    bool socket_set_timeout(Handle socket, int timeout_ms);
+    bool socket_connect(Handle socket, const char* host, U16 port);
+    bool socket_bind(Handle socket, IPv4Address address, U16 port);
+    bool socket_listen(Handle socket, int backlog);
     // the port `socket` is bound to, which the OS chose if it was bound to port 0
     U16    socket_local_port(Handle socket);
     Handle socket_accept(Handle socket);

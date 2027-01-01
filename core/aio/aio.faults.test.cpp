@@ -9,6 +9,10 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 
+#if __has_feature(address_sanitizer)
+#include <sanitizer/lsan_interface.h>
+#endif
+
 import plexdb.base;
 import plexdb.coroutine;
 import plexdb.os;
@@ -53,24 +57,32 @@ namespace {
             os::Notifier    unsyncable;
             ThrowingAsserts throwing;
             const Rng1U64   range{.start = 0, .end = BYTES};
-            try {
-                switch (fault) {
-                    case Fault::ShortRead:
-                        aio::run(poll, aio::file_read(ctx, read_only, range, bytes), consumer);
-                        break;
-                    case Fault::ReadRefused:
-                        aio::run(poll, aio::file_read(ctx, write_only, range, bytes), consumer);
-                        break;
-                    case Fault::WriteRefused:
-                        aio::run(poll, aio::file_write(ctx, read_only, range, bytes), consumer);
-                        break;
-                    case Fault::SyncRefused:
-                        aio::run(poll, aio::file_sync(ctx, unsyncable.read), consumer);
-                        break;
+            // @note the operation never ends, so the thread whose scheduler counts it does
+            threads::Thread thread = threads::launch("stopped", [&]() {
+                threads::Context thread_ctx{};
+                threads::equip(&thread_ctx);
+#if __has_feature(address_sanitizer)
+                __lsan::ScopedDisabler abandoned;
+#endif
+                try {
+                    switch (fault) {
+                        case Fault::ShortRead:
+                            aio::run(poll, aio::file_read(ctx, read_only, range, bytes), consumer);
+                            break;
+                        case Fault::ReadRefused:
+                            aio::run(poll, aio::file_read(ctx, write_only, range, bytes), consumer);
+                            break;
+                        case Fault::WriteRefused:
+                            aio::run(poll, aio::file_write(ctx, read_only, range, bytes), consumer);
+                            break;
+                        case Fault::SyncRefused:
+                            aio::run(poll, aio::file_sync(ctx, unsyncable.read), consumer);
+                            break;
+                    }
+                } catch (const AssertFailed& failed) {
+                    reason = AutoString8(failed.message);
                 }
-            } catch (const AssertFailed& failed) {
-                reason = AutoString8(failed.message);
-            }
+            });
         }
         os::file_delete(path);
         return reason;

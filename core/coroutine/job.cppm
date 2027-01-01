@@ -22,10 +22,8 @@ namespace plexdb::coroutine::detail {
     // ========================================================================
     struct JobFrame {
         struct promise_type {
-            JobSet*       set  = nullptr;
-            promise_type* prev = nullptr;
-            promise_type* next = nullptr;
-            Waiter        start;
+            JobSet* set = nullptr;
+            Waiter  start;
 #ifdef PLEXDB_EXCEPTIONS
             std::exception_ptr exception;
 #endif
@@ -76,14 +74,14 @@ export namespace plexdb::coroutine {
     // JobSet
     //   Jobs: tasks that run on their own, next to the coroutine that started them. Each is
     //   scheduled rather than run inside start(), and frees itself when it finishes, so the
-    //   set only counts what is still running. Destroying the set cancels that.
-    //   @note never cancel() or ~JobSet from inside one of its own jobs
+    //   set only counts what is still running.
+    //   @invariant a job runs to its end. To end one early, make what it waits for fail or
+    //   finish, as tcp does with the receives and sends of a closed connection
     //   @note movable only while empty: its jobs point back at it
     // ========================================================================
     struct JobSet {
-        detail::JobFrame::promise_type* head  = nullptr;
-        U64                             count = 0;
-        WaitQueue                       changed; // woken whenever a job finishes
+        U64       count = 0;
+        WaitQueue changed; // woken whenever a job finishes
 #ifdef PLEXDB_EXCEPTIONS
         std::exception_ptr exception; // the first a job threw, until join()
 #endif
@@ -93,6 +91,7 @@ export namespace plexdb::coroutine {
         JobSet& operator=(JobSet&& other);
         JobSet(const JobSet&)            = delete;
         JobSet& operator=(const JobSet&) = delete;
+        // asserts that none is running: join() them first
         ~JobSet();
     };
 
@@ -100,8 +99,6 @@ export namespace plexdb::coroutine {
     bool running(const JobSet& jobs);
     // waits until none is running, then rethrows the first exception one threw
     Task<> join(JobSet& jobs);
-    // destroys every job wherever it is suspended
-    void cancel(JobSet& jobs);
 }
 
 namespace plexdb::coroutine::detail {
@@ -169,7 +166,7 @@ namespace plexdb::coroutine::detail {
             assert_true_always(block(), "coroutine::run: the main task waits on nothing that can wake it");
         }
         rethrow_failure(main);
-        assert_true(s.unfinished_jobs == 0, "coroutine::run: the main task ended before a job: join or cancel it first");
+        assert_true(s.unfinished_jobs == 0, "coroutine::run: the main task ended before a job: join it first");
     }
 
     struct NoBlock {
@@ -184,7 +181,7 @@ export namespace plexdb::coroutine {
     // run
     //   runs `task`, the main task, on this thread's scheduler and returns its result
     //   @precondition not called from inside a coroutine
-    //   @invariant no job outlives it: the main task joins or cancels every job before it ends
+    //   @invariant no job outlives it: the main task joins every job before it ends
     //
     //   Block: bool(), called when no coroutine is ready, waits for something that wakes one
     //   and returns true, or false when nothing can (asserts)

@@ -47,6 +47,10 @@ namespace plexdb::os {
         ::close(fd);
     }
 
+    void socket_shutdown(Handle socket) {
+        ::shutdown(handle_to_fd(socket), SHUT_RDWR);
+    }
+
     bool socket_set_option(Handle socket, SocketOption option, bool enable) {
         int fd  = handle_to_fd(socket);
         int opt = enable ? 1 : 0;
@@ -252,6 +256,10 @@ namespace plexdb::os {
         SOCKET s = handle_to_sock(socket);
         ::shutdown(s, SD_BOTH);
         ::closesocket(s);
+    }
+
+    void socket_shutdown(Handle socket) {
+        ::shutdown(handle_to_sock(socket), SD_BOTH);
     }
 
     bool socket_set_option(Handle socket, SocketOption option, bool enabled) {

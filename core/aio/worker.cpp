@@ -41,15 +41,6 @@ namespace plexdb::aio {
         }
     }
 
-    static void complete(detail::Work* work) {
-        work->done = true;
-        if (work->unused) {
-            work->destroy(work);
-        } else {
-            coroutine::wake_all(work->waiter);
-        }
-    }
-
     static void complete_finished(Worker& worker) {
         DynamicArray<detail::Work*> finished;
         {
@@ -58,7 +49,7 @@ namespace plexdb::aio {
             worker.finished = {};
         }
         for (detail::Work* work : finished) {
-            complete(work);
+            coroutine::wake_all(work->finished);
         }
     }
 
@@ -92,13 +83,7 @@ namespace plexdb::aio {
         }
         available.signal();
         thread = {};
-        for (detail::Work* work : queued) {
-            push_back(finished, work);
-        }
-        for (detail::Work* work : finished) {
-            assert_true(work->unused, "a coroutine waits for a worker that is destroyed");
-            work->destroy(work);
-        }
+        assert_true(queued.length == 0 && finished.length == 0, "a coroutine waits for a worker that is destroyed");
         os::mutex_close(mutex);
     }
 }
