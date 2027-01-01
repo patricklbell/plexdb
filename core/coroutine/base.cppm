@@ -296,6 +296,9 @@ export namespace plexdb::coroutine {
 
     private:
         friend promise_type;
+        template<detail::Holdable U>
+            requires(!SameAs<U, void>)
+        friend Optional<U> finished_result(const Task<U>& task);
 
         [[no_unique_address]]
         detail::HeldResult<T>               held;
@@ -336,6 +339,13 @@ export namespace plexdb::coroutine {
         detail::HeldResult<void> held;
         held.emplace(detail::Nothing{});
         return Task<>{held};
+    }
+
+    // the result of `task` if it is there without a coroutine
+    template<detail::Holdable T>
+        requires(!SameAs<T, void>)
+    Optional<T> finished_result(const Task<T>& task) {
+        return task.held;
     }
 
     // a task for fn(result of `task`), @note calls fn right away if `task` is finished

@@ -57,15 +57,15 @@ export namespace plexdb::btree {
     }
     template<KeyPolicy KP, ValuePolicy VP>
     coroutine::Task<NodeRef> create_internal(BTreeInMemory<KP, VP>& b) {
-        co_return reinterpret_cast<NodeRef>(alloc_internal(b.node_bytes));
+        return coroutine::finished_task(reinterpret_cast<NodeRef>(alloc_internal(b.node_bytes)));
     }
     template<KeyPolicy KP, ValuePolicy VP>
     coroutine::Task<NodeRef> create_leaf(BTreeInMemory<KP, VP>& b) {
-        co_return reinterpret_cast<NodeRef>(alloc_leaf(b.node_bytes));
+        return coroutine::finished_task(reinterpret_cast<NodeRef>(alloc_leaf(b.node_bytes)));
     }
     template<KeyPolicy KP, ValuePolicy VP>
     coroutine::Task<> delete_node(BTreeInMemory<KP, VP>& b, const NodeRef& ref) {
         os::deallocate(reinterpret_cast<void*>(ref), b.node_bytes);
-        co_return;
+        return coroutine::finished_task();
     }
 }

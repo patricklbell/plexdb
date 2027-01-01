@@ -22,12 +22,12 @@ export namespace plexdb::blob {
     coroutine::Task<void> resize_impl(BlobInMemory& blob, U64 new_size) {
         resize(blob.data, new_size);
         blob.size_bytes = new_size;
-        co_return;
+        return coroutine::finished_task();
     }
 
     coroutine::Task<void> remove_impl(BlobInMemory& blob) {
         clear(blob.data);
         blob.size_bytes = 0;
-        co_return;
+        return coroutine::finished_task();
     }
 }

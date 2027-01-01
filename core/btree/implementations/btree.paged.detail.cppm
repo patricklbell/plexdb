@@ -51,6 +51,6 @@ export namespace plexdb::btree {
     }
     template<KeyPolicy KP, ValuePolicy VP, pager::Handle H>
     coroutine::Task<> delete_node(BTreePaged<KP, VP, H>& b, const NodeRef& ref) {
-        co_await pager::delete_page(b.tx, ref);
+        return pager::delete_page(b.tx, ref);
     }
 }

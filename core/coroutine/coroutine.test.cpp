@@ -99,6 +99,18 @@ TEST_CASE("a finished task has its result without a coroutine", "[coroutine]") {
     run(finished_task());
 }
 
+TEST_CASE("finished_result is empty for a coroutine that has not run", "[coroutine]") {
+    auto waits = []() -> Task<int> {
+        co_return 1;
+    };
+    Task<int> there = finished_task(20);
+    CHECK(*finished_result(there) == 20);
+    CHECK(run(move(there)) == 20);
+    Task<int> later = waits();
+    CHECK(!finished_result(later));
+    CHECK(run(move(later)) == 1);
+}
+
 TEST_CASE("map_result maps a result that is there and one that is waited for", "[coroutine]") {
     WaitQueue queue;
     auto      source = [&](bool waits) -> Task<int> {
