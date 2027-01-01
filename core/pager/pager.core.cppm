@@ -101,6 +101,8 @@ namespace plexdb::pager {
     // ========================================================================
     // the write transaction
     // ========================================================================
+    // A page the transaction accessed.
+    // @invariant `node` is the newest committed version until the first write, then a private copy
     struct PrivatePage {
         VersionNode* node  = nullptr;
         bool         dirty = false;
