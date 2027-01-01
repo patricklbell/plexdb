@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <random>
 #include <ranges>
+#include <memory>
+#include <set>
 #include <cinttypes>
 
 import plexdb.base;
@@ -240,6 +242,114 @@ PAGER_TEST_CASE("pager randomized stress and reuse freed pages", "[plexdb.pager]
     }
     co_await pager::commit(move(tx));
     co_await close_test_pager(pager);
+}
+
+PAGER_TEST_CASE("an allocation writes only the free map page of its own block", "[plexdb.pager][freemap]") {
+    os::File      f{os::file_tmp()};
+    os::File      f_wal{os::file_tmp()};
+    constexpr U64 PAGE_SIZE       = 64;
+    constexpr U64 PAGES_PER_BLOCK = PAGE_SIZE * 8 + 1;
+    constexpr U64 BLOCK_COUNT     = 20;
+
+    Pager pager;
+    co_await create_test_pager(pager, f, f_wal, PAGE_SIZE);
+    {
+        pager::WriteTx tx = co_await pager::begin_write(pager);
+        while (pager.writer.extent < pager::FIRST_BITSET_PAGE + BLOCK_COUNT * PAGES_PER_BLOCK) {
+            co_await new_page(tx.handle);
+        }
+        co_await pager::commit(move(tx));
+    }
+    bool reopen = GENERATE(false, true);
+    if (reopen) {
+        co_await close_test_pager(pager);
+    }
+    Pager  reopened;
+    Pager& used = reopen ? reopened : pager;
+    if (reopen) {
+        co_await open_test_pager(reopened, f, f_wal);
+    }
+
+    {
+        // the new page, its block's free map page and the extent
+        pager::WriteTx tx = co_await pager::begin_write(used);
+        co_await new_page(tx.handle);
+        U64 written = 0;
+        for (const auto& pair : used.writer.pages) {
+            written += U64(pair.second.dirty);
+        }
+        CHECK(written == 3);
+        co_await pager::commit(move(tx));
+    }
+    {
+        // full blocks are not looked at again
+        pager::WriteTx tx = co_await pager::begin_write(used);
+        co_await new_page(tx.handle);
+        CHECK(length(used.writer.pages) == 3);
+        co_await pager::commit(move(tx));
+    }
+    co_await close_test_pager(used);
+}
+
+PAGER_TEST_CASE("random allocations return the lowest free page", "[plexdb.pager][freemap][random]") {
+    os::File      f{os::file_tmp()};
+    os::File      f_wal{os::file_tmp()};
+    constexpr U64 PAGE_SIZE       = 64;
+    constexpr U64 PAGES_PER_BLOCK = PAGE_SIZE * 8 + 1;
+
+    U32 seed = GENERATE(take(4, random(0_u32, MAX_U32)));
+    CAPTURE(seed);
+    std::mt19937 rng(seed);
+
+    auto pager = std::make_unique<Pager>();
+    co_await create_test_pager(*pager, f, f_wal, PAGE_SIZE);
+
+    std::set<U64> used;
+    bool          committed   = false;
+    auto          lowest_free = [](const std::set<U64>& pages) {
+        U64 page = pager::FIRST_BITSET_PAGE;
+        for (;; page++) {
+            bool is_map = (page - pager::FIRST_BITSET_PAGE) % PAGES_PER_BLOCK == 0;
+            if (!is_map && !pages.contains(page)) {
+                return page;
+            }
+        }
+    };
+
+    for (int step = 0; step < 60; step++) {
+        pager::WriteTx tx     = co_await pager::begin_write(*pager);
+        std::set<U64>  before = used;
+        // alternates growing over several blocks and shrinking
+        bool grow = step / 10 % 2 == 0;
+        for (U64 i = rng() % 400; i > 0; i--) {
+            bool allocate = used.empty() || (rng() % 4 == 0) != grow;
+            if (allocate) {
+                U64 expected = lowest_free(used);
+                U64 page     = co_await new_page(tx.handle);
+                REQUIRE(page == expected);
+                used.insert(page);
+            } else {
+                auto it = used.lower_bound(rng() % (*used.rbegin() + 1));
+                co_await delete_page(tx.handle, *it);
+                used.erase(it);
+            }
+        }
+        if (rng() % 3 == 0) {
+            pager::rollback(tx);
+            used = move(before);
+        } else {
+            co_await pager::commit(move(tx));
+            committed = true;
+        }
+        pager::validate(*pager);
+        // @note a database without a commit opens as a new one
+        if (committed && rng() % 10 == 0) {
+            co_await close_test_pager(*pager);
+            pager = std::make_unique<Pager>();
+            co_await open_test_pager(*pager, f, f_wal);
+        }
+    }
+    co_await close_test_pager(*pager);
 }
 
 PAGER_TEST_CASE("pager flush and file size consistency", "[plexdb.pager]") {

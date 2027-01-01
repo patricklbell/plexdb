@@ -105,6 +105,12 @@ namespace plexdb::pager {
         bool         dirty = false;
     };
 
+    // What is known of the free-map pages without reading them.
+    // @invariant a set bit's block has no free page, as the write transaction sees it
+    struct FreeMap {
+        DynamicArray<U64> full; // one bit per block; clear, or past the end: may have a free page
+    };
+
     struct WriteState {
         coroutine::Mutex                   lock; // held by the active write transaction
         U32                                generation   = 0;
@@ -113,6 +119,7 @@ namespace plexdb::pager {
         U64                                saved_extent = 0; // restored on rollback
         S64                                timestamp    = 0; // newest handed out, also before a restart; written with every commit
         DynamicTaggedMap<U64, PrivatePage> pages;
+        FreeMap                            free_map;
     };
 
     // ========================================================================
