@@ -1,6 +1,7 @@
 module;
 #include <plexdb/macros/macros.h>
 #if PLEXDB_OS_LINUX
+#include <errno.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <sched.h>
@@ -97,7 +98,9 @@ namespace plexdb::os {
 
     void semaphore_wait(Handle handle) {
         auto* sem = reinterpret_cast<sem_t*>(handle.u64[0]);
-        sem_wait(sem);
+        // @note a handled signal ends the wait early
+        while (sem_wait(sem) != 0 && errno == EINTR) {
+        }
     }
 
     // ========================================================================
