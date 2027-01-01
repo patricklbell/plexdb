@@ -8,6 +8,7 @@ project(plexdb_core)
 if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../core core)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/sort sort)
+  add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/tcmalloc tcmalloc)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../support/tracy tracy)
 endif()
 
@@ -35,7 +36,11 @@ add_library(plexdb::core ALIAS plexdb_core)
 
 target_compile_features(plexdb_core PUBLIC cxx_std_23)
 set_target_properties(plexdb_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(plexdb_core PRIVATE CORE_ENABLE_IO_URING=$<IF:$<BOOL:${PLEXDB_CORE_ENABLE_IO_URING}>,1,0>)
+target_compile_definitions(plexdb_core
+    PRIVATE
+        CORE_ENABLE_IO_URING=$<IF:$<BOOL:${PLEXDB_CORE_ENABLE_IO_URING}>,1,0>
+        CORE_ENABLE_TCMALLOC=$<IF:$<BOOL:${PLEXDB_ENABLE_TCMALLOC}>,1,0>
+)
 
 target_include_directories(plexdb_core
     PRIVATE
@@ -162,6 +167,7 @@ target_link_libraries(plexdb_core
         plexdb::core::macros
         plexdb::core::plugin_abi
         plexdb::support::sort
+        plexdb::support::tcmalloc
         plexdb::support::tracy
         $<$<BOOL:${PLEXDB_CORE_ENABLE_IO_URING}>:PkgConfig::liburing>
         stdc++exp # std::stacktrace may require linking experimental c++ library

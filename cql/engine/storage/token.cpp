@@ -173,7 +173,7 @@ namespace cql::token {
 
         if (carry_len > 0) {
             U64 need = 16 - carry_len;
-            U64 take = len < need ? len : need;
+            U64 take = min(len, need);
             memcpy(carry + carry_len, data, take);
             carry_len += take;
             data += take;
@@ -202,22 +202,11 @@ namespace cql::token {
 
     void encode_token_be(U8 out[8], S64 token) {
         U64 bits = static_cast<U64>(token) ^ 0x8000000000000000ULL;
-        out[0]   = U8(bits >> 56);
-        out[1]   = U8(bits >> 48);
-        out[2]   = U8(bits >> 40);
-        out[3]   = U8(bits >> 32);
-        out[4]   = U8(bits >> 24);
-        out[5]   = U8(bits >> 16);
-        out[6]   = U8(bits >> 8);
-        out[7]   = U8(bits & 0xFFu);
+        codec::store_be(out, bits);
     }
 
     S64 decode_token_be(const U8* src) {
-        U64 bits = 0;
-        for (int i = 0; i < 8; i++) {
-            bits = (bits << 8) | U64(src[i]);
-        }
-        return static_cast<S64>(bits ^ 0x8000000000000000ULL);
+        return static_cast<S64>(codec::load_be<U64>(src) ^ 0x8000000000000000ULL);
     }
 
     void write_component(io::Writer w, const ColumnValue& cv, const type::Type& type, bool is_composite) {

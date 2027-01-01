@@ -42,7 +42,7 @@ export namespace plexdb {
         ~Shared() {
             if (box != nullptr && --box->references == 0) {
                 box->~Box();
-                os::deallocate(box);
+                os::deallocate(box, sizeof(Box));
             }
         }
 

@@ -52,10 +52,10 @@ namespace plexdb::btree {
         }
     };
 
-    inline void deallocate_overflow(NodeRef ref) {
+    inline void deallocate_overflow(NodeRef ref, U32 node_bytes) {
         while (ref != 0) {
             NodeRef next = reinterpret_cast<const Node*>(ref)->next;
-            os::deallocate(reinterpret_cast<void*>(ref));
+            os::deallocate(reinterpret_cast<void*>(ref), node_bytes);
             ref = next;
         }
     }
@@ -67,10 +67,10 @@ namespace plexdb::btree {
             for (CountType i = 0; i < page.count; i++) {
                 Cell cell = cell_at(page, i);
                 if (has_overflow_key(page, cell)) {
-                    deallocate_overflow(os::memory_cast<NodeRef>(cell.key));
+                    deallocate_overflow(os::memory_cast<NodeRef>(cell.key), btree.node_bytes);
                 }
                 if (has_overflow_value(page, cell)) {
-                    deallocate_overflow(os::memory_cast<NodeRef>(cell.value));
+                    deallocate_overflow(os::memory_cast<NodeRef>(cell.value), btree.node_bytes);
                 }
             }
         });
@@ -78,6 +78,6 @@ namespace plexdb::btree {
             NodeRef child = internal_child(node, btree.node_bytes, btree.kp, btree.vp, i);
             deallocate_tree(btree, reinterpret_cast<Node*>(child), static_cast<CountType>(depth + 1));
         }
-        os::deallocate(node);
+        os::deallocate(node, btree.node_bytes);
     }
 }

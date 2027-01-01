@@ -46,7 +46,7 @@ namespace cql::native {
     static void free_if_unused(ConnectionState* c) {
         if (c->closed && c->requests == 0 && c->events == 0) {
             c->~ConnectionState();
-            os::deallocate(c);
+            os::deallocate(c, sizeof(*c));
         }
     }
 

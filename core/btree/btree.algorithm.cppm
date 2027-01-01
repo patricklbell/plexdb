@@ -67,7 +67,7 @@ export namespace plexdb::btree {
 
     template<BTree BT>
     coroutine::Task<NodeRef> copy_overflow(BT& t, NodeRef ref, U16 length) {
-        UniquePtr<U8> bytes{os::allocate(length)};
+        UniquePtr<U8> bytes{os::allocate(length), length};
         co_await read_overflow(t, ref, bytes.ptr, length);
         co_return co_await write_overflow(t, {bytes.ptr, length});
     }
@@ -104,7 +104,7 @@ export namespace plexdb::btree {
         auto vp = value_policy(t);
         U32  ns = node_size(t);
 
-        UniquePtr<U8> bytes{os::allocate(NumericLimits<U16>::max())};
+        UniquePtr<U8> bytes{os::allocate(NumericLimits<U16>::max()), NumericLimits<U16>::max()};
         while (r.lo < r.hi) {
             CountType mid  = middle(r);
             Cell      cell = with_page(co_await read_node(t, ref), ns, kp, vp, is_leaf, [&](auto page) { return cell_at(page, mid); });
@@ -118,7 +118,7 @@ export namespace plexdb::btree {
     template<BTree BT>
     coroutine::Task<bool> equals_overflow(BT& t, NodeRef key_ref, U16 key_length, BTreeKeyType<BT> key) {
         auto          kp = key_policy(t);
-        UniquePtr<U8> bytes{os::allocate(key_length)};
+        UniquePtr<U8> bytes{os::allocate(key_length), key_length};
         co_await read_overflow(t, key_ref, bytes.ptr, key_length);
         co_return compare_key(kp, read_key(kp, bytes.ptr, key_length), key) == Ordering::Equal;
     }
@@ -273,7 +273,10 @@ export namespace plexdb::btree {
 
     OwnedKey copy_key(const auto& page, const Cell& cell) {
         U32      size = has_overflow_key(page, cell) ? U32(sizeof(NodeRef)) : U32(cell.key_length);
-        OwnedKey key{.bytes = UniquePtr<U8>{os::allocate(max(size, 1u))}, .length = cell.key_length};
+        OwnedKey key{
+            .bytes  = UniquePtr<U8>{os::allocate(max(size, 1u)), max(size, 1u)},
+            .length = cell.key_length
+        };
         os::memory_copy(key.bytes.ptr, cell.key, size);
         return key;
     }
@@ -430,7 +433,7 @@ export namespace plexdb::btree {
 
         UniquePtr<U8> padded{};
         if (value.length != value_length) {
-            padded = UniquePtr<U8>{os::allocate(value_length)};
+            padded = UniquePtr<U8>{os::allocate(value_length), value_length};
             write_value(vp, padded.ptr, value);
             value = {padded.ptr, value_length};
         }
@@ -709,11 +712,11 @@ export namespace plexdb::btree {
         auto page = leaf_page(it.leaf, it.node_size, it.kp, it.vp);
         Cell cell = cell_at(page, it.idx);
         if (has_overflow_key(page, cell)) {
-            it.overflow_key = UniquePtr<U8>{os::allocate(cell.key_length)};
+            it.overflow_key = UniquePtr<U8>{os::allocate(cell.key_length), cell.key_length};
             co_await read_overflow(t, os::memory_cast<NodeRef>(cell.key), it.overflow_key.ptr, cell.key_length);
         }
         if (has_overflow_value(page, cell)) {
-            it.overflow_value = UniquePtr<U8>{os::allocate(cell.value_length)};
+            it.overflow_value = UniquePtr<U8>{os::allocate(cell.value_length), cell.value_length};
             co_await read_overflow(t, os::memory_cast<NodeRef>(cell.value), it.overflow_value.ptr, cell.value_length);
         }
     }
@@ -733,7 +736,7 @@ export namespace plexdb::btree {
     void copy_leaf(BT& t, IteratorOf<BT>& it, NodeRef ref, const Node* node) {
         if (it.leaf_buf.ptr == nullptr) {
             it.node_size = node_size(t);
-            it.leaf_buf  = UniquePtr<U8>{os::allocate(it.node_size)};
+            it.leaf_buf  = UniquePtr<U8>{os::allocate(it.node_size), it.node_size};
             it.leaf      = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
             it.kp        = key_policy(t);
             it.vp        = value_policy(t);

@@ -514,11 +514,10 @@ namespace cql {
         const AutoString8* ls = as_value<AutoString8>(lhs);
         const AutoString8* rs = as_value<AutoString8>(rhs);
         if (ls && rs) {
-            U64 min_len = ls->length < rs->length ? ls->length : rs->length;
-            for (U64 i = 0; i < min_len; i++) {
-                if (ls->c_str[i] != rs->c_str[i]) {
-                    return static_cast<U8>(ls->c_str[i]) < static_cast<U8>(rs->c_str[i]) ? -1 : 1;
-                }
+            U64 min_len = min(ls->length, rs->length);
+            S32 order   = min_len > 0 ? os::memory_compare(ls->c_str, rs->c_str, min_len) : 0;
+            if (order != 0) {
+                return order;
             }
             return ls->length < rs->length ? -1 : (ls->length > rs->length ? 1 : 0);
         }
@@ -526,12 +525,7 @@ namespace cql {
         const UUID* lu = as_value<UUID>(lhs);
         const UUID* ru = as_value<UUID>(rhs);
         if (lu && ru) {
-            for (U64 i = 0; i < UUID::length; i++) {
-                if (lu->value[i] != ru->value[i]) {
-                    return lu->value[i] < ru->value[i] ? -1 : 1;
-                }
-            }
-            return 0;
+            return os::memory_compare(&lu->value[0], &ru->value[0], UUID::length);
         }
 
         comparable = false;
