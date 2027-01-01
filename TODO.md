@@ -5,8 +5,8 @@
       file. The default cache of 65536 pages holds a sixth of the rows; a cache that holds them all
       raises random reads from 11.7k to 20k/s and cuts server CPU per read from 95 to 53 us.
     - Rows: each is a `blob::create_paged_dynamic` page of its own
-      (`cql/engine/storage/rows.cpp`). Either store small rows inline as B-tree leaf values, with
-      large ones overflowing to a blob, or put rows in slotted heap pages addressed by (page, slot).
+      (`cql/engine/storage/rows.cpp`). Either store rows as B-tree leaf values, with
+      large ones in the tree's overflow pages, or put rows in slotted heap pages addressed by (page, slot).
       Inline saves the extra page read per row, but puts fewer rows in a leaf and moves rows on
       splits, which index entries that point at a row's page must follow.
     - Partitions with clustering keys: each has a B-tree of its own with a header page and a root
@@ -19,7 +19,7 @@
     - Keys use the same serialization as column values, compared by a type-aware comparator policy on
       `VarlenKeyPolicy` (`core/btree/btree.policy.cppm`). This deliberately gives up the
       byte-lexicographic prefix optimizations, which plexdb does not implement today anyway
-      (separators are full key copies, `Header` in `core/btree/btree.types.cppm`).
+      (separators are full key copies).
     - Prefix compression (front-code shared leading bytes of adjacent leaf keys) and separator
       suffix truncation (store only the shortest distinguishing prefix in internal-node
       separators) both shrink internal nodes → higher fanout → shallower tree → fewer page
