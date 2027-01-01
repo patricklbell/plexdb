@@ -5,7 +5,7 @@ import plexdb.test.throwing_asserts;
 
 using namespace plexdb;
 
-// @note in release builds too: writing past the end corrupts whatever follows the container
+// @note also asserts in release builds
 TEST_CASE("adding to a full fixed-size container asserts", "[plexdb.containers]") {
     ThrowingAsserts throwing;
 
@@ -25,6 +25,14 @@ TEST_CASE("adding to a full fixed-size container asserts", "[plexdb.containers]"
         insert(map, 2_u64);
         REQUIRE_THROWS_AS(insert(map, 3_u64), AssertFailed);
     }
+    SECTION("tagged index") {
+        TaggedCell  cells[4];
+        TaggedIndex index{.cells = cells, .cell_count = 4};
+        for (U64 i = 0; i < capacity(index); i++) {
+            insert(index, i, i);
+        }
+        REQUIRE_THROWS_AS(insert(index, 3, 3), AssertFailed);
+    }
     SECTION("sentinel map") {
         MapFixedSentinel<U64, U64, 2, 0> map;
         auto                             fill = [&] {
@@ -34,4 +42,22 @@ TEST_CASE("adding to a full fixed-size container asserts", "[plexdb.containers]"
         };
         REQUIRE_THROWS_AS(fill(), AssertFailed);
     }
+}
+
+TEST_CASE("TaggedIndex finds entries with equal hashes, also after others are removed", "[plexdb.containers]") {
+    TaggedCell  cells[8];
+    TaggedIndex index{.cells = cells, .cell_count = 8};
+    auto        find_position = [&](U64 position) {
+        return find(index, MAX_U64, [&](U64 other) { return other == position; });
+    };
+    for (U64 i = 0; i < capacity(index); i++) {
+        insert(index, MAX_U64, i);
+    }
+    remove(index, find_position(0));
+    remove(index, find_position(3));
+    for (U64 i = 0; i < capacity(index); i++) {
+        CHECK((find_position(i) != nullptr) == (i != 0 && i != 3));
+    }
+    clear(index);
+    CHECK(find_position(1) == nullptr);
 }

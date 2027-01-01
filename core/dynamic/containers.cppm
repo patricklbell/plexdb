@@ -344,10 +344,8 @@ export namespace plexdb {
 
     // ========================================================================
     // tagged map
-    //   Hash map of contiguous entries, found through a tagged index. They are in insertion order
-    //   until one is removed, which moves the last entry into its place.
-    //   @note inserting or removing invalidates iterators and pointers to values; values stay put
-    //   in a MapFixedChained
+    //   Contiguous entries behind a tagged index. Removing moves the last entry into the gap.
+    //   @note insert and remove invalidate iterators and pointers; MapFixedChained does not
     // ========================================================================
     template<typename K, typename V>
     struct DynamicTaggedMap;
@@ -387,7 +385,7 @@ export namespace plexdb {
 
     // ========================================================================
     // tagged set
-    //   Ordered and invalidated as DynamicTaggedMap is.
+    //   Same order and invalidation as DynamicTaggedMap.
     // ========================================================================
     template<typename K>
     struct DynamicTaggedSet;
@@ -426,10 +424,7 @@ export namespace plexdb {
 }
 
 namespace plexdb::detail {
-    // makes room for `count` entries in total
-    void reserve_cells(DynamicArray<TaggedCell>& cells, U64 count);
-    // empties the cells of `count` entries; true if it released them, as far too many for that use
-    bool clear_cells(DynamicArray<TaggedCell>& cells, U64 count);
+    constexpr U64 INITIAL_CELLS = 16;
 
     template<typename K, typename V>
     const K& key_of(const DynamicTaggedMap<K, V>& map, U64 position) {
@@ -441,41 +436,67 @@ namespace plexdb::detail {
     }
 
     template<typename Table>
-    U64 find_position(const Table& table, const typename Table::Key& key) {
-        return tagged_find(table.cells, hash(key), [&](U64 position) { return key_of(table, position) == key; });
+    TaggedIndex index_of(const Table& table) {
+        return TaggedIndex{.cells = table.cells.ptr, .cell_count = table.cells.length};
     }
 
-    // indexes the last entry
     template<typename Table>
-    void index_last(Table& table) {
-        U64 last = table.entries.length - 1;
-        if (tagged_capacity(table.cells.length) <= last) {
-            reserve_cells(table.cells, last + 1);
+    TaggedCell* find_cell(const Table& table, const typename Table::Key& key) {
+        return find(index_of(table), hash(key), [&](U64 position) { return key_of(table, position) == key; });
+    }
+
+    template<typename Table>
+    void reserve_cells(Table& table, U64 count) {
+        TaggedIndex index = index_of(table);
+        if (count <= capacity(index)) {
+            return;
         }
-        tagged_insert(table.cells, hash(key_of(table, last)), last);
+        index.cell_count = max(index.cell_count, INITIAL_CELLS);
+        while (capacity(index) < count) {
+            index.cell_count *= 2;
+        }
+        table.cells = DynamicArray<TaggedCell>(index.cell_count);
+        index       = index_of(table);
+        for (U64 i = 0; i < table.entries.length; i++) {
+            insert(index, hash(key_of(table, i)), i);
+        }
+    }
+
+    template<typename Table, typename... Args>
+    void add_entry(Table& table, Args&&... args) {
+        U64 position = table.entries.length;
+        reserve_cells(table, position + 1);
+        emplace_back(table.entries, forward<Args>(args)...);
+        TaggedIndex index = index_of(table);
+        insert(index, hash(key_of(table, position)), position);
     }
 
     template<typename Table>
     bool remove_entry(Table& table, const typename Table::Key& key) {
-        U64 position = find_position(table, key);
-        if (position == MAX_U64) {
+        TaggedCell* cell = find_cell(table, key);
+        if (cell == nullptr) {
             return false;
         }
-        U64 last = table.entries.length - 1;
-        tagged_remove(table.cells, hash(key_of(table, position)), position);
+        TaggedIndex index    = index_of(table);
+        U64         position = cell->position;
+        U64         last     = table.entries.length - 1;
+        remove(index, cell);
         if (position != last) {
-            tagged_move(table.cells, hash(key_of(table, last)), last, position);
-            table.entries[position] = move(table.entries[last]);
+            find(index, hash(key_of(table, last)), [&](U64 other) { return other == last; })->position = U32(position);
+            table.entries[position]                                                                    = move(table.entries[last]);
         }
         pop_back(table.entries);
         return true;
     }
 
+    // @note clearing is linear in table size, so an oversized table is released
     template<typename Table>
     void clear_entries(Table& table) {
-        if (clear_cells(table.cells, table.entries.length)) {
-            table.entries = {};
-        } else {
+        if (table.cells.length > 4 * INITIAL_CELLS && table.entries.length * 16 < table.cells.length) {
+            table = {};
+        } else if (table.entries.length > 0) {
+            TaggedIndex index = index_of(table);
+            clear(index);
             clear(table.entries);
         }
     }
@@ -489,14 +510,14 @@ export namespace plexdb {
 
     template<typename K, typename V>
     V* find(DynamicTaggedMap<K, V>& map, const K& key) {
-        U64 position = detail::find_position(map, key);
-        return position == MAX_U64 ? nullptr : &map.entries[position].second;
+        TaggedCell* cell = detail::find_cell(map, key);
+        return cell == nullptr ? nullptr : &map.entries[cell->position].second;
     }
 
     template<typename K, typename V>
     const V* find(const DynamicTaggedMap<K, V>& map, const K& key) {
-        U64 position = detail::find_position(map, key);
-        return position == MAX_U64 ? nullptr : &map.entries[position].second;
+        TaggedCell* cell = detail::find_cell(map, key);
+        return cell == nullptr ? nullptr : &map.entries[cell->position].second;
     }
 
     template<typename K, typename V, typename KArgs, typename VArgs>
@@ -505,12 +526,11 @@ export namespace plexdb {
             *found = forward<VArgs>(value);
             return *found;
         }
-        emplace_back(map.entries, forward<KArgs>(key), forward<VArgs>(value));
-        detail::index_last(map);
+        detail::add_entry(map, forward<KArgs>(key), forward<VArgs>(value));
         return map.entries[map.entries.length - 1].second;
     }
 
-    // the value of `key`, default constructed if there was none
+    // default constructs a missing value
     template<typename K, typename V>
     V& find_or_insert(DynamicTaggedMap<K, V>& map, const K& key) {
         V* found = find(map, key);
@@ -530,7 +550,7 @@ export namespace plexdb {
     template<typename K, typename V>
     void reserve(DynamicTaggedMap<K, V>& map, U64 count) {
         reserve(map.entries, count);
-        detail::reserve_cells(map.cells, count);
+        detail::reserve_cells(map, count);
     }
 
     template<typename K>
@@ -540,7 +560,7 @@ export namespace plexdb {
 
     template<typename K>
     bool contains(const DynamicTaggedSet<K>& set, const K& key) {
-        return detail::find_position(set, key) != MAX_U64;
+        return detail::find_cell(set, key) != nullptr;
     }
 
     template<typename K>
@@ -548,8 +568,7 @@ export namespace plexdb {
         if (contains(set, key)) {
             return false;
         }
-        push_back(set.entries, key);
-        detail::index_last(set);
+        detail::add_entry(set, key);
         return true;
     }
 

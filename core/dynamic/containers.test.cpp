@@ -37,7 +37,7 @@ TEST_CASE("DynamicTaggedSet holds each key once until it is removed", "[containe
     }
 }
 
-// @note few distinct hashes, so that probes run into each other and wrap around the table
+// @note few distinct hashes, so probes collide and wrap around
 struct CollidingKey {
     U64 value = 0;
 

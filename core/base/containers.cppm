@@ -853,37 +853,35 @@ export namespace plexdb {
 
     // ========================================================================
     // tagged index
-    //   Open addressed hash table from hashes to positions in an array of entries, over cells its
-    //   caller provides. A cell holds part of its hash as a tag, so the entries are only compared
-    //   when tags match, and never to remove or rehash.
-    //   @precondition cells are zeroed before first use, a power of two, and at most
-    //   tagged_capacity() are in use
+    //   Open addressed hashes of entries the caller stores. Keys are compared only when tags match.
+    //   @precondition `cell_count` is a power of two, entry positions are below capacity()
     // ========================================================================
     struct TaggedCell {
-        U32 tag      = 0;
-        U32 position = 0; // 1 + the entry's position, 0 when empty
-    };
-    using TaggedCells = TArrayView<TaggedCell, U64>;
+        static constexpr U32 NONE = MAX_U32;
 
-    // how many entries `cell_count` cells can index
-    constexpr U64 tagged_capacity(U64 cell_count) {
-        return cell_count / 4 * 3;
+        U32 tag      = 0;
+        U32 position = NONE;
+    };
+
+    struct TaggedIndex {
+        TaggedCell* cells;
+        U64         cell_count;
+    };
+
+    constexpr U64 capacity(const TaggedIndex& index) {
+        return index.cell_count / 4 * 3;
     }
 
-    // the position of the entry with this hash for which `matches(position)` holds, or MAX_U64
+    // `matches` takes an entry's position
     template<typename Matches>
-    U64 tagged_find(TArrayView<const TaggedCell, U64> cells, U64 hash, Matches matches);
-
-    void tagged_insert(TaggedCells cells, U64 hash, U64 position);
-    void tagged_remove(TaggedCells cells, U64 hash, U64 position);
-    // the entry at `from` is at `to` now
-    void tagged_move(TaggedCells cells, U64 hash, U64 from, U64 to);
-    // adds every entry of `from` to `to`
-    void tagged_rehash(TArrayView<const TaggedCell, U64> from, TaggedCells to);
+    TaggedCell* find(const TaggedIndex& index, U64 hash, Matches matches);
+    void        insert(TaggedIndex& index, U64 hash, U64 position);
+    void        remove(TaggedIndex& index, TaggedCell* cell);
+    void        clear(TaggedIndex& index);
 }
 
 namespace plexdb::detail {
-    // @note the top bits pick the cell, so hashes that differ only in their low bits spread out
+    // @note the top bits pick the cell: low bits may be all that differs
     constexpr U32 tag_of(U64 hash) {
         return U32((hash * 0x9E3779B97F4A7C15_u64) >> 32);
     }
@@ -895,18 +893,18 @@ namespace plexdb::detail {
 
 export namespace plexdb {
     template<typename Matches>
-    U64 tagged_find(TArrayView<const TaggedCell, U64> cells, U64 hash, Matches matches) {
-        if (cells.length == 0) {
-            return MAX_U64;
+    TaggedCell* find(const TaggedIndex& index, U64 hash, Matches matches) {
+        if (index.cell_count == 0) {
+            return nullptr;
         }
         U32 tag = detail::tag_of(hash);
-        for (U64 i = detail::home_of(tag, cells.length);; i = (i + 1) & (cells.length - 1)) {
-            TaggedCell cell = cells.ptr[i];
-            if (cell.position == 0) {
-                return MAX_U64;
+        for (U64 i = detail::home_of(tag, index.cell_count);; i = (i + 1) & (index.cell_count - 1)) {
+            TaggedCell& cell = index.cells[i];
+            if (cell.position == TaggedCell::NONE) {
+                return nullptr;
             }
-            if (cell.tag == tag && matches(U64(cell.position - 1))) {
-                return cell.position - 1;
+            if (cell.tag == tag && matches(cell.position)) {
+                return &cell;
             }
         }
     }
