@@ -5,6 +5,7 @@ export module cql.native.connection;
 
 import plexdb.base;
 import plexdb.coroutine;
+import plexdb.dynamic.containers;
 import plexdb.tcp;
 
 using namespace plexdb;
@@ -19,6 +20,8 @@ export namespace cql::native {
         bool compressed   = false; // lz4
         bool write_failed = false; // later sends are dropped
 
-        coroutine::Mutex write_lock; // a whole envelope goes out under it
+        DynamicArray<U8>     unsent; // whole envelopes, in the order they go out
+        coroutine::JobSet    sender; // at most one job, which sends until nothing is unsent
+        coroutine::WaitQueue sent;
     };
 }
