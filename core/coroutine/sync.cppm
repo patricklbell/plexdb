@@ -39,8 +39,8 @@ namespace plexdb::coroutine::detail {
 export namespace plexdb::coroutine {
     // ========================================================================
     // WaitQueue
-    //   Coroutines suspended until someone wakes them, FIFO: another coroutine, or an event
-    //   source (io_uring, a timer) that keeps a queue for each operation in flight.
+    //   Coroutines suspended until someone wakes them, FIFO: another coroutine, or
+    //   whoever handles an outside event.
     //
     //   A woken coroutine runs later, after others may have run, so a condition is checked
     //   again: co_await wait(q, [&] { return done; }). Nothing else runs between the check and

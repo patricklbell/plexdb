@@ -8,10 +8,10 @@ What callers use; everything in a `detail` namespace is not part of the API.
 | write one that rarely has to wait              | a plain function: `finished_task(value)`, or call a coroutine |
 | wait for several independent operations        | `co_await when_all(a(), b())`, `when_all(items, fn)` |
 | run tasks alongside the caller                 | `JobSet`: `start`, then `join`                       |
-| wait for a coroutine, io_uring or a timer      | `WaitQueue`: `wait(q)`, `wait(q, condition)`         |
+| wait for another coroutine or an outside event | `WaitQueue`: `wait(q)`, `wait(q, condition)`         |
 | keep others out across a `co_await`            | `LockGuard guard = co_await lock(mutex);`            |
 | let other coroutines run                       | `co_await yield()`                                   |
-| start from plain code                          | `run`, or `aio::run` with an event loop              |
+| start from plain code                          | `run`, given how to block until an outside event     |
 
 ## Terms
 
@@ -27,8 +27,8 @@ What callers use; everything in a `detail` namespace is not part of the API.
 Two properties need the machinery in `base.cppm`:
 
 - **Wakes are deferred.** Waking queues a coroutine on the thread's scheduler rather than resuming
-  it on the stack of whoever woke it. Otherwise a woken coroutine could free the object that woke it, change
-  state in the middle of the waker's step, or nest resumes until the stack overflows.
+  it on the stack of whoever woke it. Otherwise a woken coroutine could free the object that woke
+  it, change state in the middle of the waker's step, or nest resumes until the stack overflows.
 - **Profiles and stacks stay readable.** A coroutine can suspend halfway through a Tracy zone, so
   `fiber.cppm` tells Tracy which coroutine is running. Debug builds also link each frame to its
   awaiter to print async stack traces. Both compile to nothing when disabled.
@@ -38,14 +38,13 @@ Two properties need the machinery in `base.cppm`:
 A coroutine that has started runs to its end: there is no cancel, and destroying one while it waits
 asserts. So code after a `co_await` always runs, and no `co_await` needs cleanup of its own.
 
-To end work early, make what it waits for fail or finish, then join it. A connection ends this way:
-its `receive` and `send` fail from then on, and its handler returns. A commit or page read that the
-handler is in the middle of finishes first. A coroutine that can wait for long has to wait on
-something that can fail or be told to stop.
+Ending work early is therefore up to what it waits on. For example, an operation can fail, a
+condition can also check a flag or a deadline, or the waiter can return an error and leave the
+operation to finish unobserved. Whatever is still running has to be joined at some point, and what
+it uses has to live until then.
 
 ## Waiting for a group
 
 `when_all` returns once every task has finished, and rethrows the first exception. The tasks
-interleave wherever they suspend, so it suits operations that do not depend on each other, such as
-reads of separate pages. It does not order writes, and nothing limits how many run at once: a caller
-with an unbounded list has to split it.
+interleave wherever they suspend, so it suits operations that do not depend on each other. It orders
+nothing and nothing limits how many run at once: a caller with an unbounded list has to split it.

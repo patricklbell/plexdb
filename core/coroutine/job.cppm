@@ -75,8 +75,7 @@ export namespace plexdb::coroutine {
     //   Jobs: tasks that run on their own, next to the coroutine that started them. Each is
     //   scheduled rather than run inside start(), and frees itself when it finishes, so the
     //   set only counts what is still running.
-    //   @invariant a job runs to its end. To end one early, make what it waits for fail or
-    //   finish, as tcp does with the receives and sends of a closed connection
+    //   @invariant a job runs to its end
     //   @note movable only while empty: its jobs point back at it
     // ========================================================================
     struct JobSet {

@@ -82,9 +82,8 @@ namespace plexdb::uring {
     constexpr U32 MIN_RING_QUEUE_DEPTH  = 8;
     constexpr U32 MAX_RING_QUEUE_DEPTH  = 256;
 
-    // @todo tune from real workload data (or compute dynamically); 8 pages
-    // is enough to coalesce several WAL frames (page + small frame header)
-    // per registered buffer without over-committing pinned memory per buffer.
+    // @todo tune from real workload data (or compute dynamically): larger buffers take fewer
+    // operations per transfer, but pin more memory
     constexpr U64 FILE_RING_BUFFER_PAGE_MULTIPLIER = 8;
 
     struct ClampedRingSize {
