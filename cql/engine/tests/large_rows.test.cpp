@@ -3,6 +3,7 @@
 
 import plexdb.base;
 import plexdb.dynamic.containers;
+import plexdb.test.random;
 
 import cql.engine;
 import cql.test.engine_helpers;
@@ -112,4 +113,108 @@ TEST_CASE("a row found by key and by index stays whole as its size changes", "[c
     CHECK(select(d, "SELECT k FROM ks.t WHERE b = 8;").rows.length == 0);
     CHECK(select(d, "SELECT k FROM ks.t WHERE b = 7;").rows.length == ROWS - 2);
     CHECK(select(d, "SELECT k FROM ks.t;").rows.length == ROWS - 2);
+}
+
+// how a SELECT's first row reached its sink, per column: 'b' for a stored body, 'v' for a value
+static AutoString8 first_row_forms(Database& d, String8 cql) {
+    AutoString8     forms;
+    engine::RowSink sink = discard_rows();
+    sink.context         = &forms;
+    sink.row             = [](void* context, TArrayView<const engine::ResultValue> values) {
+        auto& out = *static_cast<AutoString8*>(context);
+        for (U64 i = 0; out.length < values.length && i < values.length; i++) {
+            out = out + (values[i].value == nullptr ? "b" : "v");
+        }
+    };
+    CHECK(succeeded(run(d, cql, sink)));
+    return forms;
+}
+
+TEST_CASE("a column selected by itself is sent as it is stored", "[cql.engine][stored_bodies]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int, c text, s text STATIC, a int, e int, n int, f frozen<list<int>>, m map<int, int>, PRIMARY KEY (k, c)) WITH CLUSTERING ORDER BY (c DESC);");
+    exec(d, "INSERT INTO ks.t (k, c, s, a, e, f, m) VALUES (1, 'x', 's', 5, blobAsInt(0x), [1, 2], {3: 4});");
+
+    String8 every_column = "SELECT k, c, s, a, e, n, f, m FROM ks.t;";
+    CHECK(first_row_forms(d, every_column) == "bbbbvvbv");
+    CHECK(select_text(d, every_column) == "1, x, s, 5, , null, [1, 2], {3: 4}");
+
+    SECTION("and decoded where something else uses it") {
+        String8 both = "SELECT a, a, a + 1 FROM ks.t WHERE a = 5 AND c = 'x' ALLOW FILTERING;";
+        CHECK(first_row_forms(d, both) == "bbv");
+        CHECK(select_text(d, both) == "5, 5, 6");
+        CHECK(select_text(d, "SELECT JSON k, a, c FROM ks.t;") == R"({"k": 1, "a": 5, "c": "x"})");
+    }
+    SECTION("but not when rows are held back") {
+        exec(d, "INSERT INTO ks.t (k, c, a) VALUES (2, 'y', 6);");
+        CHECK(select_text(d, "SELECT a, c FROM ks.t WHERE k IN (1, 2) ORDER BY c DESC;") == "6, y | 5, x");
+        CHECK(select_text(d, "SELECT a, max(c) FROM ks.t GROUP BY k;") == "5, x | 6, y");
+    }
+}
+
+TEST_CASE("any columns of a row of any length read back", "[cql.engine][large_rows]") {
+    constexpr U64 PAGE_DATA = 4096 - 2 * sizeof(U64);
+    constexpr U64 COLUMNS   = 7;
+    const char*   names[COLUMNS]{"k", "c", "s", "t", "a", "m", "z"};
+
+    U64 seed = GENERATE(1_u64, 2_u64, 3_u64, 4_u64, 5_u64, 6_u64);
+    CAPTURE(seed);
+    SimRng   rng = rng_of(seed);
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k text, c int, s text STATIC, t int STATIC, a text, m map<int, text>, z text, PRIMARY KEY (k, c));");
+
+    auto text_of = [&](U64 length) {
+        AutoString8 text('a', length);
+        for (U64 i = 0; i < length; i += 1 + below(rng, 50)) {
+            text.c_str[i] = char('a' + below(rng, 26));
+        }
+        return text;
+    };
+    auto any_length = [&]() {
+        U64 around_pages = PAGE_DATA * (1 + below(rng, 3)) + below(rng, 200) - 100;
+        return below(rng, 2) == 0 ? 1 + below(rng, 60) : around_pages;
+    };
+    for (U64 row = 0; row < 12; row++) {
+        // a key that ends near the end of the static row's first page, where its cells begin
+        U64         key_length = row % 3 == 0 ? PAGE_DATA - sizeof(U32) - row / 3 * below(rng, 15) : any_length();
+        AutoString8 key        = text_of(key_length);
+        AutoString8 element    = text_of(any_length());
+        AutoString8 shown[COLUMNS]{key, to_str(row), text_of(any_length()), "7"_as, text_of(any_length()), "{1: "_as + element + "}", text_of(any_length())};
+        exec(d, "INSERT INTO ks.t (k, c, s, t, a, m, z) VALUES ('"_as + key + "', " + shown[1] + ", '" + shown[2] + "', 7, '" + shown[4] + "', {1: '" + element + "'}, '" + shown[6] + "');");
+        for (U64 trial = 0; trial < 12; trial++) {
+            AutoString8 columns, expected;
+            for (U64 i = 0; i < COLUMNS; i++) {
+                if (below(rng, 3) == 0 || (i + 1 == COLUMNS && columns.length == 0)) {
+                    columns  = columns + (columns.length > 0 ? ", " : "") + names[i];
+                    expected = expected + (expected.length > 0 ? ", " : "") + shown[i];
+                }
+            }
+            CAPTURE(row, trial, columns, key_length);
+            REQUIRE(select_text(d, "SELECT "_as + columns + " FROM ks.t WHERE k = '" + key + "';") == expected);
+        }
+    }
+}
+
+TEST_CASE("a select loads only the pages of a long row that it uses", "[cql.engine][large_rows]") {
+    constexpr U64 VALUE_PAGES = 64;
+
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, a int, b text, c int, d text);");
+    AutoString8 text('x', VALUE_PAGES * 4096);
+    exec(d, "INSERT INTO ks.t (k, a, b, c, d) VALUES (1, 2, '"_as + text + "', 3, '" + text + "');");
+
+    auto pages_loaded = [&](String8 cql, String8 expected) {
+        reopen(d);
+        U64 before = length(d.pager.versions.pages);
+        CHECK(select_text(d, cql) == expected);
+        return length(d.pager.versions.pages) - before;
+    };
+    CHECK(pages_loaded("SELECT a FROM ks.t WHERE k = 1;", "2") < 10);
+    CHECK(pages_loaded("SELECT c FROM ks.t WHERE k = 1;", "3") < 10);
+    U64 one = pages_loaded("SELECT b FROM ks.t WHERE k = 1;", text);
+    CHECK(one >= VALUE_PAGES);
+    CHECK(one < VALUE_PAGES + 10);
 }

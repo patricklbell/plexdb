@@ -1,9 +1,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 import plexdb.base;
+import plexdb.bytes;
 import plexdb.tagged_union;
 import plexdb.dynamic.containers;
 import plexdb.dynamic.tagged_union;
+import plexdb.test.throwing_asserts;
 
 import cql.language.codec;
 import cql.language.column_value;
@@ -212,6 +214,27 @@ TEST_CASE("every basic type round-trips through its stored form", "[cql.codec]")
     }
 }
 
+TEST_CASE("the body of a stored value is its native value", "[cql.codec]") {
+    auto check = [](const ColumnValue& value, const type::Type& type) {
+        CAPTURE(to_str(type), to_str(value, type));
+        DynamicArray<U8> stored, native, from_body;
+        codec::append_stored(stored, value, type);
+        codec::append_value(native, value, type);
+        codec::append_value(from_body, codec::stored_body({stored.ptr, stored.length}, type));
+        CHECK(from_body == native);
+    };
+    for (U64 b = 0; b < U64(type::Basic::COUNT); b++) {
+        for (const ColumnValue& value : samples(type::Basic(b))) {
+            check(value, type::create_basic(type::Basic(b)));
+        }
+    }
+    DynamicArray<NestedColumnValue> list;
+    push_back(list, NestedColumnValue{ColumnValue{S32(1)}});
+    check(ColumnValue{list}, type::create_list(type::Basic::int_, true));
+    check(ColumnValue{list}, type::create_vector(type::Basic::int_, 1));
+    check(ColumnValue{DynamicArray<NestedColumnValue>{}}, type::create_list(type::Basic::int_, true));
+}
+
 TEST_CASE("compare_stored orders like compare_column_value", "[cql.codec]") {
     for (U8 i = 0; i < U8(type::Basic::COUNT); i++) {
         type::Basic b = type::Basic(i);
@@ -407,4 +430,50 @@ TEST_CASE("collections use the native protocol layout", "[cql.codec]") {
         REQUIRE(get<S32>(got[0].value) == 7);
         REQUIRE(type_matches_tag<Null>(got[1].value));
     }
+}
+
+TEST_CASE("a damaged body never decodes past its end", "[cql.codec]") {
+    using B = type::Basic;
+
+    DynamicArray<NestedColumnValue> texts{};
+    push_back(texts, NestedColumnValue{ColumnValue{AutoString8("ab")}});
+    push_back(texts, NestedColumnValue{ColumnValue{AutoString8("c")}});
+    DynamicTaggedSet<NestedColumnValue> set{};
+    insert(set, NestedColumnValue{ColumnValue{S32(1)}});
+    DynamicTaggedMap<NestedColumnValue, NestedColumnValue> map{};
+    insert(map, NestedColumnValue{ColumnValue{inet_v4(1, 2, 3, 4)}}, NestedColumnValue{ColumnValue{Decimal{.scale = 2, .unscaled = varint(false, {5})}}});
+    DynamicArray<type::Type> fields{};
+    push_back(fields, type::create_basic(B::text));
+    push_back(fields, type::create_basic(B::text));
+
+    struct Case {
+        ColumnValue value;
+        type::Type  type;
+    };
+    const Case cases[]{
+        {ColumnValue{texts}, type::create_list(B::text)},
+        {ColumnValue{texts}, type::create_vector(B::text, 2)},
+        {ColumnValue{texts}, type::create_tuple(move(fields))},
+        {ColumnValue{move(set)}, type::create_set(B::int_)},
+        {ColumnValue{move(map)}, type::create_map(B::inet, B::decimal)},
+    };
+    for (const Case& c : cases) {
+        DynamicArray<U8> whole = body(c.value, c.type);
+        for (U64 at = 0; at < whole.length; at++) {
+            for (U8 flip : {0x00, 0x01, 0x7F, 0x80, 0xFF}) {
+                // @note a copy of its own, so that a sanitizer sees reads past the end
+                DynamicArray<U8> damaged;
+                put_bytes(damaged, whole.ptr, flip == 0 ? at : whole.length);
+                if (flip != 0) {
+                    damaged[at] ^= flip;
+                }
+                ThrowingAsserts throwing;
+                try {
+                    codec::decode_body(damaged.ptr, damaged.length, c.type);
+                } catch (const AssertFailed&) {
+                }
+            }
+        }
+    }
+    SUCCEED();
 }

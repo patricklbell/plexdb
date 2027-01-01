@@ -110,7 +110,7 @@ namespace cql::engine {
     static cells::Row take_row(ByteReader& r, const schema::Table* tbl, S64 now_ms) {
         RowParts   parts = split_row(r, tbl);
         cells::Row row   = cells::empty_row(tbl->cols.length);
-        take_cells(parts, tbl, now_ms, true, WantedSlots{}, row);
+        take_cells(parts, tbl, now_ms, true, {}, row);
         r = parts.cells;
         return row;
     }

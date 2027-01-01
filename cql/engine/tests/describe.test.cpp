@@ -22,9 +22,9 @@ namespace {
         Column          out{.index = column, .texts = {}};
         engine::RowSink sink = discard_rows();
         sink.context         = &out;
-        sink.row             = [](void* context, TArrayView<const column_types::ColumnValue> values) {
+        sink.row             = [](void* context, TArrayView<const engine::ResultValue> values) {
             Column& target = *static_cast<Column*>(context);
-            push_back(target.texts, get<AutoString8>(values[target.index]));
+            push_back(target.texts, get<AutoString8>(*values[target.index].value));
         };
         engine::ExecutionResult result = run(d, describe, sink);
         REQUIRE(succeeded(result));

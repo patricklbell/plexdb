@@ -72,13 +72,16 @@ TEST_CASE("a stored row splits into its parts, and never reads past its end", "[
     }
 
     SECTION("slots that are not wanted stay unwritten, and the rest still read") {
-        bool             wanted[3] = {false, true, true};
-        cells::Row       read      = cells::empty_row(3);
+        U8        wanted[3] = {0, SLOT_VALUE, SLOT_VALUE};
+        SlotReads reads{
+            .uses = {wanted, 3}
+        };
+        cells::Row       read = cells::empty_row(3);
         DynamicArray<U8> key;
         io::write_column_value(key, ColumnValue{AutoString8("key")}, tbl.cols[0].type);
         io::write_column_value(key, ColumnValue{AutoString8("")}, tbl.cols[1].type);
-        take_key_columns(reader_of({key.ptr, key.length}), &tbl, tbl.partition_key_col_indices, {wanted, 3}, read);
-        take_cells(whole, &tbl, 100, false, {wanted, 3}, read);
+        take_key_columns(reader_of({key.ptr, key.length}), &tbl, tbl.partition_key_col_indices, reads, read);
+        take_cells(whole, &tbl, 100, false, reads, read);
         CHECK(type_matches_tag<Null>(read.values[0]));
         CHECK(get<AutoString8>(read.values[1]) == "");
         CHECK(get<AutoString8>(read.values[2]) == "value");

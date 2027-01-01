@@ -17,8 +17,8 @@ namespace cql::engine {
         return stored.length > 0 && RecordTag(stored.ptr[0]) == RecordTag::Blob;
     }
 
-    static U64 blob_page(StoredRecord stored) {
-        return os::memory_cast<U64>(stored.ptr + sizeof(RecordTag));
+    U64 blob_page(StoredRecord stored) {
+        return is_blob(stored) ? os::memory_cast<U64>(stored.ptr + sizeof(RecordTag)) : 0;
     }
 
     static TArrayView<const U8> inline_bytes(StoredRecord stored) {
@@ -59,7 +59,7 @@ namespace cql::engine {
     }
 
     coroutine::Task<DynamicArray<U8>> store_record(pager::WriteHandle tx, StoredRecord replaced, const DynamicArray<U8>& record, U64 room) {
-        U64 page = is_blob(replaced) ? blob_page(replaced) : 0;
+        U64 page = blob_page(replaced);
         if (sizeof(RecordTag) + record.length <= room) {
             if (page != 0) {
                 co_await remove_blob(tx, page);

@@ -5,6 +5,7 @@ module;
 
 module cql.engine.storage.rows;
 
+import plexdb.blob;
 import plexdb.bytes;
 import plexdb.btree;
 import plexdb.btree.types;
@@ -33,11 +34,9 @@ namespace cql::engine {
         row.deletion = {};
     }
 
-    static io::RowHeader take_row(
-        ByteReader stored, const schema::Table* tbl, S64 now_ms, bool with_elements, WantedSlots wanted, cells::Row& row
-    ) {
+    static io::RowHeader take_row(ByteReader stored, const schema::Table* tbl, S64 now_ms, bool with_elements, SlotReads reads, cells::Row& row) {
         RowParts parts = split_row(stored, tbl);
-        take_cells(parts, tbl, now_ms, with_elements, wanted, row);
+        take_cells(parts, tbl, now_ms, with_elements, reads, row);
         return parts.header;
     }
 
@@ -45,25 +44,81 @@ namespace cql::engine {
         return plexdb::reader_of({key.ptr, key.length});
     }
 
-    coroutine::Task<io::RowHeader> read_row(
-        pager::ReadHandle tx, const schema::Table* tbl, const RowSource& source, S64 now_ms, cells::Row& row, bool with_elements, WantedSlots wanted
+    // The bytes of the record in the blob at `page`, which holds a row from `row_at` on. Where it is longer
+    // than a page, `buffer` holds them, and those of values that are not used are unspecified.
+    static coroutine::Task<TArrayView<const U8>> read_used_pages(
+        pager::ReadHandle tx, U64 page, U64 row_at, const schema::Table* tbl, SlotReads reads, DynamicArray<U8>& buffer
+    ) {
+        blob::Head first = co_await blob::head(tx, page);
+        if (first.bytes.length == first.size_bytes) {
+            co_return first.bytes;
+        }
+        blob::ForwardReader reader;
+        co_await blob::open(reader, tx, page, buffer);
+        co_await blob::read(reader, 0, min(row_at + max_bytes_before_cells(tbl), buffer.length));
+        RowParts parts = split_row({.ptr = buffer.ptr + row_at, .end = buffer.ptr + buffer.length}, tbl);
+        U64      at    = U64(parts.cells.ptr - buffer.ptr);
+        for (U64 slot = 0; slot < parts.column_count; slot++) {
+            if (!is_stored(parts, slot)) {
+                continue;
+            }
+            co_await blob::read(reader, at, min(at + CELL_HEAD_BYTES, buffer.length));
+            ByteReader cell{.ptr = buffer.ptr + at, .end = buffer.ptr + buffer.length};
+            skip_cell(cell, tbl->cols[slot].type);
+            U64 end = U64(cell.ptr - buffer.ptr);
+            if (is_used(reads, slot)) {
+                co_await blob::read(reader, at, end);
+            }
+            at = end;
+        }
+        co_return TArrayView<const U8>(buffer.ptr, buffer.length);
+    }
+
+    static coroutine::Task<TArrayView<const U8>> read_used(
+        pager::ReadHandle tx, StoredRecord stored, U64 row_at, const schema::Table* tbl, SlotReads reads, DynamicArray<U8>& buffer
+    ) {
+        U64 page = blob_page(stored);
+        if (page == 0 || reads.uses.length == 0) {
+            return load_record(tx, stored, buffer);
+        }
+        return read_used_pages(tx, page, row_at, tbl, reads, buffer);
+    }
+
+    static coroutine::Task<io::RowHeader> read_row_into(
+        pager::ReadHandle tx, const schema::Table* tbl, RowSource source, S64 now_ms, bool with_elements, SlotReads reads, cells::Row& row, RowBuffers& buffers
     ) {
         clear_slots(row, tbl->cols.length);
-        take_key_columns(reader_of(source.partition_columns), tbl, tbl->partition_key_col_indices, wanted, row);
-        take_key_columns(reader_of(source.clustering_key), tbl, tbl->clustering_key_col_indices, wanted, row);
-
-        DynamicArray<U8> buffer;
+        for (TArrayView<const U8>& body : reads.bodies) {
+            body = {nullptr, 0};
+        }
+        take_key_columns(reader_of(source.partition_columns), tbl, tbl->partition_key_col_indices, reads, row);
+        take_key_columns(reader_of(source.clustering_key), tbl, tbl->clustering_key_col_indices, reads, row);
         if (source.partition.length > 0) {
-            ByteReader partition = plexdb::reader_of(co_await load_record(tx, source.partition, buffer));
-            take<U64>(partition); // the clustering tree's page
+            // a static row follows the clustering tree's page
+            constexpr U64 STATIC_ROW_AT = sizeof(U64);
+            ByteReader    partition     = plexdb::reader_of(co_await read_used(tx, source.partition, STATIC_ROW_AT, tbl, reads, buffers.partition));
+            take_bytes(partition, STATIC_ROW_AT);
             if (remaining(partition) > 0) {
-                take_row(partition, tbl, now_ms, with_elements, wanted, row);
+                take_row(partition, tbl, now_ms, with_elements, reads, row);
             }
         }
         if (source.row.length == 0) {
             co_return io::RowHeader{};
         }
-        co_return take_row(plexdb::reader_of(co_await load_record(tx, source.row, buffer)), tbl, now_ms, with_elements, wanted, row);
+        co_return take_row(plexdb::reader_of(co_await read_used(tx, source.row, 0, tbl, reads, buffers.row)), tbl, now_ms, with_elements, reads, row);
+    }
+
+    coroutine::Task<io::RowHeader> read_row(
+        pager::ReadHandle tx, const schema::Table* tbl, const RowSource& source, S64 now_ms, cells::Row& row, bool with_elements
+    ) {
+        RowBuffers buffers;
+        co_return co_await read_row_into(tx, tbl, source, now_ms, with_elements, {}, row, buffers);
+    }
+
+    coroutine::Task<io::RowHeader> read_row_slots(
+        pager::ReadHandle tx, const schema::Table* tbl, const RowSource& source, S64 now_ms, SlotReads reads, cells::Row& row, RowBuffers& buffers
+    ) {
+        return read_row_into(tx, tbl, source, now_ms, false, reads, row, buffers);
     }
 
     coroutine::Task<io::RowHeader> read_row_header(pager::ReadHandle tx, const RowSource& source) {

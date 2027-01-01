@@ -16,6 +16,9 @@ A request reaches the engine through `cql.prepared` (parses and prepares stateme
 markers) and is answered by `cql.native` (decodes requests, encodes results and maps failures to protocol
 error codes).
 
+A column that a SELECT only outputs is not decoded. Its stored bytes are its native protocol body, so
+the sink gets a view of them (`ResultValue`). Filters and expressions read decoded values.
+
 | Folder      | Contents                                                                        |
 |-------------|---------------------------------------------------------------------------------|
 | `.`         | `execute`, `Database`, statement plans, results, the row sink, tracing          |

@@ -41,3 +41,30 @@ TEST_CASE("crc32 CQL v5 initial value matches seed bytes", "[cql.crc]") {
     };
     CHECK(crc32(wire_payload, 58, CRC32_CQL_V5_INIT) == 0x1F5FF572u);
 }
+
+// the definition, one bit at a time
+static U32 crc32_by_bits(const U8* data, U64 len, U32 init) {
+    U32 c = init;
+    for (U64 i = 0; i < len; i++) {
+        c ^= data[i];
+        for (int bit = 0; bit < 8; bit++) {
+            c = (c >> 1) ^ ((c & 1u) * 0xEDB88320u);
+        }
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+TEST_CASE("crc32 matches its definition at every length and alignment", "[cql.crc]") {
+    using namespace cql::crc;
+
+    U8 data[96];
+    for (U64 i = 0; i < sizeof(data); i++) {
+        data[i] = U8(i * 151 + 7);
+    }
+    for (U64 from = 0; from < 16; from++) {
+        for (U64 len = 0; from + len <= sizeof(data); len++) {
+            CAPTURE(from, len);
+            REQUIRE(crc32(data + from, len, CRC32_CQL_V5_INIT) == crc32_by_bits(data + from, len, CRC32_CQL_V5_INIT));
+        }
+    }
+}

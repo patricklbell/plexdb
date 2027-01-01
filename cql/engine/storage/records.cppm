@@ -21,6 +21,9 @@ export namespace cql::engine {
 
     constexpr U16 BLOB_RECORD_BYTES = sizeof(U8) + sizeof(U64);
 
+    // the page of the blob that holds the record, 0 when it is stored in the leaf
+    U64 blob_page(StoredRecord stored);
+
     // the record's bytes: in place when one page holds them all, otherwise copied to `buffer`
     coroutine::Task<TArrayView<const U8>> load_record(pager::ReadHandle tx, StoredRecord stored, DynamicArray<U8>& buffer);
     // the record's first bytes, as many as one page holds

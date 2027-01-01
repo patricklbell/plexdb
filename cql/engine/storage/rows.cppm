@@ -22,10 +22,20 @@ export namespace cql::engine {
     // Reads a row and its partition's static cells into `row`, which may be reused from
     // row to row: every slot is written, key slots with the key's values. Cells dead at `now_ms`
     // read as Null and keep their CellHeader. `row.elements` is filled only `with_elements`.
-    // Slots that are not `wanted` stay unwritten.
     coroutine::Task<io::RowHeader> read_row(
-        pager::ReadHandle tx, const schema::Table* tbl, const RowSource& source, S64 now_ms, cells::Row& row, bool with_elements = false,
-        WantedSlots wanted = WantedSlots{}
+        pager::ReadHandle tx, const schema::Table* tbl, const RowSource& source, S64 now_ms, cells::Row& row, bool with_elements = false
+    );
+
+    // a copy of each record of a row that is longer than a page
+    struct RowBuffers {
+        DynamicArray<U8> partition;
+        DynamicArray<U8> row;
+    };
+
+    // The same for the slots `reads` uses. The rest read as unwritten, and no elements are read.
+    // @note the bodies point into pages, `source` and `buffers`
+    coroutine::Task<io::RowHeader> read_row_slots(
+        pager::ReadHandle tx, const schema::Table* tbl, const RowSource& source, S64 now_ms, SlotReads reads, cells::Row& row, RowBuffers& buffers
     );
 
     // Only the row's header, an empty one when there is no row.
