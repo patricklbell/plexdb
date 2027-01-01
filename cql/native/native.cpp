@@ -396,13 +396,6 @@ namespace cql::native {
         co_await pager::wait_idle(*database.pager);
     }
 
-    coroutine::Task<void> serve(tcp::TcpServer& server, aio::Interrupt& interrupt, RequestTasks& requests, engine::Database& database) {
-        co_await tcp::serve_until(server, interrupt);
-        // @note no client can hold these up: they no longer have a connection to send on
-        co_await coroutine::join(requests);
-        co_await pager::wait_idle(*database.pager);
-    }
-
     coroutine::Task<void> handle_connection(
         engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
         SchemaChangeSubscribers& subscribers, RequestTasks& tasks, const tcp::Request& req

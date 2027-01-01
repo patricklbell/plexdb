@@ -18,7 +18,6 @@ import plexdb.arena;
 import plexdb.aio;
 import plexdb.aio.worker;
 import plexdb.dynamic.tagged_union;
-import plexdb.expected;
 
 import cql.engine;
 import cql.column_types;
@@ -32,150 +31,22 @@ using namespace plexdb;
 os::Notifier                 g_signal_notifier{};
 static volatile sig_atomic_t g_signal_count = 0;
 
-struct Options {
-    AutoString8             db_path;
-    os::IPv4Address         listen_address;
-    U16                     port      = 0;
-    bool                    use_uring = true; // for the network
-    U64                     max_connection_requests;
-    AutoString8             auth_file; // empty: no authentication
-    AutoString8             tls_cert;  // empty: no TLS
-    AutoString8             tls_key;
-    pager::Config           pager;
-    uring::IOBudgetOverride network_budget;
-    uring::IOBudgetOverride file_budget;
-};
-
-struct DatabaseFiles {
-    os::File db;
-    os::File wal1;
-    os::File wal2;
-};
-
-static void assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number);
-static void crash_handler(int signal_number);
-static void signal_handler(int);
-
-// the options, or the code to exit with after printing help or an error
-static Expected<Options, int> parse_options(int argc, char* argv[]);
-// opens and locks the files of the database, creating those that do not exist
-static Expected<DatabaseFiles, AutoString8> open_files(String8 db_path);
-// io_uring, or else Linux AIO, or else synchronous. `resource` holds what it uses
-static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride budget_override);
-// runs the server until a signal stops it, and returns the exit code
-static int serve_database(const Options& options, const native::ServerConfig& server_config);
+static void                                         assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number);
+static void                                         crash_handler(int signal_number);
+static void                                         signal_handler(int);
+static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override = {});
 
 int main(int argc, char* argv[]) {
-    threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
-    threads::equip(&main_thread_ctx);
+    plexdb::threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
+    plexdb::threads::equip(&main_thread_ctx);
 
     set_assert_handler(assert_handler);
+
     os::signal_register_crash(crash_handler);
     os::signal_register_kill(signal_handler);
     os::signal_ignore_pipe();
     os::signal_ignore_reload();
 
-    auto options = parse_options(argc, argv);
-    if (!options) {
-        return options.error();
-    }
-
-    native::ServerConfig server_config{};
-    server_config.max_in_flight_per_connection = options->max_connection_requests;
-    if (options->auth_file.length > 0) {
-        auto credentials = native::load_credentials(options->auth_file);
-        if (!credentials) {
-            println(credentials.error());
-            return 1;
-        }
-        server_config.credentials = move(*credentials);
-        println("authentication enabled for ", to_str(server_config.credentials.length), " user(s)");
-    }
-
-    Optional<support::tls::ServerContext> tls;
-    if (options->tls_cert.length > 0) {
-        auto context = support::tls::create_server_context(options->tls_cert, options->tls_key);
-        if (!context) {
-            println(context.error());
-            return 1;
-        }
-        tls.emplace(move(*context));
-        server_config.tls = &*tls;
-        println("TLS enabled");
-    }
-
-    return serve_database(*options, server_config);
-}
-
-// opens the database, creating it when its file is empty; true when it created one
-static coroutine::Task<bool> open_database(engine::Database& database, aio::FileIOContext& io, pager::PagerOptions options) {
-    bool created = co_await pager::open(*database.pager, io, options);
-    if (created) {
-        co_await engine::create_database(*database.pager);
-    }
-    co_await engine::load_database(database);
-    co_await pager::wait_idle(*database.pager);
-    co_return created;
-}
-
-static int serve_database(const Options& options, const native::ServerConfig& server_config) {
-    auto files = open_files(options.db_path);
-    if (!files) {
-        println("error: ", files.error());
-        return 1;
-    }
-    AutoString8 pid_file_path = options.db_path + ".pid"_as;
-    {
-        os::File    pid_file{os::file_open(pid_file_path, os::AccessFlags(os::READ | os::WRITE | os::TRUNCATE))};
-        AutoString8 pid_str = to_str(os::get_process_info()->pid);
-        os::file_write(pid_file, {.start = 0, .end = pid_str.length}, pid_str.c_str);
-    }
-
-    os::Poll                                 poll{};
-    arena::Arena                             io_arena{};
-    TaggedUnion<uring::Ring, os::AIOContext> io_resource;
-    auto [file_io, file_io_consumer] = create_file_io_context(io_resource, io_arena, poll, options.file_budget);
-
-    Pager            pager;
-    aio::Worker      worker{poll};
-    engine::Database database{
-        .pager           = &pager,
-        .schemas         = {},
-        .roles           = {},
-        .node            = {.address = options.listen_address, .native_port = options.port},
-        .timestamp_clock = {},
-        .traces          = {},
-        .worker          = &worker,
-    };
-    prepared::PreparedCache prepared_statements;
-
-    // @note each run() below is a phase of its own: it ends with no job left and the pager idle
-    pager::PagerOptions pager_options{
-        .db     = files->db,
-        .wal    = {files->wal1, files->wal2},
-        .config = options.pager,
-    };
-    if (aio::run(poll, open_database(database, file_io, pager_options), file_io_consumer)) {
-        println("created new database \"", options.db_path, "\"");
-    }
-
-    auto on_ready = [&options]() {
-        println("listening on port ", to_str(options.port));
-    };
-    // @note after opening: a signal until then waits in the notifier
-    aio::Interrupt    interrupt{g_signal_notifier, poll};
-    Optional<String8> err = native::run(
-        options.port, database, prepared_statements, on_ready, options.use_uring,
-        file_io_consumer, interrupt, poll, options.network_budget, server_config
-    );
-
-    println(err ? *err : String8("shutting down"));
-    aio::run(poll, pager::close(pager), file_io_consumer);
-    os::file_delete(pid_file_path);
-    return err ? 1 : 0;
-}
-
-static Expected<Options, int> parse_options(int argc, char* argv[]) {
     auto arg_parser = argparse::create_parser("cql", "Object store database server");
 
     U64 db_path_arg        = argparse::add_positional(arg_parser, "db_path", "Path to the database file");
@@ -220,85 +91,169 @@ static Expected<Options, int> parse_options(int argc, char* argv[]) {
     auto args = argparse::parse(arg_parser, argc, argv);
     if (args.help_requested) {
         argparse::print_help(arg_parser);
-        return Unexpected{0};
+        return 0;
     }
     if (!args.ok) {
         println(args.error);
         argparse::print_help(arg_parser);
-        return Unexpected{1};
+        return 1;
     }
 
-    auto text = [&args](U64 option) {
-        return argparse::get_option(args, option);
-    };
-    auto optional_u64 = [&text](U64 option) -> Optional<U64> {
-        return text(option).length > 0 ? Optional<U64>{u64_from_str(text(option))} : Optional<U64>{};
-    };
-    auto optional_u32 = [&text](U64 option) -> Optional<U32> {
-        return text(option).length > 0 ? Optional<U32>{u32_from_str(text(option))} : Optional<U32>{};
-    };
-
-    Optional<os::IPv4Address> listen_address = net::parse_ipv4(text(listen_address_arg));
-    U16                       port           = u16_from_str(text(port_arg));
+    String8                   db_path             = argparse::get_positional(args, db_path_arg);
+    U16                       port                = u16_from_str(argparse::get_option(args, port_arg));
+    U64                       checkpoint_interval = u64_from_str(argparse::get_option(args, checkpoint_interval_arg));
+    U64                       page_cache_pages    = u64_from_str(argparse::get_option(args, page_cache_pages_arg));
+    bool                      no_uring            = argparse::has_flag(args, no_uring_arg);
+    U64                       wal_initial_bytes   = u64_from_str(argparse::get_option(args, wal_initial_bytes_arg));
+    Optional<os::IPv4Address> listen_address      = net::parse_ipv4(argparse::get_option(args, listen_address_arg));
     if (!listen_address) {
         println("Invalid listen address");
-        return Unexpected{1};
+        return 1;
     }
     if (port == 0) {
         println("Invalid port");
-        return Unexpected{1};
-    }
-    if ((text(tls_cert_arg).length > 0) != (text(tls_key_arg).length > 0)) {
-        println("--tls-cert and --tls-key must be given together");
-        return Unexpected{1};
+        return 1;
     }
 
-    return Options{
-        .db_path                 = AutoString8(argparse::get_positional(args, db_path_arg)),
-        .listen_address          = *listen_address,
-        .port                    = port,
-        .use_uring               = !argparse::has_flag(args, no_uring_arg),
-        .max_connection_requests = u64_from_str(text(max_connection_requests_arg)),
-        .auth_file               = AutoString8(text(auth_file_arg)),
-        .tls_cert                = AutoString8(text(tls_cert_arg)),
-        .tls_key                 = AutoString8(text(tls_key_arg)),
-        .pager                   = {
-                                    .checkpoint_interval = u64_from_str(text(checkpoint_interval_arg)),
-                                    .page_cache_pages    = u64_from_str(text(page_cache_pages_arg)),
-                                    .wal_initial_bytes   = u64_from_str(text(wal_initial_bytes_arg)),
-                                    },
-        .network_budget = {
-                                    .buffer_size  = optional_u64(net_buffer_size_arg),
-                                    .buffer_count = optional_u32(net_buffer_count_arg),
-                                    .queue_depth  = optional_u32(net_queue_depth_arg),
-                                    },
-        .file_budget = {
-                                    .buffer_size  = optional_u64(file_buffer_size_arg),
-                                    .buffer_count = optional_u32(file_buffer_count_arg),
-                                    .queue_depth  = optional_u32(file_queue_depth_arg),
-                                    },
+    auto opt_u64_option = [&args](U64 option_arg) -> Optional<U64> {
+        String8 value = argparse::get_option(args, option_arg);
+        return value.length > 0 ? Optional<U64>{u64_from_str(value)} : Optional<U64>{};
     };
-}
+    auto opt_u32_option = [&args](U64 option_arg) -> Optional<U32> {
+        String8 value = argparse::get_option(args, option_arg);
+        return value.length > 0 ? Optional<U32>{u32_from_str(value)} : Optional<U32>{};
+    };
 
-static Expected<DatabaseFiles, AutoString8> open_files(String8 db_path) {
-    AutoString8 path{db_path};
-    os::File    db{os::file_open(path)};
-    if (!db) {
-        return Unexpected{"cannot open \""_as + path + "\""_as};
+    uring::IOBudgetOverride network_budget_override{
+        .buffer_size  = opt_u64_option(net_buffer_size_arg),
+        .buffer_count = opt_u32_option(net_buffer_count_arg),
+        .queue_depth  = opt_u32_option(net_queue_depth_arg),
+    };
+    uring::IOBudgetOverride file_budget_override{
+        .buffer_size  = opt_u64_option(file_buffer_size_arg),
+        .buffer_count = opt_u32_option(file_buffer_count_arg),
+        .queue_depth  = opt_u32_option(file_queue_depth_arg),
+    };
+
+    native::ServerConfig server_config{};
+    server_config.max_in_flight_per_connection = u64_from_str(argparse::get_option(args, max_connection_requests_arg));
+    if (String8 auth_file_path = argparse::get_option(args, auth_file_arg); auth_file_path.length > 0) {
+        auto credentials = native::load_credentials(auth_file_path);
+        if (!credentials) {
+            println(credentials.error());
+            return 1;
+        }
+        server_config.credentials = move(*credentials);
+        println("authentication enabled for ", to_str(server_config.credentials.length), " user(s)");
     }
-    if (!os::file_try_lock(db)) {
-        return Unexpected{"database \""_as + path + "\" is in use by another process"_as};
+
+    Optional<support::tls::ServerContext> tls;
+    String8                               tls_cert_path = argparse::get_option(args, tls_cert_arg);
+    String8                               tls_key_path  = argparse::get_option(args, tls_key_arg);
+    if ((tls_cert_path.length > 0) != (tls_key_path.length > 0)) {
+        println("--tls-cert and --tls-key must be given together");
+        return 1;
     }
-    os::File wal1{os::file_open(path + ".wal1"_as)};
-    os::File wal2{os::file_open(path + ".wal2"_as)};
-    if (!wal1 || !wal2) {
-        return Unexpected{"cannot open the WAL files of \""_as + path + "\""_as};
+    if (tls_cert_path.length > 0) {
+        auto context = support::tls::create_server_context(tls_cert_path, tls_key_path);
+        if (!context) {
+            println(context.error());
+            return 1;
+        }
+        tls.emplace(move(*context));
+        server_config.tls = &*tls;
+        println("TLS enabled");
     }
-    os::file_try_disable_cow(wal1);
-    os::file_try_disable_cow(wal2);
-    // @note a durable database header must never name a WAL file whose directory entry is not
-    os::directory_sync_parent(path);
-    return DatabaseFiles{.db = move(db), .wal1 = move(wal1), .wal2 = move(wal2)};
+
+    int      exit_code = 0;
+    os::Poll io_poll{};
+    {
+        threads::Scope                           scratch = threads::scratch();
+        TaggedUnion<uring::Ring, os::AIOContext> file_io_resource;
+        auto [file_io_ctx, file_io_consumer] = create_file_io_context(file_io_resource, *scratch.arena, io_poll, file_budget_override);
+
+        os::File db_file{os::file_open(db_path)};
+        if (!db_file) {
+            println("error: cannot open \"", db_path, "\"");
+            return 1;
+        }
+        if (!os::file_try_lock(db_file)) {
+            println("error: database \"", db_path, "\" is in use by another process");
+            return 1;
+        }
+
+        os::File wal1{os::file_open(db_path + ".wal1"_as)};
+        os::File wal2{os::file_open(db_path + ".wal2"_as)};
+        if (!wal1 || !wal2) {
+            println("error: cannot open the WAL files of \"", db_path, "\"");
+            return 1;
+        }
+        AutoString8 pid_file_path = db_path + ".pid"_as;
+        {
+            os::File    pid_file{os::file_open(pid_file_path, os::AccessFlags(os::READ | os::WRITE | os::TRUNCATE))};
+            AutoString8 pid_str = to_str(os::get_process_info()->pid);
+            os::file_write(pid_file, {.start = 0, .end = pid_str.length}, pid_str.c_str);
+        }
+
+        os::file_try_disable_cow(wal1);
+        os::file_try_disable_cow(wal2);
+        // @note before opening: a durable database header must never name a WAL file whose directory
+        // entry is not
+        os::directory_sync_parent(db_path);
+
+        Pager               pager;
+        const pager::Config config{
+            .checkpoint_interval = checkpoint_interval,
+            .page_cache_pages    = page_cache_pages,
+            .wal_initial_bytes   = wal_initial_bytes,
+        };
+        pager::PagerOptions pager_options{
+            .db     = db_file,
+            .wal    = {wal1, wal2},
+            .config = config,
+        };
+        aio::Worker      worker{io_poll};
+        engine::Database database{
+            .pager           = &pager,
+            .schemas         = {},
+            .roles           = {},
+            .node            = {.address = *listen_address, .native_port = port},
+            .timestamp_clock = {},
+            .traces          = {},
+            .worker          = &worker,
+        };
+        prepared::PreparedCache prepared_statements;
+
+        auto open_database = [&]() -> coroutine::Task<> {
+            if (co_await pager::open(pager, file_io_ctx, pager_options)) {
+                co_await engine::create_database(pager);
+                println("created new database \"", db_path, "\"");
+            }
+            co_await engine::load_database(database);
+            co_await pager::wait_idle(pager);
+        };
+        aio::run(io_poll, open_database(), file_io_consumer);
+
+        auto on_ready = [&port]() {
+            println("listening on port ", to_str(port));
+        };
+        aio::Interrupt    interrupt{g_signal_notifier, io_poll};
+        Optional<String8> err = native::run(
+            port, database, prepared_statements, on_ready, !no_uring,
+            file_io_consumer, interrupt, io_poll, network_budget_override, server_config
+        );
+        if (err) {
+            println(*err);
+            exit_code = 1;
+        }
+
+        aio::run(io_poll, pager::close(pager), file_io_consumer);
+        os::file_delete(pid_file_path);
+    }
+
+    println("shutting down");
+
+    return exit_code;
 }
 
 static void assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number) {
@@ -333,10 +288,10 @@ static void signal_handler(int) {
     os::signal_notify_safe(g_signal_notifier);
 }
 
-static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride budget_override) {
+static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override) {
     if (uring::get_ring_settings().available) {
         U64                 page_size = os::get_system_info()->page_size;
-        uring::FileIOBudget budget    = uring::compute_file_io_budget(page_size, budget_override);
+        uring::FileIOBudget budget    = uring::compute_file_io_budget(page_size, file_budget_override);
         if (budget.buffer_count > 0 && budget.buffer_size > 0) {
             uring::Ring ring{os::zero_handle(), budget.queue_depth, budget.buffer_size, budget.buffer_count};
             if (ring && !os::is_zero_handle(ring.event_fd)) {
