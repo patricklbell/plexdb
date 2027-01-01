@@ -37,7 +37,7 @@ export namespace plexdb::btree {
     inline U8* value_ptr(const FixedLeafSlots& s, U32 i) noexcept {
         return s.base + U32(s.capacity) * s.key_stride + i * s.value_stride;
     }
-    Cell cell_at(const FixedLeafSlots& s, CountType i) noexcept {
+    inline Cell cell_at(const FixedLeafSlots& s, CountType i) noexcept {
         return {.key_length = s.key_stride, .value_length = s.value_stride, .key = key_ptr(s, i), .value = value_ptr(s, i)};
     }
     U32 cell_bytes(const FixedLeafSlots& s, const Cell&) noexcept {
@@ -102,7 +102,7 @@ export namespace plexdb::btree {
     inline NodeRef* child_ptr(const FixedInternalSlots& s, U32 i) noexcept {
         return reinterpret_cast<NodeRef*>(s.base + U32(s.capacity) * s.key_stride) + i;
     }
-    Cell cell_at(const FixedInternalSlots& s, CountType i) noexcept {
+    inline Cell cell_at(const FixedInternalSlots& s, CountType i) noexcept {
         return {.key_length = s.key_stride, .value_length = sizeof(NodeRef), .key = key_ptr(s, i), .value = reinterpret_cast<const U8*>(child_ptr(s, i + 1))};
     }
     U32 cell_bytes(const FixedInternalSlots& s, const Cell&) noexcept {
@@ -177,7 +177,7 @@ export namespace plexdb::btree {
         return length > limit ? U16(sizeof(NodeRef)) : length;
     }
 
-    Cell cell_at(const SlottedPage& p, CountType i) noexcept {
+    inline Cell cell_at(const SlottedPage& p, CountType i) noexcept {
         const Slot& s   = p.slots()[i];
         const U8*   key = p.base + s.off;
         return {.key_length = s.key_length, .value_length = s.value_length, .key = key, .value = key + local_bytes(s.key_length, p.key_limit)};
