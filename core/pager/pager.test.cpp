@@ -1308,93 +1308,138 @@ PAGER_TEST_CASE("group commit: a writer returns once its batch is durable while 
     co_await close_test_pager(p);
 }
 
-PAGER_TEST_CASE("group commit: a flush waits for the writers the last one answered, up to its delay", "[plexdb.pager.group_commit]") {
-    SimStorage storage;
-    os::Handle db    = sim_file(storage.disk, "db");
-    os::Handle wal_f = sim_file(storage.disk, "wal");
-    SimIo&     io    = storage.io;
-    Pager      p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64, .group_commit_wait_percent = 50}, storage.ctx);
-    auto pages = co_await gc_setup(p, 4);
+namespace {
+    // syncs and delays end when the test says so
+    struct SteppedPager {
+        SimStorage        storage;
+        Pager             pager;
+        DynamicArray<U64> pages;
+        coroutine::JobSet writers;
+    };
 
-    constexpr U64 FLUSH_US = 100;
-    io.history             = {};
-    io.holds               = [](const SimOp& op) {
-        return op.kind == SimOpKind::Sync || op.kind == SimOpKind::Delay;
-    };
-    auto syncs = [&io]() {
-        return count_issued(io, sim_ops(SimOpKind::Sync));
-    };
-    auto delays = [&io]() {
-        return count_issued(io, sim_ops(SimOpKind::Delay));
-    };
-    auto finish_flush = [&io]() -> coroutine::Task<> {
-        REQUIRE(count_in_flight(io, sim_ops(SimOpKind::Sync)) == 1);
-        io.now_us += FLUSH_US;
-        sim_finish(io, io.parked.length - 1);
-        co_await settle();
-    };
-    auto finish_delay = [&io]() -> coroutine::Task<> {
-        REQUIRE(io.parked.length == 1);
-        REQUIRE(count_in_flight(io, sim_ops(SimOpKind::Delay)) == 1);
-        sim_finish(io);
-        co_await settle();
-    };
-    coroutine::JobSet writers;
-    auto              start_two_writers = [&](U8 fill) -> coroutine::Task<> {
-        for (U64 i = 0; i < 2; i++) {
-            coroutine::spawn(writers, gc_write(&p, pages[i], fill));
+    constexpr S64 STEPPED_FLUSH_US = 100;
+
+    coroutine::Task<> open_stepped(SteppedPager* s) {
+        os::Handle db  = sim_file(s->storage.disk, "db");
+        os::Handle wal = sim_file(s->storage.disk, "wal");
+        co_await cache_test_pager(s->pager, db, wal, pager::Config{.checkpoint_interval = MAX_U64}, s->storage.ctx);
+        s->pages              = co_await gc_setup(s->pager, 4);
+        s->storage.io.history = {};
+        s->storage.io.holds   = [](const SimOp& op) {
+            return op.kind == SimOpKind::Sync || op.kind == SimOpKind::Delay;
+        };
+    }
+
+    U64 issued(const SteppedPager& s, SimOpKind kind) {
+        return count_issued(s.storage.io, sim_ops(kind));
+    }
+
+    // `count` writers commit, `after_us` from now
+    coroutine::Task<> commit_stepped(SteppedPager* s, U64 count, S64 after_us) {
+        s->storage.io.now_us += after_us;
+        for (U64 i = 0; i < count; i++) {
+            coroutine::spawn(s->writers, gc_write(&s->pager, s->pages[i], 0x01));
             co_await settle();
         }
-    };
-
-    // the second writer misses the first's flush, and the next flush waits for the first to return
-    co_await start_two_writers(0x01);
-    REQUIRE(syncs() == 1);
-    co_await finish_flush();
-    REQUIRE(writers.count == 1);
-    REQUIRE(syncs() == 1);
-    REQUIRE(delays() == 1);
-    REQUIRE(io.history.ops[io.parked[0].op].range.end == FLUSH_US / 2);
-
-    SECTION("the answered writer commits again and shares the sync") {
-        coroutine::spawn(writers, gc_write(&p, pages[2], 0x01));
-        co_await settle();
-        CHECK(syncs() == 2);
-        co_await finish_flush();
-        CHECK(writers.count == 0);
-    }
-    SECTION("the answered writer does not come back") {
-        co_await finish_delay();
-        CHECK(syncs() == 2);
-        co_await finish_flush();
-        CHECK(writers.count == 0);
-
-        // a lone writer is all the next flush expects, so it does not wait
-        coroutine::spawn(writers, gc_write(&p, pages[3], 0x01));
-        co_await settle();
-        CHECK(delays() == 1);
-        co_await finish_flush();
-        CHECK(writers.count == 0);
-
-        // one wait ran out, so the first of the next two chances to wait is skipped
-        co_await start_two_writers(0x02);
-        co_await finish_flush();
-        CHECK(delays() == 1);
-        co_await finish_flush();
-        CHECK(writers.count == 0);
-
-        co_await start_two_writers(0x03);
-        co_await finish_flush();
-        CHECK(delays() == 2);
-        co_await finish_delay();
-        co_await finish_flush();
-        CHECK(writers.count == 0);
     }
 
-    sim_release(io);
-    pager::validate(p);
-    co_await close_test_pager(p);
+    // ends the latest sync or delay, `after_us` from now
+    coroutine::Task<> end_stepped(SteppedPager* s, SimOpKind kind, S64 after_us) {
+        SimIo& io   = s->storage.io;
+        U64    last = io.parked.length - 1;
+        REQUIRE(io.history.ops[io.parked[last].op].kind == kind);
+        io.now_us += after_us;
+        sim_finish(io, last);
+        co_await settle();
+    }
+}
+
+PAGER_TEST_CASE("group commit: a flush waits for as many writers as it was worth waiting for last time", "[plexdb.pager.group_commit]") {
+    SteppedPager s;
+    co_await open_stepped(&s);
+
+    // nothing is known about the writers yet, so the first is flushed at once and the others after it
+    co_await commit_stepped(&s, 1, 10 * STEPPED_FLUSH_US);
+    co_await commit_stepped(&s, 4, 0);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(issued(s, SimOpKind::Sync) == 2);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 0);
+    REQUIRE(issued(s, SimOpKind::Delay) == 0);
+
+    // all four return soon, split over two flushes: the second waits for the one the first answered
+    co_await commit_stepped(&s, 4, 10);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 3);
+    REQUIRE(issued(s, SimOpKind::Sync) == 3);
+    REQUIRE(issued(s, SimOpKind::Delay) == 1);
+    co_await commit_stepped(&s, 1, 10);
+    REQUIRE(issued(s, SimOpKind::Sync) == 4);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 0);
+
+    // one of the four does not come back: the wait ends as long after the answer as a flush takes
+    co_await commit_stepped(&s, 3, 10);
+    REQUIRE(issued(s, SimOpKind::Sync) == 4);
+    REQUIRE(issued(s, SimOpKind::Delay) == 2);
+    const SimIo& io = s.storage.io;
+    REQUIRE(io.history.ops[io.parked[io.parked.length - 1].op].range.end == STEPPED_FLUSH_US - 10);
+    co_await end_stepped(&s, SimOpKind::Delay, STEPPED_FLUSH_US - 10);
+    REQUIRE(issued(s, SimOpKind::Sync) == 5);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 0);
+
+    // three of four returned, so two of these three are waited for
+    co_await commit_stepped(&s, 1, 10);
+    REQUIRE(issued(s, SimOpKind::Sync) == 5);
+    co_await commit_stepped(&s, 1, 0);
+    REQUIRE(issued(s, SimOpKind::Sync) == 6);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 0);
+
+    // writers that take longer than a flush to return are not waited for
+    for (S64 after_us : {STEPPED_FLUSH_US, S64(10)}) {
+        U64 syncs  = issued(s, SimOpKind::Sync);
+        U64 delays = issued(s, SimOpKind::Delay);
+        co_await commit_stepped(&s, 1, after_us);
+        CHECK(issued(s, SimOpKind::Sync) == syncs + 1);
+        CHECK(issued(s, SimOpKind::Delay) == delays);
+        co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    }
+
+    sim_release(s.storage.io);
+    co_await settle();
+    REQUIRE(s.writers.count == 0);
+    pager::validate(s.pager);
+    co_await close_test_pager(s.pager);
+}
+
+PAGER_TEST_CASE("group commit: a stalled flush does not lengthen the next wait", "[plexdb.pager.group_commit]") {
+    SteppedPager s;
+    co_await open_stepped(&s);
+    const SimIo& io = s.storage.io;
+
+    // two writers that return soon, so that a flush waits for both
+    co_await commit_stepped(&s, 1, 10 * STEPPED_FLUSH_US);
+    co_await commit_stepped(&s, 2, 0);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    co_await commit_stepped(&s, 2, 10);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    co_await commit_stepped(&s, 1, 10);
+    co_await end_stepped(&s, SimOpKind::Sync, 100 * STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 0);
+
+    U64 delays = issued(s, SimOpKind::Delay);
+    co_await commit_stepped(&s, 1, 10);
+    REQUIRE(issued(s, SimOpKind::Delay) == delays + 1);
+    CHECK(io.history.ops[io.parked[io.parked.length - 1].op].range.end == STEPPED_FLUSH_US - 10);
+
+    sim_release(s.storage.io);
+    co_await settle();
+    REQUIRE(s.writers.count == 0);
+    pager::validate(s.pager);
+    co_await close_test_pager(s.pager);
 }
 
 PAGER_TEST_CASE("a checkpoint starts once the WAL holds its limit", "[plexdb.pager.checkpoint]") {

@@ -40,7 +40,6 @@ namespace {
         bool       two_wals          = true;
         U64        checkpoint_every  = 3;
         U64        cache_pages       = 65536;
-        U64        wait_percent      = 25;
         U64        checkpoint_writes = 8;
         U64        wal_pages         = 6;
         U64        think_us          = 0;
@@ -50,9 +49,9 @@ namespace {
     AutoString8 describe(const Workload& w) {
         return fmt(
             "%llu writers of %llu transactions, %llu readers, %d WALs of %llu pages, checkpoint every %llu with %llu writes, "
-            "%llu cached pages, flush waits %llu%%, think %llu us, access %llu-%llu us, sync %llu-%llu us",
+            "%llu cached pages, think %llu us, access %llu-%llu us, sync %llu-%llu us",
             w.writers, w.txs_per_writer, w.readers, w.two_wals ? 2 : 1, w.wal_pages, w.checkpoint_every, w.checkpoint_writes,
-            w.cache_pages, w.wait_percent, w.think_us, w.latency.access.start, w.latency.access.end, w.latency.sync.start, w.latency.sync.end
+            w.cache_pages, w.think_us, w.latency.access.start, w.latency.access.end, w.latency.sync.start, w.latency.sync.end
         );
     }
 
@@ -64,7 +63,6 @@ namespace {
                        .page_size                       = PAGE_SIZE,
                        .checkpoint_interval             = w.checkpoint_every,
                        .page_cache_pages                = w.cache_pages,
-                       .group_commit_wait_percent       = w.wait_percent,
                        .wal_initial_bytes               = w.wal_pages * PAGE_SIZE,
                        .checkpoint_max_writes_in_flight = w.checkpoint_writes,
                        .checkpoint_max_write_bytes      = 2 * PAGE_SIZE,
@@ -396,10 +394,10 @@ TEST_CASE("every failure at every event leaves every answered commit", "[plexdb.
         .sync   = {.start = 50, .end = 200}
     };
     const Schedule schedules[] = {
-        {      "one WAL, one writer",                                                                 {.writers = 1, .txs_per_writer = 12, .two_wals = false}},
-        {     "two WALs, one writer",                                                                                    {.writers = 1, .txs_per_writer = 12}},
-        { "one WAL, writers overlap",                          {.writers = 3, .txs_per_writer = 4, .two_wals = false, .think_us = 20, .latency = overlapping}},
-        {"two WALs, writers overlap", {.writers = 3, .txs_per_writer = 5, .checkpoint_every = 2, .wait_percent = 100, .think_us = 20, .latency = overlapping}},
+        {      "one WAL, one writer",                                            {.writers = 1, .txs_per_writer = 12, .two_wals = false}},
+        {     "two WALs, one writer",                                                               {.writers = 1, .txs_per_writer = 12}},
+        { "one WAL, writers overlap",     {.writers = 3, .txs_per_writer = 4, .two_wals = false, .think_us = 20, .latency = overlapping}},
+        {"two WALs, writers overlap", {.writers = 3, .txs_per_writer = 5, .checkpoint_every = 2, .think_us = 20, .latency = overlapping}},
     };
     for (const Schedule& s : schedules) {
         SimDisk disk = empty_disk();
@@ -502,7 +500,6 @@ namespace {
         w.readers           = below(rng, 3);
         w.checkpoint_every  = pick(rng, {1, 2, 4, 1000});
         w.cache_pages       = pick(rng, {1, 4, 65536});
-        w.wait_percent      = pick(rng, {0, 25, 200});
         w.checkpoint_writes = pick(rng, {1, 2, 8});
         w.wal_pages         = pick(rng, {4, 12, 64});
         w.think_us          = pick(rng, {0, 10, 300});

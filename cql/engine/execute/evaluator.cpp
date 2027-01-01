@@ -366,7 +366,8 @@ namespace cql {
         Evaluated out   = visit(twi.value, [&](const auto& v) -> Evaluated {
             using T = Decay<decltype(v)>;
             if constexpr (SameAs<T, AutoString8>) {
-                return Evaluated{Literal{Null{}}}; // no statement reads a column here
+                assert_true(false, "planning rejects assignments that read a column");
+                return Evaluated{Literal{Null{}}};
             } else if constexpr (SameAs<T, TOIArithmeticOperation>) {
                 return visit(v.value, [&](const auto& arith_v) -> Evaluated {
                     using AT = Decay<decltype(arith_v)>;

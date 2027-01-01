@@ -65,10 +65,6 @@ int main(int argc, char* argv[]) {
     U64 checkpoint_wal_bytes_arg = argparse::add_option(
         arg_parser, "--checkpoint-wal-bytes", "", "Bytes of WAL that start a checkpoint", "50331648"
     );
-    U64 group_commit_wait_arg = argparse::add_option(
-        arg_parser, "--group-commit-wait-percent", "",
-        "How long a commit may wait for others to share its WAL sync, as a percentage of the last sync's time (0: never)", "25"
-    );
     U64 page_cache_pages_arg = argparse::add_option(
         arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536"
     );
@@ -215,11 +211,10 @@ int main(int argc, char* argv[]) {
 
         Pager               pager;
         const pager::Config config{
-            .checkpoint_wal_bytes      = u64_from_str(argparse::get_option(args, checkpoint_wal_bytes_arg)),
-            .checkpoint_interval       = checkpoint_interval ? *checkpoint_interval : MAX_U64,
-            .page_cache_pages          = page_cache_pages,
-            .group_commit_wait_percent = u64_from_str(argparse::get_option(args, group_commit_wait_arg)),
-            .wal_initial_bytes         = wal_initial_bytes,
+            .checkpoint_wal_bytes = u64_from_str(argparse::get_option(args, checkpoint_wal_bytes_arg)),
+            .checkpoint_interval  = checkpoint_interval ? *checkpoint_interval : MAX_U64,
+            .page_cache_pages     = page_cache_pages,
+            .wal_initial_bytes    = wal_initial_bytes,
         };
         pager::PagerOptions pager_options{
             .db     = db_file,

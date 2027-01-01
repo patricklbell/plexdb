@@ -30,8 +30,7 @@ namespace plexdb::pager {
     }
 
     static bool open_batch_full(const CommitQueue& commits, const Config& config, U64 page_size) {
-        U64 bytes = length(commits.open.pages) * page_size;
-        return commits.open.tx_count >= config.group_commit_max_batch_tx || bytes >= config.group_commit_max_batch_bytes;
+        return length(commits.open.pages) * page_size >= config.group_commit_max_batch_bytes;
     }
 
     static coroutine::Task<> expire(CommitQueue& commits, aio::FileIOContext& io, U64 microseconds, bool* expired) {
@@ -40,31 +39,51 @@ namespace plexdb::pager {
         coroutine::wake_all(commits.arrivals);
     }
 
-    static constexpr U64 MAX_WAIT_BACKOFF = 3; // doublings
+    // How many writers the last flush answered to wait for, 0 for none: as many as make the commits
+    // per unit of time highest, if they return as the group before them did and a flush takes as
+    // long as the last ones.
+    static U64 returns_to_wait_for(const CommitQueue& commits, S64 since_answer_us) {
+        const AnsweredWriters& before   = commits.answered_before;
+        U64                    returned = commits.answered.return_us.length;
+        assert_true(returned <= commits.answered.count, "more writers returned than were answered");
+        assert_true(before.return_us.length <= before.count, "more writers returned than were answered");
+        U64 target  = 0;
+        U64 best_tx = commits.open.tx_count;
+        S64 best_us = commits.flush_us;
+        for (U64 i = 0; i < before.return_us.length && before.return_us[i] < commits.flush_us; i++) {
+            U64 returns = commits.answered.count * (i + 1) / before.count;
+            U64 tx      = commits.open.tx_count + max(returns, returned) - returned;
+            S64 us      = commits.flush_us + max(before.return_us[i] - since_answer_us, S64(0));
+            if (tx * U64(best_us) > best_tx * U64(us)) {
+                target  = returns;
+                best_tx = tx;
+                best_us = us;
+            }
+        }
+        return target;
+    }
 
     // Lets writers answered by the last flush join the open batch. Flushing at once would split
     // clients that wait for each response into two groups, each waiting out the other's flush.
+    // @note never longer than a flush, all that missing them costs
     static coroutine::Task<> wait_for_returning_writers(CommitQueue& commits, const Config& config, Storage& storage) {
-        S64 left = commits.expect_until_us - storage.io->now_us();
-        if (!storage.io->delay || left <= 0 || commits.open.tx_count >= commits.expected_tx) {
+        S64 since_answer_us = storage.io->now_us() - commits.answered_us;
+        if (!storage.io->delay || since_answer_us >= commits.flush_us) {
             co_return;
         }
-        if (commits.waits_to_skip > 0) {
-            commits.waits_to_skip--;
+        U64 target = returns_to_wait_for(commits, since_answer_us);
+        if (target == 0) {
             co_return;
         }
         ZoneScopedNC("pager::batch_wait", 0xC0A040);
         bool              expired = false;
         coroutine::JobSet timer;
-        coroutine::spawn(timer, expire(commits, *storage.io, U64(left), &expired));
-        while (!expired && commits.open.tx_count < commits.expected_tx && !open_batch_full(commits, config, storage.page_size)) {
+        coroutine::spawn(timer, expire(commits, *storage.io, U64(commits.flush_us - since_answer_us), &expired));
+        assert_true(target <= commits.answered.count, "waiting for writers that were not answered");
+        while (!expired && commits.answered.return_us.length < target && !open_batch_full(commits, config, storage.page_size)) {
             co_await coroutine::wait(commits.arrivals);
         }
         coroutine::cancel_all(timer);
-
-        // the writers are too many, or too slow, to all return in time
-        commits.waits_expired = expired ? min(commits.waits_expired + 1, MAX_WAIT_BACKOFF) : 0;
-        commits.waits_to_skip = (U64(1) << commits.waits_expired) - 1;
     }
 
     static bool checkpoint_due(const CheckpointState& checkpoint, const Config& config, const Wal& wal) {
@@ -119,9 +138,13 @@ namespace plexdb::pager {
             plugin::stat(stat_commit_batch_pages, length(batch.pages));
             coroutine::wake_all(commits.durable_waiters);
 
-            S64 now                 = storage.io->now_us();
-            commits.expected_tx     = commits.open.tx_count + batch.tx_count;
-            commits.expect_until_us = now + (now - started) * S64(pager.config.group_commit_wait_percent) / 100;
+            assert_true(batch.tx_count > 0, "a flush answers someone");
+            commits.answered_before = move(commits.answered);
+            commits.answered        = AnsweredWriters{.count = batch.tx_count, .return_us = {}};
+            commits.answered_us     = storage.io->now_us();
+            S64 flush_us            = commits.answered_us - started;
+            commits.flush_us        = min(commits.last_flush_us, flush_us);
+            commits.last_flush_us   = flush_us;
 
             checkpoint.commits_since += batch.tx_count;
             plugin::stat(stat_checkpoint_lag, pager.marks.durable - pager.marks.checkpointed);
@@ -162,6 +185,9 @@ namespace plexdb::pager {
         publish(writer, pager.versions, pager.checkpoint, horizon(pager.readers, pager.marks), seq, &commits);
         commits.open.tx_count++;
         commits.open.max_seq = seq;
+        if (commits.answered.return_us.length < commits.answered.count) {
+            push_back(commits.answered.return_us, pager.storage.io->now_us() - commits.answered_us);
+        }
         coroutine::wake_all(commits.arrivals);
 
         unlock_writer(writer, pager.versions, pager.readers, pager.marks, pager.checkpoint);
