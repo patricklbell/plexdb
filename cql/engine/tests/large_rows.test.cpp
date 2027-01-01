@@ -48,3 +48,26 @@ TEST_CASE("a column added after a row was written reads as null", "[cql.engine][
     exec(d, "UPDATE ks.t SET b = 3 WHERE k = 1;");
     CHECK(select_text(d, "SELECT k, a, b FROM ks.t;") == "1, 2, 3");
 }
+
+TEST_CASE("a select reads the columns it uses, wherever it uses them", "[cql.engine][large_rows]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int, c int, s text STATIC, a int, b text, m map<int, text>, PRIMARY KEY (k, c));");
+    exec(d, "INSERT INTO ks.t (k, c, s, a, b, m) VALUES (1, 1, 's', 10, 'x', {1: 'p'});");
+    exec(d, "INSERT INTO ks.t (k, c, a, b, m) VALUES (1, 2, 20, 'y', {2: 'q'});");
+
+    CHECK(select_text(d, "SELECT a FROM ks.t WHERE k = 1 AND c = 2;") == "20");
+    CHECK(select_text(d, "SELECT m FROM ks.t WHERE k = 1 AND c = 2;") == "{2: q}");
+    CHECK(select_text(d, "SELECT s FROM ks.t WHERE k = 1 AND c = 2;") == "s");
+    CHECK(select_text(d, "SELECT k FROM ks.t WHERE k = 1 AND c = 2;") == "1");
+    CHECK(select_text(d, "SELECT c FROM ks.t WHERE k = 1 AND c = 2;") == "2");
+    CHECK(select_text(d, "SELECT a FROM ks.t WHERE b = 'y' ALLOW FILTERING;") == "20");
+    CHECK(select_text(d, "SELECT a FROM ks.t WHERE m[2] = 'q' ALLOW FILTERING;") == "20");
+    CHECK(select_text(d, "SELECT a FROM ks.t WHERE s = 's' AND c = 2 ALLOW FILTERING;") == "20");
+    CHECK(select_text(d, "SELECT a FROM ks.t WHERE c = 2 PER PARTITION LIMIT 1 ALLOW FILTERING;") == "20");
+    CHECK(select_text(d, "SELECT sum(a) FROM ks.t GROUP BY k;") == "30");
+    CHECK(select_text(d, "SELECT count(s) FROM ks.t;") == "2");
+    exec(d, "CREATE INDEX ON ks.t (b);");
+    CHECK(select_text(d, "SELECT a FROM ks.t WHERE b = 'y';") == "20");
+    CHECK(select_text(d, "SELECT k FROM ks.t WHERE b = 'y' AND a = 20 ALLOW FILTERING;") == "1");
+}

@@ -74,6 +74,8 @@ namespace cql::engine {
         EvalContext                ctx;
         SelectOutput               output;
         bool                       reads_values; // false when rows are only counted
+        DynamicArray<bool>         wanted;       // per table column; see `wanted_slots`
+        bool                       wants_static; // whether any of them is in the static blob
         U64                        limit;        // rows (or groups) this page may still return under LIMIT
         U64                        per_partition_limit;
         U64                        page_size;
@@ -92,6 +94,58 @@ namespace cql::engine {
         bool       page_full = false;
         PageCursor resume    = {};
     };
+
+    // the columns whose stored values the SELECT uses
+    static DynamicArray<bool> wanted_slots(const schema::Table& tbl, const planner::SelectPlan& plan, bool limits_partitions) {
+        DynamicArray<bool> wanted;
+        resize(wanted, tbl.cols.length);
+        auto want = [&](const DynamicArray<U64>& slots) {
+            for (U64 slot : slots) {
+                wanted[slot] = true;
+            }
+        };
+        auto want_named = [&](const ColumnName& column) {
+            if (Optional<U64> slot = schema::find_column(tbl, column.identifier)) {
+                wanted[*slot] = true;
+            }
+        };
+        for (const auto& node : plan.projection.nodes) {
+            if (type_matches_tag<planner::SelectNode::Column>(node.value)) {
+                wanted[get<planner::SelectNode::Column>(node.value).col_idx] = true;
+            } else if (type_matches_tag<planner::SelectNode::CellMeta>(node.value)) {
+                wanted[get<planner::SelectNode::CellMeta>(node.value).col_idx] = true;
+            }
+        }
+        for (const auto& predicate : plan.predicates) {
+            visit(predicate.value, [&](const auto& relation) {
+                using T = RemoveCVRef<decltype(relation)>;
+                if constexpr (SameAs<T, WhereClause::TokenRelation>) {
+                    want(tbl.partition_key_col_indices);
+                } else if constexpr (SameAs<T, WhereClause::TupleExpressionRelation>) {
+                    for (const ColumnName& column : relation.columns) {
+                        want_named(column);
+                    }
+                } else {
+                    want_named(relation.column);
+                }
+            });
+        }
+        want(plan.group_by);
+        if (limits_partitions) {
+            want(tbl.partition_key_col_indices);
+        }
+        return wanted;
+    }
+
+    // whether a clustered table's static blob holds any of `wanted`
+    static bool wants_static_blob(const schema::Table& tbl, const DynamicArray<bool>& wanted) {
+        for (U64 slot = 0; slot < wanted.length; slot++) {
+            if (wanted[slot] && (tbl.cols[slot].is_static || tbl.cols[slot].key_kind == schema::KeyKind::PartitionKey)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // @profile an output that is only a column moves its value out of the stored row, instead of
     // copying it, when no other node reads that column
@@ -483,7 +537,13 @@ namespace cql::engine {
 
     // false when the row at `at` has expired
     static coroutine::Task<bool> read_if_live(pager::ReadHandle tx, RowLocation at, const SelectPipeline& p, StoredRow& row) {
-        io::RowHeader header = p.reads_values ? co_await read_row(tx, p.table, at, p.now_unix_ms, row.row) : co_await read_row_header(tx, p.table, at);
+        io::RowHeader header;
+        if (p.reads_values) {
+            at.static_page = p.wants_static ? at.static_page : 0;
+            header         = co_await read_row(tx, p.table, at, p.now_unix_ms, row.row, false, {p.wanted.ptr, p.wanted.length});
+        } else {
+            header = co_await read_row_header(tx, p.table, at);
+        }
         co_return !io::row_is_expired(header, p.now_unix_ms);
     }
 
@@ -960,18 +1020,22 @@ namespace cql::engine {
                                      .keyspace = ks_name, .table = stmt.from.table_name, .columns = {columns.ptr, columns.length}
         });
 
-        SelectPipeline p{
-            .table               = tbl,
-            .plan                = &plan,
-            .ctx                 = ctx,
-            .output              = output,
-            .reads_values        = !counts_rows_only,
-            .limit               = state ? limit - state->returned : limit,
-            .per_partition_limit = per_partition_limit,
-            .page_size           = page_size,
-            .now_unix_ms         = S64(os::unix_ms_now()),
-            .sink                = sink,
-            .moves_value         = output == SelectOutput::Stream ? movable_outputs(plan.projection) : DynamicArray<bool>{},
+        DynamicArray<bool> wanted       = wanted_slots(*tbl, plan, per_partition_limit != MAX_U64);
+        bool               wants_static = wants_static_blob(*tbl, wanted);
+        SelectPipeline     p{
+                .table               = tbl,
+                .plan                = &plan,
+                .ctx                 = ctx,
+                .output              = output,
+                .reads_values        = !counts_rows_only,
+                .wanted              = move(wanted),
+                .wants_static        = wants_static,
+                .limit               = state ? limit - state->returned : limit,
+                .per_partition_limit = per_partition_limit,
+                .page_size           = page_size,
+                .now_unix_ms         = S64(os::unix_ms_now()),
+                .sink                = sink,
+                .moves_value         = output == SelectOutput::Stream ? movable_outputs(plan.projection) : DynamicArray<bool>{},
         };
         resize(p.moves_value, plan.projection.outputs.length);
         if (state && state->counted_partition.length > 0) {
