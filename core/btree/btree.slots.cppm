@@ -217,13 +217,19 @@ export namespace plexdb::btree {
     }
 
     template<bool VK>
-    U16 free_bytes(const SlottedLeafPage<VK>& p) noexcept {
-        return p.free_space();
+    U16 used_bytes(const SlottedLeafPage<VK>& p) noexcept {
+        // @perf O(n): bytes between live entries, as a split leaves, count as free
+        U16 used = p.slot_end;
+        for (CountType i = 0; i < p.count; i++) {
+            used += p.slots()[i].key_len + p.slots()[i].val_len;
+        }
+        return used;
     }
 
+    // @note insert() compacts when these are not contiguous, see free_space()
     template<bool VK>
-    U16 used_bytes(const SlottedLeafPage<VK>& p) noexcept {
-        return static_cast<U16>(p.page_size - p.free_space());
+    U16 free_bytes(const SlottedLeafPage<VK>& p) noexcept {
+        return static_cast<U16>(p.page_size - used_bytes(p));
     }
 
     template<bool VK>
@@ -403,13 +409,19 @@ export namespace plexdb::btree {
     }
 
     template<bool VK>
-    U16 free_bytes(const SlottedInternalPage<VK>& p) noexcept {
-        return p.free_space();
+    U16 used_bytes(const SlottedInternalPage<VK>& p) noexcept {
+        // @perf O(n): bytes between live keys, as a split leaves, count as free
+        U16 used = p.slot_end;
+        for (CountType i = 0; i < p.count; i++) {
+            used += p.slots()[i].key_len;
+        }
+        return used;
     }
 
+    // @note insert_key() compacts when these are not contiguous, see free_space()
     template<bool VK>
-    U16 used_bytes(const SlottedInternalPage<VK>& p) noexcept {
-        return static_cast<U16>(p.usable_capacity() - p.free_space());
+    U16 free_bytes(const SlottedInternalPage<VK>& p) noexcept {
+        return static_cast<U16>(p.usable_capacity() - used_bytes(p));
     }
 
     template<bool VK>

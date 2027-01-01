@@ -30,7 +30,7 @@ export namespace plexdb::btree {
         } else {
             // leaf_page for varlen KP always returns SlottedLeafPage<true,true>
             U16 needed = static_cast<U16>(sizeof(SlotEntry<true, true>) + next_key_bytes + next_val_bytes);
-            return free_bytes(page) < needed;
+            return page.free_space() < needed && free_bytes(page) < needed;
         }
     }
 
@@ -40,16 +40,8 @@ export namespace plexdb::btree {
         if constexpr (KP::is_fixed_size) {
             return page.count >= page.capacity;
         } else {
-            // @perf O(n): sums key lengths to compute compacted free space; insert_key
-            // compacts on demand so fragmented free_space() underestimates actual space.
-            const auto* slots           = page.slots();
-            U16         total_key_bytes = 0;
-            for (CountType i = 0; i < page.count; i++) {
-                total_key_bytes += slots[i].key_len;
-            }
-            U16 compacted_free = static_cast<U16>(page.usable_capacity() - total_key_bytes - page.slot_end);
-            U16 needed         = static_cast<U16>(sizeof(InternalSlotEntry) + next_key_bytes);
-            return compacted_free < needed;
+            U16 needed = static_cast<U16>(sizeof(InternalSlotEntry) + next_key_bytes);
+            return page.free_space() < needed && free_bytes(page) < needed;
         }
     }
 
@@ -119,17 +111,12 @@ export namespace plexdb::btree {
         if constexpr (KP::is_fixed_size) {
             return static_cast<CountType>((node->key_count + 1) / 2);
         } else {
-            // @perf O(n): two passes over slots to compute actual used bytes and split point
-            auto        page            = internal_page(node, node_size, kp);
-            const auto* slots           = page.slots();
-            U16         total_key_bytes = 0;
-            for (CountType i = 0; i < page.count; i++) {
-                total_key_bytes += slots[i].key_len;
-            }
-            U16       actual_used = static_cast<U16>(page.slot_end + total_key_bytes);
-            U16       half        = static_cast<U16>(actual_used / 2);
-            U16       acc         = 0;
-            CountType ret         = 0;
+            // @perf O(n): two passes over slots to compute used bytes and split point
+            auto        page  = internal_page(node, node_size, kp);
+            const auto* slots = page.slots();
+            U16         half  = static_cast<U16>(used_bytes(page) / 2);
+            U16         acc   = 0;
+            CountType   ret   = 0;
             for (CountType i = 0; i < page.count; i++) {
                 acc += static_cast<U16>(slots[i].key_len + sizeof(InternalSlotEntry));
                 if (acc >= half) {
