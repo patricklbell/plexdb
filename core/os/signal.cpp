@@ -263,8 +263,10 @@ namespace plexdb::os {
 
         static thread_local DynamicArray<epoll_event> epoll_events_scratch;
 
-        clear(epoll_events_scratch);
-        resize(epoll_events_scratch, max_out_events_count);
+        // @profile never cleared, which would initialize every entry again on each wait
+        if (epoll_events_scratch.length < max_out_events_count) {
+            resize(epoll_events_scratch, max_out_events_count);
+        }
 
         S32 n = ::epoll_wait(
             handle_to_fd(poll.handle),

@@ -5,10 +5,10 @@ export module plexdb.tcp;
 
 import plexdb.os;
 import plexdb.os.uring;
-import plexdb.aio;
 import plexdb.base;
 import plexdb.arena;
 import plexdb.coroutine;
+import plexdb.event_loop;
 import plexdb.plugin;
 import plexdb.tagged_union;
 
@@ -23,11 +23,10 @@ namespace plexdb::tcp {
 }
 
 export namespace plexdb::tcp {
-    // @note non-movable: EventConsumer holds raw pointers into state
+    // @note non-movable: callbacks point into its state
     struct TcpServer {
         os::Socket                                           socket; // once listen() succeeds
         TaggedUnion<UringListenerState, SocketListenerState> state;
-        aio::EventConsumer                                   consumer;
         Stats*                                               stats;
 
         TcpServer(const TcpServer&)            = delete;
@@ -35,16 +34,16 @@ export namespace plexdb::tcp {
         TcpServer(TcpServer&&)                 = delete;
         TcpServer& operator=(TcpServer&&)      = delete;
 
-        TcpServer(UringListenerState s, const ConnectionHandler auto* in_handler, os::Poll& poll)
+        TcpServer(UringListenerState s, const ConnectionHandler auto* in_handler, EventLoop& loop)
             : state(move(s)) {
-            consumer = create_uring_consumer(&get<UringListenerState>(state), in_handler, poll);
-            stats    = &get<UringListenerState>(state).stats;
+            attach(&get<UringListenerState>(state), in_handler, loop);
+            stats = &get<UringListenerState>(state).stats;
         }
 
-        TcpServer(SocketListenerState s, const ConnectionHandler auto* in_handler, os::Poll& poll)
+        TcpServer(SocketListenerState s, const ConnectionHandler auto* in_handler, EventLoop& loop)
             : state(move(s)) {
-            consumer = create_socket_consumer(&get<SocketListenerState>(state), in_handler, poll);
-            stats    = &get<SocketListenerState>(state).stats;
+            attach(&get<SocketListenerState>(state), in_handler, loop);
+            stats = &get<SocketListenerState>(state).stats;
         }
     };
 
@@ -59,7 +58,7 @@ export namespace plexdb::tcp {
     // @note relies on copy elision
     TcpServer create_tcp_server(
         const ConnectionHandler auto* in_handler,
-        os::Poll&                     poll,
+        EventLoop&                    loop,
         bool                          try_uring        = true,
         uring::IOBudgetOverride       network_override = {}
     ) {
@@ -68,16 +67,13 @@ export namespace plexdb::tcp {
             if (budget.buffer_count > 0 && budget.buffer_size > 0) {
                 uring::Ring ring{os::zero_handle(), budget.queue_depth, budget.buffer_size, budget.buffer_count, uring::RingBuffers::Provided};
                 if (ring && !os::is_zero_handle(ring.event_fd)) {
-                    return TcpServer{UringListenerState{move(ring)}, in_handler, poll};
+                    return TcpServer{UringListenerState{move(ring)}, in_handler, loop};
                 }
             }
         }
 
         plugin::message(producer, plugin::Level::Warn, "io_uring not available, falling back to async sockets");
-        return TcpServer{
-            SocketListenerState{&poll},
-            in_handler, poll
-        };
+        return TcpServer{SocketListenerState{}, in_handler, loop};
     }
 }
 

@@ -2,7 +2,6 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-import plexdb.aio;
 import plexdb.base;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
@@ -17,7 +16,7 @@ using namespace cql::test;
 
 namespace {
     bool authenticate(Database& d, String8 role, String8 password) {
-        return aio::run(g_test_poll, engine::authenticate(d.database, role, password), g_test_sync_consumer, d.worker.consumer);
+        return run_test_task(engine::authenticate(d.database, role, password));
     }
 
     // a superuser `admin`, a keyspace `ks` with table `t`, and a login role `alice` with no

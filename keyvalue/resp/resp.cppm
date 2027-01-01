@@ -5,7 +5,7 @@ export module keyvalue.resp;
 
 import plexdb.base;
 import plexdb.os;
-import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.tcp;
 import plexdb.coroutine;
 import plexdb.dynamic.containers;
@@ -22,13 +22,13 @@ export namespace keyvalue::resp {
     concept OnReady = requires(F f) { f(); };
 
     Optional<String8> run(
-        os::IPv4Address     address,
-        U16                 port,
-        Engine auto&        engine,
-        const OnReady auto& on_ready_callback,
-        bool                use_uring,
-        aio::Interrupt&     interrupt,
-        os::Poll&           io_poll
+        os::IPv4Address        address,
+        U16                    port,
+        Engine auto&           engine,
+        const OnReady auto&    on_ready_callback,
+        bool                   use_uring,
+        event_loop::Interrupt& interrupt,
+        EventLoop&             loop
     ) {
         S64 active_connections = 0;
 
@@ -83,17 +83,17 @@ export namespace keyvalue::resp {
             }
         };
 
-        auto tcp_server = tcp::create_tcp_server(&connection_handler, io_poll, use_uring);
+        auto tcp_server = tcp::create_tcp_server(&connection_handler, loop, use_uring);
         auto serve      = [&]() -> coroutine::Task<Optional<String8>> {
             auto error = tcp::listen(tcp_server, address, port);
             if (!error) {
                 log::db_connection_max(128);
                 on_ready_callback();
-                co_await aio::wait(interrupt);
+                co_await event_loop::wait(interrupt);
                 co_await tcp::close(tcp_server);
             }
             co_return error;
         };
-        return aio::run(io_poll, serve(), interrupt.consumer, tcp_server.consumer);
+        return event_loop::run(loop, serve());
     }
 }

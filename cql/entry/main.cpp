@@ -17,6 +17,7 @@ import plexdb.argparse;
 import plexdb.threads;
 import plexdb.arena;
 import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.thread_worker;
 import plexdb.dynamic.tagged_union;
 import plexdb.expected;
@@ -49,11 +50,11 @@ struct Options {
 };
 
 // the options, or the code to exit with after printing help or an error
-static Expected<Options, int>                       parse_options(int argc, char* argv[]);
-static void                                         assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number);
-static void                                         crash_handler(int signal_number);
-static void                                         signal_handler(int);
-static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, bool sync_io, uring::IOBudgetOverride file_budget_override = {});
+static Expected<Options, int> parse_options(int argc, char* argv[]);
+static void                   assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number);
+static void                   crash_handler(int signal_number);
+static void                   signal_handler(int);
+static aio::FileIOContext     create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, EventLoop& loop, bool sync_io, uring::IOBudgetOverride file_budget_override = {});
 
 int main(int argc, char* argv[]) {
     plexdb::threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
@@ -95,12 +96,12 @@ int main(int argc, char* argv[]) {
         println("TLS enabled");
     }
 
-    int      exit_code = 0;
-    os::Poll io_poll{};
+    int       exit_code = 0;
+    EventLoop loop;
     {
         threads::Scope                           scratch = threads::scratch();
         TaggedUnion<uring::Ring, os::AIOContext> file_io_resource;
-        auto [file_io_ctx, file_io_consumer] = create_file_io_context(file_io_resource, *scratch.arena, io_poll, options->sync_io, options->file_budget);
+        aio::FileIOContext                       file_io_ctx = create_file_io_context(file_io_resource, *scratch.arena, loop, options->sync_io, options->file_budget);
 
         os::File db_file{os::file_open(options->db_path)};
         if (!db_file) {
@@ -137,7 +138,7 @@ int main(int argc, char* argv[]) {
             .wal    = {wal1, wal2},
             .config = options->pager,
         };
-        ThreadWorker     worker{io_poll};
+        ThreadWorker     worker{loop};
         engine::Database database{
             .pager   = &pager,
             .schemas = {},
@@ -157,15 +158,15 @@ int main(int argc, char* argv[]) {
             co_await native::create_login_roles(database, server_config);
             co_await pager::wait_idle(pager);
         };
-        aio::run(io_poll, open_database(), file_io_consumer);
+        event_loop::run(loop, open_database());
 
         native::SchemaChangeSubscribers subscribers;
         native::RequestTasks            requests;
         auto                            handle_connection = [&](const tcp::Request& req) {
             return native::handle_connection(database, prepared_statements, server_config, subscribers, requests, req);
         };
-        auto           tcp_server = tcp::create_tcp_server(&handle_connection, io_poll, options->use_uring, options->network_budget);
-        aio::Interrupt interrupt{g_signal_notifier, io_poll};
+        auto                  tcp_server = tcp::create_tcp_server(&handle_connection, loop, options->use_uring, options->network_budget);
+        event_loop::Interrupt interrupt{loop, g_signal_notifier};
 
         auto serve = [&]() -> coroutine::Task<> {
             if (auto error = tcp::listen(tcp_server, options->listen_address, options->port)) {
@@ -173,13 +174,13 @@ int main(int argc, char* argv[]) {
                 exit_code = 1;
             } else {
                 println("listening on port ", to_str(options->port));
-                co_await aio::wait(interrupt);
+                co_await event_loop::wait(interrupt);
                 co_await tcp::close(tcp_server);
                 co_await coroutine::join(requests);
             }
             co_await pager::close(pager);
         };
-        aio::run(io_poll, serve(), file_io_consumer, worker.consumer, tcp_server.consumer, interrupt.consumer);
+        event_loop::run(loop, serve());
 
         os::file_delete(pid_file_path);
     }
@@ -333,10 +334,10 @@ static void signal_handler(int) {
     os::signal_notify_safe(g_signal_notifier);
 }
 
-static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, bool sync_io, uring::IOBudgetOverride file_budget_override) {
+static aio::FileIOContext create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, EventLoop& loop, bool sync_io, uring::IOBudgetOverride file_budget_override) {
     if (sync_io) {
         println("file I/O: synchronous");
-        return {aio::create_sync_file_io_context(), aio::EventConsumer{}};
+        return aio::create_sync_file_io_context();
     }
 
     if (uring::get_ring_settings().available) {
@@ -347,7 +348,7 @@ static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(Tagge
             if (ring && !os::is_zero_handle(ring.event_fd)) {
                 resource = plexdb::move(ring);
                 println("file I/O: io_uring, ", to_str(budget.buffer_count), " buffers of ", to_str(budget.buffer_size), " bytes");
-                return aio::create_uring_async_file_io_context(&get<uring::Ring>(resource), arena, poll);
+                return aio::create_uring_async_file_io_context(&get<uring::Ring>(resource), arena, loop);
             }
         }
     }
@@ -358,13 +359,10 @@ static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(Tagge
         if (aio_ctx) {
             resource = plexdb::move(aio_ctx);
             println("file I/O: linux aio");
-            return aio::create_aio_async_file_io_context(&get<os::AIOContext>(resource), arena, poll);
+            return aio::create_aio_async_file_io_context(&get<os::AIOContext>(resource), arena, loop);
         }
     }
 
     println("file I/O: synchronous, no asynchronous backend is available");
-    return {
-        aio::create_sync_file_io_context(),
-        aio::EventConsumer{}
-    };
+    return aio::create_sync_file_io_context();
 }

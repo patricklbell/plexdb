@@ -5,6 +5,7 @@ export module plexdb.test.io_backends;
 
 import plexdb.base;
 import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.coroutine;
 import plexdb.os;
 import plexdb.test.sim_io;
@@ -26,8 +27,7 @@ export {
 
     struct IoRunner {
         aio::FileIOContext ctx;
-        aio::EventConsumer consumer{};
-        os::Poll*          poll = nullptr;
+        EventLoop*         loop = nullptr;
         SimStorage*        sim  = nullptr; // IoBackend::Sim only
     };
 
@@ -41,6 +41,6 @@ export {
         if (runner.sim) {
             return sim_run(runner.sim->io, move(task));
         }
-        return aio::run(*runner.poll, move(task), runner.consumer);
+        return event_loop::run(*runner.loop, move(task));
     }
 }

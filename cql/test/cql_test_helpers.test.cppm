@@ -5,7 +5,7 @@ export module cql.test_helpers;
 
 import plexdb.base;
 import plexdb.os;
-import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.thread_worker;
 import plexdb.tcp;
 import plexdb.threads;
@@ -179,27 +179,27 @@ export namespace cql::test {
     // serves until the interrupt fires, and leaves the pager open
     void serve(
         engine::Database& database, prepared::PreparedCache& cache, U16 port, const native::ServerConfig& config,
-        const auto& on_ready, aio::Interrupt& interrupt, os::Poll& poll
+        const auto& on_ready, event_loop::Interrupt& interrupt, EventLoop& loop
     ) {
         native::SchemaChangeSubscribers subscribers;
         native::RequestTasks            requests;
         auto                            handle_connection = [&](const tcp::Request& req) {
             return native::handle_connection(database, cache, config, subscribers, requests, req);
         };
-        auto         tcp_server = tcp::create_tcp_server(&handle_connection, poll, false);
-        ThreadWorker worker{poll};
+        auto         tcp_server = tcp::create_tcp_server(&handle_connection, loop, false);
+        ThreadWorker worker{loop};
         database.worker = &worker;
         auto run        = [&]() -> coroutine::Task<> {
             co_await native::create_login_roles(database, config);
             auto error = tcp::listen(tcp_server, os::IPV4_LOOPBACK, port);
             assert_true_always(!error, "the test server cannot listen");
             on_ready();
-            co_await aio::wait(interrupt);
+            co_await event_loop::wait(interrupt);
             co_await tcp::close(tcp_server);
             co_await coroutine::join(requests);
             co_await pager::wait_idle(*database.pager);
         };
-        aio::run(poll, run(), g_test_sync_consumer, worker.consumer, tcp_server.consumer, interrupt.consumer);
+        event_loop::run(loop, run());
         database.worker = nullptr;
     }
 
@@ -208,14 +208,14 @@ export namespace cql::test {
     void run_native_server(ServerFixture& f, ClientFn&& client_fn) {
         run_server_test("cql-test-client", [&](Notifier& interrupt) {
                 Socket client = client_connect(f.port);
-                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { serve(f.database, f.cache, f.port, {}, on_ready, server_interrupt, poll); });
+                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& loop) { serve(f.database, f.cache, f.port, {}, on_ready, server_interrupt, loop); });
     }
 
     // Fixture variant with a server configuration (e.g. authentication). The client lambda
     // receives the port so it can open extra connections.
     template<typename ClientFn>
     void run_native_server_with_config(ServerFixture& f, const native::ServerConfig& config, ClientFn&& client_fn) {
-        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { serve(f.database, f.cache, f.port, config, on_ready, server_interrupt, poll); });
+        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& loop) { serve(f.database, f.cache, f.port, config, on_ready, server_interrupt, loop); });
     }
 
     // Variant for multi-session / WAL / crash tests where the caller manages
@@ -224,7 +224,7 @@ export namespace cql::test {
     void run_native_server(engine::Database& database, prepared::PreparedCache& cache, U16 port, ClientFn&& client_fn) {
         run_server_test("cql-test-client", [&](Notifier& interrupt) {
                 Socket client = client_connect(port);
-                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { serve(database, cache, port, {}, on_ready, server_interrupt, poll); });
+                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& loop) { serve(database, cache, port, {}, on_ready, server_interrupt, loop); });
     }
 
     // Handshake variants (perform STARTUP before handing socket to client_fn).

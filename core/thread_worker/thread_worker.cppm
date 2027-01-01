@@ -4,10 +4,10 @@ module;
 
 export module plexdb.thread_worker;
 
-import plexdb.aio;
 import plexdb.base;
 import plexdb.coroutine;
 import plexdb.dynamic.containers;
+import plexdb.event_loop;
 import plexdb.os;
 import plexdb.threads;
 
@@ -18,11 +18,11 @@ export namespace plexdb {
 }
 
 namespace plexdb::thread_worker {
-    // @note lives in the frame of the coroutine that waits for it
+    // a function given to the worker, @note lives in the frame of the coroutine that waits for it
     struct Work {
-        void (*run)(Work*) = nullptr; // on the thread
+        void (*run)(Work*) = nullptr; // called on the worker's thread
         coroutine::WaitQueue finished;
-        bool                 returned = false; // the thread no longer uses it
+        bool                 returned = false; // run() has returned, so the thread no longer uses this
     };
 
     template<typename Fn>
@@ -39,43 +39,35 @@ namespace plexdb::thread_worker {
         }
     };
 
-    void submit(ThreadWorker& worker, Work* work);
-    // joins the thread if it may still use `work`, @note the worker then runs nothing more
-    void withdraw(ThreadWorker& worker, Work* work);
-
+    // Hands `work` to the worker, and takes it back when destroyed. Work the thread may still be
+    // using can only be taken back by stopping the worker for good
     struct Submitted {
         ThreadWorker& worker;
         Work*         work;
 
-        Submitted(ThreadWorker& in_worker, Work* in_work)
-            : worker(in_worker)
-            , work(in_work) {
-            submit(worker, work);
-        }
+        Submitted(ThreadWorker& worker, Work* work);
         Submitted(const Submitted&)            = delete;
         Submitted& operator=(const Submitted&) = delete;
-        ~Submitted() {
-            withdraw(worker, work);
-        }
+        ~Submitted();
     };
 }
 
 export namespace plexdb {
     // Runs functions one at a time, in the order given, on a thread of its own: for work that would
     // hold up the event loop.
-    // @note non-movable: the thread and the consumer point at it. No coroutine may be waiting for
-    // it when it is destroyed
+    // @note non-movable: its thread and source point at it. No coroutine may still wait for it when
+    // it is destroyed
     struct ThreadWorker {
-        os::Notifier                       finished_some;
-        os::Handle                         mutex; // guards the next three
-        DynamicArray<thread_worker::Work*> queued;
-        DynamicArray<thread_worker::Work*> finished;
+        os::Handle                         mutex;    // held to use queued, finished and stopping
+        DynamicArray<thread_worker::Work*> queued;   // not yet run
+        DynamicArray<thread_worker::Work*> finished; // run, their coroutines not yet woken
         bool                               stopping = false;
-        threads::Semaphore                 available;
-        aio::EventConsumer                 consumer; // for the event loop its callers run on
+        threads::Semaphore                 available;     // signalled once for each queued, and to stop
+        os::Notifier                       finished_some; // signalled after adding to finished
+        EventSource                        source;
         threads::Thread                    thread;
 
-        explicit ThreadWorker(os::Poll& poll);
+        explicit ThreadWorker(EventLoop& loop);
         ~ThreadWorker();
         ThreadWorker(const ThreadWorker&)            = delete;
         ThreadWorker& operator=(const ThreadWorker&) = delete;

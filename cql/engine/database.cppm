@@ -40,7 +40,7 @@ export namespace cql::engine {
         Versions<auth::Principals> roles;
         LocalNode                  node;
         RecentTraces               traces;
-        ThreadWorker*              worker = nullptr; // hashes passwords
+        ThreadWorker*              worker = nullptr; // hashes passwords, too slow to do on the event loop
     };
 
     // Makes `next` the schema new requests pin, under the version number after the current one's.

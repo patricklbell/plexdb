@@ -8,6 +8,7 @@ module plexdb.aio;
 import plexdb.base;
 import plexdb.os;
 import plexdb.coroutine;
+import plexdb.event_loop;
 import plexdb.arena;
 import plexdb.threads;
 import plexdb.os.uring;
@@ -15,11 +16,12 @@ import plexdb.tagged_union;
 import plexdb.dynamic.containers;
 
 namespace plexdb::aio {
-    FileIOContext::FileIOContext(FileReadFunctor read, FileWriteFunctor write, FileSyncFunctor sync, WakeAfterFunctor wake_after)
+    FileIOContext::FileIOContext(FileReadFunctor read, FileWriteFunctor write, FileSyncFunctor sync, WakeAfterFunctor wake_after, EventSource source)
         : read(plexdb::move(read))
         , write(plexdb::move(write))
         , sync(plexdb::move(sync))
-        , wake_after(plexdb::move(wake_after)) {
+        , wake_after(plexdb::move(wake_after))
+        , source(plexdb::move(source)) {
     }
 
     coroutine::Task<> file_read(FileIOContext& ctx, os::Handle file, Rng1U64 rng, void* dst) {
@@ -42,7 +44,7 @@ namespace plexdb::aio {
         co_await ctx.sync(file);
     }
 
-    Pair<FileIOContext, EventConsumer> create_aio_async_file_io_context(os::AIOContext* aio_ctx, arena::Arena& arena, os::Poll& poll) {
+    FileIOContext create_aio_async_file_io_context(os::AIOContext* aio_ctx, arena::Arena& arena, EventLoop& loop) {
         assert_true(aio_ctx && static_cast<bool>(*aio_ctx), "invalid os aio ctx, cannot create async io file io interface");
 
         struct State {
@@ -55,8 +57,6 @@ namespace plexdb::aio {
         auto* completed  = default_construct_placement_array(arena::push_array_no_zero<coroutine::WaitQueue>(arena, max_events), max_events);
         auto* slots      = arena::push_array_no_zero<U64>(arena, max_events);
         auto* state      = new (arena::push_array_no_zero<State>(arena, 1)) State{aio_ctx, completed};
-
-        os::poll_unblock_on(poll, aio_ctx->notifier);
 
         auto read_fn = FileReadFunctor{[state](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
             U64 slot;
@@ -82,12 +82,8 @@ namespace plexdb::aio {
             co_await coroutine::wait(state->completed[slot]);
         }};
 
-        EventConsumer consumer{
-            .max_events = max_events,
-            .on_unblock = OnUnblockFunctor{[state, slots](const TArrayView<os::PollEvent>& events) {
-                if (!has_event_for(events, state->aio_ctx->notifier)) {
-                    return;
-                }
+        EventSource source{
+            loop, event_loop::OnEventFunctor{[state, slots](const os::PollEvent&) {
                 os::aio_notifier_drain(state->aio_ctx->notifier);
 
                 U32 n = os::aio_collect_completions(*state->aio_ctx, slots, state->aio_ctx->max_ops);
@@ -98,10 +94,8 @@ namespace plexdb::aio {
             }}
         };
 
-        return {
-            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), WakeAfterFunctor{}},
-            plexdb::move(consumer)
-        };
+        event_loop::watch(source, aio_ctx->notifier);
+        return FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), WakeAfterFunctor{}, plexdb::move(source)};
     }
 
     struct Chunk {
@@ -127,7 +121,7 @@ namespace plexdb::aio {
         co_await coroutine::when_all(TArrayView<Chunk>{chunks.ptr, chunks.length}, one);
     }
 
-    Pair<FileIOContext, EventConsumer> create_uring_async_file_io_context(uring::Ring* ring, arena::Arena& arena, os::Poll& poll) {
+    FileIOContext create_uring_async_file_io_context(uring::Ring* ring, arena::Arena& arena, EventLoop& loop) {
         assert_true(ring && static_cast<bool>(*ring) && !os::is_zero_handle(ring->event_fd), "invalid ring for async file io context");
 
         static constexpr U32 MAX_SYNC_SLOTS = 64;
@@ -205,8 +199,6 @@ namespace plexdb::aio {
             }
         };
 
-        os::poll_unblock_on(poll, ring->event_fd);
-
         U32 buf_count = ring->buffer_count;
         U64 buf_size  = ring->buffer_size;
 
@@ -274,12 +266,8 @@ namespace plexdb::aio {
             }
         }};
 
-        EventConsumer consumer{
-            .max_events = U64(buf_count) + MAX_SYNC_SLOTS,
-            .on_unblock = OnUnblockFunctor{[state](const TArrayView<os::PollEvent>& events) {
-                if (!has_event_for(events, state->ring->event_fd)) {
-                    return;
-                }
+        EventSource source{
+            loop, event_loop::OnEventFunctor{[state](const os::PollEvent&) {
                 ZoneScopedN("loop::file_cqes");
                 bool has_new_events = uring::ring_drain_event_fd(*state->ring);
                 if (!has_new_events) {
@@ -318,16 +306,14 @@ namespace plexdb::aio {
                     });
                 }
             }},
-            .on_block   = OnBlockFunctor{[state]() {
+            event_loop::BeforeWaitFunctor{[state]() {
                 ZoneScopedN("loop::file_submit");
                 uring::sqe_submit_non_blocking(*state->ring);
             }}
         };
 
-        return {
-            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), plexdb::move(wake_after_fn)},
-            plexdb::move(consumer)
-        };
+        event_loop::watch(source, ring->event_fd);
+        return FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), plexdb::move(wake_after_fn), plexdb::move(source)};
     }
 
     FileIOContext create_sync_file_io_context() {
@@ -346,33 +332,5 @@ namespace plexdb::aio {
             }},
             WakeAfterFunctor{},
         };
-    }
-
-    bool has_event_for(const TArrayView<os::PollEvent>& events, os::Handle handle) {
-        for (const auto& ev : events) {
-            if (ev.handle == handle) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    Interrupt::Interrupt(os::Notifier& notifier, os::Poll& poll) {
-        os::poll_unblock_on(poll, notifier);
-        consumer = EventConsumer{
-            .max_events = 1,
-            .on_unblock = OnUnblockFunctor{[this, &notifier](const TArrayView<os::PollEvent>& events) {
-                if (!has_event_for(events, notifier.read)) {
-                    return;
-                }
-                os::drain_notifier(notifier);
-                fired = true;
-                coroutine::wake_all(waiters);
-            }}
-        };
-    }
-
-    coroutine::Task<> wait(Interrupt& interrupt) {
-        return coroutine::wait(interrupt.waiters, [&interrupt] { return interrupt.fired; });
     }
 }

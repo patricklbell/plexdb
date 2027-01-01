@@ -7,7 +7,6 @@
 import plexdb.base;
 import plexdb.os;
 import plexdb.threads;
-import plexdb.aio;
 import plexdb.test.server_helpers;
 
 import keyvalue.engine;
@@ -128,8 +127,8 @@ namespace {
         run_server_test(
             "resp-client",
             forward<ClientFn>(client_fn),
-            [&](auto on_ready, auto& signal_consumer, auto& poll) {
-                resp::run(os::IPV4_LOOPBACK, port, eng, on_ready, false, signal_consumer, poll);
+            [&](auto on_ready, auto& signal_consumer, auto& loop) {
+                resp::run(os::IPV4_LOOPBACK, port, eng, on_ready, false, signal_consumer, loop);
             }
         );
     }

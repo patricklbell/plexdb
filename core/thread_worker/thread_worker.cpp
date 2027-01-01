@@ -67,16 +67,9 @@ namespace plexdb::thread_worker {
         }
     }
 
-    void withdraw(ThreadWorker& worker, Work* work) {
-        if (work->returned) {
-            return;
-        }
-        stop(worker);
-        remove_value(worker.queued, work);
-        remove_value(worker.finished, work);
-    }
-
-    void submit(ThreadWorker& worker, Work* work) {
+    Submitted::Submitted(ThreadWorker& in_worker, Work* in_work)
+        : worker(in_worker)
+        , work(in_work) {
         {
             Lock lock{worker.mutex};
             assert_true_always(!worker.stopping, "work given to a worker that has stopped");
@@ -84,21 +77,25 @@ namespace plexdb::thread_worker {
         }
         worker.available.signal();
     }
+
+    Submitted::~Submitted() {
+        if (work->returned) {
+            return;
+        }
+        stop(worker);
+        remove_value(worker.queued, work);
+        remove_value(worker.finished, work);
+    }
 }
 
 namespace plexdb {
-    ThreadWorker::ThreadWorker(os::Poll& poll)
-        : mutex(os::mutex_open()) {
-        os::poll_unblock_on(poll, finished_some);
-        consumer = aio::EventConsumer{
-            .max_events = 1,
-            .on_unblock = aio::OnUnblockFunctor{[this](const TArrayView<os::PollEvent>& events) {
-                if (aio::has_event_for(events, finished_some.read)) {
-                    os::drain_notifier(finished_some);
-                    thread_worker::complete_finished(*this);
-                }
-            }}
-        };
+    ThreadWorker::ThreadWorker(EventLoop& loop)
+        : mutex(os::mutex_open())
+        , source(loop, event_loop::OnEventFunctor{[this](const os::PollEvent&) {
+                     os::drain_notifier(finished_some);
+                     thread_worker::complete_finished(*this);
+                 }}) {
+        event_loop::watch(source, finished_some.read);
         thread = threads::launch("worker", [this]() { thread_worker::run_queued(*this); });
     }
 

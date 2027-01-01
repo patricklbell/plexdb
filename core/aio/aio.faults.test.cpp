@@ -8,6 +8,7 @@ import plexdb.os;
 import plexdb.threads;
 import plexdb.arena;
 import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.test.io_backends;
@@ -172,20 +173,16 @@ namespace {
         threads::Context thread_ctx{};
         threads::equip(&thread_ctx);
         threads::Scope scratch = threads::scratch();
-        os::Poll       poll{};
+        EventLoop      loop;
         os::File       file{os::file_tmp()};
         os::AIOContext aio_ctx{8, os::aio_notifier_create()};
         if (!aio_ctx || !refuse(call, error)) {
             return;
         }
-        out.ran              = true;
-        auto [ctx, consumer] = aio::create_aio_async_file_io_context(&aio_ctx, *scratch.arena, poll);
-        if (backend == IoBackend::Sync) {
-            ctx      = aio::create_sync_file_io_context();
-            consumer = {};
-        }
+        out.ran  = true;
+        auto ctx = backend == IoBackend::Sync ? aio::create_sync_file_io_context() : aio::create_aio_async_file_io_context(&aio_ctx, *scratch.arena, loop);
         try {
-            aio::run(poll, aio::file_sync(ctx, file), consumer);
+            event_loop::run(loop, aio::file_sync(ctx, file));
         } catch (const AssertFailed& failed) {
             out.reason = AutoString8(failed.message);
         }

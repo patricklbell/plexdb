@@ -8,7 +8,7 @@ import plexdb.debug;
 import plexdb.expected;
 import plexdb.net.ipv4;
 import plexdb.os;
-import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.argparse;
 import plexdb.tagged_union;
 import plexdb.threads;
@@ -52,15 +52,15 @@ int main(int argc, char* argv[]) {
         return options.error();
     }
 
-    os::Poll io_poll{};
-    auto     on_ready = [&options]() {
+    EventLoop loop;
+    auto      on_ready = [&options]() {
         println("listening on port ", to_str(options->port), " (RESP)");
     };
-    aio::Interrupt interrupt{g_signal_notifier, io_poll};
+    event_loop::Interrupt interrupt{loop, g_signal_notifier};
 
     if (options->in_memory) {
         engine::InMemoryEngine engine{};
-        Optional<String8>      err = resp::run(options->listen_address, options->port, engine, on_ready, options->use_uring, interrupt, io_poll);
+        Optional<String8>      err = resp::run(options->listen_address, options->port, engine, on_ready, options->use_uring, interrupt, loop);
         if (err) {
             println(*err);
             return 1;

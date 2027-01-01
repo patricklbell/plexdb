@@ -5,7 +5,6 @@ module;
 
 module cql.test.engine_helpers;
 
-import plexdb.aio;
 import plexdb.coroutine;
 import plexdb.pager.types;
 import plexdb.test.pager_helpers;
@@ -107,7 +106,7 @@ namespace cql::test {
     }
 
     engine::ExecutionResult run(Database& d, String8 cql, engine::RowSink sink, String8 user) {
-        return aio::run(g_test_poll, execute(d.database, cql, sink, {.timestamp_us = {}, .user = user.length > 0 ? Optional<String8>{user} : Optional<String8>{}, .page = {}}), g_test_sync_consumer, d.worker.consumer);
+        return run_test_task(execute(d.database, cql, sink, {.timestamp_us = {}, .user = user.length > 0 ? Optional<String8>{user} : Optional<String8>{}, .page = {}}));
     }
 
     engine::ExecutionResult run_prepared(Database& d, const prepared::PreparedStatement& prepared, const DynamicArray<Term>& values, engine::RowSink sink) {

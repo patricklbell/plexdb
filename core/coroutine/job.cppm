@@ -23,7 +23,7 @@ namespace plexdb::coroutine::detail {
     struct JobFrame {
         struct promise_type {
             JobSet*       set   = nullptr;
-            promise_type* older = nullptr; // in `set`
+            promise_type* older = nullptr; // neighbours in the set's list of running jobs
             promise_type* newer = nullptr;
             Waiter        start;
 #ifdef PLEXDB_EXCEPTIONS

@@ -8,6 +8,7 @@ import plexdb.os.uring;
 import plexdb.base;
 import plexdb.arena;
 import plexdb.coroutine;
+import plexdb.event_loop;
 import plexdb.tcp.types;
 
 namespace plexdb::tcp {
@@ -37,7 +38,7 @@ namespace plexdb::tcp {
 
     void close_connection(SocketListenerState& s, Connection& conn) {
         os::Handle client = conn.client;
-        os::poll_dont_unblock_on(*s.poll, client);
+        event_loop::unwatch(s.source, client);
         os::socket_close(client);
         s.stats.active_connections--;
         mark_closed(conn, s.closed, client);
@@ -63,7 +64,7 @@ namespace plexdb::tcp {
     void start_accepting(SocketListenerState& s, os::Handle socket) {
         s.socket = socket;
         os::socket_set_option(socket, os::SocketOption::NonBlocking, true);
-        os::poll_unblock_on(*s.poll, socket, SocketListenerState::LISTEN_EVENTS);
+        event_loop::watch(s.source, socket);
     }
 
     // @note the kernel may still read a pending send's bytes: its completion wakes the sender

@@ -6,6 +6,7 @@
 #include <string>
 
 import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.thread_worker;
 import plexdb.base;
 import plexdb.coroutine;
@@ -35,10 +36,10 @@ namespace {
 }
 
 TEST_CASE("a worker runs functions in order and returns their results", "[plexdb.thread_worker]") {
-    os::Poll          poll{};
-    ThreadWorker      worker{poll};
+    EventLoop         loop;
+    ThreadWorker      worker{loop};
     DynamicArray<U64> squares;
-    aio::run(poll, square_all(&worker, squares), worker.consumer);
+    event_loop::run(loop, square_all(&worker, squares));
     REQUIRE(squares.length == 50);
     for (U64 i = 0; i < squares.length; i++) {
         CHECK(squares[i] == i * i);
@@ -46,8 +47,8 @@ TEST_CASE("a worker runs functions in order and returns their results", "[plexdb
 }
 
 TEST_CASE("an exception waits for what the worker is running and drops what is queued", "[plexdb.thread_worker]") {
-    os::Poll           poll{};
-    ThreadWorker       worker{poll};
+    EventLoop          loop;
+    ThreadWorker       worker{loop};
     threads::Semaphore running{0};
     std::atomic<U64>   ran    = 0;
     auto               slowly = [&]() -> coroutine::Task<> {
@@ -65,13 +66,13 @@ TEST_CASE("an exception waits for what the worker is running and drops what is q
         running.wait();
         throw std::runtime_error("stop");
     };
-    CHECK_THROWS_AS(aio::run(poll, fails(), worker.consumer), std::runtime_error);
+    CHECK_THROWS_AS(event_loop::run(loop, fails()), std::runtime_error);
     CHECK(ran == 1);
 }
 
 TEST_CASE("work queued on a worker that stops fails, and so does work given to it later", "[plexdb.thread_worker]") {
-    os::Poll           poll{};
-    ThreadWorker       worker{poll};
+    EventLoop          loop;
+    ThreadWorker       worker{loop};
     threads::Semaphore running{0};
     auto               blocks = [&]() -> coroutine::Task<> {
         co_await thread_worker::run_on(worker, [&] {
@@ -114,7 +115,7 @@ TEST_CASE("work queued on a worker that stops fails, and so does work given to i
     {
         ThrowingAsserts throwing;
         try {
-            aio::run(poll, body(later), worker.consumer);
+            event_loop::run(loop, body(later));
         } catch (const AssertFailed& failed) {
             reason = failed.message;
         }

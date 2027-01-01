@@ -13,7 +13,6 @@ import plexdb.base;
 import plexdb.coroutine;
 import plexdb.dynamic.containers;
 import plexdb.expected;
-import plexdb.aio;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.support.openssl.tls;

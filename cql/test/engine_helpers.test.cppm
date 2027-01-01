@@ -40,7 +40,7 @@ export namespace cql::test {
         os::Handle       db  = sim_file(storage.disk, "db");
         os::Handle       wal = sim_file(storage.disk, "wal");
         Pager            pager;
-        ThreadWorker     worker{g_test_poll};
+        ThreadWorker     worker{g_test_loop};
         engine::Database database = {};
 
         explicit Database(const pager::Config& config = TEST_PAGER_CONFIG);

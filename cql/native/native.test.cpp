@@ -13,7 +13,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.test.pager_helpers;
-import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.test.server_helpers;
 import plexdb.dynamic.containers;
 
@@ -868,10 +868,10 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
         prepared::PreparedCache cache;
         run_test_task(engine::load_database(database));
 
-        Poll           poll{};
-        Notifier       interrupt{};
-        aio::Interrupt server_interrupt{interrupt, poll};
-        serve(database, cache, port1, {}, [&ready] { signal_notify_safe(ready); }, server_interrupt, poll);
+        EventLoop             loop;
+        Notifier              interrupt{};
+        event_loop::Interrupt server_interrupt{loop, interrupt};
+        serve(database, cache, port1, {}, [&ready] { signal_notify_safe(ready); }, server_interrupt, loop);
         process_exit(0);
     }
 

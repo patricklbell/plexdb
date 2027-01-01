@@ -95,6 +95,7 @@ target_sources(plexdb_core
             dynamic/shared_list.cppm
             dynamic/tagged_union.cppm
             net/ipv4.cppm
+            event_loop/event_loop.cppm
             expected/expected.cppm
             os/aio.cppm
             os/core.cppm
@@ -128,6 +129,7 @@ target_sources(plexdb_core
         coroutine/base.cpp
         coroutine/job.cpp
         coroutine/sync.cpp
+        event_loop/event_loop.cpp
         argparse/argparse.cpp
         arena/arena.cpp
         base/containers.cpp

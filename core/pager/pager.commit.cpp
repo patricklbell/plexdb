@@ -9,7 +9,6 @@ import :internal;
 import plexdb.base;
 import plexdb.os;
 import plexdb.plugin;
-import plexdb.aio;
 import plexdb.coroutine;
 import plexdb.pager.wal;
 
