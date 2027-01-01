@@ -37,8 +37,9 @@ export namespace cql::engine {
         DynamicArray<RowWrite>    rows;
     };
 
-    // the longest encoded partition, clustering or index key that can be stored
-    constexpr U64 MAX_STORED_KEY_BYTES = partition_tree::MAX_KEY_BYTES;
+    // why a key of `length` bytes cannot be used, when it is over `limit`
+    // @note names Cassandra's limit when the key exceeds it, and `limit` otherwise
+    Optional<AutoString8> key_length_error(U64 length, U64 limit = MAX_STORED_KEY_BYTES);
 
     // why `write` cannot be stored: a partition, clustering or index key longer than
     // MAX_STORED_KEY_BYTES

@@ -34,18 +34,18 @@ export namespace plexdb::btree {
             value = leaf / 2;
             key   = min(internal, leaf - value);
         }
-        constexpr U32 longest = NumericLimits<U16>::max();
-        return {.key = U16(min(key, longest)), .value = U16(min(value, longest))};
+        return {.key = U16(key), .value = U16(value)};
     }
 
-    // whether the nodes of a tree can hold its entries, or references to them
+    // whether the nodes of a tree can hold its entries, or references to them, and address them with
+    // 16-bit offsets
     template<KeyPolicy KP, ValuePolicy VP>
     constexpr bool is_node_size_valid(U32 node_size, KP kp, VP vp) noexcept {
         if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
             return true;
         } else {
             CellLimits limits = cell_limits(node_size, kp, vp);
-            return (KP::is_fixed_size || limits.key >= sizeof(NodeRef)) && (VP::is_fixed_size || limits.value >= sizeof(NodeRef));
+            return node_size - sizeof(Node) <= NumericLimits<U16>::max() && (KP::is_fixed_size || limits.key >= sizeof(NodeRef)) && (VP::is_fixed_size || limits.value >= sizeof(NodeRef));
         }
     }
 

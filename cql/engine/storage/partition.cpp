@@ -646,15 +646,16 @@ namespace cql::engine {
         };
     }
 
-    // @note names Cassandra's limit when the key exceeds it, and the storage's otherwise
-    static AutoString8 key_length_error(U64 length, U64 limit) {
+    Optional<AutoString8> key_length_error(U64 length, U64 limit) {
+        if (length <= limit) {
+            return {};
+        }
         U64 named = length > io::MAX_CQL_KEY_VALUE_BYTES ? io::MAX_CQL_KEY_VALUE_BYTES : limit;
         return fmt("Key length of %llu is longer than maximum of %llu", (unsigned long long)length, (unsigned long long)named);
     }
 
     static Optional<AutoString8> oversized_index_key(
-        const schema::Table* tbl, const PartitionWrite& write, const cells::Row& row, TArrayView<const U8, U16> ck,
-        U64 limit
+        const schema::Table* tbl, const PartitionWrite& write, const cells::Row& row, TArrayView<const U8, U16> ck
     ) {
         DynamicArray<ColumnValue> values = row.values;
         for (U64 pk_ci : tbl->partition_key_col_indices) {
@@ -665,37 +666,36 @@ namespace cql::engine {
             values[tbl->clustering_key_col_indices[i]] = move(ck_values[i]);
         }
         IndexKeyLength longest = longest_index_key(tbl, values, write.pk.length, ck.length);
-        if (longest.length <= limit) {
+        if (longest.length <= MAX_STORED_KEY_BYTES) {
             return {};
         }
         U64 value_length = longest.length - write.pk.length - ck.length;
         return fmt(
             "Cannot index value of size %llu for index %s (maximum allowed size=%llu)",
             (unsigned long long)value_length, longest.index->name.c_str,
-            (unsigned long long)(max(limit, write.pk.length + ck.length) - write.pk.length - ck.length)
+            (unsigned long long)(max(MAX_STORED_KEY_BYTES, write.pk.length + ck.length) - write.pk.length - ck.length)
         );
     }
 
     Optional<AutoString8> oversized_key_error(const schema::Table* tbl, const PartitionWrite& write) {
-        constexpr U64 limit = MAX_STORED_KEY_BYTES;
-        if (write.pk.length > limit) {
-            return key_length_error(write.pk.length, limit);
+        if (Optional<AutoString8> error = key_length_error(write.pk.length)) {
+            return error;
         }
         for (const RowWrite& rw : write.rows) {
-            if (rw.ck.length > limit) {
-                return key_length_error(rw.ck.length, limit);
+            if (Optional<AutoString8> error = key_length_error(rw.ck.length)) {
+                return error;
             }
         }
         if (tbl->indexes.length == 0) {
             return {};
         }
         for (const RowWrite& rw : write.rows) {
-            if (Optional<AutoString8> error = oversized_index_key(tbl, write, rw.row, {rw.ck.ptr, U16(rw.ck.length)}, limit)) {
+            if (Optional<AutoString8> error = oversized_index_key(tbl, write, rw.row, {rw.ck.ptr, U16(rw.ck.length)})) {
                 return error;
             }
         }
         if (write.static_row) {
-            return oversized_index_key(tbl, write, *write.static_row, TArrayView<const U8, U16>(nullptr, 0), limit);
+            return oversized_index_key(tbl, write, *write.static_row, TArrayView<const U8, U16>(nullptr, 0));
         }
         return {};
     }

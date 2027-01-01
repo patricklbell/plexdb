@@ -15,6 +15,12 @@ import cql.engine.schema;
 
 using namespace plexdb;
 
+export namespace cql::engine {
+    // the longest encoded partition, clustering or index key that can be stored
+    // @note set by the partition tree, whose values hold an entry and the key without its token
+    constexpr U64 MAX_STORED_KEY_BYTES = NumericLimits<U16>::max() - sizeof(schema::PartitionEntry) + sizeof(S64);
+}
+
 // The trees of a table that hold one entry per partition, addressed by encoded partition keys.
 //
 // The tree key is the partition's token and a tie, which counts up from 0 without gaps through the
@@ -23,9 +29,6 @@ using namespace plexdb;
 export namespace cql::engine::partition_tree {
     using KeyView = TArrayView<const U8, U16>;
     using btree::SearchStrategy;
-
-    // the longest encoded partition key a tree can hold
-    constexpr U64 MAX_KEY_BYTES = NumericLimits<U16>::max() - sizeof(schema::PartitionEntry) + sizeof(S64);
 
     S64     token_of(KeyView pk);
     KeyView columns_of(KeyView pk);
@@ -96,7 +99,7 @@ export namespace cql::engine::partition_tree {
     // adds an entry, or replaces the one with the same key
     template<typename Entry>
     coroutine::Task<void> put(Tree<pager::WriteHandle>& tree, const schema::Table& tbl, KeyView pk, Entry entry) {
-        assert_true_always(pk.length <= MAX_KEY_BYTES, "the partition key is too long");
+        assert_true_always(pk.length <= MAX_STORED_KEY_BYTES, "the partition key is too long");
         DynamicArray<U8> placed = make_value(entry, columns_of(pk));
         for (schema::PartitionKey key{.token = token_of(pk), .tie = 0};; key.tie++) {
             Optional<DynamicArray<U8>> stored = co_await read_value(tree, key);

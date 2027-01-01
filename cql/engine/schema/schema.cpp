@@ -278,7 +278,7 @@ namespace cql::schema {
 
     template<pager::Handle H>
     PartitionBTree<H> partition_btree(const Table& tbl, H tx) {
-        return PartitionBTree<H>{tx, tbl.partition_page, btree::FixedKeyPolicy<PartitionKey>{}, btree::VarlenValuePolicy<>{}};
+        return PartitionBTree<H>{tx, tbl.partition_page, btree::FixedKeyPolicy<PartitionKey>{}, btree::VarlenValuePolicy{}};
     }
 
     template<pager::Handle H>
@@ -288,7 +288,7 @@ namespace cql::schema {
 
     template<pager::Handle H>
     DeletionsBTree<H> deletions_btree(const Table& tbl, H tx) {
-        return DeletionsBTree<H>{tx, tbl.deletions_page, btree::FixedKeyPolicy<PartitionKey>{}, btree::VarlenValuePolicy<>{}};
+        return DeletionsBTree<H>{tx, tbl.deletions_page, btree::FixedKeyPolicy<PartitionKey>{}, btree::VarlenValuePolicy{}};
     }
 
     template DeletionsBTree<pager::ReadHandle>  deletions_btree(const Table&, pager::ReadHandle);

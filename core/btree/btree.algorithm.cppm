@@ -411,7 +411,7 @@ export namespace plexdb::btree {
         auto kp  = key_policy(t);
         auto vp  = value_policy(t);
         U32  ns  = node_size(t);
-        assert_true_always(is_node_size_valid(ns, kp, vp), "the nodes are too small to split");
+        assert_true_always(is_node_size_valid(ns, kp, vp), "the nodes do not suit the entries");
         U16 key_length   = stored_key_size(kp, key);
         U16 value_length = stored_value_size(vp, value);
 

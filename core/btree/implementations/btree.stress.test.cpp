@@ -133,9 +133,9 @@ PAGER_TEST_CASE("btree stress", "[plexdb.btree.stress]") {
         U32 node_sizes[] = {160, 200, 256, 320};
         for (U32 node_size : node_sizes) {
             CAPTURE(node_size);
-            BTreeInMemory<VarlenKeyPolicy<>, VarlenValuePolicy<>> t(VarlenKeyPolicy<>{}, VarlenValuePolicy<>{}, node_size);
-            std::map<std::vector<U8>, std::vector<U8>>            oracle;
-            Rng                                                   rng{0xbf58476d1ce4e5b9ull ^ node_size};
+            BTreeInMemory<VarlenKeyPolicy<>, VarlenValuePolicy> t(VarlenKeyPolicy<>{}, VarlenValuePolicy{}, node_size);
+            std::map<std::vector<U8>, std::vector<U8>>          oracle;
+            Rng                                                 rng{0xbf58476d1ce4e5b9ull ^ node_size};
 
             auto random_bytes = [&](U64 max_len) {
                 std::vector<U8> bytes(1 + rng.below(max_len));
@@ -455,7 +455,7 @@ PAGER_TEST_CASE("trees with entries of any size match a map", "[plexdb.btree.str
     };
 
     SECTION("varlen keys, varlen values") {
-        BTreeInMemory t(VarlenKeyPolicy<>{}, VarlenValuePolicy<>{}, node);
+        BTreeInMemory t(VarlenKeyPolicy<>{}, VarlenValuePolicy{}, node);
         CellLimits    limits = cell_limits(node, t.kp, t.vp);
         co_await compare_with_map(t, rng, [&] { return random_bytes(limits.key); }, [&] { return random_bytes(limits.value); }, same_bytes);
     }
@@ -465,7 +465,7 @@ PAGER_TEST_CASE("trees with entries of any size match a map", "[plexdb.btree.str
         co_await compare_with_map(t, rng, [&] { return random_bytes(limits.key); }, [&] { return bytes_of(rng.next()); }, same_bytes);
     }
     SECTION("fixed keys, varlen values") {
-        BTreeInMemory t(FixedKeyPolicy<U64>{}, VarlenValuePolicy<>{}, node);
+        BTreeInMemory t(FixedKeyPolicy<U64>{}, VarlenValuePolicy{}, node);
         CellLimits    limits = cell_limits(node, t.kp, t.vp);
         co_await compare_with_map(t, rng, [&] { return rng.below(2000); }, [&] { return random_bytes(limits.value); }, fixed_bytes);
     }

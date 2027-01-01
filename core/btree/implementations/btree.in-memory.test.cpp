@@ -144,8 +144,8 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.in-memory]") {
     }
 
     SECTION("varlen key and value basic insert, find, and remove") {
-        BTreeInMemory<VarlenKeyPolicy<>, VarlenValuePolicy<>> t(
-            VarlenKeyPolicy<>{}, VarlenValuePolicy<>{}, 256u
+        BTreeInMemory<VarlenKeyPolicy<>, VarlenValuePolicy> t(
+            VarlenKeyPolicy<>{}, VarlenValuePolicy{}, 256u
         );
 
         auto k = [](const char* s) {
@@ -170,28 +170,6 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.in-memory]") {
         REQUIRE(!co_await find(t, k("banana"), buf, sizeof(buf)));
         REQUIRE(co_await find(t, k("apple"), buf, sizeof(buf), &sz));
         REQUIRE(std::equal(buf, buf + sz, reinterpret_cast<const U8*>("fruit")));
-    }
-
-    SECTION("varlen key and value with an explicit max_length bound: boundary-sized entries succeed") {
-        BTreeInMemory<VarlenKeyPolicy<8>, VarlenValuePolicy<8>> t(
-            VarlenKeyPolicy<8>{}, VarlenValuePolicy<8>{}, 256u
-        );
-
-        auto k = [](const char* s) {
-            return TArrayView<const U8, U16>{reinterpret_cast<const U8*>(s), static_cast<U16>(strlen(s))};
-        };
-
-        co_await insert(t, k("12345678"), k("87654321"));
-        co_await insert(t, k("short"), k("val"));
-
-        U8  buf[64];
-        U16 sz;
-        REQUIRE(co_await find(t, k("12345678"), buf, sizeof(buf), &sz));
-        REQUIRE(sz == 8);
-        REQUIRE(std::equal(buf, buf + sz, reinterpret_cast<const U8*>("87654321")));
-
-        REQUIRE(co_await find(t, k("short"), buf, sizeof(buf), &sz));
-        REQUIRE(std::equal(buf, buf + sz, reinterpret_cast<const U8*>("val")));
     }
 }
 
@@ -416,7 +394,7 @@ namespace {
 }
 
 PAGER_TEST_CASE("search by a key many keys compare equal to", "[plexdb.btree.in-memory]") {
-    using Keys = VarlenKeyPolicy<NumericLimits<U16>::max(), PrefixComparator>;
+    using Keys = VarlenKeyPolicy<PrefixComparator>;
     BTreeInMemory<Keys, FixedValuePolicy<sizeof(int)>> t(Keys{}, FixedValuePolicy<sizeof(int)>{}, 128u);
 
     std::vector<std::array<U8, 3>> keys;
@@ -474,7 +452,7 @@ PAGER_TEST_CASE("nodes too small to hold four entries assert", "[plexdb.btree.in
 }
 
 PAGER_TEST_CASE("a key and value of the longest length are stored whole", "[plexdb.btree.in-memory][size]") {
-    BTreeInMemory   t(VarlenKeyPolicy<>{}, VarlenValuePolicy<>{}, 4096u);
+    BTreeInMemory   t(VarlenKeyPolicy<>{}, VarlenValuePolicy{}, 4096u);
     std::vector<U8> key(NumericLimits<U16>::max(), 1);
     std::vector<U8> value(NumericLimits<U16>::max(), 2);
     co_await insert(t, view(key), view(value));
@@ -491,7 +469,7 @@ PAGER_TEST_CASE("overwriting a value keeps the entries beside it", "[plexdb.btre
     std::vector<U8> original = {1, 2, 3, 4};
 
     SECTION("varlen values") {
-        BTreeInMemory t(VarlenKeyPolicy<>{}, VarlenValuePolicy<>{}, 256u);
+        BTreeInMemory t(VarlenKeyPolicy<>{}, VarlenValuePolicy{}, 256u);
         for (const auto& key : keys) {
             co_await insert(t, view(key), view(original));
         }

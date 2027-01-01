@@ -29,7 +29,7 @@ export namespace cql::schema {
 #pragma pack(pop)
 
     // Keys of typed components compared per component; used by the clustering and index BTrees
-    using ClusteringKeyPolicy = btree::VarlenKeyPolicy<NumericLimits<U16>::max(), clustering_compare::ClusteringKeyComparator>;
+    using ClusteringKeyPolicy = btree::VarlenKeyPolicy<clustering_compare::ClusteringKeyComparator>;
 
     struct PartitionKey {
         S64 token;
@@ -43,7 +43,7 @@ export namespace cql::schema {
     // @note read and written through cql.engine.storage.partition_tree
     // Each tree is read or written through the handle type `H`.
     template<pager::Handle H>
-    using PartitionBTree = btree::BTreePaged<btree::FixedKeyPolicy<PartitionKey>, btree::VarlenValuePolicy<>, H>;
+    using PartitionBTree = btree::BTreePaged<btree::FixedKeyPolicy<PartitionKey>, btree::VarlenValuePolicy, H>;
 
     // Inner clustering BTree: ck_bytes → row_page (U64)
     template<pager::Handle H>

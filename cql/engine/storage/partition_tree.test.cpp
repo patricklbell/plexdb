@@ -61,8 +61,8 @@ PAGER_TEST_CASE("partitions sharing tokens match a map", "[cql.partition_tree]")
     Pager    pager;
     co_await create_test_pager(pager, pfile, pfile_wal, 4096_u64);
     pager::WriteTx                           tx   = co_await pager::begin_write(pager);
-    U64                                      page = co_await btree::create_paged(tx.handle, btree::FixedKeyPolicy<schema::PartitionKey>{}, btree::VarlenValuePolicy<>{});
-    partition_tree::Tree<pager::WriteHandle> tree{tx.handle, page, btree::FixedKeyPolicy<schema::PartitionKey>{}, btree::VarlenValuePolicy<>{}};
+    U64                                      page = co_await btree::create_paged(tx.handle, btree::FixedKeyPolicy<schema::PartitionKey>{}, btree::VarlenValuePolicy{});
+    partition_tree::Tree<pager::WriteHandle> tree{tx.handle, page, btree::FixedKeyPolicy<schema::PartitionKey>{}, btree::VarlenValuePolicy{}};
 
     using Key = std::pair<S64, std::string>;
     std::map<Key, U64> oracle;

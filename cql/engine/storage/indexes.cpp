@@ -239,21 +239,21 @@ namespace cql::engine {
 
     static Optional<AutoString8> oversized_backfill_entry(
         const schema::Table* tbl, const schema::Index& idx, const DynamicArray<ColumnValue>& values, U64 pk_length,
-        U64 ck_length, U64 max_key_bytes
+        U64 ck_length
     ) {
         U64 length = index_key_length(tbl, idx, values, pk_length, ck_length);
-        if (length <= max_key_bytes) {
+        if (length <= MAX_STORED_KEY_BYTES) {
             return {};
         }
         return fmt(
             "Cannot index value of size %llu for index %s (maximum allowed size=%llu)",
             (unsigned long long)(length - pk_length - ck_length), idx.name.c_str,
-            (unsigned long long)(max(max_key_bytes, pk_length + ck_length) - pk_length - ck_length)
+            (unsigned long long)(max(MAX_STORED_KEY_BYTES, pk_length + ck_length) - pk_length - ck_length)
         );
     }
 
     coroutine::Task<Optional<AutoString8>> backfill_index(
-        pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx, U64 max_key_bytes
+        pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx
     ) {
         const type::Type& col_type    = tbl->cols[idx.col_idx].type;
         bool              whole_value = schema::indexes_whole_value(col_type, idx.kind);
@@ -291,7 +291,7 @@ namespace cql::engine {
                     co_await read_row_into(tx, tbl, *ck_it, entry.static_page, cv, present, nullptr, nullptr, ck_bytes);
 
                     if (ci < cv.length && present[ci] && indexable(cv[ci])) {
-                        if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, ck_bytes.length, max_key_bytes)) {
+                        if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, ck_bytes.length)) {
                             co_return error;
                         }
                         schema::IndexEntry entry_value = {entry.static_page, *ck_it};
@@ -321,7 +321,7 @@ namespace cql::engine {
                 co_await read_row_into(tx, tbl, row_page, entry.static_page, cv, present);
 
                 if (ci < cv.length && present[ci] && indexable(cv[ci])) {
-                    if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, 0, max_key_bytes)) {
+                    if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, 0)) {
                         co_return error;
                     }
                     schema::IndexEntry entry_value = {entry.static_page, row_page};

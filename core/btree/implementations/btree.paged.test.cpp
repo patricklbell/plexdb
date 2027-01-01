@@ -396,8 +396,8 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
             Pager pager;
             co_await create_test_pager(pager, pfile, pfile_wal, 256_u64);
             pager::WriteTx tx = co_await pager::begin_write(pager);
-            header_page       = co_await btree::create_paged(tx.handle, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
-            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy<>, pager::WriteHandle> t(tx.handle, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
+            header_page       = co_await btree::create_paged(tx.handle, VarlenKeyPolicy<>{}, VarlenValuePolicy{});
+            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy, pager::WriteHandle> t(tx.handle, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy{});
 
             auto k = [](const char* s) {
                 return TArrayView<const U8, U16>{reinterpret_cast<const U8*>(s), static_cast<U16>(strlen(s))};
@@ -412,8 +412,8 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         {
             Pager pager;
             co_await open_test_pager(pager, pfile, pfile_wal);
-            pager::WriteTx                                                         tx = co_await pager::begin_write(pager);
-            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy<>, pager::WriteHandle> t(tx.handle, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
+            pager::WriteTx                                                       tx = co_await pager::begin_write(pager);
+            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy, pager::WriteHandle> t(tx.handle, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy{});
 
             auto k = [](const char* s) {
                 return TArrayView<const U8, U16>{reinterpret_cast<const U8*>(s), static_cast<U16>(strlen(s))};
@@ -615,6 +615,13 @@ PAGER_TEST_CASE("reverse iteration after splits and merges", "[plexdb.btree.page
 
     co_await pager::commit(move(tx));
     co_await close_test_pager(pager);
+}
+
+TEST_CASE("nodes with entries of any size are addressed with 16-bit offsets", "[plexdb.btree.paged]") {
+    CHECK(is_node_size_valid(64u << 10, VarlenKeyPolicy<>{}, VarlenValuePolicy{}));
+    CHECK(!is_node_size_valid(128u << 10, VarlenKeyPolicy<>{}, VarlenValuePolicy{}));
+    CHECK(!is_node_size_valid(128u << 10, FixedKeyPolicy<U64>{}, VarlenValuePolicy{}));
+    CHECK(is_node_size_valid(128u << 10, FixedKeyPolicy<U64>{}, FixedValuePolicy<8>{}));
 }
 
 PAGER_TEST_CASE("long varlen keys split, merge and stay findable", "[plexdb.btree.paged]") {
