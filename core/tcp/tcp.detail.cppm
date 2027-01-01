@@ -141,7 +141,7 @@ export namespace plexdb::tcp {
     void open_connection(S& s, const H* handler, os::Handle client) {
         // @note a handle closed earlier in this loop step may already be reused; its entry is
         // closed and its job cancelled
-        Connection& conn  = find_or_insert(s.client_to_connection, client);
+        Connection& conn  = *find_or_insert(s.client_to_connection, client);
         conn.client       = client;
         conn.generation   = s.next_generation++;
         conn.closed       = false;

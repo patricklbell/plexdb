@@ -133,6 +133,7 @@ target_sources(plexdb_core
         blob/implementations/blob.paged.detail.cpp
         debug/debug.cpp
         directory/directory.cpp
+        dynamic/containers.cpp
         net/ipv4.cpp
         os/aio.cpp
         os/core.cpp

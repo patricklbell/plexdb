@@ -80,7 +80,7 @@ namespace plexdb::pager {
             }
             CachedPage* page = find(versions.pages, pair.first);
             if (!page) {
-                page = &insert(versions.pages, pair.first, CachedPage{});
+                page = insert(versions.pages, pair.first, CachedPage{});
             }
             VersionNode* replaced = page->versions.top;
             if (commits && replaced && replaced->value.seq >= commits->open_first_seq) {

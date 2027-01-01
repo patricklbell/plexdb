@@ -222,6 +222,9 @@ export namespace plexdb {
         arr.length = new_length;
     }
 
+}
+
+namespace plexdb::detail {
     template<typename T, typename Size>
     void reserve_for_push(DynamicArray<T, Size>& arr) {
         if (arr.length == arr.capacity) {
@@ -229,10 +232,12 @@ export namespace plexdb {
             reserve(arr, new_capacity);
         }
     }
+}
 
+export namespace plexdb {
     template<typename T, typename Size>
     T& push_back(DynamicArray<T, Size>& arr, const T& value) {
-        reserve_for_push(arr);
+        detail::reserve_for_push(arr);
         T* location = arr.ptr + arr.length;
 
         new (location) T(value);
@@ -243,7 +248,7 @@ export namespace plexdb {
 
     template<typename T, typename Size>
     T& push_back(DynamicArray<T, Size>& arr, T&& value) {
-        reserve_for_push(arr);
+        detail::reserve_for_push(arr);
         T* location = arr.ptr + arr.length;
 
         new (location) T(move(value));
@@ -254,7 +259,7 @@ export namespace plexdb {
 
     template<typename T, typename Size, typename... Args>
     T& emplace_back(DynamicArray<T, Size>& arr, Args&&... args) {
-        reserve_for_push(arr);
+        detail::reserve_for_push(arr);
         T* location = arr.ptr + arr.length;
 
         new (location) T(forward<Args>(args)...);
@@ -314,9 +319,9 @@ export namespace plexdb {
     // @warn @perf requires shifting all subsequent entries by copy constructing each time, generally use a linked list instead
     template<typename T, typename Size, typename... Args>
         requires TriviallyCopyable<T>
-    T& insert(DynamicArray<T, Size>& arr, U64 idx, Args&&... args) {
+    T* insert(DynamicArray<T, Size>& arr, U64 idx, Args&&... args) {
         // @todo avoid unnecessary double move construct
-        reserve_for_push(arr);
+        detail::reserve_for_push(arr);
 
         ++arr.length;
         for (Size i = arr.length - 1; i > idx; --i) {
@@ -326,7 +331,7 @@ export namespace plexdb {
 
         new (arr.ptr + idx) T(forward<Args>(args)...);
 
-        return *(arr.ptr + idx);
+        return arr.ptr + idx;
     }
 
     template<typename T, typename Size>
@@ -351,7 +356,7 @@ export namespace plexdb {
     struct DynamicTaggedMap;
 
     template<typename K, typename V, typename KArgs, typename VArgs>
-    V& insert(DynamicTaggedMap<K, V>& map, KArgs&& key, VArgs&& value);
+    V* insert(DynamicTaggedMap<K, V>& map, KArgs&& key, VArgs&& value);
 
     template<typename K, typename V>
     struct DynamicTaggedMap {
@@ -391,7 +396,7 @@ export namespace plexdb {
     struct DynamicTaggedSet;
 
     template<typename K>
-    bool insert(DynamicTaggedSet<K>& set, const K& key);
+    const K* insert(DynamicTaggedSet<K>& set, const K& key);
 
     template<typename K>
     struct DynamicTaggedSet {
@@ -424,7 +429,8 @@ export namespace plexdb {
 }
 
 namespace plexdb::detail {
-    constexpr U64 INITIAL_CELLS = 16;
+    DynamicArray<TaggedCell> cells_for(U64 entry_count);
+    bool                     is_oversized(U64 cell_count, U64 entry_count);
 
     template<typename K, typename V>
     const K& key_of(const DynamicTaggedMap<K, V>& map, U64 position) {
@@ -447,32 +453,28 @@ namespace plexdb::detail {
 
     template<typename Table>
     void reserve_cells(Table& table, U64 count) {
-        TaggedIndex index = index_of(table);
-        if (count <= capacity(index)) {
+        if (count <= capacity(index_of(table))) {
             return;
         }
-        index.cell_count = max(index.cell_count, INITIAL_CELLS);
-        while (capacity(index) < count) {
-            index.cell_count *= 2;
-        }
-        table.cells = DynamicArray<TaggedCell>(index.cell_count);
-        index       = index_of(table);
+        table.cells       = cells_for(count);
+        TaggedIndex index = index_of(table);
         for (U64 i = 0; i < table.entries.length; i++) {
             insert(index, hash(key_of(table, i)), i);
         }
     }
 
     template<typename Table, typename... Args>
-    void add_entry(Table& table, Args&&... args) {
+    auto& add_entry(Table& table, Args&&... args) {
         U64 position = table.entries.length;
         reserve_cells(table, position + 1);
         emplace_back(table.entries, forward<Args>(args)...);
         TaggedIndex index = index_of(table);
         insert(index, hash(key_of(table, position)), position);
+        return table.entries[position];
     }
 
     template<typename Table>
-    bool remove_entry(Table& table, const typename Table::Key& key) {
+    bool try_remove_entry(Table& table, const typename Table::Key& key) {
         TaggedCell* cell = find_cell(table, key);
         if (cell == nullptr) {
             return false;
@@ -482,17 +484,17 @@ namespace plexdb::detail {
         U64         last     = table.entries.length - 1;
         remove(index, cell);
         if (position != last) {
-            find(index, hash(key_of(table, last)), [&](U64 other) { return other == last; })->position = U32(position);
-            table.entries[position]                                                                    = move(table.entries[last]);
+            TaggedCell* moved       = find(index, hash(key_of(table, last)), [&](U64 other) { return other == last; });
+            moved->position         = U32(position);
+            table.entries[position] = move(table.entries[last]);
         }
         pop_back(table.entries);
         return true;
     }
 
-    // @note clearing is linear in table size, so an oversized table is released
     template<typename Table>
     void clear_entries(Table& table) {
-        if (table.cells.length > 4 * INITIAL_CELLS && table.entries.length * 16 < table.cells.length) {
+        if (is_oversized(table.cells.length, table.entries.length)) {
             table = {};
         } else if (table.entries.length > 0) {
             TaggedIndex index = index_of(table);
@@ -521,25 +523,36 @@ export namespace plexdb {
     }
 
     template<typename K, typename V, typename KArgs, typename VArgs>
-    V& insert(DynamicTaggedMap<K, V>& map, KArgs&& key, VArgs&& value) {
-        if (V* found = find(map, key)) {
-            *found = forward<VArgs>(value);
-            return *found;
+    V* insert(DynamicTaggedMap<K, V>& map, KArgs&& key, VArgs&& value) {
+        V* found = find(map, key);
+        if (found == nullptr) {
+            return &detail::add_entry(map, forward<KArgs>(key), forward<VArgs>(value)).second;
         }
-        detail::add_entry(map, forward<KArgs>(key), forward<VArgs>(value));
-        return map.entries[map.entries.length - 1].second;
+        *found = forward<VArgs>(value);
+        return found;
+    }
+
+    template<typename K, typename V, typename KArgs, typename VArgs>
+    V* try_insert(DynamicTaggedMap<K, V>& map, KArgs&& key, VArgs&& value) {
+        return find(map, key) != nullptr ? nullptr : &detail::add_entry(map, forward<KArgs>(key), forward<VArgs>(value)).second;
     }
 
     // default constructs a missing value
     template<typename K, typename V>
-    V& find_or_insert(DynamicTaggedMap<K, V>& map, const K& key) {
+    V* find_or_insert(DynamicTaggedMap<K, V>& map, const K& key) {
         V* found = find(map, key);
-        return found != nullptr ? *found : insert(map, key, V{});
+        return found != nullptr ? found : insert(map, key, V{});
     }
 
     template<typename K, typename V>
-    bool remove(DynamicTaggedMap<K, V>& map, const K& key) {
-        return detail::remove_entry(map, key);
+    bool try_remove(DynamicTaggedMap<K, V>& map, const K& key) {
+        return detail::try_remove_entry(map, key);
+    }
+
+    template<typename K, typename V>
+    void remove(DynamicTaggedMap<K, V>& map, const K& key) {
+        [[maybe_unused]] bool removed = try_remove(map, key);
+        assert_true(removed, "attempting to remove key which is not present");
     }
 
     template<typename K, typename V>
@@ -564,17 +577,25 @@ export namespace plexdb {
     }
 
     template<typename K>
-    bool insert(DynamicTaggedSet<K>& set, const K& key) {
-        if (contains(set, key)) {
-            return false;
-        }
-        detail::add_entry(set, key);
-        return true;
+    const K* insert(DynamicTaggedSet<K>& set, const K& key) {
+        TaggedCell* cell = detail::find_cell(set, key);
+        return cell != nullptr ? &set.entries[cell->position] : &detail::add_entry(set, key);
     }
 
     template<typename K>
-    bool remove(DynamicTaggedSet<K>& set, const K& key) {
-        return detail::remove_entry(set, key);
+    const K* try_insert(DynamicTaggedSet<K>& set, const K& key) {
+        return contains(set, key) ? nullptr : &detail::add_entry(set, key);
+    }
+
+    template<typename K>
+    bool try_remove(DynamicTaggedSet<K>& set, const K& key) {
+        return detail::try_remove_entry(set, key);
+    }
+
+    template<typename K>
+    void remove(DynamicTaggedSet<K>& set, const K& key) {
+        [[maybe_unused]] bool removed = try_remove(set, key);
+        assert_true(removed, "attempting to remove key which is not present");
     }
 
     template<typename K>

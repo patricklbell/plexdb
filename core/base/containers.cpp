@@ -4,7 +4,11 @@ module;
 module plexdb.base.containers;
 
 namespace plexdb {
-    void insert(TaggedIndex& index, U64 hash, U64 position) {
+    U64 capacity(const TaggedIndex& index) {
+        return index.cell_count / 4 * 3;
+    }
+
+    TaggedCell* insert(TaggedIndex& index, U64 hash, U64 position) {
         assert_true_always(position < min(capacity(index), U64(TaggedCell::NONE)), "tagged index is full");
         U32 tag = detail::tag_of(hash);
         U64 i   = detail::home_of(tag, index.cell_count);
@@ -12,6 +16,7 @@ namespace plexdb {
             i = (i + 1) & (index.cell_count - 1);
         }
         index.cells[i] = TaggedCell{.tag = tag, .position = U32(position)};
+        return &index.cells[i];
     }
 
     void remove(TaggedIndex& index, TaggedCell* cell) {

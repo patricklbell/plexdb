@@ -213,7 +213,6 @@ namespace plexdb::pager {
             free_version(versions, node);
             co_return;
         }
-        CachedPage& page = insert(versions.pages, idx, CachedPage{});
-        push_front(page.versions, node);
+        push_front(insert(versions.pages, idx, CachedPage{})->versions, node);
     }
 }

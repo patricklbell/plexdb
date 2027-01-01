@@ -193,7 +193,7 @@ namespace cql::engine::auth {
         DynamicTaggedMap<AutoString8, DynamicArray<PermissionEntry>> held;
         for (PermissionEntry& entry : co_await read_all_permissions(schema, tx)) {
             AutoString8 role = entry.role;
-            push_back(find_or_insert(held, role), move(entry));
+            push_back(*find_or_insert(held, role), move(entry));
         }
 
         Principals out;
@@ -204,7 +204,7 @@ namespace cql::engine::auth {
                 p.superuser      = p.superuser || role.superuser;
                 if (const auto* entries = find(held, role.name)) {
                     for (const PermissionEntry& entry : *entries) {
-                        find_or_insert(p.permissions, entry.resource_key) |= entry.permissions;
+                        *find_or_insert(p.permissions, entry.resource_key) |= entry.permissions;
                     }
                 }
                 for (const AutoString8& granted : role.member_of) {

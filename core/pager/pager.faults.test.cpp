@@ -316,7 +316,7 @@ namespace {
     // a life on `left`, then one after power loss at each of its events; returns the error, or empty
     AutoString8 check_recovery(const SimDisk& left, const Workload& w, const Promise& promise, U64 depth, bool through_recovery, DynamicTaggedSet<U64>& seen) {
         U64 key = hash_of(left) ^ hash(promise.acked * 2 + U64(through_recovery)) ^ hash(depth);
-        if (!insert(seen, key)) {
+        if (!try_insert(seen, key)) {
             return {};
         }
         Workload recovery{.two_wals = w.two_wals, .wal_pages = w.wal_pages};
@@ -337,7 +337,7 @@ namespace {
                     SimDisk again   = after_failure(disk, nullptr, {.kind = SimFailureKind::PowerLoss, .outcome = outcome});
                     Promise still   = promise_at(life, promise, at);
                     U64     its_key = hash_of(again) ^ hash(still.acked * 2 + still.states.length) ^ hash(depth + 1000);
-                    if (!insert(seen, its_key)) {
+                    if (!try_insert(seen, its_key)) {
                         continue;
                     }
                     Life second;
@@ -440,7 +440,7 @@ namespace {
                 for (U64 n = 0; n < failure_count(e.before, completing); n++) {
                     SimFailure failure = nth_failure(e.before, completing, n);
                     SimDisk    left    = after_failure(e.before, completing, failure);
-                    if (!insert(seen, hash_of(left) ^ hash(failures))) {
+                    if (!try_insert(seen, hash_of(left) ^ hash(failures))) {
                         continue;
                     }
                     AutoString8 problem;

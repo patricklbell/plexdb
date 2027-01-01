@@ -20,16 +20,17 @@ TEST_CASE("remove_value keeps the order of the other elements", "[plexdb.dynamic
 TEST_CASE("DynamicTaggedSet holds each key once until it is removed", "[containers][dynamicset]") {
     DynamicTaggedSet<U64> set;
     CHECK_FALSE(contains(set, 0_u64));
-    CHECK_FALSE(remove(set, 0_u64));
+    CHECK_FALSE(try_remove(set, 0_u64));
 
     for (U64 i = 0; i < 100; i++) {
-        CHECK(insert(set, i));
+        CHECK(*try_insert(set, i) == i);
     }
-    CHECK_FALSE(insert(set, 7_u64));
+    CHECK(try_insert(set, 7_u64) == nullptr);
+    CHECK(*insert(set, 7_u64) == 7);
     CHECK(length(set) == 100);
 
     for (U64 i = 0; i < 100; i += 2) {
-        CHECK(remove(set, i));
+        CHECK(try_remove(set, i));
     }
     CHECK(length(set) == 50);
     for (U64 i = 0; i < 100; i++) {
@@ -60,7 +61,7 @@ static void check_against_model(U64 seed, U64 key_count) {
             insert(map, K{key}, U64(step));
             model[key] = step;
         } else if (op < 99) {
-            CHECK(remove(map, K{key}) == (model.erase(key) == 1));
+            CHECK(try_remove(map, K{key}) == (model.erase(key) == 1));
         } else if (rng() % 20 == 0) {
             clear(map);
             model.clear();
@@ -98,7 +99,9 @@ TEST_CASE("DynamicTaggedMap can be used again after a move or after shrinking on
     CHECK(length(moved) == 1000);
     CHECK(length(map) == 0);
     CHECK(find(map, 1_u64) == nullptr);
-    insert(map, 1_u64, 5_u64);
+    CHECK(*insert(map, 1_u64, 4_u64) == 4);
+    CHECK(try_insert(map, 1_u64, 9_u64) == nullptr);
+    CHECK(*insert(map, 1_u64, 5_u64) == 5);
     CHECK(*find(map, 1_u64) == 5);
     CHECK(*find(moved, 1_u64) == 2);
 

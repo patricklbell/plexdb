@@ -812,7 +812,7 @@ namespace cql::prepared {
             if (cache.entries.length >= MAX_LIVE_PREPARED_STATEMENTS) {
                 evict_least_recently_used(cache);
             }
-            cached = &insert(cache.entries, id);
+            cached = insert(cache.entries, id);
         }
         cached->statement = get<PreparedHandle>(result);
         return use(cache, *cached);
