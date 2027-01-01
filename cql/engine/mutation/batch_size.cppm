@@ -14,7 +14,7 @@ export namespace cql::engine {
 
     // the bytes of the keys and values the writes store. A row's key, and a cell the batch assigns
     // more than once, count once
-    U64 batch_bytes(const DynamicArray<PlannedWrite>& writes);
+    U64 batch_bytes(const DynamicArray<BoundWrite>& writes);
 
-    AutoString8 batch_size_warning(const DynamicArray<PlannedWrite>& writes, U64 bytes);
+    AutoString8 batch_size_warning(const DynamicArray<BoundWrite>& writes, U64 bytes);
 }

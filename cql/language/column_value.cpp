@@ -42,13 +42,13 @@ namespace plexdb {
                     push_back(parts, to_str(element.value, element_type));
                 }
                 return "["_as + join(parts, ", ") + "]";
-            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedSet<NestedColumnValue>>) {
                 const cql::type::Type& element_type = *cql::type::contained_type(cdtype, false);
                 for (const auto* element : cql::sorted_set_elements(v, element_type)) {
                     push_back(parts, to_str(element->value, element_type));
                 }
                 return "{"_as + join(parts, ", ") + "}";
-            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>) {
                 const auto& map = get<cql::type::Map>(cdtype.value);
                 for (const auto* entry : cql::sorted_map_entries(v, map.key)) {
                     push_back(parts, to_str(entry->first.value, map.key) + ": " + to_str(entry->second.value, map.value));
@@ -73,7 +73,7 @@ namespace cql {
     // ========================================================================
     // typed comparison
     // ========================================================================
-    DynamicArray<const NestedColumnValue*> sorted_set_elements(const DynamicSet<NestedColumnValue>& set, const type::Type& element_type) {
+    DynamicArray<const NestedColumnValue*> sorted_set_elements(const DynamicTaggedSet<NestedColumnValue>& set, const type::Type& element_type) {
         DynamicArray<const NestedColumnValue*> elements;
         for (const auto& element : set) {
             push_back(elements, &element);
@@ -84,7 +84,7 @@ namespace cql {
         return elements;
     }
 
-    DynamicArray<const Pair<NestedColumnValue, NestedColumnValue>*> sorted_map_entries(const DynamicMap<NestedColumnValue, NestedColumnValue>& map, const type::Type& key_type) {
+    DynamicArray<const Pair<NestedColumnValue, NestedColumnValue>*> sorted_map_entries(const DynamicTaggedMap<NestedColumnValue, NestedColumnValue>& map, const type::Type& key_type) {
         using Entry = Pair<NestedColumnValue, NestedColumnValue>;
         DynamicArray<const Entry*> entries;
         for (const auto& entry : map) {
@@ -109,12 +109,12 @@ namespace cql {
         return positions;
     }
 
-    DynamicSet<NestedColumnValue> set_of(DynamicArray<NestedColumnValue> elements, const type::Type& element_type) {
+    DynamicTaggedSet<NestedColumnValue> set_of(DynamicArray<NestedColumnValue> elements, const type::Type& element_type) {
         auto key_at = [&](U64 i) -> const ColumnValue& {
             return elements[i].value;
         };
-        const DynamicArray<U64>       positions = sorted_positions(elements.length, key_at, element_type);
-        DynamicSet<NestedColumnValue> set;
+        const DynamicArray<U64>             positions = sorted_positions(elements.length, key_at, element_type);
+        DynamicTaggedSet<NestedColumnValue> set;
         for (U64 i = 0; i < positions.length; i++) {
             if (i == 0 || compare_typed_values(key_at(positions[i - 1]), key_at(positions[i]), element_type) != 0) {
                 insert(set, elements[positions[i]]);
@@ -123,12 +123,12 @@ namespace cql {
         return set;
     }
 
-    DynamicMap<NestedColumnValue, NestedColumnValue> map_of(DynamicArray<Pair<NestedColumnValue, NestedColumnValue>> entries, const type::Type& key_type) {
+    DynamicTaggedMap<NestedColumnValue, NestedColumnValue> map_of(DynamicArray<Pair<NestedColumnValue, NestedColumnValue>> entries, const type::Type& key_type) {
         auto key_at = [&](U64 i) -> const ColumnValue& {
             return entries[i].first.value;
         };
-        const DynamicArray<U64>                          positions = sorted_positions(entries.length, key_at, key_type);
-        DynamicMap<NestedColumnValue, NestedColumnValue> map;
+        const DynamicArray<U64>                                positions = sorted_positions(entries.length, key_at, key_type);
+        DynamicTaggedMap<NestedColumnValue, NestedColumnValue> map;
         for (U64 first = 0, last = 0; first < positions.length; first = ++last) {
             while (last + 1 < positions.length && compare_typed_values(key_at(positions[first]), key_at(positions[last + 1]), key_type) == 0) {
                 last++;
@@ -165,8 +165,8 @@ namespace cql {
             } else if constexpr (SameAs<T, type::UdtRef>) {
                 return compare_sequences(get<DynamicArray<NestedColumnValue>>(a), get<DynamicArray<NestedColumnValue>>(b), [&](U64 i) -> const type::Type& { return t.udt->field_types[i]; });
             } else if constexpr (SameAs<T, type::Set>) {
-                auto ea = sorted_set_elements(get<DynamicSet<NestedColumnValue>>(a), t.key);
-                auto eb = sorted_set_elements(get<DynamicSet<NestedColumnValue>>(b), t.key);
+                auto ea = sorted_set_elements(get<DynamicTaggedSet<NestedColumnValue>>(a), t.key);
+                auto eb = sorted_set_elements(get<DynamicTaggedSet<NestedColumnValue>>(b), t.key);
                 U64  n  = min(ea.length, eb.length);
                 for (U64 i = 0; i < n; i++) {
                     if (S32 c = compare_typed_values(ea[i]->value, eb[i]->value, t.key); c != 0) {
@@ -175,8 +175,8 @@ namespace cql {
                 }
                 return ea.length < eb.length ? -1 : (ea.length > eb.length ? 1 : 0);
             } else if constexpr (SameAs<T, type::Map>) {
-                auto ea = sorted_map_entries(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(a), t.key);
-                auto eb = sorted_map_entries(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(b), t.key);
+                auto ea = sorted_map_entries(get<DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>(a), t.key);
+                auto eb = sorted_map_entries(get<DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>(b), t.key);
                 U64  n  = min(ea.length, eb.length);
                 for (U64 i = 0; i < n; i++) {
                     if (S32 c = compare_typed_values(ea[i]->first.value, eb[i]->first.value, t.key); c != 0) {
@@ -190,6 +190,28 @@ namespace cql {
             } else {
                 static_assert(!SameAs<T, T>, "missing typed comparison case");
             }
+        });
+    }
+
+    bool contains_element(const ColumnValue& collection, const ColumnValue& element, const type::Type& type, bool keys) {
+        auto matches = [&](const NestedColumnValue& held) {
+            return !type_matches_tag<Null>(element) && compare_typed_values(held.value, element, type) == 0;
+        };
+        return visit(collection, [&]<typename T>(const T& held) -> bool {
+            if constexpr (SameAs<T, DynamicArray<NestedColumnValue>> || SameAs<T, DynamicTaggedSet<NestedColumnValue>>) {
+                for (const auto& e : held) {
+                    if (matches(e)) {
+                        return true;
+                    }
+                }
+            } else if constexpr (SameAs<T, DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>) {
+                for (const auto& entry : held) {
+                    if (matches(keys ? entry.first : entry.second)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         });
     }
 
@@ -209,7 +231,7 @@ namespace cql {
                     }
                 }
                 return true;
-            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>> || SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedSet<NestedColumnValue>> || SameAs<T, DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>) {
                 return length(v) == 0;
             } else {
                 return false;

@@ -1,6 +1,7 @@
 module;
 #include <plexdb/macros/macros.h>
 #include <coroutine>
+#include <plexdb/support/tracy/tracy.hpp>
 
 export module plexdb.tcp.detail;
 
@@ -46,9 +47,11 @@ export namespace plexdb::tcp {
     // connection lifetime
     //   A connection's handler runs as the connection's job. When it returns, its handle is
     //   recorded in `finished` and the listener closes the connection in on_block, outside
-    //   any coroutine. Closing cancels the job and hands ConnectionClosed to whatever waits on
-    //   the connection; the entry is kept in `closed` until the next on_block, so the
+    //   any coroutine. Closing hands ConnectionClosed to whatever still waits on the connection,
+    //   such as another coroutine's send; the entry is kept in `closed` until the next on_block, so the
     //   coroutines that wake run while it is still valid.
+    //   A connection that ends before its handler does is hung up: it keeps its handle, and its
+    //   receives and sends fail until the handler returns.
     // ========================================================================
     template<typename H>
     coroutine::Task<> serve_connection(const H* handler, Connection* conn, DynamicArray<os::Handle>* finished) {
@@ -71,6 +74,8 @@ export namespace plexdb::tcp {
         SendFunctor              send_fn;
         DynamicArray<os::Handle> finished;
         DynamicArray<os::Handle> closed;
+        bool                     stopping = false; // refuses new clients
+        coroutine::WaitQueue     connection_closed;
 
         UringListenerState(uring::Ring r)
             : ring(move(r)) {
@@ -101,6 +106,8 @@ export namespace plexdb::tcp {
         SendFunctor              send_fn;
         DynamicArray<os::Handle> finished;
         DynamicArray<os::Handle> closed;
+        bool                     stopping = false; // refuses new clients
+        coroutine::WaitQueue     connection_closed;
 
         SocketListenerState(os::Handle s, os::Poll* p)
             : socket(s)
@@ -122,7 +129,14 @@ export namespace plexdb::tcp {
         ~SocketListenerState();
     };
 
-    // @note never from inside a coroutine: cancels the connection's job
+    void hang_up(UringListenerState& s, Connection& conn);
+    void hang_up(SocketListenerState& s, Connection& conn);
+
+    // refuses new clients, hangs up every connection and returns once their handlers have
+    coroutine::Task<> close_listener(UringListenerState& s);
+    coroutine::Task<> close_listener(SocketListenerState& s);
+
+    // @precondition the connection's handler has returned
     void close_connection(UringListenerState& s, Connection& conn);
     void close_connection(SocketListenerState& s, Connection& conn);
 
@@ -139,10 +153,11 @@ export namespace plexdb::tcp {
     template<typename S, typename H>
     void open_connection(S& s, const H* handler, os::Handle client) {
         // @note a handle closed earlier in this loop step may already be reused; its entry is
-        // closed and its job cancelled
-        Connection& conn  = find_or_insert(s.client_to_connection, client);
+        // closed and its job finished
+        Connection& conn  = *find_or_insert(s.client_to_connection, client);
         conn.client       = client;
         conn.generation   = s.next_generation++;
+        conn.closing      = false;
         conn.closed       = false;
         conn.read_waiter  = {};
         conn.write_waiter = {};
@@ -168,6 +183,9 @@ export namespace plexdb::tcp {
         in_s->receive_fn = ReceiveFunctor{[in_s](Connection* conn, DynamicArray<U8>* out) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "receive on closed connection");
             assert_true(!conn->read_waiter.waker, "connection already has a receive pending");
+            if (conn->closing) {
+                co_return Error::ConnectionClosed;
+            }
 
             // @note the completion copies what arrived into `out` before recycling its buffer
             IOResult result;
@@ -187,6 +205,9 @@ export namespace plexdb::tcp {
         in_s->send_fn = SendFunctor{[in_s](Connection* conn, const U8* data, U64 byte_count) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "send on closed connection");
             assert_true(!conn->write_waiter.waker, "connection already has a send pending");
+            if (conn->closing) {
+                co_return Error::ConnectionClosed;
+            }
 
             // @note the sender may be another connection's coroutine
             U32 generation = conn->generation;
@@ -227,6 +248,7 @@ export namespace plexdb::tcp {
                     if (!aio::has_event_for(events, in_s->ring.event_fd)) {
                         return;
                     }
+                    ZoneScopedN("loop::net_cqes");
 
                     bool has_new_events = uring::ring_drain_event_fd(in_s->ring);
                     if (!has_new_events) {
@@ -293,7 +315,7 @@ export namespace plexdb::tcp {
                                     return;
                                 }
 
-                                if (in_s->stats.active_connections >= MAX_CONCURRENT_CONNECTIONS) {
+                                if (in_s->stopping || in_s->stats.active_connections >= MAX_CONCURRENT_CONNECTIONS) {
                                     in_s->stats.dropped_connections++;
                                     assert_true_always(uring::sqe_push_close(in_s->ring, ev.client), "failed to submit io_uring close SQE");
                                     return;
@@ -313,6 +335,7 @@ export namespace plexdb::tcp {
             .on_block = aio::OnBlockFunctor{[in_s]() {
                 retire_closed(in_s->client_to_connection, in_s->closed);
                 close_finished(*in_s);
+                ZoneScopedN("loop::net_submit");
                 uring::sqe_submit_non_blocking(in_s->ring);
             }}
         };
@@ -328,6 +351,9 @@ export namespace plexdb::tcp {
         in_s->receive_fn = ReceiveFunctor{[in_s](Connection* conn, DynamicArray<U8>* out) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "receive on closed connection");
             assert_true(!conn->read_waiter.waker, "connection already has a receive pending");
+            if (conn->closing) {
+                co_return Error::ConnectionClosed;
+            }
 
             while (true) {
                 auto result = os::socket_receive(conn->client, reserve_tail(*out, IO_CHUNK_BYTE_COUNT), IO_CHUNK_BYTE_COUNT);
@@ -372,6 +398,9 @@ export namespace plexdb::tcp {
         in_s->send_fn = SendFunctor{[in_s](Connection* conn, const U8* data, U64 byte_count) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "send on closed connection");
             assert_true(!conn->write_waiter.waker, "connection already has a send pending");
+            if (conn->closing) {
+                co_return Error::ConnectionClosed;
+            }
 
             // @note the sender may be another connection's coroutine
             U32 generation = conn->generation;
@@ -437,7 +466,7 @@ export namespace plexdb::tcp {
                                     break;
                                 }
 
-                                if (in_s->stats.active_connections >= MAX_CONCURRENT_CONNECTIONS) {
+                                if (in_s->stopping || in_s->stats.active_connections >= MAX_CONCURRENT_CONNECTIONS) {
                                     in_s->stats.dropped_connections++;
                                     os::socket_close(client);
                                     continue;
@@ -457,7 +486,7 @@ export namespace plexdb::tcp {
                         }
 
                         if (has_err || has_hup) {
-                            close_connection(*in_s, *conn);
+                            hang_up(*in_s, *conn);
                             continue;
                         }
 

@@ -205,10 +205,9 @@ TEST_CASE("a hinted marker is an operand", "[cql.engine][selection][arithmetic]"
     DynamicArray<Term> values;
     push_back(values, Term{.value = Literal{S64(4)}});
     push_back(values, Term{.value = Literal{S64(5)}});
-    REQUIRE(!prepared::bind(prepared.statement, values));
 
     CollectedRows           rows;
-    engine::ExecutionResult result = coroutine::run(engine::execute(d.database, prepared.statement, "", collect_rows(rows)));
+    engine::ExecutionResult result = coroutine::run(engine::execute(d.database, {.statement = &prepared.statement, .values = values}, "", collect_rows(rows)));
     REQUIRE(succeeded(result));
     CHECK(rows.rows[0] == "5, -5");
     // the name does not depend on the value

@@ -1,4 +1,5 @@
 module;
+#include <coroutine>
 #include <plexdb/macros/macros.h>
 
 module plexdb.tcp.detail;
@@ -18,7 +19,7 @@ namespace plexdb::tcp {
         complete(conn.write_waiter, Error::ConnectionClosed);
         conn.client = os::zero_handle();
         conn.closed = true;
-        coroutine::cancel(conn.task);
+        assert_true(!coroutine::running(conn.task), "connection closed while its handler runs");
         push_back(closed, client);
     }
 
@@ -28,16 +29,16 @@ namespace plexdb::tcp {
         // @note cancels whatever is still in flight on the socket before closing it
         assert_true_always(uring::sqe_push_close(s.ring, client), "failed to submit io_uring close SQE");
         mark_closed(conn, s.closed, client);
+        coroutine::wake_all(s.connection_closed);
     }
 
     void close_connection(SocketListenerState& s, Connection& conn) {
         os::Handle client = conn.client;
         os::poll_dont_unblock_on(*s.poll, client);
         os::socket_close(client);
-        if (s.stats.active_connections > 0) {
-            s.stats.active_connections--;
-        }
+        s.stats.active_connections--;
         mark_closed(conn, s.closed, client);
+        coroutine::wake_all(s.connection_closed);
     }
 
     void retire_closed(ConnectionMap& map, DynamicArray<os::Handle>& closed) {
@@ -51,34 +52,47 @@ namespace plexdb::tcp {
         clear(closed);
     }
 
-    // @note after run() has returned: nothing resumes the coroutines woken here, so they see
-    // ConnectionClosed only if their frames are not destroyed first
-    UringListenerState::~UringListenerState() {
-        if (ring) {
-            for (auto& it : client_to_connection) {
-                Connection& conn = it.second;
-                if (!conn.closed) {
-                    complete(conn.read_waiter, Error::ConnectionClosed);
-                    complete(conn.write_waiter, Error::ConnectionClosed);
-                    coroutine::cancel(conn.task);
-                    uring::sqe_push_close(ring, it.first);
-                }
+    // @note the kernel may still read a pending send's bytes: its completion wakes the sender
+    void hang_up(UringListenerState&, Connection& conn) {
+        conn.closing = true;
+        os::socket_shutdown(conn.client);
+    }
+
+    void hang_up(SocketListenerState&, Connection& conn) {
+        conn.closing = true;
+        os::socket_shutdown(conn.client);
+        complete(conn.read_waiter, Error::ConnectionClosed);
+        complete(conn.write_waiter, Error::ConnectionClosed);
+    }
+
+    template<typename S>
+    static coroutine::Task<> close_connections(S& s) {
+        s.stopping = true;
+        for (auto& it : s.client_to_connection) {
+            if (!it.second.closed) {
+                hang_up(s, it.second);
             }
-            uring::sqe_submit_non_blocking(ring);
+        }
+        while (s.stats.active_connections > 0) {
+            co_await coroutine::wait(s.connection_closed);
         }
     }
 
+    coroutine::Task<> close_listener(UringListenerState& s) {
+        return close_connections(s);
+    }
+
+    coroutine::Task<> close_listener(SocketListenerState& s) {
+        os::poll_dont_unblock_on(*s.poll, s.socket);
+        return close_connections(s);
+    }
+
+    UringListenerState::~UringListenerState() {
+        assert_true(stats.active_connections == 0, "server destroyed with open connections: stop it through serve_until");
+    }
+
     SocketListenerState::~SocketListenerState() {
-        for (auto& it : client_to_connection) {
-            Connection& conn = it.second;
-            if (!conn.closed) {
-                os::poll_dont_unblock_on(*poll, conn.client);
-                os::socket_close(conn.client);
-                complete(conn.read_waiter, Error::ConnectionClosed);
-                complete(conn.write_waiter, Error::ConnectionClosed);
-                coroutine::cancel(conn.task);
-            }
-        }
+        assert_true(stats.active_connections == 0, "server destroyed with open connections: stop it through serve_until");
     }
 }
 

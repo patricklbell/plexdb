@@ -9,6 +9,7 @@ import plexdb.os;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
+import plexdb.expected;
 
 import cql.column_types;
 import cql.engine.execute.name_resolution;
@@ -16,7 +17,6 @@ import cql.engine.schema;
 import cql.engine.plan.mutation_plan;
 import cql.language.term_text;
 import cql.engine.execute.select;
-import cql.engine.mutation.write;
 import cql.engine.execute.functions;
 import cql.engine.schema.types;
 import cql.language;
@@ -31,34 +31,15 @@ namespace cql::prepared {
 
     // ========================================================================
     // bind variables
-    //   A single walker visits every bind marker of a statement in query-text
-    //   order (the order Cassandra numbers positional markers in). Collecting
-    //   the variable specs and substituting bound values both go through it, so
-    //   the two can never disagree about which value belongs to which marker.
+    //   visits bind markers in query-text order, as Cassandra does, and sets index and type
     // ========================================================================
-    struct BindSlot {
-        Term*                         term   = nullptr;
-        TermWithIdentifiers*          twi    = nullptr;
-        UpdateParameter*              param  = nullptr;
-        TaggedUnion<S64, BindMarker>* limit  = nullptr;
-        const BindMarker*             marker = nullptr;
-    };
-
-    template<typename Emit>
-
     struct BindWalker {
-        schema::Schema*      schema; // null: types are not resolved (substitution only)
-        String8              keyspace;
-        const schema::Table* tbl = nullptr;
-        Emit&                emit;
-        AutoString8          error{""};
-        AutoString8          missing_table{""}; // set when a referenced table does not exist
-        U64                  markers           = 0;
-        U64                  selection_markers = 0; // in a SELECT's selection
-
-        bool resolving() const {
-            return schema != nullptr;
-        }
+        const schema::Schema&      schema;
+        String8                    keyspace;
+        const schema::Table*       tbl       = nullptr;
+        DynamicArray<BindVariable> variables = {};
+        AutoString8                error{""};         // untypable marker
+        AutoString8                missing_table{""}; // missing table
 
         void fail(AutoString8&& message) {
             if (error.length == 0) {
@@ -71,7 +52,7 @@ namespace cql::prepared {
         }
 
         type::Type column_type(String8 col) {
-            if (!resolving() || tbl == nullptr) {
+            if (tbl == nullptr) {
                 return unknown();
             }
             if (Optional<U64> ci = schema::find_column(*tbl, col); ci) {
@@ -81,10 +62,9 @@ namespace cql::prepared {
             return unknown();
         }
 
-        void found(BindSlot slot, const BindMarker& m, const type::Type& t, String8 name) {
-            slot.marker = &m;
-            markers++;
-            emit(slot, t, m.identifier.length ? String8(m.identifier) : name);
+        void found(BindMarker& m, const type::Type& t, String8 name) {
+            m.index = U32(variables.length);
+            push_back(variables, BindVariable{.name = m.identifier.length ? m.identifier : AutoString8(name), .type = t, .in_list = starts_with(name, "in(")});
         }
 
         static AutoString8 normalized_function_name(const AutoString8& name) {
@@ -106,7 +86,7 @@ namespace cql::prepared {
                         return {};
                     }
                 } else if (type_matches_tag<TypeHint>(arg.value)) {
-                    auto r = schema::resolve_type_ast(*schema, keyspace, get<TypeHint>(arg.value).type);
+                    auto r = schema::resolve_type_ast(schema, keyspace, get<TypeHint>(arg.value).type);
                     if (r.error == schema::Error::None) {
                         a.type = r.value;
                     }
@@ -193,7 +173,7 @@ namespace cql::prepared {
 
         // a collection element that is a tuple literal longer than the element's tuple type
         void check_element(const Term& e, const type::Type& et, const char* kind, const char* role, String8 name) {
-            if (resolving() && too_long(e, et)) {
+            if (too_long(e, et)) {
                 fail("Invalid "_as + kind + " literal for " + name + ": " + role + " " + term_text(e) + " is not of type " + frozen_tuple_text(et));
             }
         }
@@ -238,17 +218,17 @@ namespace cql::prepared {
                 }
             } else if constexpr (SameAs<T, TupleLiteral>) {
                 const bool is_tuple = type_matches_tag<type::Tuple>(t.value);
-                if (is_tuple && v.elements.length > get<type::Tuple>(t.value).elements.length && resolving()) {
+                if (is_tuple && v.elements.length > get<type::Tuple>(t.value).elements.length) {
                     fail("Invalid tuple literal for "_as + name + ": too many elements. Type " + frozen_tuple_text(t) + " expects " + plexdb::to_str(S64(get<type::Tuple>(t.value).elements.length)) + " but got " + plexdb::to_str(S64(v.elements.length)));
                 }
                 for (U64 i = 0; i < v.elements.length; i++) {
                     type::Type et = unknown();
                     if (is_tuple && i < get<type::Tuple>(t.value).elements.length) {
                         et = get<type::Tuple>(t.value).elements[i];
-                        if (resolving() && too_long(v.elements[i], et)) {
+                        if (too_long(v.elements[i], et)) {
                             fail("Invalid tuple literal for "_as + name + ": component " + plexdb::to_str(S64(i)) + " is not of type " + frozen_tuple_text(et));
                         }
-                    } else if (resolving() && !is_tuple) {
+                    } else if (!is_tuple) {
                         fail("Invalid tuple type literal for "_as + name + " of type " + plexdb::to_str(t));
                     }
                     walk_term(v.elements[i], et, name);
@@ -266,10 +246,10 @@ namespace cql::prepared {
                                 known = true;
                             }
                         }
-                        if (!known && resolving()) {
+                        if (!known) {
                             fail("Unknown field '"_as + String8(kv.first) + "' in value of user defined type " + udt->name);
                         }
-                    } else if (resolving()) {
+                    } else {
                         fail(AutoString8("Invalid user type literal for ") + name);
                     }
                     walk_term(kv.second, ft, name);
@@ -281,20 +261,18 @@ namespace cql::prepared {
                     walk_term(v.arguments[0], type::create_basic(type::Basic::text), "fromjson(arg0)");
                     return;
                 }
-                if (resolving()) {
-                    Optional<type::Type> returned = resolve_call(v, parameters);
-                    if (!returned) {
-                        return;
-                    }
-                    if (!functions::value_compatible(t, *returned)) {
-                        fail("Type error: cannot assign result of function system."_as + normalized_function_name(v.identifier) + " (type " + plexdb::to_str(*returned) + ") to " + name + " (type " + plexdb::to_str(t) + ")");
-                        return;
-                    }
+                Optional<type::Type> returned = resolve_call(v, parameters);
+                if (!returned) {
+                    return;
+                }
+                if (!functions::value_compatible(t, *returned)) {
+                    fail("Type error: cannot assign result of function system."_as + normalized_function_name(v.identifier) + " (type " + plexdb::to_str(*returned) + ") to " + name + " (type " + plexdb::to_str(t) + ")");
+                    return;
                 }
                 // @note Cassandra names an argument by its position and function, so it never binds a column
                 for (U64 i = 0; i < v.arguments.length; i++) {
                     AutoString8 arg_name = fmt("arg%llu(", (unsigned long long)i) + String8(find(String8(lowered), '.') ? "" : "system.") + lowered + ")";
-                    walk_term(v.arguments[i], resolving() ? parameters[i] : unknown(), arg_name);
+                    walk_term(v.arguments[i], parameters[i], arg_name);
                 }
             } else if constexpr (SameAs<T, ArithmeticOperation>) {
                 visit(v.value, [&](auto& op) {
@@ -308,13 +286,11 @@ namespace cql::prepared {
                 });
             } else if constexpr (SameAs<T, TypeHint>) {
                 type::Type hinted = unknown();
-                if (resolving()) {
-                    auto r = schema::resolve_type_ast(*schema, keyspace, v.type);
-                    if (r.error != schema::Error::None) {
-                        fail(AutoString8("Invalid type hint for ") + name);
-                    } else {
-                        hinted = r.value;
-                    }
+                auto       r      = schema::resolve_type_ast(schema, keyspace, v.type);
+                if (r.error != schema::Error::None) {
+                    fail(AutoString8("Invalid type hint for ") + name);
+                } else {
+                    hinted = r.value;
                 }
                 walk_term(v.operand, hinted, name);
             }
@@ -326,7 +302,7 @@ namespace cql::prepared {
                 return;
             }
             if (type_matches_tag<BindMarker>(term.value)) {
-                found(BindSlot{.term = &term}, get<BindMarker>(term.value), t, name);
+                found(get<BindMarker>(term.value), t, name);
                 return;
             }
             visit(term.value, [&](auto& v) {
@@ -339,7 +315,7 @@ namespace cql::prepared {
 
         void walk_twi(TermWithIdentifiers& twi, const type::Type& t, String8 name) {
             if (type_matches_tag<BindMarker>(twi.value)) {
-                found(BindSlot{.twi = &twi}, get<BindMarker>(twi.value), t, name);
+                found(get<BindMarker>(twi.value), t, name);
                 return;
             }
             visit(twi.value, [&](auto& v) {
@@ -364,14 +340,14 @@ namespace cql::prepared {
             for (auto& p : params) {
                 if (type_matches_tag<BindMarker>(p.value)) {
                     const bool ts = p.kind == UpdateParameter::Kind::TIMESTAMP;
-                    found(BindSlot{.param = &p}, get<BindMarker>(p.value), type::create_basic(ts ? type::Basic::bigint : type::Basic::int_), ts ? "[timestamp]" : "[ttl]");
+                    found(get<BindMarker>(p.value), type::create_basic(ts ? type::Basic::bigint : type::Basic::int_), ts ? "[timestamp]" : "[ttl]");
                 }
             }
         }
 
         void walk_limit(TaggedUnion<S64, BindMarker>& limit, String8 name) {
             if (type_matches_tag<BindMarker>(limit)) {
-                found(BindSlot{.limit = &limit}, get<BindMarker>(limit), type::create_basic(type::Basic::int_), name);
+                found(get<BindMarker>(limit), type::create_basic(type::Basic::int_), name);
             }
         }
 
@@ -427,12 +403,12 @@ namespace cql::prepared {
                     if constexpr (SameAs<R, WhereClause::ColumnExpressionRelation>) {
                         String8    col   = String8(rel.column.identifier);
                         type::Type col_t = column_type(col);
-                        if (rel.operator_ == Operator::is_not && resolving() && tbl != nullptr && schema::find_column(*tbl, col)) {
+                        if (rel.operator_ == Operator::is_not && tbl != nullptr && schema::find_column(*tbl, col)) {
                             fail(AutoString8(col) + " IS NOT NULL is only supported in materialized view creation");
                         }
                         if (rel.operator_ == Operator::in) {
                             if (type_matches_tag<BindMarker>(rel.value.value)) {
-                                found(BindSlot{.term = &rel.value}, get<BindMarker>(rel.value.value), type::create_list(col_t), String8(AutoString8("in(") + col + ")"));
+                                found(get<BindMarker>(rel.value.value), type::create_list(col_t), String8(AutoString8("in(") + col + ")"));
                             } else if (type_matches_tag<TupleLiteral>(rel.value.value)) {
                                 for (auto& e : get<TupleLiteral>(rel.value.value).elements) {
                                     walk_term(e, col_t, col);
@@ -459,12 +435,12 @@ namespace cql::prepared {
                         const bool single_bind = rel.values.length == 1 && type_matches_tag<BindMarker>(rel.values[0].value);
                         if (rel.operator_ == Operator::in) {
                             if (single_bind && rel.values_bound_as_list) {
-                                found(BindSlot{.term = &rel.values[0]}, get<BindMarker>(rel.values[0].value), type::create_list(tuple_of()), String8(AutoString8("in") + String8(names)));
+                                found(get<BindMarker>(rel.values[0].value), type::create_list(tuple_of()), String8(AutoString8("in") + String8(names)));
                                 return;
                             }
                             for (auto& v : rel.values) {
                                 if (type_matches_tag<BindMarker>(v.value)) {
-                                    found(BindSlot{.term = &v}, get<BindMarker>(v.value), rel.columns.length == 1 ? col_types[0] : tuple_of(), String8(names));
+                                    found(get<BindMarker>(v.value), rel.columns.length == 1 ? col_types[0] : tuple_of(), String8(names));
                                 } else if (type_matches_tag<TupleLiteral>(v.value)) {
                                     auto& elems = get<TupleLiteral>(v.value).elements;
                                     for (U64 ei = 0; ei < elems.length; ei++) {
@@ -475,7 +451,7 @@ namespace cql::prepared {
                                 }
                             }
                         } else if (single_bind && rel.columns.length > 1) {
-                            found(BindSlot{.term = &rel.values[0]}, get<BindMarker>(rel.values[0].value), tuple_of(), String8(names));
+                            found(get<BindMarker>(rel.values[0].value), tuple_of(), String8(names));
                         } else {
                             for (U64 vi = 0; vi < rel.values.length; vi++) {
                                 walk_term(rel.values[vi], vi < col_types.length ? col_types[vi] : unknown(), vi < rel.columns.length ? String8(rel.columns[vi].identifier) : String8(names));
@@ -486,9 +462,9 @@ namespace cql::prepared {
                             auto& call = get<FunctionCall>(rel.value.value);
                             for (U64 ai = 0; ai < call.arguments.length; ai++) {
                                 type::Type at = unknown();
-                                if (resolving() && tbl != nullptr && ai < tbl->partition_key_col_indices.length) {
+                                if (tbl != nullptr && ai < tbl->partition_key_col_indices.length) {
                                     at = tbl->cols[tbl->partition_key_col_indices[ai]].type;
-                                } else if (resolving()) {
+                                } else if (tbl != nullptr) {
                                     fail(fmt("Invalid number of arguments in call to function system.token: %llu required but %llu provided", (unsigned long long)tbl->partition_key_col_indices.length, (unsigned long long)call.arguments.length));
                                 }
                                 walk_term(call.arguments[ai], at, "partition key token");
@@ -533,12 +509,8 @@ namespace cql::prepared {
         }
 
         void use_table(const TableName& name) {
-            tbl = nullptr;
-            if (!resolving()) {
-                return;
-            }
             String8 ks_name = statement_keyspace(name.keyspace_name, keyspace);
-            auto    ks      = schema::read_keyspace(*schema, ks_name).value;
+            auto    ks      = schema::read_keyspace(schema, ks_name).value;
             tbl             = ks != nullptr ? schema::read_table(*ks, name.table_name).value : nullptr;
             if (tbl == nullptr && missing_table.length == 0) {
                 missing_table = AutoString8("unconfigured table ") + String8(name.table_name);
@@ -592,7 +564,7 @@ namespace cql::prepared {
                 using V = RemoveCVRef<decltype(v)>;
                 if constexpr (SameAs<V, Term>) {
                     const bool typed = type_matches_tag<TypeHint>(v.value) && type_matches_tag<type::Basic>(get<TypeHint>(v.value).type.value);
-                    if (resolving() && !typed) {
+                    if (!typed) {
                         reject_markers_in(v, "selection clause");
                     } else {
                         walk_term(v, unknown(), "[selection]");
@@ -617,7 +589,7 @@ namespace cql::prepared {
                 } else if constexpr (SameAs<V, Select::Element>) {
                     walk_selector(v.base);
                     type::Type key = unknown();
-                    if (resolving() && type_matches_tag<ColumnName>(v.base.value)) {
+                    if (type_matches_tag<ColumnName>(v.base.value)) {
                         key = element_type(column_type(String8(get<ColumnName>(v.base.value).identifier)), true);
                     }
                     if (v.from) {
@@ -632,11 +604,9 @@ namespace cql::prepared {
 
         void walk_select(Select& s) {
             use_table(s.from);
-            U64 before = markers;
             for (auto& c : s.select.clauses) {
                 walk_selector(c.column);
             }
-            selection_markers = markers - before;
             if (s.where) {
                 walk_where(*s.where);
             }
@@ -674,136 +644,20 @@ namespace cql::prepared {
         }
     };
 
-    struct BindCollection {
-        DynamicArray<BindVariable> variables;
-        AutoString8                error{""}; // set when a marker cannot be typed (unknown column, uninferable position)
-        bool                       selection_has_markers = false;
-    };
+    using BindVariables = Expected<DynamicArray<BindVariable>, AutoString8>;
 
-    static BindCollection collect_bind_variables(schema::Schema& schema, const Statement& statement, String8 current_keyspace) {
-        BindCollection out{};
-        U64            marker_count = 0;
-        auto           emit         = [&](BindSlot, const type::Type& t, String8 name) {
-            marker_count++;
-            emplace_back(out.variables, BindVariable{.name = AutoString8(name), .type = t, .in_list = starts_with(name, "in(")});
-        };
-        // @note the walker only reads the statement when collecting
-        BindWalker<decltype(emit)> walker{.schema = &schema, .keyspace = current_keyspace, .emit = emit};
-        walker.walk(const_cast<Statement&>(statement));
-        out.selection_has_markers = walker.selection_markers > 0;
+    // fails on an untypable marker
+    static BindVariables collect_bind_variables(const schema::Schema& schema, Statement& statement, String8 current_keyspace) {
+        BindWalker walker{.schema = schema, .keyspace = current_keyspace};
+        walker.walk(statement);
         if (walker.error.length > 0) {
-            out.error = move(walker.error);
-        } else if (walker.missing_table.length > 0 && marker_count > 0) {
-            // @note without markers, execution reports the missing table itself
-            out.error = move(walker.missing_table);
+            return Unexpected<AutoString8>{move(walker.error)};
         }
-        return out;
-    }
-
-    // @note UNSET bound to USING TTL means "no TTL"; a null TTL is treated the same way.
-    static AutoString8 bind_scalar_parameter(const Term& bound, S64& out, bool& present, String8 name, bool allow_null) {
-        present = false;
-        if (!type_matches_tag<Literal>(bound.value)) {
-            return AutoString8("Invalid value for ") + name;
+        // @note without markers, planning reports the missing table
+        if (walker.missing_table.length > 0 && walker.variables.length > 0) {
+            return Unexpected<AutoString8>{move(walker.missing_table)};
         }
-        const auto& lit = get<Literal>(bound.value);
-        if (type_matches_tag<Unset>(lit.value) || (allow_null && type_matches_tag<Null>(lit.value))) {
-            return AutoString8("");
-        }
-        if (!type_matches_tag<S64>(lit.value)) {
-            return AutoString8("Invalid null value of ") + name;
-        }
-        out     = get<S64>(lit.value);
-        present = true;
-        return AutoString8("");
-    }
-
-    // a bound `(a, b) IN ?` holds one list of tuples; the relation lists the tuples themselves
-    static void expand_bound_tuple_in_lists(WhereClause& where) {
-        for (auto& rel : where.relations) {
-            if (!type_matches_tag<WhereClause::TupleExpressionRelation>(rel.value)) {
-                continue;
-            }
-            auto& r = get<WhereClause::TupleExpressionRelation>(rel.value);
-            if (r.operator_ != Operator::in || r.values.length != 1 || !type_matches_tag<ListOrVectorLiteral>(r.values[0].value)) {
-                continue;
-            }
-            DynamicArray<Term> tuples = move(get<ListOrVectorLiteral>(r.values[0].value).elements);
-            r.values                  = move(tuples);
-            r.values_bound_as_list    = true;
-        }
-    }
-
-    static void expand_bound_tuple_in_lists(Statement& stmt) {
-        visit(stmt.value, [](auto& s) {
-            using S = RemoveCVRef<decltype(s)>;
-            if constexpr (SameAs<S, Select>) {
-                if (s.where) {
-                    expand_bound_tuple_in_lists(*s.where);
-                }
-            } else if constexpr (SameAs<S, Update> || SameAs<S, Delete>) {
-                expand_bound_tuple_in_lists(s.where);
-            } else if constexpr (SameAs<S, Batch>) {
-                for (auto& mod : s.statements) {
-                    visit(mod.value, [](auto& m) {
-                        using M = RemoveCVRef<decltype(m)>;
-                        if constexpr (SameAs<M, Update> || SameAs<M, Delete>) {
-                            expand_bound_tuple_in_lists(m.where);
-                        }
-                    });
-                }
-            }
-        });
-    }
-
-    static AutoString8 bind_values_to_statement(Statement& stmt, DynamicArray<Term>& bound_values) {
-        U64         idx = 0;
-        AutoString8 error{""};
-        auto        emit = [&](BindSlot slot, const type::Type&, String8 name) {
-            if (idx >= bound_values.length) {
-                if (error.length == 0) {
-                    error = AutoString8("Missing bound value for ") + name;
-                }
-                idx++;
-                return;
-            }
-            Term& v = bound_values[idx++];
-            if (slot.term != nullptr) {
-                *slot.term       = move(v);
-                slot.term->bound = true;
-            } else if (slot.twi != nullptr) {
-                *slot.twi = TermWithIdentifiers(move(v));
-            } else if (slot.param != nullptr) {
-                S64  value   = 0;
-                bool present = false;
-                auto e       = bind_scalar_parameter(v, value, present, name, slot.param->kind == UpdateParameter::Kind::TTL);
-                if (e.length > 0 && error.length == 0) {
-                    error = move(e);
-                }
-                // @note an absent TTL is encoded as 0 ("no TTL")
-                slot.param->value = present ? value : S64(0);
-            } else if (slot.limit != nullptr) {
-                S64  value   = 0;
-                bool present = false;
-                auto e       = bind_scalar_parameter(v, value, present, name, false);
-                if (e.length > 0 && error.length == 0) {
-                    error = move(e);
-                }
-                if (present) {
-                    *slot.limit = value;
-                } else if (error.length == 0) {
-                    // @note an UNSET limit means "no limit"
-                    *slot.limit = TaggedUnion<S64, BindMarker>{};
-                }
-            }
-        };
-        BindWalker<decltype(emit)> walker{.schema = nullptr, .keyspace = {}, .emit = emit};
-        walker.walk(stmt);
-        expand_bound_tuple_in_lists(stmt);
-        if (error.length == 0 && idx != bound_values.length) {
-            error = fmt("Invalid amount of bind variables: expected %llu, got %llu", (unsigned long long)idx, (unsigned long long)bound_values.length);
-        }
-        return error;
+        return move(walker.variables);
     }
 
     // ========================================================================
@@ -847,12 +701,16 @@ namespace cql::prepared {
         return max(h.hash(), U64(1));
     }
 
-    static void evict_one_prepared(PreparedCache& cache) {
-        auto it = cache.entries.begin();
-        if (it != cache.entries.end()) {
-            remove_it(cache.entries, it);
-            cache.count--;
+    static void evict_least_recently_used(PreparedCache& cache) {
+        U64 oldest    = 0;
+        U64 last_used = MAX_U64;
+        for (const auto& entry : cache.entries) {
+            if (entry.second.last_used < last_used) {
+                oldest    = entry.first;
+                last_used = entry.second.last_used;
+            }
         }
+        remove(cache.entries, oldest);
     }
 
     static DynamicArray<U16> partition_key_bind_indices(const schema::Table& tbl, const DynamicArray<BindVariable>& binds) {
@@ -876,170 +734,127 @@ namespace cql::prepared {
         return out;
     }
 
-    // fills in what `entry` derives from the schema; `entry.query` and `entry.keyspace` are set.
-    // Fails when the statement does not prepare against `schema`
-    static Optional<engine::Failure> derive(PreparedStatement& entry, schema::Schema& schema) {
-        auto pr = parsers::parse(String8(entry.query));
-        if (!pr.statement) {
-            return parse_failure(pr);
-        }
-        String8        keyspace = String8(entry.keyspace);
-        BindCollection binds    = collect_bind_variables(schema, *pr.statement, keyspace);
-        if (binds.error.length > 0) {
-            return invalid(move(binds.error));
-        }
-        entry.table_keyspace       = ""_as;
-        entry.table                = ""_as;
-        bool selection_has_markers = binds.selection_has_markers;
-        entry.bind_variables       = move(binds.variables);
-        entry.pk_indices           = {};
-        entry.result               = {};
-        entry.schema_version       = schema.version;
-
-        // a statement on a table prepares only while the table exists
-        Optional<engine::Failure> failure;
-        visit(pr.statement->value, [&](const auto& stmt) {
-            using T               = RemoveCVRef<decltype(stmt)>;
-            const TableName* name = nullptr;
-            if constexpr (SameAs<T, Insert>) {
-                name    = &stmt.table;
-                failure = engine::insert_prepare_failure(schema, stmt, keyspace);
-            } else if constexpr (SameAs<T, Update> || SameAs<T, Delete>) {
-                name = &stmt.table;
+    static const TableName* named_table(const Statement& statement) {
+        return visit(statement.value, []<typename T>(const T& stmt) -> const TableName* {
+            if constexpr (SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete>) {
+                return &stmt.table;
             } else if constexpr (SameAs<T, Select>) {
-                name = &stmt.from;
-                // @note the selection's values, and so its metadata, may depend on bound values
-                if (!selection_has_markers) {
-                    entry.result = engine::describe_select(schema, stmt, keyspace);
-                }
+                return &stmt.from;
+            } else {
+                return nullptr;
             }
-            if (name == nullptr || failure) {
-                return;
-            }
-            ResolvedTable resolved = resolve_table(schema, *name, keyspace, SameAs<T, Select> ? Access::Read : Access::Write);
-            if (resolved.failure) {
-                failure = move(resolved.failure);
-                return;
-            }
-            entry.table_keyspace = AutoString8(resolved.keyspace_name);
-            entry.table          = AutoString8(name->table_name);
-            entry.pk_indices     = partition_key_bind_indices(*resolved.table, entry.bind_variables);
         });
-        if (failure) {
-            return failure;
+    }
+
+    static PrepareResult prepare_against(const schema::Schema& schema, U64 id, String8 query, String8 keyspace) {
+        auto parsed = parsers::parse(query);
+        if (!parsed.statement) {
+            return parse_failure(parsed);
+        }
+        PreparedHandle     made      = make_shared<PreparedStatement>(id, AutoString8(query), AutoString8(keyspace), move(*parsed.statement));
+        PreparedStatement& prepared  = *made;
+        BindVariables      variables = collect_bind_variables(schema, prepared.statement, keyspace);
+        if (!variables) {
+            return invalid(move(variables.error()));
+        }
+        prepared.bind_variables = move(*variables);
+        qualify_statement(prepared.statement, keyspace);
+        auto plan = engine::plan_statement(schema, prepared.statement, keyspace);
+        if (!plan) {
+            return move(plan.error());
+        }
+        prepared.plan = move(*plan);
+
+        if (const TableName* name = named_table(prepared.statement)) {
+            ResolvedTable resolved  = resolve_table(schema, *name, keyspace, Access::Read);
+            prepared.table_keyspace = AutoString8(resolved.keyspace_name);
+            prepared.table          = AutoString8(name->table_name);
+            prepared.pk_indices     = partition_key_bind_indices(*resolved.table, prepared.bind_variables);
         }
         engine::ResultSpec spec{
             .keyspace = "", .table = "", .columns = {nullptr, 0}
         };
-        if (entry.result) {
+        if (type_matches_tag<planner::SelectPlan>(prepared.plan.value)) {
+            prepared.result = engine::result_metadata(get<planner::SelectPlan>(prepared.plan.value));
+        }
+        if (prepared.result) {
             spec = {
-                .keyspace = String8(entry.result->keyspace), .table = String8(entry.result->table), .columns = {entry.result->columns.ptr, entry.result->columns.length}
+                .keyspace = prepared.result->keyspace, .table = prepared.result->table, .columns = {prepared.result->columns.ptr, prepared.result->columns.length}
             };
         }
-        entry.result_metadata_id = engine::result_metadata_id(spec);
-        return {};
+        prepared.result_metadata_id = engine::result_metadata_id(spec);
+        return made;
+    }
+
+    static PreparedHandle use(PreparedCache& cache, CachedStatement& entry) {
+        entry.last_used = ++cache.uses;
+        return entry.statement;
     }
 
     PrepareResult prepare(PreparedCache& cache, engine::Database& database, String8 query, String8 keyspace) {
         ZoneScopedN("prepared::prepare");
-        U64             id     = prepared_id_for(query, keyspace);
-        SchemaPin       pinned = pin_durable(database);
-        schema::Schema& schema = pinned.version->value;
+        U64                   id     = prepared_id_for(query, keyspace);
+        SchemaPin             pinned = pin_durable(database);
+        const schema::Schema& schema = pinned.version->value;
 
-        auto* existing = find(cache.entries, id);
-        if (existing != nullptr && (existing->query != query || existing->keyspace != keyspace)) {
+        CachedStatement* cached = plexdb::find(cache.entries, id);
+        if (cached != nullptr && (cached->statement->query != query || cached->statement->keyspace != keyspace)) {
             return server_error("Prepared statement id collision");
         }
-        if (existing != nullptr && existing->schema_version == schema.version) {
-            return Prepared{.id = id, .statement = existing};
+        if (cached != nullptr && cached->statement->plan.schema_version == schema.version) {
+            return use(cache, *cached);
         }
-
-        PreparedStatement derived{.query = AutoString8(query), .keyspace = AutoString8(keyspace)};
-        if (Optional<engine::Failure> failure = derive(derived, schema)) {
-            return move(*failure);
+        PrepareResult result = prepare_against(schema, id, query, keyspace);
+        if (type_matches_tag<engine::Failure>(result)) {
+            return result;
         }
-        if (existing == nullptr && cache.count >= MAX_LIVE_PREPARED_STATEMENTS) {
-            evict_one_prepared(cache);
+        if (cached == nullptr) {
+            if (cache.entries.length >= MAX_LIVE_PREPARED_STATEMENTS) {
+                evict_least_recently_used(cache);
+            }
+            cached = insert(cache.entries, id);
         }
-        if (existing == nullptr) {
-            cache.count++;
-        }
-        // Fresh entry, or a stale one (schema changed since it was derived) refreshed in place.
-        auto& entry = (existing != nullptr) ? *existing : insert(cache.entries, id);
-        entry       = move(derived);
-        return Prepared{.id = id, .statement = &entry};
+        cached->statement = get<PreparedHandle>(result);
+        return use(cache, *cached);
     }
 
-    PreparedStatement* find(PreparedCache& cache, engine::Database& database, U64 id) {
-        if (id == 0) {
-            return nullptr;
+    PreparedHandle find(PreparedCache& cache, engine::Database& database, U64 id) {
+        CachedStatement* cached = id != 0 ? plexdb::find(cache.entries, id) : nullptr;
+        if (cached == nullptr) {
+            return {};
         }
-        PreparedStatement* statement = plexdb::find(cache.entries, id);
-        if (statement == nullptr) {
-            return nullptr;
+        SchemaPin                pinned  = pin_durable(database);
+        const schema::Schema&    schema  = pinned.version->value;
+        const PreparedStatement& current = *cached->statement;
+        if (current.plan.schema_version == schema.version) {
+            return use(cache, *cached);
         }
-        SchemaPin       pinned = pin_durable(database);
-        schema::Schema& schema = pinned.version->value;
-        if (statement->schema_version == schema.version) {
-            return statement;
+        PrepareResult refreshed = prepare_against(schema, id, current.query, current.keyspace);
+        if (type_matches_tag<engine::Failure>(refreshed)) {
+            return {};
         }
-        // stale only if the bind or result metadata changed, drivers then prepare again to learn it
-        PreparedStatement derived{.query = AutoString8(statement->query), .keyspace = AutoString8(statement->keyspace)};
-        if (derive(derived, schema) || derived.bind_variables != statement->bind_variables || derived.result_metadata_id != statement->result_metadata_id) {
-            return nullptr;
+        const PreparedStatement& next = *get<PreparedHandle>(refreshed);
+        if (next.bind_variables != current.bind_variables || next.result_metadata_id != current.result_metadata_id) {
+            return {};
         }
-        *statement = move(derived);
-        return statement;
+        cached->statement = get<PreparedHandle>(refreshed);
+        return use(cache, *cached);
     }
 
     // ========================================================================
-    // statements of a request
+    // statements that are not prepared
     // ========================================================================
     ParseResult parse(engine::Database& database, String8 query, String8 keyspace) {
         auto parsed = parsers::parse(query);
         if (!parsed.statement) {
             return parse_failure(parsed);
         }
-        SchemaPin      schema = pin_durable(database);
-        BindCollection binds  = collect_bind_variables(schema.version->value, *parsed.statement, keyspace);
-        if (binds.error.length > 0) {
-            return invalid(move(binds.error));
+        SchemaPin     schema    = pin_durable(database);
+        BindVariables variables = collect_bind_variables(schema.version->value, *parsed.statement, keyspace);
+        if (!variables) {
+            return invalid(move(variables.error()));
         }
         qualify_statement(*parsed.statement, keyspace);
-        return ParsedStatement{.statement = move(*parsed.statement), .bind_variables = move(binds.variables)};
-    }
-
-    ParseResult reparse(const PreparedStatement& prepared) {
-        auto parsed = parsers::parse(String8(prepared.query));
-        if (!parsed.statement) {
-            return server_error("Failed to re-parse a prepared statement");
-        }
-        qualify_statement(*parsed.statement, String8(prepared.keyspace));
-        return ParsedStatement{.statement = move(*parsed.statement), .bind_variables = prepared.bind_variables};
-    }
-
-    Optional<engine::Failure> bind(Statement& statement, DynamicArray<Term>& values) {
-        AutoString8 error = bind_values_to_statement(statement, values);
-        if (error.length > 0) {
-            return invalid(move(error));
-        }
-        return {};
-    }
-
-    Optional<engine::Failure> add_to_batch(Batch& batch, Statement statement) {
-        Batch::ModificationStatement child;
-        bool                         is_modification = visit(statement.value, [&child]<typename T>(T& stmt) {
-            if constexpr (SameAs<T, Insert> || SameAs<T, Update> || SameAs<T, Delete>) {
-                child.value = move(stmt);
-                return true;
-            } else {
-                return false;
-            }
-        });
-        if (!is_modification) {
-            return invalid(AutoString8("BATCH children must be INSERT, UPDATE, or DELETE"));
-        }
-        push_back(batch.statements, move(child));
-        return {};
+        return ParsedStatement{.statement = move(*parsed.statement), .bind_variables = move(*variables)};
     }
 }

@@ -59,7 +59,7 @@ export namespace cql::native {
     void finish_rows(RowsFrame& rows, TArrayView<const U8> paging_state);
 
     void append_string_list(Frame& f, const String8* items, U16 n);
-    void append_result_prepared(Frame& f, U64 id, const prepared::PreparedStatement& statement);
+    void append_result_prepared(Frame& f, const prepared::PreparedStatement& statement);
 
     coroutine::Task<> send_error(Connection& c, S16 stream, S32 code, String8 message);
     coroutine::Task<> send_failure(Connection& c, S16 stream, const engine::Failure& failure);

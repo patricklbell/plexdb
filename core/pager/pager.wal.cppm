@@ -9,7 +9,7 @@ import plexdb.pager.types;
 
 export namespace plexdb::wal {
     constexpr Array<U8, 8> MAGIC{'p', 'X', 'W', 'A', 'L', 1, 0, 0};
-    constexpr Array<U8, 2> CURRENT_VERSION{0, 5};
+    constexpr Array<U8, 2> CURRENT_VERSION{0, 6};
 
     constexpr U64 RECORD_FLAG_COMMIT = 1;
 
@@ -27,7 +27,8 @@ export namespace plexdb::wal {
         // increases on every reset: the valid copy with the larger one is current, and of two WAL
         // files the one with the lower replays first
         U64 generation;
-        U64 checksum; // xxh64 over the fields above
+        S64 timestamp; // newest when written
+        U64 checksum;  // xxh64 over the fields above
     };
 
     struct RecordHeader {
@@ -37,6 +38,7 @@ export namespace plexdb::wal {
         U64 group_seq;   // seq of the first record written since the previous sync
         U64 frame_count; // data blocks following the header blocks
         U64 flags;       // RECORD_FLAG_COMMIT makes this record and the uncommitted ones before it durable
+        S64 timestamp;   // newest when written
         U64 checksum;    // xxh64(seed = salt) over its block, the fields above and the descriptors
     };
 
@@ -80,9 +82,10 @@ export namespace plexdb::wal {
         U64 next_seq        = 0;
         U64 group_seq       = 0;
         U64 frame_count     = 0; // frames written in this generation (committed or not)
+        S64 timestamp       = 0; // newest in the header and the committed records
 
-        DynamicMap<U64, FrameRef> wal_index = {}; // page_idx → latest committed frame
-        DynamicMap<U64, FrameRef> pending   = {}; // written, not yet committed
+        DynamicTaggedMap<U64, FrameRef> wal_index = {}; // latest committed frame by page_idx
+        DynamicTaggedMap<U64, FrameRef> pending   = {}; // written, not committed
     };
 
     enum class LoadResult : U8 {
@@ -109,13 +112,13 @@ export namespace plexdb::wal {
     coroutine::Task<> append_frames(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> pages);
 
     // writes frames, the last record marked as a commit, syncs, and adds them to wal_index
-    coroutine::Task<> commit(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> pages);
+    coroutine::Task<> commit(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> pages, S64 timestamp);
 
     // @note data_out must hold page_size bytes
     coroutine::Task<> read_frame(Wal& wal, aio::FileIOContext& ctx, U64 page_idx, FrameRef ref, U8* data_out);
 
     // discards all records by rotating the salt and moving to `generation`, which must be larger
-    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx, U64 generation);
+    coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx, U64 generation, S64 timestamp);
 }
 
 export namespace plexdb {

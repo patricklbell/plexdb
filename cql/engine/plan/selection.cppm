@@ -8,6 +8,7 @@ import plexdb.tagged_union;
 import cql.column_types;
 import cql.engine.execute.evaluator;
 import cql.engine.execute.functions;
+import cql.engine.row_sink;
 import cql.engine.schema;
 import cql.language.statements;
 import cql.language.types;
@@ -78,16 +79,14 @@ export namespace cql::planner {
     };
 
     struct ProjectionPlan {
-        DynamicArray<SelectNode>  nodes;
-        DynamicArray<U32>         outputs; // the root node of each result column
-        DynamicArray<AutoString8> labels;  // each result column's name, unless aliased
-        U32                       aggregate_slots = 0;
-        bool                      is_aggregate    = false;
+        DynamicArray<SelectNode>           nodes;
+        DynamicArray<U32>                  outputs; // root node of each result column
+        DynamicArray<engine::ResultColumn> columns;
+        U32                                aggregate_slots = 0;
+        bool                               is_aggregate    = false;
     };
 
-    // types a SELECT clause and gives its nodes; an empty clause (SELECT *) selects the table's
-    // columns
-    Expected<ProjectionPlan, AutoString8> plan_projection(
-        const Select::SelectClause& select, const schema::Table& tbl, const EvalContext& ctx
-    );
+    // SELECT * when empty; no result when a term depends on bound values
+    Expected<Optional<ProjectionPlan>, AutoString8> plan_projection(const Select::SelectClause& select, const schema::Table& tbl);
+    Expected<ProjectionPlan, AutoString8>           bind_projection(const Select::SelectClause& select, const schema::Table& tbl, const EvalContext& ctx);
 }
