@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/benchmark/catch_benchmark.hpp>
 #include <algorithm>
 #include <array>
@@ -12,8 +13,10 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.arena;
 import plexdb.btree;
+import plexdb.coroutine;
 import plexdb.btree.print;
 import plexdb.btree.types;
+import plexdb.test.throwing_asserts;
 
 using namespace plexdb;
 using namespace plexdb::btree;
@@ -414,7 +417,7 @@ namespace {
 
 PAGER_TEST_CASE("search by a key many keys compare equal to", "[plexdb.btree.in-memory]") {
     using Keys = VarlenKeyPolicy<NumericLimits<U16>::max(), PrefixComparator>;
-    BTreeInMemory<Keys, FixedValuePolicy<sizeof(int)>> t(Keys{}, FixedValuePolicy<sizeof(int)>{}, 96u);
+    BTreeInMemory<Keys, FixedValuePolicy<sizeof(int)>> t(Keys{}, FixedValuePolicy<sizeof(int)>{}, 128u);
 
     std::vector<std::array<U8, 3>> keys;
     for (U8 group : {'a', 'b', 'c'}) {
@@ -443,4 +446,128 @@ PAGER_TEST_CASE("search by a key many keys compare equal to", "[plexdb.btree.in-
     auto before = co_await find_it<int, SearchStrategy::LastLess>(t, prefix);
     REQUIRE(before != end<int>(t));
     CHECK(*before == 39);
+}
+
+// ============================================================================
+// entries that do not fit
+// ============================================================================
+static TArrayView<const U8, U16> view(const std::vector<U8>& bytes) {
+    return {const_cast<U8*>(bytes.data()), static_cast<U16>(bytes.size())};
+}
+
+// whether the operation fails an assert
+static coroutine::Task<bool> asserts(auto operation) {
+    ThrowingAsserts throwing{};
+    try {
+        co_await operation();
+    } catch (const AssertFailed&) {
+        co_return true;
+    }
+    co_return false;
+}
+
+PAGER_TEST_CASE("an entry has to leave room to split its node", "[plexdb.btree.in-memory][size]") {
+    constexpr U32 node_size = 256;
+    BTreeInMemory t(VarlenKeyPolicy<>{}, VarlenValuePolicy<>{}, node_size);
+
+    U16 value_bytes = GENERATE(0, 1, 16);
+    U16 max_key     = max_varlen_key_bytes(node_size, value_bytes);
+    CAPTURE(value_bytes, max_key);
+    std::vector<U8> value(value_bytes, 7);
+
+    SECTION("the longest key is stored") {
+        for (U8 i = 0; i < 50; i++) {
+            co_await insert(t, view(std::vector<U8>(max_key, i)), view(value));
+        }
+        REQUIRE(co_await size(t) == 50);
+        for (U8 i = 0; i < 50; i++) {
+            REQUIRE(co_await remove(t, view(std::vector<U8>(max_key, i))));
+        }
+    }
+
+    SECTION("a longer key asserts and leaves the tree as it was") {
+        std::vector<U8> key(max_key + 1, 1);
+        REQUIRE(co_await asserts([&] { return insert(t, view(key), view(value)); }));
+        REQUIRE(co_await size(t) == 0);
+    }
+
+    SECTION("a value near the 16-bit limit asserts") {
+        std::vector<U8> key(1, 1);
+        std::vector<U8> huge(NumericLimits<U16>::max(), 1);
+        REQUIRE(co_await asserts([&] { return insert(t, view(key), view(huge)); }));
+        REQUIRE(co_await size(t) == 0);
+    }
+}
+
+PAGER_TEST_CASE("overwriting a value keeps the entries beside it", "[plexdb.btree.in-memory][size]") {
+    std::vector<U8> keys[]   = {{1}, {2}, {3}};
+    std::vector<U8> original = {1, 2, 3, 4};
+
+    SECTION("varlen values") {
+        BTreeInMemory t(VarlenKeyPolicy<>{}, VarlenValuePolicy<>{}, 256u);
+        for (const auto& key : keys) {
+            co_await insert(t, view(key), view(original));
+        }
+
+        auto is_stored = [&](const std::vector<U8>& key, const std::vector<U8>& expected) -> coroutine::Task<bool> {
+            std::vector<U8> value(64);
+            U16             length = 0;
+            CHECK(co_await find(t, view(key), value.data(), 64, &length));
+            value.resize(length);
+            co_return value == expected;
+        };
+
+        SECTION("update asserts when the length changes") {
+            std::vector<U8> other(GENERATE(3, 5), 9);
+            REQUIRE(co_await asserts([&] { return update(t, view(keys[1]), view(other)); }));
+            REQUIRE(co_await is_stored(keys[1], original));
+        }
+
+        SECTION("update replaces a value of the same length") {
+            std::vector<U8> other(4, 9);
+            REQUIRE(co_await update(t, view(keys[1]), view(other)));
+            REQUIRE(co_await is_stored(keys[1], other));
+        }
+
+        SECTION("insert replaces a value of any length") {
+            std::vector<U8> other(GENERATE(0, 3, 5, 40), 9);
+            co_await insert(t, view(keys[1]), view(other));
+            REQUIRE(co_await size(t) == 3);
+            REQUIRE(co_await is_stored(keys[1], other));
+        }
+
+        REQUIRE(co_await is_stored(keys[0], original));
+        REQUIRE(co_await is_stored(keys[2], original));
+    }
+
+    SECTION("fixed values are padded with zeros") {
+        BTreeInMemory   t(VarlenKeyPolicy<>{}, FixedValuePolicy<8>{}, 256u);
+        std::vector<U8> short_value = {5};
+        for (const auto& key : keys) {
+            co_await insert(t, view(key), view(short_value));
+        }
+
+        bool use_update = GENERATE(false, true);
+        CAPTURE(use_update);
+        if (use_update) {
+            REQUIRE(co_await update(t, view(keys[1]), view(original)));
+        } else {
+            co_await insert(t, view(keys[1]), view(original));
+        }
+
+        REQUIRE(*co_await tfind<U64>(t, view(keys[0])) == 5);
+        REQUIRE(*co_await tfind<U64>(t, view(keys[1])) == 0x04030201);
+        REQUIRE(*co_await tfind<U64>(t, view(keys[2])) == 5);
+
+        std::vector<U8> too_long(9, 1);
+        REQUIRE(co_await asserts([&] { return insert(t, view(keys[1]), view(too_long)); }));
+        REQUIRE(co_await asserts([&] { return update(t, view(keys[1]), view(too_long)); }));
+    }
+}
+
+PAGER_TEST_CASE("reading a value as a type of another size asserts", "[plexdb.btree.in-memory][size]") {
+    BTreeInMemory t(FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(U32)>{}, 96u);
+    co_await tinsert(t, 1, U32(7));
+    REQUIRE(*co_await tfind<U32>(t, 1) == 7);
+    REQUIRE(co_await asserts([&] { return tfind<U64>(t, 1); }));
 }

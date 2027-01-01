@@ -117,6 +117,7 @@ export namespace plexdb::btree {
     // the slotted page of a node with varlen keys, after `reserved_bytes` at its start
     inline SlottedPage slotted_page(const Node* node, U32 node_size, U16 reserved_bytes) noexcept {
         U16 header_bytes = static_cast<U16>(sizeof(Node) + reserved_bytes);
+        assert_true(node_size > header_bytes && node_size - header_bytes <= NumericLimits<U16>::max(), "the node size does not suit 16-bit offsets");
         return {
             .base      = const_cast<U8*>(reinterpret_cast<const U8*>(node)) + header_bytes,
             .count     = node->key_count,
@@ -148,6 +149,16 @@ export namespace plexdb::btree {
         U64 leaf_entry   = (node_size - sizeof(Node)) / 4;
         U64 leaf_key     = max(leaf_entry, U64(entry_bytes(0, max_value_bytes))) - entry_bytes(0, max_value_bytes);
         return static_cast<U16>(min(min(internal_key, leaf_key), U64(NumericLimits<U16>::max())));
+    }
+
+    // whether a node that holds the entry can always be split
+    template<KeyPolicy KP, ValuePolicy VP>
+    bool is_entry_size_valid(U32 node_size, KP, VP, U16 key_bytes, U16 value_bytes) noexcept {
+        if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
+            return true;
+        } else {
+            return entry_bytes(0, value_bytes) <= (node_size - sizeof(Node)) / 4 && key_bytes <= max_varlen_key_bytes(node_size, value_bytes);
+        }
     }
 
     template<BinarySearchPolicy Policy, KeyPolicy KP, ValuePolicy VP>
@@ -275,29 +286,27 @@ export namespace plexdb::btree {
 
     // @note `key_bytes` must not point into the node
     template<KeyPolicy KP>
-    void internal_set_sep(Node* node, U32 ns, KP kp, CountType i, TArrayView<const U8, U16> key_bytes) noexcept {
+    void internal_set_sep(Node* node, U32 ns, KP kp, CountType i, TArrayView<const U8, U16> key_bytes) {
         auto page = internal_page(node, ns, kp);
         if constexpr (KP::is_fixed_size) {
             replace_key(page, i, key_bytes);
         } else {
             NodeRef child = internal_child(node, ns, kp, static_cast<CountType>(i + 1));
             remove(page, i);
-            assert_true(insert(page, i, key_bytes, child_bytes(child)), "internal_set_sep: the separator does not fit");
+            insert(page, i, key_bytes, child_bytes(child));
         }
     }
 
     // inserts a key and the child to its right
     template<KeyPolicy KP>
-    void internal_insert_entry(Node* node, U32 ns, KP kp, CountType idx, TArrayView<const U8, U16> key_bytes, NodeRef right_child) noexcept {
+    void internal_insert_entry(Node* node, U32 ns, KP kp, CountType idx, TArrayView<const U8, U16> key_bytes, NodeRef right_child) {
         auto page = internal_page(node, ns, kp);
         if constexpr (KP::is_fixed_size) {
-            bool ok = insert_key(page, idx, key_bytes);
-            assert_true(ok, "internal_insert_entry: internal node unexpectedly full");
+            insert_key(page, idx, key_bytes);
             insert_child(page, idx + 1, right_child);
             node->key_count++;
         } else {
-            bool ok = insert(page, idx, key_bytes, child_bytes(right_child));
-            assert_true(ok, "internal_insert_entry: internal node unexpectedly full");
+            insert(page, idx, key_bytes, child_bytes(right_child));
             node->key_count = page.count;
         }
     }
@@ -375,49 +384,40 @@ export namespace plexdb::btree {
     }
 
     template<KeyPolicy KP, ValuePolicy VP>
-    bool leaf_upsert(Node* node, U32 ns, KP kp, VP vp, CountType idx, typename KP::key_type key, TArrayView<const U8, U16> val_bytes) noexcept {
+    bool leaf_upsert(Node* node, U32 ns, KP kp, VP vp, CountType idx, typename KP::key_type key, TArrayView<const U8, U16> val_bytes) {
         if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
             using KT         = typename KP::key_type;
             constexpr U16 ks = KP::key_stride;
             constexpr U16 vs = VP::value_stride;
-            assert_true(val_bytes.length <= vs, "value too large for fixed stride");
-            auto write_val = [&](U8* dst) {
-                os::memory_copy(dst, val_bytes.ptr, val_bytes.length);
-                os::memory_zero(dst + val_bytes.length, vs - val_bytes.length);
-            };
             if (idx < node->key_count && keys<KT>(node)[idx] == key) {
-                write_val(values_raw(node, ns, ks, vs) + idx * vs);
+                write_value(vp, values_raw(node, ns, ks, vs) + idx * vs, val_bytes);
                 return false;
             }
+            assert_true_always(node->key_count < max_keys_leaf(ns, ks, vs), "the leaf has no room for the entry");
             if (idx < node->key_count) {
                 os::memory_shift_up(view_shift_up(keys<KT>(node), idx));
                 os::memory_shift_up(view_shift_up(values(node, ns, ks, vs), idx));
             }
             node->key_count++;
             keys<KT>(node)[idx] = key;
-            write_val(values_raw(node, ns, ks, vs) + idx * vs);
+            write_value(vp, values_raw(node, ns, ks, vs) + idx * vs, val_bytes);
             return true;
         } else {
-            auto page = leaf_page(node, ns, kp, vp);
+            auto page        = leaf_page(node, ns, kp, vp);
+            U16  value_bytes = stored_value_size(vp, val_bytes);
             if (idx < page.count) {
                 auto k    = key_at(page, idx);
                 auto kval = read_key(kp, k.ptr, k.length);
                 if (compare_key(kp, kval, key) == Ordering::Equal) {
-                    if constexpr (VP::is_fixed_size) {
-                        assert_true(val_bytes.length <= VP::value_stride, "value too large for fixed stride");
-                        auto v = value_at(page, idx);
-                        os::memory_copy(v.ptr, val_bytes.ptr, val_bytes.length);
-                        os::memory_zero(v.ptr + val_bytes.length, VP::value_stride - val_bytes.length);
-                    } else {
+                    if (value_at(page, idx).length != value_bytes) {
                         remove(page, idx);
-                        assert_true(insert(page, idx, key, val_bytes), "leaf_upsert: the new value does not fit");
+                        insert_key(page, idx, key, value_bytes);
                     }
-                    node->key_count = page.count;
+                    write_value(vp, value_at(page, idx).ptr, val_bytes);
                     return false;
                 }
             }
-            bool ok = insert(page, idx, key, val_bytes);
-            assert_true(ok, "leaf_upsert: insert into leaf failed — leaf was unexpectedly full");
+            write_value(vp, insert_key(page, idx, key, value_bytes).ptr, val_bytes);
             node->key_count = page.count;
             return true;
         }

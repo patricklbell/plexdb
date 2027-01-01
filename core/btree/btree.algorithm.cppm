@@ -63,9 +63,9 @@ export namespace plexdb::btree {
         if constexpr (KP::is_fixed_size) {
             return static_cast<U32>(used_bytes(page)) * 2 < capacity_bytes(page);
         } else {
-            U16 reserve   = entry_bytes(max_key_bytes, sizeof(NodeRef));
-            U16 cap       = capacity_bytes(page);
-            U16 threshold = max(cap, reserve) - reserve;
+            U32 reserve   = entry_bytes(max_key_bytes, sizeof(NodeRef));
+            U32 cap       = capacity_bytes(page);
+            U32 threshold = max(cap, reserve) - reserve;
             return static_cast<U32>(used_bytes(page)) * 2 < threshold;
         }
     }
@@ -135,7 +135,7 @@ export namespace plexdb::btree {
             CountType ll        = static_cast<CountType>(left->key_count - 1);
             auto      lk        = key_at(left_page, ll);
             auto      lv        = value_at(left_page, ll);
-            assert_true(insert(node_page, 0, lk, lv), "transfer_from_left: insert (leaf) failed — target leaf unexpectedly full");
+            insert(node_page, 0, lk, lv);
             node->key_count = node_page.count;
             internal_set_sep(parent, ns, kp, static_cast<CountType>(node_idx - 1), lk);
             remove(left_page, ll);
@@ -144,6 +144,7 @@ export namespace plexdb::btree {
             if constexpr (KP::is_fixed_size) {
                 using KT          = typename KP::key_type;
                 constexpr auto ks = KP::key_stride;
+                assert_true_always(node->key_count < max_keys_internal(ns, ks), "the internal node has no room for the key");
                 os::memory_shift_up(keys<KT>(node));
                 node->key_count++;
                 os::memory_shift_up(children(node, ns, ks));
@@ -182,7 +183,7 @@ export namespace plexdb::btree {
             auto node_page  = leaf_page(node, ns, kp, vp);
             auto rk         = key_at(right_page, 0);
             auto rv         = value_at(right_page, 0);
-            assert_true(insert(node_page, node_page.count, rk, rv), "transfer_from_right: insert (leaf) failed — target leaf unexpectedly full");
+            insert(node_page, node_page.count, rk, rv);
             node->key_count = node_page.count;
             remove(right_page, 0);
             right->key_count = right_page.count;
@@ -192,6 +193,7 @@ export namespace plexdb::btree {
             if constexpr (KP::is_fixed_size) {
                 using KT          = typename KP::key_type;
                 constexpr auto ks = KP::key_stride;
+                assert_true_always(node->key_count < max_keys_internal(ns, ks), "the internal node has no room for the key");
                 node->key_count++;
                 children(node, ns, ks)[node->key_count] = children(right, ns, ks)[0];
                 keys<KT>(node)[node->key_count - 1]     = keys<KT>(parent)[node_idx];
@@ -234,6 +236,11 @@ export namespace plexdb::btree {
             using KT          = typename KP::key_type;
             constexpr auto ks = KP::key_stride;
             constexpr auto vs = VP::value_stride;
+
+            // @note merging internal nodes also pulls the separator down
+            U32 merged_count = static_cast<U32>(a->key_count) + b->key_count + !is_leaf;
+            U32 capacity     = is_leaf ? max_keys_leaf(ns, ks, vs) : max_keys_internal(ns, ks);
+            assert_true_always(merged_count <= capacity, "the merged entries do not fit in one node");
             if (!is_leaf) {
                 a->key_count++;
                 keys<KT>(a)[a->key_count - 1] = keys<KT>(parent)[a_idx];
@@ -258,7 +265,7 @@ export namespace plexdb::btree {
                 auto a_page = leaf_page(a, ns, kp, vp);
                 auto b_page = leaf_page(b, ns, kp, vp);
                 for (CountType i = 0; i < b->key_count; i++) {
-                    assert_true(insert(a_page, a_page.count, key_at(b_page, i), value_at(b_page, i)), "merge: insert (leaf) failed — merged leaf unexpectedly full");
+                    insert(a_page, a_page.count, key_at(b_page, i), value_at(b_page, i));
                 }
                 a->key_count = a_page.count;
             }
@@ -380,7 +387,10 @@ export namespace plexdb::btree {
         auto vp = value_policy(t);
         U32  ns = node_size(t);
 
-        Node* leaf   = co_await update_node(t, co_await split_path(t, key, value.length));
+        U16 value_bytes = stored_value_size(vp, value);
+        assert_true_always(is_entry_size_valid(ns, kp, vp, stored_key_size(kp, key), value_bytes), "the entry is too large for a node");
+
+        Node* leaf   = co_await update_node(t, co_await split_path(t, key, value_bytes));
         bool  is_new = leaf_upsert(leaf, ns, kp, vp, leaf_bsearch_geq(leaf, ns, kp, vp, key), key, value);
         assert_sorted_leaf(leaf, ns, kp, vp);
         if (is_new) {

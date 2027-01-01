@@ -36,10 +36,9 @@ export namespace plexdb::btree {
     TArrayView<const U8, U16> value_at(const FixedLeafSlots& s, CountType i) noexcept {
         return {s.vals_base() + i * s.val_stride, s.val_stride};
     }
-    bool insert(FixedLeafSlots& s, CountType i, TArrayView<const U8, U16> k, TArrayView<const U8, U16> v) noexcept {
-        if (s.count >= s.capacity) {
-            return false;
-        }
+    void insert(FixedLeafSlots& s, CountType i, TArrayView<const U8, U16> k, TArrayView<const U8, U16> v) {
+        assert_true_always(s.count < s.capacity, "the leaf has no room for the entry");
+        assert_true_always(k.length == s.key_stride && v.length == s.val_stride, "the entry does not match the strides");
         U8* kp = s.keys_base() + i * s.key_stride;
         U8* vp = s.vals_base() + i * s.val_stride;
         os::memory_move(kp + s.key_stride, kp, (s.count - i) * s.key_stride);
@@ -47,7 +46,6 @@ export namespace plexdb::btree {
         os::memory_copy(kp, k.ptr, s.key_stride);
         os::memory_copy(vp, v.ptr, s.val_stride);
         s.count++;
-        return true;
     }
     void remove(FixedLeafSlots& s, CountType i) noexcept {
         U8* kp = s.keys_base() + (i + 1) * s.key_stride;
@@ -103,14 +101,11 @@ export namespace plexdb::btree {
         os::memory_copy(s.keys_base() + i * s.key_stride, k.ptr, s.key_stride);
     }
     // insert key at index i (shifts keys i..count-1 right; children shifted separately)
-    bool insert_key(FixedInternalSlots& s, CountType i, TArrayView<const U8, U16> k) noexcept {
-        if (s.count >= s.capacity) {
-            return false;
-        }
+    void insert_key(FixedInternalSlots& s, CountType i, TArrayView<const U8, U16> k) {
+        assert_true_always(s.count < s.capacity, "the internal node has no room for the key");
         U8* kp = s.keys_base() + i * s.key_stride;
         os::memory_move(kp + s.key_stride, kp, (s.count - i) * s.key_stride);
         os::memory_copy(kp, k.ptr, s.key_stride);
-        return true;
     }
     // insert child ref at child index i (i.e., after key i-1), shifts children i..count right
     void insert_child(FixedInternalSlots& s, CountType i, NodeRef ref) noexcept {
@@ -164,8 +159,9 @@ export namespace plexdb::btree {
         }
     };
 
-    inline U16 entry_bytes(U64 key_len, U64 val_len) noexcept {
-        return static_cast<U16>(sizeof(SlotEntry) + key_len + val_len);
+    // @note wider than U16: a key and a value can each be as long as a page
+    inline U32 entry_bytes(U16 key_len, U16 val_len) noexcept {
+        return static_cast<U32>(sizeof(SlotEntry)) + key_len + val_len;
     }
 
     TArrayView<const U8, U16> key_at(const SlottedPage& p, CountType i) noexcept {
@@ -200,25 +196,32 @@ export namespace plexdb::btree {
         return p.page_size;
     }
 
-    // stores an entry that ends at `end`, for the slot `e`
-    inline void store_entry(SlottedPage& p, SlotEntry& e, U16 end, TArrayView<const U8, U16> k, TArrayView<const U8, U16> v) noexcept {
-        e = SlotEntry{.off = static_cast<U16>(end - k.length - v.length), .key_len = k.length, .val_len = v.length};
+    // stores an entry that ends at `end`, for the slot `i`, and returns its uninitialized value
+    inline TArrayView<U8, U16> store_key(SlottedPage& p, CountType i, U16 end, TArrayView<const U8, U16> k, U16 val_len) {
+        U32 slots_end = static_cast<U32>((i + 1) * sizeof(SlotEntry));
+        assert_true_always(slots_end + k.length + val_len <= end, "the page has no room for the entry");
+        SlotEntry& e = p.slots()[i];
+        e            = SlotEntry{.off = static_cast<U16>(end - k.length - val_len), .key_len = k.length, .val_len = val_len};
         os::memory_copy(p.base + e.off, k.ptr, k.length);
-        os::memory_copy(p.base + e.off + k.length, v.ptr, v.length);
+        return value_at(p, i);
     }
 
-    // false when the entry does not fit
-    // @note `k` and `v` must not point into the page
-    bool insert(SlottedPage& p, CountType i, TArrayView<const U8, U16> k, TArrayView<const U8, U16> v) noexcept {
-        if (free_bytes(p) < entry_bytes(k.length, v.length)) {
-            return false;
-        }
+    // inserts an entry and returns its value for the caller to write
+    // @precondition the entry fits and `k` does not point into the page
+    TArrayView<U8, U16> insert_key(SlottedPage& p, CountType i, TArrayView<const U8, U16> k, U16 val_len) {
+        assert_true_always(entry_bytes(k.length, val_len) <= free_bytes(p), "the page has no room for the entry");
+        assert_true(k.ptr + k.length <= p.base || k.ptr >= p.base + p.page_size, "the key points into the page");
         U16        end   = entries_start(p);
         SlotEntry* slots = p.slots();
         os::memory_move(slots + i + 1, slots + i, (p.count - i) * sizeof(SlotEntry));
-        store_entry(p, slots[i], end, k, v);
         p.count++;
-        return true;
+        return store_key(p, i, end, k, val_len);
+    }
+
+    // @precondition the entry fits and neither `k` nor `v` points into the page
+    void insert(SlottedPage& p, CountType i, TArrayView<const U8, U16> k, TArrayView<const U8, U16> v) {
+        assert_true(v.ptr + v.length <= p.base || v.ptr >= p.base + p.page_size, "the value points into the page");
+        os::memory_copy(insert_key(p, i, k, v.length).ptr, v.ptr, v.length);
     }
 
     void remove(SlottedPage& p, CountType i) noexcept {
@@ -235,12 +238,13 @@ export namespace plexdb::btree {
     }
 
     // copies the entries [from, to) of `src` to `dst`, which is empty
-    void copy_entries(const SlottedPage& src, CountType from, CountType to, SlottedPage& dst) noexcept {
+    void copy_entries(const SlottedPage& src, CountType from, CountType to, SlottedPage& dst) {
+        assert_true(dst.count == 0, "the destination page is not empty");
         U16 end = dst.page_size;
         for (CountType i = from; i < to; i++) {
-            SlotEntry& e = dst.slots()[dst.count++];
-            store_entry(dst, e, end, key_at(src, i), value_at(src, i));
-            end = e.off;
+            auto v = value_at(src, i);
+            os::memory_copy(store_key(dst, dst.count, end, key_at(src, i), v.length).ptr, v.ptr, v.length);
+            end = dst.slots()[dst.count++].off;
         }
     }
 

@@ -83,12 +83,12 @@ export namespace plexdb::btree {
         static constexpr U16             max_length    = max_key_length;
         [[no_unique_address]] Comparator comparator{};
 
-        friend U16 stored_key_size(const VarlenKeyPolicy&, TArrayView<const U8, U16> k) noexcept {
-            assert_true(k.length <= max_key_length, "key exceeds VarlenKeyPolicy's max_key_length");
+        friend U16 stored_key_size(const VarlenKeyPolicy&, TArrayView<const U8, U16> k) {
+            assert_true_always(k.length <= max_key_length, "key exceeds VarlenKeyPolicy's max_key_length");
             return k.length;
         }
-        friend void write_key(const VarlenKeyPolicy&, U8* dst, TArrayView<const U8, U16> k) noexcept {
-            assert_true(k.length <= max_key_length, "key exceeds VarlenKeyPolicy's max_key_length");
+        friend void write_key(const VarlenKeyPolicy&, U8* dst, TArrayView<const U8, U16> k) {
+            assert_true_always(k.length <= max_key_length, "key exceeds VarlenKeyPolicy's max_key_length");
             os::memory_copy(dst, k.ptr, k.length);
         }
         friend TArrayView<const U8, U16> read_key(const VarlenKeyPolicy&, const U8* src, U16 len) noexcept {
@@ -108,11 +108,12 @@ export namespace plexdb::btree {
         static constexpr bool is_fixed_size = true;
         static constexpr U16  value_stride  = stride_byte_count;
 
-        friend U16 stored_value_size(FixedValuePolicy, TArrayView<const U8, U16>) noexcept {
+        friend U16 stored_value_size(FixedValuePolicy, TArrayView<const U8, U16> v) {
+            assert_true_always(v.length <= stride_byte_count, "value too large for fixed stride");
             return stride_byte_count;
         }
-        friend void write_value(FixedValuePolicy, U8* dst, TArrayView<const U8, U16> v) noexcept {
-            assert_true(v.length <= static_cast<U16>(stride_byte_count), "value too large for fixed stride");
+        friend void write_value(FixedValuePolicy, U8* dst, TArrayView<const U8, U16> v) {
+            assert_true_always(v.length <= static_cast<U16>(stride_byte_count), "value too large for fixed stride");
             os::memory_copy(dst, v.ptr, v.length);
             os::memory_zero(dst + v.length, stride_byte_count - v.length);
         }
@@ -124,12 +125,12 @@ export namespace plexdb::btree {
         static constexpr bool is_fixed_size = false;
         static constexpr U16  max_length    = max_value_length;
 
-        friend U16 stored_value_size(VarlenValuePolicy, TArrayView<const U8, U16> v) noexcept {
-            assert_true(v.length <= max_value_length, "value exceeds VarlenValuePolicy's max_value_length");
+        friend U16 stored_value_size(VarlenValuePolicy, TArrayView<const U8, U16> v) {
+            assert_true_always(v.length <= max_value_length, "value exceeds VarlenValuePolicy's max_value_length");
             return v.length;
         }
-        friend void write_value(VarlenValuePolicy, U8* dst, TArrayView<const U8, U16> v) noexcept {
-            assert_true(v.length <= max_value_length, "value exceeds VarlenValuePolicy's max_value_length");
+        friend void write_value(VarlenValuePolicy, U8* dst, TArrayView<const U8, U16> v) {
+            assert_true_always(v.length <= max_value_length, "value exceeds VarlenValuePolicy's max_value_length");
             os::memory_copy(dst, v.ptr, v.length);
         }
     };
