@@ -51,9 +51,7 @@ namespace plexdb::arena {
         other.page = nullptr;
     }
     Arena& Arena::operator=(Arena&& other) noexcept {
-        ArenaPage* tmp = this->page;
-        this->page     = other.page;
-        other.page     = tmp;
+        swap(this->page, other.page);
         return *this;
     }
 

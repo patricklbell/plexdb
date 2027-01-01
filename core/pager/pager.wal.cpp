@@ -18,7 +18,7 @@ namespace plexdb::wal {
     static constexpr U64 PROBE_CHUNK_BLOCKS = 256;
 
     static U64 header_blocks(U64 page_size, U64 frame_count) {
-        return (sizeof(RecordHeader) + frame_count * sizeof(Descriptor) + page_size - 1) / page_size;
+        return ceil_div(sizeof(RecordHeader) + frame_count * sizeof(Descriptor), page_size);
     }
 
     U64 record_blocks(U64 page_size, U64 frame_count) {

@@ -24,21 +24,19 @@ namespace cql::native {
     // input
     // ========================================================================
     U16 read_be_u16(const U8* p) {
-        return U16((U16(p[0]) << 8) | p[1]);
+        return codec::load_be<U16>(p);
     }
 
     S16 read_be_s16(const U8* p) {
-        return S16(read_be_u16(p));
+        return codec::load_be<S16>(p);
     }
 
     S32 read_be_s32(const U8* p) {
-        return S32((U32(p[0]) << 24) | (U32(p[1]) << 16) | (U32(p[2]) << 8) | p[3]);
+        return codec::load_be<S32>(p);
     }
 
     S64 read_be_s64(const U8* p) {
-        return S64(
-            (U64(p[0]) << 56) | (U64(p[1]) << 48) | (U64(p[2]) << 40) | (U64(p[3]) << 32) | (U64(p[4]) << 24) | (U64(p[5]) << 16) | (U64(p[6]) << 8) | U64(p[7])
-        );
+        return codec::load_be<S64>(p);
     }
 
     bool reader_ok(const Reader& r) {

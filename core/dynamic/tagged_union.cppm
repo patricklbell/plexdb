@@ -240,27 +240,13 @@ export namespace plexdb {
         static constexpr size_t dynamic_count = sizeof...(DTs);
         static constexpr size_t invalid_index = static_cast<size_t>(-1);
 
-        static constexpr size_t static_storage_size = []() constexpr {
-            size_t m = 1;
-            ((m = sizeof(STs) > m ? sizeof(STs) : m), ...);
-            return m;
-        }();
-
-        static constexpr size_t static_storage_align = []() constexpr {
-            size_t m = 1;
-            ((m = alignof(STs) > m ? alignof(STs) : m), ...);
-            return m;
-        }();
-
         // @note a function as DTs may still be incomplete here
         static constexpr size_t dynamic_allocation_size() noexcept {
-            size_t m = 1;
-            ((m = sizeof(DTs) > m ? sizeof(DTs) : m), ...);
-            return m;
+            return max(1_u64, sizeof(DTs)...);
         }
 
         size_t index = invalid_index;
-        alignas(static_storage_align) unsigned char storage[static_storage_size];
+        alignas(STs...) unsigned char storage[max(1_u64, sizeof(STs)...)];
         void* ptr = nullptr;
 
     private:

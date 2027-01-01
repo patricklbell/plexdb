@@ -63,12 +63,7 @@ namespace plexdb {
         if (a.length != b.length) {
             return false;
         }
-        for (U64 i = 0; i < b.length; i++) {
-            if (a.data[i] != b.data[i]) {
-                return false;
-            }
-        }
-        return true;
+        return a.length == 0 || os::memory_compare(a.data, b.data, a.length) == 0;
     }
     std::strong_ordering operator<=>(const String8& a, const String8& b) {
         U64 shared = min(a.length, b.length);
@@ -80,13 +75,7 @@ namespace plexdb {
     }
 
     bool operator==(const String8& a, const char* b) {
-        U64 i = 0;
-        for (; b[i] != '\0' && i < a.length; i++) {
-            if (a.data[i] != b[i]) {
-                return false;
-            }
-        }
-        return i == a.length && b[i] == '\0';
+        return a == String8(b);
     }
 
     Optional<U64> find(const String8& str, char c, U64 from) {

@@ -404,7 +404,7 @@ namespace {
     // @note ranks a key equal to every key it is a prefix of, like a clustering key prefix
     struct PrefixComparator {
         Ordering operator()(TArrayView<const U8, U16> a, TArrayView<const U8, U16> b) const noexcept {
-            U16 min_len = a.length < b.length ? a.length : b.length;
+            U16 min_len = min(a.length, b.length);
             S32 res     = os::memory_compare(a.ptr, b.ptr, min_len);
             return res < 0 ? Ordering::Less : res > 0 ? Ordering::Greater
                                                       : Ordering::Equal;
