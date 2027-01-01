@@ -255,8 +255,8 @@ namespace plexdb::uring {
             if (ring != nullptr) {
                 io_uring_queue_exit(ring);
             }
-            os::deallocate(this->iovecs_vptr);
-            os::deallocate(this->ring_vptr);
+            os::deallocate(this->iovecs_vptr, sizeof(iovec) * this->buffer_count);
+            os::deallocate(this->ring_vptr, sizeof(io_uring));
             ::free(this->buffers);
             this->iovecs_vptr = nullptr;
             this->ring_vptr   = nullptr;
@@ -349,8 +349,8 @@ namespace plexdb::uring {
         }
         io_uring_queue_exit(ring);
 
-        os::deallocate(this->ring_vptr);
-        os::deallocate(this->iovecs_vptr);
+        os::deallocate(this->ring_vptr, sizeof(io_uring));
+        os::deallocate(this->iovecs_vptr, sizeof(iovec) * this->buffer_count);
         ::free(this->buffers);
         this->ring_vptr     = nullptr;
         this->iovecs_vptr   = nullptr;

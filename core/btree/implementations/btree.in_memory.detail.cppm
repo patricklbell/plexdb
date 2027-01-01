@@ -64,8 +64,8 @@ export namespace plexdb::btree {
         co_return reinterpret_cast<NodeRef>(alloc_leaf(b.node_bytes));
     }
     template<KeyPolicy KP, ValuePolicy VP>
-    coroutine::Task<> delete_node(BTreeInMemory<KP, VP>&, const NodeRef& ref) {
-        os::deallocate(reinterpret_cast<void*>(ref));
+    coroutine::Task<> delete_node(BTreeInMemory<KP, VP>& b, const NodeRef& ref) {
+        os::deallocate(reinterpret_cast<void*>(ref), b.node_bytes);
         co_return;
     }
 }

@@ -5,7 +5,6 @@ module;
 #include <semaphore.h>
 #include <sched.h>
 #include <time.h>
-#include <stdlib.h>
 #endif
 
 module plexdb.os.thread;
@@ -29,7 +28,7 @@ namespace plexdb::os {
     }
 
     Handle thread_launch(ThreadFunction fn, void* arg) {
-        auto* entity = static_cast<ThreadEntity*>(malloc(sizeof(ThreadEntity)));
+        auto* entity = reinterpret_cast<ThreadEntity*>(allocate(sizeof(ThreadEntity)));
         entity->fn   = fn;
         entity->arg  = arg;
         pthread_create(&entity->pthread, nullptr, thread_entry, entity);
@@ -41,13 +40,13 @@ namespace plexdb::os {
     void thread_join(Handle handle) {
         auto* entity = reinterpret_cast<ThreadEntity*>(handle.u64[0]);
         pthread_join(entity->pthread, nullptr);
-        free(entity);
+        deallocate(entity, sizeof(*entity));
     }
 
     void thread_detach(Handle handle) {
         auto* entity = reinterpret_cast<ThreadEntity*>(handle.u64[0]);
         pthread_detach(entity->pthread);
-        free(entity);
+        deallocate(entity, sizeof(*entity));
     }
 
     void thread_set_name(Handle handle, const char* name) {
@@ -74,7 +73,7 @@ namespace plexdb::os {
     // semaphore - linux
     // ========================================================================
     Handle semaphore_open(U32 initial_count) {
-        auto* sem = static_cast<sem_t*>(malloc(sizeof(sem_t)));
+        auto* sem = reinterpret_cast<sem_t*>(allocate(sizeof(sem_t)));
         sem_init(sem, 0, initial_count);
         Handle h;
         h.u64[0] = reinterpret_cast<U64>(sem);
@@ -84,7 +83,7 @@ namespace plexdb::os {
     void semaphore_close(Handle handle) {
         auto* sem = reinterpret_cast<sem_t*>(handle.u64[0]);
         sem_destroy(sem);
-        free(sem);
+        deallocate(sem, sizeof(*sem));
     }
 
     void semaphore_signal(Handle handle) {
@@ -101,7 +100,7 @@ namespace plexdb::os {
     // mutex - linux
     // ========================================================================
     Handle mutex_open() {
-        auto* m = static_cast<pthread_mutex_t*>(malloc(sizeof(pthread_mutex_t)));
+        auto* m = reinterpret_cast<pthread_mutex_t*>(allocate(sizeof(pthread_mutex_t)));
         pthread_mutex_init(m, nullptr);
         Handle h;
         h.u64[0] = reinterpret_cast<U64>(m);
@@ -111,7 +110,7 @@ namespace plexdb::os {
     void mutex_close(Handle handle) {
         auto* m = reinterpret_cast<pthread_mutex_t*>(handle.u64[0]);
         pthread_mutex_destroy(m);
-        free(m);
+        deallocate(m, sizeof(*m));
     }
 
     void mutex_lock(Handle handle) {

@@ -22,6 +22,8 @@ module;
 
 module plexdb.os.sysinfo;
 
+import plexdb.os.core;
+
 namespace plexdb::os {
 #if PLEXDB_OS_LINUX
 
@@ -182,10 +184,8 @@ namespace plexdb::os {
                 if (starts_with(line, "core id")) {
                     const char* val     = skip_to_value(line);
                     U32         core_id = static_cast<U32>(parse_u64(val));
-                    if (core_id > max_core_id) {
-                        max_core_id = core_id;
-                    }
-                    found_any = 1;
+                    max_core_id         = max(max_core_id, core_id);
+                    found_any           = 1;
                 }
                 while (*line && *line != '\n') {
                     line++;
@@ -456,32 +456,19 @@ namespace plexdb::os {
     }
 
     namespace {
-        int hex_nibble(char c) {
-            if (c >= '0' && c <= '9') {
-                return c - '0';
-            }
-            if (c >= 'a' && c <= 'f') {
-                return c - 'a' + 10;
-            }
-            if (c >= 'A' && c <= 'F') {
-                return c - 'A' + 10;
-            }
-            return -1;
-        }
-
         // Parse "aa:bb:cc:dd:ee:ff" into out[6]. Rejects malformed input and the all-zero MAC.
         bool parse_mac(const char* s, U8 out[6]) {
             bool all_zero = true;
             for (int i = 0; i < 6; i++) {
-                int hi = hex_nibble(s[i * 3]);
-                int lo = hex_nibble(s[i * 3 + 1]);
-                if (hi < 0 || lo < 0) {
+                Optional<U8> hi = hex_digit(s[i * 3]);
+                Optional<U8> lo = hex_digit(s[i * 3 + 1]);
+                if (!hi || !lo) {
                     return false;
                 }
                 if (i < 5 && s[i * 3 + 2] != ':') {
                     return false;
                 }
-                out[i] = static_cast<U8>((hi << 4) | lo);
+                out[i] = static_cast<U8>((*hi << 4) | *lo);
                 all_zero &= (out[i] == 0);
             }
             return !all_zero;
@@ -512,9 +499,7 @@ namespace plexdb::os {
                 }
                 U8 mac[6];
                 if (parse_mac(buf, mac)) {
-                    for (int i = 0; i < 6; i++) {
-                        node.values[i] = mac[i];
-                    }
+                    memory_copy(&node.values[0], mac, sizeof(mac));
                     closedir(dir);
                     return node;
                 }

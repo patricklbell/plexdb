@@ -51,16 +51,16 @@ namespace plexdb::pager {
         if (versions.spare_pages < MAX_SPARE_PAGES) {
             versions.spare_pages++;
         } else {
-            os::deallocate(node->value.data);
+            os::deallocate(node->value.data, versions.page_size);
             node->value.data = nullptr;
         }
         push_front(versions.free, node);
         versions.count--;
     }
 
-    static void deallocate_pages(VersionChain& chain) {
+    static void deallocate_pages(VersionChain& chain, U64 page_size) {
         for (VersionNode* node = chain.top; node; node = node->next) {
-            os::deallocate(node->value.data);
+            os::deallocate(node->value.data, page_size);
             node->value.data = nullptr;
         }
     }
@@ -157,15 +157,15 @@ namespace plexdb::pager {
 
     void free_all(PageVersions& versions, WriteState& writer) {
         for (auto& pair : writer.pages) {
-            os::deallocate(pair.second.node->value.data);
+            os::deallocate(pair.second.node->value.data, versions.page_size);
         }
         for (RetiredVersions& retired : versions.retired) {
-            deallocate_pages(retired.versions);
+            deallocate_pages(retired.versions, versions.page_size);
         }
         for (auto& pair : versions.pages) {
-            deallocate_pages(pair.second.versions);
+            deallocate_pages(pair.second.versions, versions.page_size);
         }
-        deallocate_pages(versions.free);
+        deallocate_pages(versions.free, versions.page_size);
         clear(writer.pages);
         clear(versions.retired);
         clear(versions.pages);

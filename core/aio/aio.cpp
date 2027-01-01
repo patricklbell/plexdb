@@ -180,7 +180,7 @@ namespace plexdb::aio {
             co_return co_await one(Chunk{.rng = rng, .offset = 0});
         }
         // @note heap: other operations use scratch while this suspends
-        U64                 count = (total + buf_size - 1) / buf_size;
+        U64                 count = ceil_div(total, buf_size);
         DynamicArray<Chunk> chunks;
         resize(chunks, count);
         for (U64 i = 0; i < count; i++) {

@@ -72,7 +72,7 @@ namespace {
 
         database = engine::Database{};
         cache->~PreparedCache();
-        os::deallocate(cache);
+        os::deallocate(cache, sizeof(*cache));
         aio::run(poll, pager::close(p), consumer);
         os::file_close(file);
         os::file_close(wal);

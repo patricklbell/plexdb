@@ -176,6 +176,10 @@ export namespace cql {
     struct TOIArithmeticOperation {
         TaggedUnion<TOIUnaryMinus, TOIBinaryArithmetic> value;
     };
+    static_assert(
+        decltype(Term::value)::dynamic_allocation_size() == decltype(TermWithIdentifiers::value)::dynamic_allocation_size(),
+        "a term with identifiers takes over the allocation of a term"
+    );
 
     // whether `matches` holds for a direct child of `term`
     template<typename T, typename Matches>

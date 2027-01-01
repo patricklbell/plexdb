@@ -38,15 +38,15 @@ namespace cql::native {
     }
 
     void append_be_u16(Frame& f, U16 v) {
-        append_byte(f, U8(v >> 8));
-        append_byte(f, U8(v));
+        U8 be[sizeof(v)];
+        codec::store_be(be, v);
+        append_bytes(f, be, sizeof(be));
     }
 
     void append_be_s32(Frame& f, S32 v) {
-        append_byte(f, U8(U32(v) >> 24));
-        append_byte(f, U8(U32(v) >> 16));
-        append_byte(f, U8(U32(v) >> 8));
-        append_byte(f, U8(U32(v)));
+        U8 be[sizeof(v)];
+        codec::store_be(be, v);
+        append_bytes(f, be, sizeof(be));
     }
 
     void append_cql_string(Frame& f, String8 s) {
@@ -71,11 +71,7 @@ namespace cql::native {
     static void append_marshal_class(AutoString8& out, const type::Type& t) {
         const String8 prefix = "org.apache.cassandra.db.marshal.";
         auto          hex    = [&out](String8 s) {
-            constexpr char digits[] = "0123456789abcdef";
-            for (U64 i = 0; i < s.length; i++) {
-                push_back(out, digits[U8(s.data[i]) >> 4]);
-                push_back(out, digits[U8(s.data[i]) & 0xF]);
-            }
+            append(out, bytes_to_hex(reinterpret_cast<const U8*>(s.data), s.length));
         };
         visit(t.value, [&](const auto& v) {
             using T = RemoveCVRef<decltype(v)>;
@@ -248,10 +244,7 @@ namespace cql::native {
     }
 
     static void patch_be_s32(Frame& f, U64 offset, S32 v) {
-        f.body.ptr[offset + 0] = U8(U32(v) >> 24);
-        f.body.ptr[offset + 1] = U8(U32(v) >> 16);
-        f.body.ptr[offset + 2] = U8(U32(v) >> 8);
-        f.body.ptr[offset + 3] = U8(U32(v));
+        codec::store_be(f.body.ptr + offset, v);
     }
 
     // [bytes]: [int] n + n bytes, or [int] -1 for null
@@ -413,14 +406,9 @@ namespace cql::native {
         rows.flags |= rows_flags::HAS_MORE_PAGES;
         patch_be_s32(f, rows.flags_pos, rows.flags);
         DynamicArray<U8> encoded;
-        U32              n = U32(paging_state.length);
-        push_back(encoded, U8(n >> 24));
-        push_back(encoded, U8(n >> 16));
-        push_back(encoded, U8(n >> 8));
-        push_back(encoded, U8(n));
-        for (U8 b : paging_state) {
-            push_back(encoded, b);
-        }
+        resize(encoded, sizeof(U32) + paging_state.length);
+        codec::store_be(encoded.ptr, U32(paging_state.length));
+        os::memory_copy(encoded.ptr + sizeof(U32), paging_state.ptr, paging_state.length);
         U64 at = rows.flags_pos + 8;
         insert_body_bytes(f, at, {encoded.ptr, encoded.length});
         rows.count_pos += encoded.length;

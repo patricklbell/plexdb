@@ -450,7 +450,7 @@ PAGER_TEST_CASE("committed WAL replays after abrupt process exit", "[plexdb.page
 
         Wal wal = co_await create_test_wal(child_wal, page_size, database_id_of(child_db));
 
-        UniquePtr<U8> buf{os::allocate_zero(page_size)};
+        UniquePtr<U8> buf{os::allocate_zero(page_size), page_size};
         os::file_read(child_db, Rng1U64{.start = page_size * pidx, .end = page_size * (pidx + 1)}, buf.ptr);
         os::memory_copy(buf.ptr, modified, sizeof(modified));
         wal::PageWrite frame_write[1] = {
@@ -523,7 +523,7 @@ PAGER_TEST_CASE("uncommitted frames do not modify the database", "[plexdb.pager.
 
         Wal wal = co_await create_test_wal(child_wal, page_size, database_id_of(child_db));
 
-        UniquePtr<U8> buf{os::allocate_zero(page_size)};
+        UniquePtr<U8> buf{os::allocate_zero(page_size), page_size};
         os::file_read(child_db, Rng1U64{.start = page_size * pidx, .end = page_size * (pidx + 1)}, buf.ptr);
         os::memory_copy(buf.ptr, modified, sizeof(modified));
         wal::PageWrite frame_write[1] = {
@@ -599,7 +599,7 @@ PAGER_TEST_CASE("SIGKILL after commit triggers WAL recovery", "[plexdb.pager.wal
 
         Wal wal = co_await create_test_wal(child_wal, page_size, database_id_of(child_db));
 
-        UniquePtr<U8> buf{os::allocate_zero(page_size)};
+        UniquePtr<U8> buf{os::allocate_zero(page_size), page_size};
         os::file_read(child_db, Rng1U64{.start = page_size * pidx, .end = page_size * (pidx + 1)}, buf.ptr);
         os::memory_copy(buf.ptr, modified, sizeof(modified));
         wal::PageWrite frame_write[1] = {

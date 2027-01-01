@@ -126,7 +126,8 @@ namespace plexdb::pager {
 
         U64 worker_count = min(max(pager.config.checkpoint_max_writes_in_flight, 1_u64), runs.length);
         if (worker_count > 0) {
-            UniquePtr<U8>     buffers{os::allocate(worker_count * max_run_pages * page_size)};
+            U64               byte_count = worker_count * max_run_pages * page_size;
+            UniquePtr<U8>     buffers{os::allocate(byte_count), byte_count};
             coroutine::JobSet workers;
             U64               next_run = 0;
             for (U64 i = 0; i < worker_count; i++) {

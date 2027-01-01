@@ -19,7 +19,7 @@ namespace cql::column_types {
     }
 
     static S32 compare_bytes(const U8* a, U64 alen, const U8* b, U64 blen) {
-        U64 n = alen < blen ? alen : blen;
+        U64 n = min(alen, blen);
         S32 c = n > 0 ? os::memory_compare(a, b, n) : 0;
         if (c != 0) {
             return clamp_cmp(c);
@@ -470,25 +470,15 @@ namespace plexdb {
                 AutoString8 result{36};
                 const char* h = hex.c_str;
                 char*       o = result.c_str;
-                for (int i = 0; i < 8; i++) {
-                    o[i] = h[i];
-                }
+                os::memory_copy(o, h, 8);
                 o[8] = '-';
-                for (int i = 0; i < 4; i++) {
-                    o[9 + i] = h[8 + i];
-                }
+                os::memory_copy(o + 9, h + 8, 4);
                 o[13] = '-';
-                for (int i = 0; i < 4; i++) {
-                    o[14 + i] = h[12 + i];
-                }
+                os::memory_copy(o + 14, h + 12, 4);
                 o[18] = '-';
-                for (int i = 0; i < 4; i++) {
-                    o[19 + i] = h[16 + i];
-                }
+                os::memory_copy(o + 19, h + 16, 4);
                 o[23] = '-';
-                for (int i = 0; i < 12; i++) {
-                    o[24 + i] = h[20 + i];
-                }
+                os::memory_copy(o + 24, h + 20, 12);
                 return result;
             } else if constexpr (SameAs<T, cql::column_types::Blob>) {
                 return "0x"_as + bytes_to_hex(v.value.ptr, v.value.length);

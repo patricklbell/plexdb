@@ -11,7 +11,7 @@ export namespace plexdb::shard {
     // Head and tail live on separate cache lines to avoid false sharing.
     template<typename T, U64 Capacity>
     struct SpscQueue {
-        static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be a power of two");
+        static_assert(has_single_bit(Capacity), "Capacity must be a power of two");
         static constexpr U64 mask     = Capacity - 1;
         static constexpr U64 capacity = Capacity;
 

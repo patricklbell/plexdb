@@ -24,7 +24,7 @@ namespace plexdb::wal {
     static plugin::Stat     stat_sync_us{&wal_producer, "sync.duration_us"};
 
     static U64 header_blocks(U64 page_size, U64 frame_count) {
-        return (sizeof(RecordHeader) + frame_count * sizeof(Descriptor) + page_size - 1) / page_size;
+        return ceil_div(sizeof(RecordHeader) + frame_count * sizeof(Descriptor), page_size);
     }
 
     U64 record_blocks(U64 page_size, U64 frame_count) {
@@ -84,7 +84,7 @@ namespace plexdb::wal {
 
     static coroutine::Task<> write_header_slot(Wal& wal, aio::FileIOContext& ctx, U64 slot) {
         U64           page_size = wal.header.page_size;
-        UniquePtr<U8> block{os::allocate_zero(page_size)};
+        UniquePtr<U8> block{os::allocate_zero(page_size), page_size};
         os::memory_copy(block.ptr, &wal.header, sizeof(Header));
         co_await aio::file_write(ctx, wal.file, Rng1U64{.start = slot * page_size, .end = (slot + 1) * page_size}, block.ptr);
         co_await aio::file_sync(ctx, wal.file);
@@ -106,7 +106,7 @@ namespace plexdb::wal {
         U64           start     = wal.capacity_blocks * page_size;
         U64           end       = blocks * page_size;
         U64           chunk     = min(ZERO_FILL_BYTES, end - start);
-        UniquePtr<U8> zeros{os::allocate_zero(chunk)};
+        UniquePtr<U8> zeros{os::allocate_zero(chunk), chunk};
         for (U64 offset = start; offset < end; offset += chunk) {
             co_await aio::file_write(ctx, wal.file, Rng1U64{.start = offset, .end = min(offset + chunk, end)}, zeros.ptr);
         }
@@ -154,7 +154,7 @@ namespace plexdb::wal {
     static coroutine::Task<bool> later_group_exists(Wal& wal, aio::FileIOContext& ctx, U64 from_block, U64 bad_seq) {
         ZoneScopedN("wal::probe");
         U64              page_size = wal.header.page_size;
-        UniquePtr<U8>    chunk{os::allocate(PROBE_CHUNK_BLOCKS * page_size)};
+        UniquePtr<U8>    chunk{os::allocate(PROBE_CHUNK_BLOCKS * page_size), PROBE_CHUNK_BLOCKS * page_size};
         DynamicArray<U8> buf;
         RecordHeader     rh{};
         for (U64 first = from_block; first < wal.capacity_blocks; first += PROBE_CHUNK_BLOCKS) {
@@ -211,7 +211,7 @@ namespace plexdb::wal {
         co_await aio::file_sync(ctx, wal.file);
 
         U64           head_bytes = min(file_bytes, HEADER_SLOTS * page_size);
-        UniquePtr<U8> head{os::allocate_zero(HEADER_SLOTS * page_size)};
+        UniquePtr<U8> head{os::allocate_zero(HEADER_SLOTS * page_size), HEADER_SLOTS * page_size};
         co_await aio::file_read(ctx, wal.file, Rng1U64{.start = 0, .end = head_bytes}, head.ptr);
 
         Header copies[HEADER_SLOTS]{};
@@ -307,10 +307,10 @@ namespace plexdb::wal {
         U64 hb        = header_blocks(page_size, n);
         co_await reserve(wal, ctx, n);
 
-        U64 block = wal.end_block;
-        U64 bytes = (hb + n) * page_size;
+        U64 block      = wal.end_block;
+        U64 byte_count = (hb + n) * page_size;
         // @note heap, not scratch: the write suspends while other transactions run
-        UniquePtr<U8> record{os::allocate(bytes)};
+        UniquePtr<U8> record{os::allocate(byte_count), byte_count};
         os::memory_zero(record.ptr, hb * page_size);
         auto* descriptors = reinterpret_cast<Descriptor*>(record.ptr + sizeof(RecordHeader));
         {
@@ -336,9 +336,9 @@ namespace plexdb::wal {
         os::memory_copy(record.ptr, &rh, sizeof(RecordHeader));
 
         S64 write_start = os::monotonic_us();
-        co_await aio::file_write(ctx, wal.file, Rng1U64{.start = block * page_size, .end = block * page_size + bytes}, record.ptr);
+        co_await aio::file_write(ctx, wal.file, Rng1U64{.start = block * page_size, .end = block * page_size + byte_count}, record.ptr);
         plugin::stat(stat_write_us, os::monotonic_us() - write_start);
-        plugin::stat(stat_write_bytes, bytes);
+        plugin::stat(stat_write_bytes, byte_count);
 
         for (U64 i = 0; i < n; i++) {
             insert(wal.pending, descriptors[i].page_idx, FrameRef{.block = block + hb + i, .checksum = descriptors[i].checksum});
