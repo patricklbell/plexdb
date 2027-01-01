@@ -28,6 +28,17 @@ export namespace plexdb::blob {
     // every byte of the blob: in its page when one holds them all, otherwise copied to `buffer`
     coroutine::Task<TArrayView<const U8>> read_all(pager::ReadHandle tx, U64 page_idx, DynamicArray<U8>& buffer);
 
+    // Reads only the parts of a blob that are asked for, front to back. Each byte of the blob has its
+    // place in `bytes`, which is unspecified until it is read.
+    struct ForwardReader {
+        BlobDynamicPaged<pager::ReadHandle> blob;
+        DynamicArray<U8>*                   bytes  = nullptr;
+        U64                                 end_at = 0; // of the last page read
+    };
+    coroutine::Task<void> open(ForwardReader& reader, pager::ReadHandle tx, U64 page_idx, DynamicArray<U8>& bytes);
+    // @precondition `from` is not before that of an earlier read
+    coroutine::Task<void> read(ForwardReader& reader, U64 from, U64 to);
+
     // ========================================================================
     // untyped interface
     // ========================================================================
