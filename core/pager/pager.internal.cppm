@@ -49,7 +49,7 @@ namespace plexdb::pager {
     // pager.write.cpp
     // ========================================================================
     coroutine::Task<> lock_writer(WriteState& writer, const Watermarks& marks);
-    // the writer's private copy of `idx`; every access in the transaction returns it
+    // `idx` as the writer sees it; the first access with `write` moves it to a private copy
     coroutine::Task<U8*> writer_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx, bool write);
     // gives `idx` a zeroed, dirty private copy without reading it
     void private_page_zeroed(WriteState& writer, PageVersions& versions, U64 idx);

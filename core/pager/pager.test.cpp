@@ -1311,27 +1311,91 @@ PAGER_TEST_CASE("page cache survives commit and serves later transactions", "[pl
     co_await close_test_pager(p);
 }
 
-PAGER_TEST_CASE("write transaction returns one buffer per page for reads and writes", "[plexdb.pager.cache]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    Pager    p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
-    U64 pidx = co_await cache_test_write(p, 0, 0x11);
+PAGER_TEST_CASE("a write transaction copies a page only once it writes it", "[plexdb.pager.cache]") {
+    os::File f{os::file_tmp()};
+    os::File f_wal{os::file_tmp()};
+    Pager    pager;
+    co_await cache_test_pager(pager, f, f_wal, pager::Config{});
 
+    U64 idx = 0;
     {
-        pager::WriteTx tx           = co_await pager::begin_write(p);
-        const U8*      before_write = co_await rpage(tx.handle, pidx);
-        U8*            w            = co_await rwpage(tx.handle, pidx);
-        REQUIRE(before_write == w);
-        w[0] = 0x22;
-        REQUIRE(before_write[0] == 0x22);
-        // the committed version is untouched until commit
-        REQUIRE(find(p.versions.pages, pidx)->versions.top->value.data[0] == 0x11);
+        pager::WriteTx tx                    = co_await pager::begin_write(pager);
+        idx                                  = co_await new_page(tx.handle);
+        (co_await rwpage(tx.handle, idx))[0] = 1;
         co_await pager::commit(move(tx));
     }
-    REQUIRE(find(p.versions.pages, pidx)->versions.top->value.data[0] == 0x22);
 
-    co_await close_test_pager(p);
+    bool committed = GENERATE(true, false);
+    {
+        pager::WriteTx tx     = co_await pager::begin_write(pager);
+        U64            before = pager.versions.count;
+        const U8*      old    = co_await rpage(tx.handle, idx);
+        CHECK(co_await rpage(tx.handle, idx) == old);
+        CHECK(pager.versions.count == before);
+        pager::validate(pager);
+
+        U8* page = co_await rwpage(tx.handle, idx);
+        CHECK(pager.versions.count == before + 1);
+        CHECK(page[0] == 1);
+        page[0] = 2;
+        CHECK(old[0] == 1);
+        CHECK(co_await rwpage(tx.handle, idx) == page);
+        CHECK(co_await rpage(tx.handle, idx) == page);
+        pager::validate(pager);
+
+        if (committed) {
+            co_await pager::commit(move(tx));
+        } else {
+            pager::rollback(tx);
+        }
+    }
+    pager::validate(pager);
+
+    pager::ReadTx read = co_await pager::begin_read(pager);
+    CHECK((co_await rpage(read.handle, idx))[0] == (committed ? 2 : 1));
+    pager::end(read);
+    co_await close_test_pager(pager);
+}
+
+PAGER_TEST_CASE("a page read by the writer stays readable while others evict the cache", "[plexdb.pager.cache]") {
+    constexpr U64 PAGES = 64;
+    os::File      f{os::file_tmp()};
+    os::File      f_wal{os::file_tmp()};
+    Pager         pager;
+    co_await cache_test_pager(pager, f, f_wal, pager::Config{});
+
+    U64 pages[PAGES]{};
+    {
+        pager::WriteTx tx = co_await pager::begin_write(pager);
+        for (U64 i = 0; i < PAGES; i++) {
+            pages[i]                                  = co_await new_page(tx.handle);
+            (co_await rwpage(tx.handle, pages[i]))[0] = U8(i);
+        }
+        co_await pager::commit(move(tx));
+    }
+    co_await pager::checkpoint(pager);
+    pager.versions.limit = 4;
+
+    pager::WriteTx tx = co_await pager::begin_write(pager);
+    const U8*      held[PAGES / 2]{};
+    for (U64 i = 0; i < PAGES / 2; i++) {
+        held[i] = co_await rpage(tx.handle, pages[i]);
+    }
+    for (U64 round = 0; round < 10; round++) {
+        pager::ReadTx read = co_await pager::begin_read(pager);
+        for (U64 i = PAGES / 2; i < PAGES; i++) {
+            CHECK((co_await rpage(read.handle, pages[i]))[0] == U8(i));
+        }
+        pager::end(read);
+    }
+    CHECK(length(pager.versions.pages) < PAGES);
+    for (U64 i = 0; i < PAGES / 2; i++) {
+        CHECK(held[i][0] == U8(i));
+        CHECK(co_await rpage(tx.handle, pages[i]) == held[i]);
+    }
+    pager::validate(pager);
+    pager::rollback(tx);
+    co_await close_test_pager(pager);
 }
 
 PAGER_TEST_CASE("rollback discards private copies and leaves committed versions untouched", "[plexdb.pager.cache]") {

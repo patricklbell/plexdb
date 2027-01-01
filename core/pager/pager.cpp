@@ -267,7 +267,10 @@ namespace plexdb::pager {
             count += chain_length(retired.versions, marks.visible);
         }
         assert_true_always(versions.eviction.probation.length + versions.eviction.kept.length == length(versions.pages), "a cached page is not in one eviction queue");
-        count += length(pager.writer.pages) + length(versions.loads);
+        count += length(versions.loads);
+        for (const auto& pair : pager.writer.pages) {
+            count += U64(pair.second.dirty);
+        }
         assert_true_always(count == versions.count, "the cache's version count does not match its versions");
 
         assert_true_always(pager.writer.lock.held || length(pager.writer.pages) == 0, "private pages without a write transaction");
