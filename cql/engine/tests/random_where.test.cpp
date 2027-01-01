@@ -6,15 +6,17 @@ import plexdb.sort;
 import plexdb.tagged_union;
 
 import cql.engine;
+import cql.language.statements;
+import cql.prepared;
 import cql.test.engine_helpers;
-import plexdb.test.sim_io;
+import plexdb.test.random;
 
 using namespace plexdb;
 using namespace cql;
 using namespace cql::test;
 
-// Model test: random WHERE clauses over a table whose rows are known. A SELECT returns exactly the
-// rows that pass, in clustering order, whole or paged, and a DELETE removes exactly those.
+// model test: random WHERE clauses on known rows. SELECT returns exactly the matching rows in order,
+// whole or paged, DELETE removes exactly those, however the values are given
 namespace {
     constexpr U64  CLUSTERING_COLUMNS          = 3;
     constexpr U64  PARTITIONS                  = 3;
@@ -43,10 +45,37 @@ namespace {
         DynamicArray<Array<S64, CLUSTERING_COLUMNS>> values;
     };
 
-    AutoString8 tuple_text(const Array<S64, CLUSTERING_COLUMNS>& values, U64 width) {
-        AutoString8 out = to_str(values[0]);
+    // how values are given
+    enum class Binding : U8 {
+        Written,
+        Values, // a marker per value
+        Lists,  // a marker per tuple or IN list
+    };
+
+    AutoString8 value_text(S64 value, Binding binding, DynamicArray<Term>& bound) {
+        if (binding == Binding::Written) {
+            return to_str(value);
+        }
+        push_back(bound, Term{.value = Literal{value}});
+        return "?"_as;
+    }
+
+    Term tuple_term(const Array<S64, CLUSTERING_COLUMNS>& values, U64 width) {
+        TupleLiteral tuple;
+        for (U64 i = 0; i < width; i++) {
+            push_back(tuple.elements, Term{.value = Literal{values[i]}});
+        }
+        return width > 1 ? Term{.value = move(tuple)} : move(tuple.elements[0]);
+    }
+
+    AutoString8 tuple_text(const Array<S64, CLUSTERING_COLUMNS>& values, U64 width, Binding binding, DynamicArray<Term>& bound) {
+        if (binding == Binding::Lists) {
+            push_back(bound, tuple_term(values, width));
+            return "?"_as;
+        }
+        AutoString8 out = value_text(values[0], binding, bound);
         for (U64 i = 1; i < width; i++) {
-            out = out + ", " + to_str(values[i]);
+            out = out + ", " + value_text(values[i], binding, bound);
         }
         return width > 1 ? "("_as + out + ")" : out;
     }
@@ -67,17 +96,38 @@ namespace {
         return "";
     }
 
-    AutoString8 text_of(const Restriction& r) {
+    AutoString8 text_of(const Restriction& r, Binding binding, DynamicArray<Term>& bound) {
         AutoString8 columns = r.width > 1 ? "("_as : ""_as;
         for (U64 i = 0; i < r.width; i++) {
             columns = columns + (i > 0 ? ", " : "") + String8(&COLUMNS[r.first + i], 1);
         }
+        columns   = columns + (r.width > 1 ? ") " : " ") + comparison_text(r) + " ";
+        bool list = r.comparison == Comparison::In && !r.equality;
+        if (list && binding == Binding::Lists) {
+            ListOrVectorLiteral values;
+            for (const auto& value : r.values) {
+                push_back(values.elements, tuple_term(value, r.width));
+            }
+            push_back(bound, Term{.value = move(values)});
+            return columns + "?";
+        }
         AutoString8 values;
         for (U64 i = 0; i < r.values.length; i++) {
-            values = values + (i > 0 ? ", " : "") + tuple_text(r.values[i], r.width);
+            values = values + (i > 0 ? ", " : "") + tuple_text(r.values[i], r.width, binding, bound);
         }
-        bool list = r.comparison == Comparison::In && !r.equality;
-        return columns + (r.width > 1 ? ") " : " ") + comparison_text(r) + (list ? " (" : " ") + values + (list ? ")" : "");
+        return columns + (list ? "(" : "") + values + (list ? ")" : "");
+    }
+
+    AutoString8 where_text(const DynamicArray<S64>& partitions, const DynamicArray<Restriction>& restrictions, Binding binding, DynamicArray<Term>& bound) {
+        AutoString8 where = partitions.length == 1 ? "k = "_as : "k IN ("_as;
+        for (U64 i = 0; i < partitions.length; i++) {
+            where += (i > 0 ? ", "_as : ""_as) + value_text(partitions[i], binding, bound);
+        }
+        where += partitions.length == 1 ? "" : ")";
+        for (const Restriction& r : restrictions) {
+            where += " AND "_as + text_of(r, binding, bound);
+        }
+        return where;
     }
 
     S64 compare(const Row& row, const Restriction& r, const Array<S64, CLUSTERING_COLUMNS>& values) {
@@ -236,6 +286,8 @@ TEST_CASE("random restrictions select, page and delete the rows that pass them",
         exec(d, "UPDATE ks.t SET s = 1 WHERE k = 1;");
         exec(d, "UPDATE ks.t SET s = 1 WHERE k = 100;"); // a partition of a static row alone
 
+        prepared::PreparedCache cache;
+
         SimRng rng{.state = 0x9E3779B97F4A7C15 + orders};
         U64    selected = 0;
         U64    deleted  = 0;
@@ -243,20 +295,29 @@ TEST_CASE("random restrictions select, page and delete the rows that pass them",
             DynamicArray<Restriction> restrictions = random_restrictions(rng);
             DynamicArray<S64>         partitions;
             U64                       partition_count = 1 + below(rng, PARTITIONS);
-            AutoString8               where           = "k IN ("_as;
             for (U64 i = 0; i < partition_count; i++) {
                 push_back(partitions, S64(below(rng, PARTITIONS)));
-                where += (i > 0 ? ", "_as : ""_as) + to_str(partitions[i]);
             }
-            where = partition_count == 1 ? "k = "_as + to_str(partitions[0]) : where + ")";
-            for (const Restriction& r : restrictions) {
-                where += " AND "_as + text_of(r);
-            }
+            DynamicArray<Term> none;
+            AutoString8        where = where_text(partitions, restrictions, Binding::Written, none);
 
             bool        filtering = below(rng, 2) == 0;
             bool        reversed  = partition_count == 1 && below(rng, 2) == 0;
-            AutoString8 query     = "SELECT k, a, b, c FROM ks.t WHERE "_as + where + (reversed ? " ORDER BY "_as + reverse_order : ""_as) + (filtering ? " ALLOW FILTERING;" : ";");
-            INFO(query);
+            AutoString8 after     = (reversed ? " ORDER BY "_as + reverse_order : ""_as) + (filtering ? " ALLOW FILTERING;" : ";");
+            AutoString8 query     = "SELECT k, a, b, c FROM ks.t WHERE "_as + where + after;
+            Binding     binding   = below(rng, 2) == 0 ? Binding::Values : Binding::Lists;
+            INFO("seed " << orders << ", round " << round << ": " << query);
+            {
+                DynamicArray<Term>      bound;
+                AutoString8             prepared = "SELECT k, a, b, c FROM ks.t WHERE "_as + where_text(partitions, restrictions, binding, bound) + after;
+                CollectedRows           found;
+                engine::ExecutionResult result = run_prepared(d, cache, prepared, bound, collect_rows(found));
+                INFO(prepared);
+                REQUIRE(succeeded(result) == succeeded(run(d, query, discard_rows())));
+                if (succeeded(result)) {
+                    CHECK(join(found.rows, " | ") == expected_text(rows, partitions, restrictions, true, reversed));
+                }
+            }
             // @note a gap or an unsupported slice is refused, which other tests cover
             if (succeeded(run(d, query, discard_rows()))) {
                 selected++;
@@ -264,7 +325,9 @@ TEST_CASE("random restrictions select, page and delete the rows that pass them",
                 CHECK(select_text(d, query) == expected);
                 CHECK(join(select_pages(d, query, 1 + below(rng, 5)).rows, " | ") == expected);
             }
-            if (below(rng, 3) == 0 && succeeded(run(d, "DELETE FROM ks.t WHERE "_as + where + ";", discard_rows()))) {
+            DynamicArray<Term> bound;
+            AutoString8        deletion = "DELETE FROM ks.t WHERE "_as + where_text(partitions, restrictions, below(rng, 2) == 0 ? Binding::Written : binding, bound) + ";";
+            if (below(rng, 3) == 0 && succeeded(run_prepared(d, cache, deletion, bound, discard_rows()))) {
                 deleted++;
                 CHECK(select_text(d, "SELECT k, a, b, c FROM ks.t WHERE k IN (0, 1, 2) AND a >= 0;") == expected_text(rows, partitions, restrictions, false, false));
                 exec(d, "UPDATE ks.t SET s = 1 WHERE k = 1;");

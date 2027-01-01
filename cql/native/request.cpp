@@ -61,19 +61,18 @@ namespace cql::native {
         bool          skip = false;
     };
 
+    // `batch`: run as a BATCH, even for one statement
     static coroutine::Task<RequestOutcome> execute_and_respond(
-        Connection& c, engine::Database& database, S16 stream, const Statement& stmt, String8 keyspace,
-        Optional<String8> user, Optional<S64> timestamp_us, engine::PageRequest page, RequestTrace& trace,
-        ClientMetadata metadata = {}
+        Connection& c, engine::Database& database, S16 stream, Optional<Batch::Kind> batch,
+        DynamicArray<engine::BoundStatement> statements, String8 keyspace, engine::RequestOptions options,
+        RequestTrace& trace, ClientMetadata metadata = {}
     ) {
         Frame     rows_frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream, .tracing_id = trace.session ? &trace.session->id : nullptr};
         RowsFrame rows{.frame = &rows_frame, .client_metadata_id = metadata.id, .skip_metadata = metadata.skip};
         ZoneScopedN("engine::execute");
         trace_step(trace, "Executing statement");
-        engine::ExecutionResult result = co_await engine::execute(
-            database, stmt, keyspace, rows_sink(rows),
-            engine::RequestOptions{.timestamp_us = timestamp_us, .user = user, .page = page}
-        );
+        engine::ExecutionResult result = batch ? co_await engine::execute_batch(database, *batch, move(statements), keyspace, rows_sink(rows), options)
+                                               : co_await engine::execute(database, statements[0], keyspace, rows_sink(rows), options);
         trace_step(trace, "Request complete");
         // @note before the response, so a client that has it finds the trace complete
         finish_trace(trace, database.traces);
@@ -89,23 +88,22 @@ namespace cql::native {
         co_return outcome;
     }
 
-    // Decodes the request's values for `parsed` and binds them. Returns false once a response has
-    // been sent.
-    static coroutine::Task<bool> decode_and_bind(
-        Connection& c, S16 stream, Reader& r, const RawQueryParameters& raw, prepared::ParsedStatement& parsed,
-        RequestTrace& trace
+    // empty once a response was sent
+    static coroutine::Task<Optional<DynamicArray<Term>>> decode_values(
+        Connection& c, S16 stream, Reader& r, const RawQueryParameters& raw,
+        const DynamicArray<prepared::BindVariable>& variables, RequestTrace& trace
     ) {
-        DynamicArray<Term> values = decode_bound_values(r, raw, parsed.bind_variables, c.version);
+        DynamicArray<Term> values = decode_bound_values(r, raw, variables, c.version);
         if (!reader_ok(r)) {
             co_await send_reader_error(c, stream, r);
-            co_return false;
+            co_return Optional<DynamicArray<Term>>{};
         }
         trace_bound_values(trace, values);
-        if (auto failure = prepared::bind(parsed.statement, values)) {
-            co_await send_failure(c, stream, *failure);
-            co_return false;
-        }
-        co_return true;
+        co_return Optional<DynamicArray<Term>>{move(values)};
+    }
+
+    static engine::BoundStatement bound_statement(const prepared::PreparedStatement& prepared, const DynamicArray<Term>& values) {
+        return {.statement = &prepared.statement, .plan = &prepared.plan, .values = values};
     }
 
     static U64 prepared_id_from_bytes(TArrayView<const U8> id) {
@@ -139,12 +137,15 @@ namespace cql::native {
         }
         auto& statement = get<prepared::ParsedStatement>(parsed);
         trace_query(trace, query, &statement.statement);
-        if (!co_await decode_and_bind(c, stream, r, raw, statement, trace)) {
+        Optional<DynamicArray<Term>> values = co_await decode_values(c, stream, r, raw, statement.bind_variables, trace);
+        if (!values) {
             co_return {};
         }
+        DynamicArray<engine::BoundStatement> bound;
+        push_back(bound, engine::BoundStatement{.statement = &statement.statement, .values = *values});
         co_return co_await execute_and_respond(
-            c, database, stream, statement.statement, keyspace, session.user, raw.params.timestamp,
-            page_request(raw.params), trace
+            c, database, stream, {}, move(bound), keyspace,
+            {.timestamp_us = raw.params.timestamp, .user = session.user, .page = page_request(raw.params)}, trace
         );
     }
 
@@ -167,9 +168,8 @@ namespace cql::native {
             co_await send_failure(c, stream, get<engine::Failure>(result));
             co_return;
         }
-        const auto& statement = get<prepared::Prepared>(result);
-        Frame       frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
-        append_result_prepared(frame, statement.id, *statement.statement);
+        Frame frame{.body = {}, .conn = &c, .op = op_codes::RESULT, .stream = stream};
+        append_result_prepared(frame, *get<prepared::PreparedHandle>(result));
         co_await send_frame(frame);
     }
 
@@ -194,25 +194,23 @@ namespace cql::native {
             co_return {};
         }
 
-        prepared::PreparedStatement* statement = prepared::find(cache, database, prepared_id_from_bytes(id));
-        if (statement == nullptr) {
+        // @note held until the response is sent: the cache may evict it
+        prepared::PreparedHandle statement = prepared::find(cache, database, prepared_id_from_bytes(id));
+        if (!statement) {
             co_await send_unprepared(c, stream, id);
             co_return {};
         }
-        prepared::ParseResult parsed = prepared::reparse(*statement);
-        if (type_matches_tag<engine::Failure>(parsed)) {
-            co_await send_failure(c, stream, get<engine::Failure>(parsed));
-            co_return {};
-        }
-        auto& bound = get<prepared::ParsedStatement>(parsed);
-        trace_query(trace, statement->query, &bound.statement);
-        if (!co_await decode_and_bind(c, stream, r, raw, bound, trace)) {
+        trace_query(trace, statement->query, &statement->statement);
+        Optional<DynamicArray<Term>> values = co_await decode_values(c, stream, r, raw, statement->bind_variables, trace);
+        if (!values) {
             co_return {};
         }
         metadata.skip = raw.params.skip_metadata;
+        DynamicArray<engine::BoundStatement> bound;
+        push_back(bound, bound_statement(*statement, *values));
         co_return co_await execute_and_respond(
-            c, database, stream, bound.statement, String8(statement->keyspace), user, raw.params.timestamp,
-            page_request(raw.params), trace, metadata
+            c, database, stream, {}, move(bound), statement->keyspace,
+            {.timestamp_us = raw.params.timestamp, .user = user, .page = page_request(raw.params)}, trace, metadata
         );
     }
 
@@ -223,17 +221,12 @@ namespace cql::native {
         DynamicArray<RawValue> values;
     };
 
-    // The statement of a BATCH child, or empty when its prepared id is unknown.
-    static Optional<prepared::ParseResult> batch_child_statement(engine::Database& database, prepared::PreparedCache& cache, const BatchChild& child, String8 keyspace) {
-        if (child.kind == 0) {
-            return prepared::parse(database, child.query, keyspace);
-        }
-        prepared::PreparedStatement* statement = prepared::find(cache, database, prepared_id_from_bytes(child.id));
-        if (statement == nullptr) {
-            return {};
-        }
-        return prepared::reparse(*statement);
-    }
+    // owns what executing BATCH statements refer to
+    struct BatchChildStatement {
+        prepared::PreparedHandle  prepared; // empty for query text
+        prepared::ParsedStatement parsed;
+        DynamicArray<Term>        values;
+    };
 
     static coroutine::Task<RequestOutcome> handle_batch(
         Connection& c, engine::Database& database, prepared::PreparedCache& cache, RequestSession session, S16 stream,
@@ -288,37 +281,47 @@ namespace cql::native {
             co_return {};
         }
 
-        Batch batch{};
-        batch.kind = batch_type == 0 ? Batch::Kind::LOGGED
-                   : batch_type == 1 ? Batch::Kind::UNLOGGED
-                                     : Batch::Kind::COUNTER;
+        Batch::Kind kind = batch_type == 0 ? Batch::Kind::LOGGED
+                         : batch_type == 1 ? Batch::Kind::UNLOGGED
+                                           : Batch::Kind::COUNTER;
 
+        DynamicArray<BatchChildStatement>    statements;
+        DynamicArray<engine::BoundStatement> bound;
+        // @note `bound` points at the elements
+        reserve(statements, children.length);
         for (BatchChild& child : children) {
-            Optional<prepared::ParseResult> parsed = batch_child_statement(database, cache, child, keyspace);
-            if (!parsed) {
-                co_await send_unprepared(c, stream, child.id);
-                co_return {};
+            BatchChildStatement& statement = emplace_back(statements);
+            if (child.kind == 1) {
+                statement.prepared = prepared::find(cache, database, prepared_id_from_bytes(child.id));
+                if (!statement.prepared) {
+                    co_await send_unprepared(c, stream, child.id);
+                    co_return {};
+                }
+            } else {
+                prepared::ParseResult parsed = prepared::parse(database, child.query, keyspace);
+                if (type_matches_tag<engine::Failure>(parsed)) {
+                    co_await send_failure(c, stream, get<engine::Failure>(parsed));
+                    co_return {};
+                }
+                statement.parsed = move(get<prepared::ParsedStatement>(parsed));
             }
-            if (type_matches_tag<engine::Failure>(*parsed)) {
-                co_await send_failure(c, stream, get<engine::Failure>(*parsed));
-                co_return {};
-            }
-            auto&              bound = get<prepared::ParsedStatement>(*parsed);
             RawQueryParameters raw{};
-            raw.has_values = true;
-            raw.raw_values = move(child.values);
-            if (!co_await decode_and_bind(c, stream, r, raw, bound, trace)) {
+            raw.has_values                      = true;
+            raw.raw_values                      = move(child.values);
+            const auto&                  types  = statement.prepared ? statement.prepared->bind_variables : statement.parsed.bind_variables;
+            Optional<DynamicArray<Term>> values = co_await decode_values(c, stream, r, raw, types, trace);
+            if (!values) {
                 co_return {};
             }
-            if (auto failure = prepared::add_to_batch(batch, move(bound.statement))) {
-                co_await send_failure(c, stream, *failure);
-                co_return {};
-            }
+            statement.values = move(*values);
+            push_back(
+                bound, statement.prepared ? bound_statement(*statement.prepared, statement.values)
+                                          : engine::BoundStatement{.statement = &statement.parsed.statement, .values = statement.values}
+            );
         }
-
-        Statement stmt;
-        stmt.value = move(batch);
-        co_return co_await execute_and_respond(c, database, stream, stmt, keyspace, session.user, batch_timestamp, {}, trace);
+        co_return co_await execute_and_respond(
+            c, database, stream, kind, move(bound), keyspace, {.timestamp_us = batch_timestamp, .user = session.user, .page = {}}, trace
+        );
     }
 
     // as Cassandra names a request in system_traces.sessions

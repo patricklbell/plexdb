@@ -279,7 +279,7 @@ TEST_CASE("collections use the native protocol layout", "[cql.codec]") {
     using B = type::Basic;
 
     SECTION("set elements are written in key order") {
-        DynamicSet<NestedColumnValue> set{};
+        DynamicTaggedSet<NestedColumnValue> set{};
         insert(set, NestedColumnValue{ColumnValue{S32(3)}});
         insert(set, NestedColumnValue{ColumnValue{S32(1)}});
         insert(set, NestedColumnValue{ColumnValue{S32(2)}});
@@ -295,7 +295,7 @@ TEST_CASE("collections use the native protocol layout", "[cql.codec]") {
         push_back(list, NestedColumnValue{ColumnValue{AutoString8("")}});
         require_round_trip(ColumnValue{move(list)}, type::create_list(B::text));
 
-        DynamicMap<NestedColumnValue, NestedColumnValue> map{};
+        DynamicTaggedMap<NestedColumnValue, NestedColumnValue> map{};
         insert(map, NestedColumnValue{ColumnValue{AutoString8("k2")}}, NestedColumnValue{ColumnValue{S64(-1)}});
         insert(map, NestedColumnValue{ColumnValue{AutoString8("k1")}}, NestedColumnValue{ColumnValue{S64(42)}});
         require_round_trip(ColumnValue{move(map)}, type::create_map(B::text, B::bigint));

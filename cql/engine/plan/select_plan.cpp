@@ -4,7 +4,7 @@ import plexdb.dynamic.tagged_union;
 import plexdb.tagged_union;
 
 import cql.column_types;
-import cql.engine.plan.row_locator;
+import cql.engine.plan.values;
 import cql.engine.plan.where_checks;
 import cql.engine.storage.io;
 
@@ -132,7 +132,7 @@ namespace cql::planner {
     static Expected<bool, AutoString8> reverses_clustering(
         const Select::OrderByClause& order_by, const SelectedRows& rows, const schema::Table& tbl
     ) {
-        if (!rows.locator.partitions) {
+        if (rows.plan.partition.length == 0) {
             return Unexpected<AutoString8>{"ORDER BY is only supported when the partition key is restricted by an EQ or an IN."_as};
         }
         auto unsupported = [](const AutoString8& name) {
@@ -179,22 +179,25 @@ namespace cql::planner {
         return "Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to execute this query despite the performance unpredictability, use ALLOW FILTERING"_as;
     }
 
-    Expected<SelectPlan, AutoString8> plan_select(const Select& stmt, const schema::Table& tbl, const EvalContext& ctx) {
-        auto fail = [](AutoString8 message) {
-            return Unexpected<AutoString8>{move(message)};
-        };
-        SelectedRows rows;
+    static Unexpected<AutoString8> fail(AutoString8 message) {
+        return Unexpected<AutoString8>{move(message)};
+    }
+
+    Expected<SelectPlan, AutoString8> plan_select(const Select& stmt, const schema::Keyspace& keyspace, schema::Table& tbl) {
+        DynamicArray<PlannedRelation> relations;
         if (stmt.where) {
-            if (Optional<AutoString8> error = select_where_error(stmt, tbl, ctx)) {
+            if (Optional<AutoString8> error = select_where_error(stmt, tbl)) {
                 return fail(move(*error));
             }
-            rows = select_rows(*stmt.where, tbl, ctx);
-            if (Optional<AutoString8> error = oversized_lookup_error(rows.locator, tbl)) {
-                return fail(move(*error));
+            auto planned = plan_relations(*stmt.where, tbl);
+            if (!planned) {
+                return fail(move(planned.error()));
             }
+            relations = move(*planned);
         }
+        SelectedRows rows = plan_selected_rows(move(relations), tbl);
         if (stmt.distinct) {
-            if (Optional<AutoString8> error = distinct_selection_error(stmt.select, tbl, !rows.locator.partitions)) {
+            if (Optional<AutoString8> error = distinct_selection_error(stmt.select, tbl, rows.plan.partition.length == 0)) {
                 return fail(move(*error));
             }
         }
@@ -207,28 +210,89 @@ namespace cql::planner {
             }
         }
 
-        SelectPlan plan;
+        bool reverse_clustering = false;
         if (stmt.order_by) {
             auto reversed = reverses_clustering(*stmt.order_by, rows, tbl);
             if (!reversed) {
                 return fail(move(reversed.error()));
             }
-            rows.locator.reverse_clustering = *reversed;
+            reverse_clustering = *reversed;
         }
+        DynamicArray<U64> group_by;
         if (stmt.group_by) {
-            auto group_by = plan_group_by(stmt, tbl);
-            if (!group_by) {
-                return fail(move(group_by.error()));
+            auto planned = plan_group_by(stmt, tbl);
+            if (!planned) {
+                return fail(move(planned.error()));
             }
-            plan.group_by = move(*group_by);
+            group_by = move(*planned);
         }
-        auto projection = plan_projection(stmt.select, tbl, ctx);
+        auto projection = plan_projection(stmt.select, tbl);
         if (!projection) {
             return fail(move(projection.error()));
         }
-        plan.projection = move(*projection);
-        plan.locator    = move(rows.locator);
-        plan.predicates = move(rows.predicates);
-        return plan;
+        return SelectPlan{
+            .statement          = &stmt,
+            .keyspace           = &keyspace,
+            .table              = &tbl,
+            .rows               = move(rows.plan),
+            .reverse_clustering = reverse_clustering,
+            .group_by           = move(group_by),
+            .projection         = move(*projection),
+        };
+    }
+
+    // ========================================================================
+    // binding
+    // ========================================================================
+    static Expected<U64, AutoString8> bind_limit(const TaggedUnion<S64, BindMarker>& written, String8 marker_name, String8 clause, const EvalContext& ctx) {
+        auto limit = bind_integer(written, marker_name, ctx);
+        if (!limit) {
+            return fail(move(limit.error()));
+        }
+        if (*limit && **limit <= 0) {
+            return fail(AutoString8(clause) + " must be strictly positive");
+        }
+        return *limit ? U64(**limit) : MAX_U64;
+    }
+
+    Expected<BoundSelect, AutoString8> bind_select(const SelectPlan& plan, const EvalContext& ctx) {
+        const Select&        stmt                = *plan.statement;
+        const schema::Table& tbl                 = *plan.table;
+        auto                 per_partition_limit = bind_limit(stmt.per_partition_limit.value, "[per_partition_limit]", "PER PARTITION LIMIT", ctx);
+        if (!per_partition_limit) {
+            return fail(move(per_partition_limit.error()));
+        }
+        auto limit = bind_limit(stmt.limit.value, "[limit]", "LIMIT", ctx);
+        if (!limit) {
+            return fail(move(limit.error()));
+        }
+        auto values = bind_relations(plan.rows.relations, tbl, ctx);
+        if (!values) {
+            return fail(move(values.error()));
+        }
+        if (index_use(plan.rows, *values) == IndexUse::NullValue && !stmt.allow_filtering) {
+            return fail(filtering_error(*stmt.where, tbl));
+        }
+        engine::RowLocator locator = bind_locator(plan.rows, *values, tbl);
+        locator.reverse_clustering = plan.reverse_clustering;
+        if (Optional<AutoString8> error = oversized_lookup_error(locator, tbl)) {
+            return fail(move(*error));
+        }
+        BoundSelect bound{.values = move(*values), .locator = move(locator), .limit = *limit, .per_partition_limit = *per_partition_limit};
+        if (!plan.projection) {
+            auto projection = bind_projection(stmt.select, tbl, ctx);
+            if (!projection) {
+                return fail(move(projection.error()));
+            }
+            bound.projection = move(*projection);
+        }
+        const bool is_aggregate = (plan.projection ? *plan.projection : bound.projection).is_aggregate;
+        if (bound.per_partition_limit != MAX_U64 && stmt.distinct) {
+            return fail("PER PARTITION LIMIT is not allowed with SELECT DISTINCT queries"_as);
+        }
+        if (bound.per_partition_limit != MAX_U64 && is_aggregate && plan.group_by.length == 0) {
+            return fail("PER PARTITION LIMIT is not allowed with aggregate queries."_as);
+        }
+        return bound;
     }
 }

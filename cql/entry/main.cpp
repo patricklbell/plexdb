@@ -37,7 +37,8 @@ struct Options {
     AutoString8             db_path;
     os::IPv4Address         listen_address;
     U16                     port      = 0;
-    bool                    use_uring = true; // for the network
+    bool                    use_uring = true;  // for the network
+    bool                    sync_io   = false; // file I/O blocks the event loop
     U64                     max_connection_requests;
     AutoString8             auth_file; // empty: no authentication
     AutoString8             tls_cert;  // empty: no TLS
@@ -52,7 +53,7 @@ static Expected<Options, int>                       parse_options(int argc, char
 static void                                         assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number);
 static void                                         crash_handler(int signal_number);
 static void                                         signal_handler(int);
-static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override = {});
+static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, bool sync_io, uring::IOBudgetOverride file_budget_override = {});
 
 int main(int argc, char* argv[]) {
     plexdb::threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
@@ -99,7 +100,7 @@ int main(int argc, char* argv[]) {
     {
         threads::Scope                           scratch = threads::scratch();
         TaggedUnion<uring::Ring, os::AIOContext> file_io_resource;
-        auto [file_io_ctx, file_io_consumer] = create_file_io_context(file_io_resource, *scratch.arena, io_poll, options->file_budget);
+        auto [file_io_ctx, file_io_consumer] = create_file_io_context(file_io_resource, *scratch.arena, io_poll, options->sync_io, options->file_budget);
 
         os::File db_file{os::file_open(options->db_path)};
         if (!db_file) {
@@ -138,13 +139,12 @@ int main(int argc, char* argv[]) {
         };
         aio::Worker      worker{io_poll};
         engine::Database database{
-            .pager           = &pager,
-            .schemas         = {},
-            .roles           = {},
-            .node            = {.address = options->listen_address, .native_port = options->port},
-            .timestamp_clock = {},
-            .traces          = {},
-            .worker          = &worker,
+            .pager   = &pager,
+            .schemas = {},
+            .roles   = {},
+            .node    = {.address = options->listen_address, .native_port = options->port},
+            .traces  = {},
+            .worker  = &worker,
         };
         prepared::PreparedCache prepared_statements;
 
@@ -199,7 +199,10 @@ static Expected<Options, int> parse_options(int argc, char* argv[]) {
     );
     U64 checkpoint_interval_arg = argparse::add_option(
         arg_parser, "--checkpoint-interval", "-c",
-        "Maximum number of transactions held in-memory before writing to database", "1000"
+        "Maximum number of write transactions between checkpoints, whatever the WAL holds (default: no limit)", ""
+    );
+    U64 checkpoint_wal_bytes_arg = argparse::add_option(
+        arg_parser, "--checkpoint-wal-bytes", "", "Bytes of WAL that start a checkpoint", "50331648"
     );
     U64 page_cache_pages_arg = argparse::add_option(
         arg_parser, "--page-cache-pages", "", "Maximum number of cached page versions", "65536"
@@ -208,6 +211,7 @@ static Expected<Options, int> parse_options(int argc, char* argv[]) {
         arg_parser, "--max-connection-requests", "", "Maximum requests of one connection executing concurrently", "128"
     );
     U64 no_uring_arg          = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
+    U64 sync_io_arg           = argparse::add_flag(arg_parser, "--sync-io", "", "Block the server on each file read, write and sync, one at a time (for debugging and tracing)");
     U64 wal_initial_bytes_arg = argparse::add_option(
         arg_parser, "--wal-initial-bytes", "",
         "WAL size preallocated on create; it doubles whenever a commit does not fit", "4194304"
@@ -251,8 +255,9 @@ static Expected<Options, int> parse_options(int argc, char* argv[]) {
         return text(option).length > 0 ? Optional<U32>{u32_from_str(text(option))} : Optional<U32>{};
     };
 
-    Optional<os::IPv4Address> listen_address = net::parse_ipv4(text(listen_address_arg));
-    U16                       port           = u16_from_str(text(port_arg));
+    Optional<os::IPv4Address> listen_address      = net::parse_ipv4(text(listen_address_arg));
+    Optional<U64>             checkpoint_interval = optional_u64(checkpoint_interval_arg);
+    U16                       port                = u16_from_str(text(port_arg));
     if (!listen_address) {
         println("Invalid listen address");
         return Unexpected{1};
@@ -271,14 +276,16 @@ static Expected<Options, int> parse_options(int argc, char* argv[]) {
         .listen_address          = *listen_address,
         .port                    = port,
         .use_uring               = !argparse::has_flag(args, no_uring_arg),
+        .sync_io                 = argparse::has_flag(args, sync_io_arg),
         .max_connection_requests = u64_from_str(text(max_connection_requests_arg)),
         .auth_file               = AutoString8(text(auth_file_arg)),
         .tls_cert                = AutoString8(text(tls_cert_arg)),
         .tls_key                 = AutoString8(text(tls_key_arg)),
         .pager                   = {
-                                    .checkpoint_interval = u64_from_str(text(checkpoint_interval_arg)),
-                                    .page_cache_pages    = u64_from_str(text(page_cache_pages_arg)),
-                                    .wal_initial_bytes   = u64_from_str(text(wal_initial_bytes_arg)),
+                                    .checkpoint_wal_bytes = u64_from_str(text(checkpoint_wal_bytes_arg)),
+                                    .checkpoint_interval  = checkpoint_interval ? *checkpoint_interval : MAX_U64,
+                                    .page_cache_pages     = u64_from_str(text(page_cache_pages_arg)),
+                                    .wal_initial_bytes    = u64_from_str(text(wal_initial_bytes_arg)),
                                     },
         .network_budget = {
                                     .buffer_size  = optional_u64(net_buffer_size_arg),
@@ -325,7 +332,12 @@ static void signal_handler(int) {
     os::signal_notify_safe(g_signal_notifier);
 }
 
-static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, uring::IOBudgetOverride file_budget_override) {
+static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(TaggedUnion<uring::Ring, os::AIOContext>& resource, arena::Arena& arena, os::Poll& poll, bool sync_io, uring::IOBudgetOverride file_budget_override) {
+    if (sync_io) {
+        println("file I/O: synchronous");
+        return {aio::create_sync_file_io_context(), aio::EventConsumer{}};
+    }
+
     if (uring::get_ring_settings().available) {
         U64                 page_size = os::get_system_info()->page_size;
         uring::FileIOBudget budget    = uring::compute_file_io_budget(page_size, file_budget_override);
@@ -333,6 +345,7 @@ static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(Tagge
             uring::Ring ring{os::zero_handle(), budget.queue_depth, budget.buffer_size, budget.buffer_count};
             if (ring && !os::is_zero_handle(ring.event_fd)) {
                 resource = plexdb::move(ring);
+                println("file I/O: io_uring, ", to_str(budget.buffer_count), " buffers of ", to_str(budget.buffer_size), " bytes");
                 return aio::create_uring_async_file_io_context(&get<uring::Ring>(resource), arena, poll);
             }
         }
@@ -343,10 +356,12 @@ static Pair<aio::FileIOContext, aio::EventConsumer> create_file_io_context(Tagge
         os::AIOContext aio_ctx{128, notifier};
         if (aio_ctx) {
             resource = plexdb::move(aio_ctx);
+            println("file I/O: linux aio");
             return aio::create_aio_async_file_io_context(&get<os::AIOContext>(resource), arena, poll);
         }
     }
 
+    println("file I/O: synchronous, no asynchronous backend is available");
     return {
         aio::create_sync_file_io_context(),
         aio::EventConsumer{}

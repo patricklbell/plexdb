@@ -682,7 +682,7 @@ namespace cql::json {
                 return out + "]";
             } else if constexpr (SameAs<T, type::Set>) {
                 out = "["_as;
-                for (const auto* e : sorted_set_elements(get<DynamicSet<NestedColumnValue>>(v), ty.key)) {
+                for (const auto* e : sorted_set_elements(get<DynamicTaggedSet<NestedColumnValue>>(v), ty.key)) {
                     join(to_json(e->value, ty.key));
                 }
                 return out + "]";
@@ -690,7 +690,7 @@ namespace cql::json {
                 // JSON keys are strings, so a key that is not text is its JSON text, quoted
                 bool text_key = type::is_text(ty.key);
                 out           = "{"_as;
-                for (const auto* e : sorted_map_entries(get<DynamicMap<NestedColumnValue, NestedColumnValue>>(v), ty.key)) {
+                for (const auto* e : sorted_map_entries(get<DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>(v), ty.key)) {
                     AutoString8 key = text_key ? quote(get<AutoString8>(e->first.value)) : quote(to_json(e->first.value, ty.key));
                     join(key + ": " + to_json(e->second.value, ty.value));
                 }

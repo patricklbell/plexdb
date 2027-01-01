@@ -92,6 +92,18 @@ namespace plexdb::coroutine {
 #endif
     }
 
+    detail::MainJob::MainJob(Scheduler& s)
+        : scheduler(s) {
+    }
+
+    detail::MainJob::~MainJob() {
+        if (!finished) {
+            scheduler.ready           = {};
+            scheduler.unfinished_jobs = 0;
+            jobs.count                = 0;
+        }
+    }
+
     Task<> join(JobSet& jobs) {
         co_await wait(jobs.changed, [&jobs] { return !running(jobs); });
         detail::rethrow_failure(jobs);

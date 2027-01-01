@@ -154,18 +154,32 @@ export namespace plexdb::coroutine {
 }
 
 namespace plexdb::coroutine::detail {
+    // An exception that leaves run() is like a process that stops: what was running never runs
+    // again, and leaks.
+    struct MainJob {
+        Scheduler& scheduler;
+        JobSet     jobs;
+        bool       finished = false;
+
+        explicit MainJob(Scheduler& s);
+        MainJob(const MainJob&)            = delete;
+        MainJob& operator=(const MainJob&) = delete;
+        ~MainJob();
+    };
+
     template<typename Block>
     void run_main(Scheduler& s, Task<> task, Block& block) {
-        JobSet main;
-        start(main, move(task));
+        MainJob main{s};
+        start(main.jobs, move(task));
         while (true) {
             run_ready(s);
-            if (!running(main)) {
+            if (!running(main.jobs)) {
                 break;
             }
             assert_true_always(block(), "coroutine::run: the main task waits on nothing that can wake it");
         }
-        rethrow_failure(main);
+        rethrow_failure(main.jobs);
+        main.finished = true;
         assert_true(s.unfinished_jobs == 0, "coroutine::run: the main task ended before a job: join it first");
     }
 

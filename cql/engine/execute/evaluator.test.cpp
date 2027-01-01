@@ -97,28 +97,42 @@ TEST_CASE("evaluator - arithmetic", "[cql.engine.execute.evaluator]") {
 }
 
 TEST_CASE("evaluator - bind markers and type hints", "[cql.engine.execute.evaluator]") {
-    DynamicArray<Literal> positional{};
-    push_back(positional, Literal{S64(41)});
+    DynamicArray<Term> values;
+    push_back(values, constant_s64(41));
+    push_back(values, constant_s64(42));
+    push_back(values, Term{Literal{Unset{}}});
+    EvalContext ctx{.values = values};
 
-    DynamicArray<Pair<AutoString8, Literal>> named{};
-    push_back(named, Pair<AutoString8, Literal>{AutoString8("answer"), Literal{S64(42)}});
+    auto marker = [](U32 index) {
+        return Term{
+            BindMarker{.identifier = {}, .index = index}
+        };
+    };
 
-    EvalContext ctx{};
-    ctx.positional_bindings = positional;
-    ctx.named_bindings      = named;
-
-    SECTION("positional bind marker uses the first binding") {
-        Term      term{BindMarker{AutoString8("0")}};
-        Evaluated out = evaluate(term, ctx);
-        REQUIRE(type_matches_tag<Literal>(out.value));
-        REQUIRE(get<S64>(as_constant(out).value) == 41);
+    SECTION("a marker has the value of its index") {
+        CHECK(get<S64>(as_constant(evaluate(marker(0), ctx)).value) == 41);
+        CHECK(get<S64>(as_constant(evaluate(marker(1), ctx)).value) == 42);
+        CHECK(&bound_term(marker(1), ctx) == &values[1]);
     }
 
-    SECTION("named bind marker resolves by name") {
-        Term      term{BindMarker{AutoString8("answer")}};
-        Evaluated out = evaluate(term, ctx);
-        REQUIRE(type_matches_tag<Literal>(out.value));
-        REQUIRE(get<S64>(as_constant(out).value) == 42);
+    SECTION("a call or an operation on an unset value is unset") {
+        FunctionCall call;
+        call.identifier = AutoString8("toDate");
+        push_back(call.arguments, marker(2));
+        CHECK(is_unset(evaluate(Term{move(call)}, ctx)));
+        CHECK(is_unset(evaluate(Term{ArithmeticOperation{BinaryArithmeticOperation{marker(0), ArithmeticOperator::plus, marker(2)}}}, ctx)));
+        CHECK(is_unset(evaluate(Term{ArithmeticOperation{UnaryMinusArithmeticOperation{marker(2)}}}, ctx)));
+    }
+
+    SECTION("a term with a marker or a call in it is not constant") {
+        ListOrVectorLiteral list{};
+        push_back(list.elements, constant_s64(1));
+        CHECK(is_constant(Term{list}));
+        push_back(list.elements, marker(0));
+        CHECK(!is_constant(Term{list}));
+        CHECK(!is_constant(Term{
+            FunctionCall{.identifier = AutoString8("now"), .arguments = {}}
+        }));
     }
 
     SECTION("type hint preserves the evaluated value") {
@@ -187,15 +201,13 @@ TEST_CASE("evaluator - builtins", "[cql.engine.execute.evaluator]") {
 }
 
 TEST_CASE("evaluator - nested expression evaluation in collection writes", "[cql.engine.execute.evaluator]") {
-    DynamicArray<Literal> positional{};
-    push_back(positional, Literal{S64(4)});
-
-    EvalContext ctx{};
-    ctx.positional_bindings = positional;
+    DynamicArray<Term> values;
+    push_back(values, constant_s64(4));
+    EvalContext ctx{.values = values};
 
     ListOrVectorLiteral list{};
     push_back(list.elements, Term{ArithmeticOperation{BinaryArithmeticOperation{constant_s64(1), ArithmeticOperator::plus, constant_s64(2)}}});
-    push_back(list.elements, Term{BindMarker{AutoString8("0")}});
+    push_back(list.elements, Term{BindMarker{}});
 
     FunctionCall inner_call;
     inner_call.identifier = AutoString8("minTimeuuid");

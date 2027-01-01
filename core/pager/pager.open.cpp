@@ -60,7 +60,7 @@ namespace plexdb::pager {
         storage.active    = 0;
 
         // @note empty until every WAL is durable, so a db file with content always has whole WALs
-        aio::file_resize(io, storage.db, 0);
+        os::file_resize_zero(storage.db, 0);
         co_await aio::file_sync(io, storage.db);
         U64 generation = 0;
         co_await coroutine::when_all(TArrayView<Wal, U64>(storage.wals), [&](Wal& wal) {
@@ -69,7 +69,7 @@ namespace plexdb::pager {
 
         Extent extent        = make_extent(FIRST_BITSET_PAGE);
         U64    extent_offset = EXTENT_PAGE * page_size;
-        aio::file_resize(io, storage.db, extent.page_count * page_size);
+        os::file_resize_zero(storage.db, extent.page_count * page_size);
         co_await aio::file_write(io, storage.db, Rng1U64{.start = extent_offset, .end = extent_offset + sizeof(extent)}, &extent);
         co_await aio::file_sync(io, storage.db);
 
@@ -80,7 +80,7 @@ namespace plexdb::pager {
     // @note zeroed past the end of a shorter file
     static coroutine::Task<Header> read_header(Storage& storage) {
         Header header{};
-        U64    byte_count = min(aio::file_size(*storage.io, storage.db), U64(sizeof(header)));
+        U64    byte_count = min(os::file_get_stats(storage.db).byte_count, U64(sizeof(header)));
         co_await aio::file_read(*storage.io, storage.db, Rng1U64{.start = 0, .end = byte_count}, &header);
         co_return header;
     }
@@ -93,7 +93,7 @@ namespace plexdb::pager {
     // the WAL files are exactly as it created them, and formatting again loses nothing.
     // @note `header` may be valid: a failed sync can leave it readable but not durable
     static coroutine::Task<bool> creation_interrupted(Storage& storage, const Header& header, U64 page_size) {
-        if (aio::file_size(*storage.io, storage.db) > FIRST_BITSET_PAGE * page_size) {
+        if (os::file_get_stats(storage.db).byte_count > FIRST_BITSET_PAGE * page_size) {
             co_return false;
         }
         if (header_valid(header) && header.wal_count != storage.wals.cap) {
@@ -130,7 +130,7 @@ namespace plexdb::pager {
     }
 
     // Commits everything in `from` to `to` again.
-    static coroutine::Task<> copy_commits(Storage& storage, Wal& from, Wal& to) {
+    static coroutine::Task<> copy_commits(Storage& storage, Wal& from, Wal& to, S64 timestamp) {
         constexpr U64                COPY_PAGES = 64;
         U64                          page_size  = storage.page_size;
         UniquePtr<U8>                data{os::allocate(COPY_PAGES * page_size), COPY_PAGES * page_size};
@@ -143,7 +143,7 @@ namespace plexdb::pager {
             copied++;
             TArrayView<const wal::PageWrite> batch{writes.ptr, writes.length};
             if (copied == length(from.wal_index)) {
-                co_await wal::commit(to, *storage.io, batch);
+                co_await wal::commit(to, *storage.io, batch, timestamp);
             } else if (writes.length == COPY_PAGES) {
                 co_await wal::append_frames(to, *storage.io, batch);
                 clear(writes);
@@ -159,9 +159,15 @@ namespace plexdb::pager {
         assert_true_always(wal.header.database_id == database_id, "WAL file belongs to another database");
     }
 
-    static coroutine::Task<> recover(Storage& storage, U64 database_id) {
+    // returns the newest timestamp written
+    static coroutine::Task<S64> recover(Storage& storage, U64 database_id) {
         aio::FileIOContext& io = *storage.io;
         co_await coroutine::when_all(TArrayView<Wal, U64>(storage.wals), [&](Wal& wal) { return load_wal(storage, database_id, wal); });
+
+        S64 timestamp = 0;
+        for (const Wal& wal : storage.wals) {
+            timestamp = max(timestamp, wal.timestamp);
+        }
 
         // lowest generation first, so newer frames overwrite older
         CappedArray<U32, MAX_WAL_FILE_COUNT> order;
@@ -198,8 +204,8 @@ namespace plexdb::pager {
             if (order.cap > 1) {
                 U32 spare_at = written > 1 ? 0 : 1; // empty, or replayed above
                 U32 spare    = order[spare_at];
-                co_await wal::reset(storage.wals[spare], io, next_generation(storage));
-                co_await copy_commits(storage, last, storage.wals[spare]);
+                co_await wal::reset(storage.wals[spare], io, next_generation(storage), timestamp);
+                co_await copy_commits(storage, last, storage.wals[spare], timestamp);
                 for (U32 i = spare_at; i + 1 < order.cap; i++) {
                     order[i] = order[i + 1];
                 }
@@ -212,9 +218,10 @@ namespace plexdb::pager {
         // @note always reset, even with nothing committed, so a new generation never follows stale
         // records; oldest first, so a crash in between cannot leave it to replay over a newer one
         for (U32 wal_idx : order) {
-            co_await wal::reset(storage.wals[wal_idx], io, next_generation(storage));
+            co_await wal::reset(storage.wals[wal_idx], io, next_generation(storage), timestamp);
         }
         storage.active = order[0];
+        co_return timestamp;
     }
 
     coroutine::Task<bool> open(Pager& p, aio::FileIOContext& io, PagerOptions options) {
@@ -229,7 +236,7 @@ namespace plexdb::pager {
             emplace_back(p.storage.wals, Wal{.file = wal, .sizing = sizing});
         }
 
-        bool   created = aio::file_size(io, options.db) == 0;
+        bool   created = os::file_get_stats(options.db).byte_count == 0;
         Header header{};
         if (!created) {
             header        = co_await read_header(p.storage);
@@ -243,11 +250,11 @@ namespace plexdb::pager {
             p.storage.page_size = header.page_size;
             // @note an earlier process may have stopped before its sync
             co_await aio::file_sync(io, options.db);
-            co_await recover(p.storage, header.database_id);
+            p.writer.timestamp = co_await recover(p.storage, header.database_id);
         }
         // after recovery, so the db file holds the newest committed extent
         p.writer.extent = co_await read_extent(p.storage);
-        aio::file_resize(io, options.db, p.writer.extent * p.storage.page_size);
+        os::file_resize_zero(options.db, p.writer.extent * p.storage.page_size);
         p.versions.page_size = p.storage.page_size;
         p.versions.limit     = config.page_cache_pages;
         co_return created;

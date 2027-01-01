@@ -1,6 +1,7 @@
 module;
 #include <plexdb/macros/macros.h>
 #include <coroutine>
+#include <plexdb/support/tracy/tracy.hpp>
 
 export module plexdb.tcp.detail;
 
@@ -161,7 +162,7 @@ export namespace plexdb::tcp {
     void open_connection(S& s, const H* handler, os::Handle client) {
         // @note a handle closed earlier in this loop step may already be reused; its entry is
         // closed and its job finished
-        Connection& conn  = find_or_insert(s.client_to_connection, client);
+        Connection& conn  = *find_or_insert(s.client_to_connection, client);
         conn.client       = client;
         conn.generation   = s.next_generation++;
         conn.closing      = false;
@@ -243,6 +244,7 @@ export namespace plexdb::tcp {
                     if (!aio::has_event_for(events, in_s->ring.event_fd)) {
                         return;
                     }
+                    ZoneScopedN("loop::net_cqes");
 
                     bool has_new_events = uring::ring_drain_event_fd(in_s->ring);
                     if (!has_new_events) {
@@ -329,6 +331,7 @@ export namespace plexdb::tcp {
             .on_block = aio::OnBlockFunctor{[in_s]() {
                 retire_closed(in_s->client_to_connection, in_s->closed);
                 close_finished(*in_s);
+                ZoneScopedN("loop::net_submit");
                 uring::sqe_submit_non_blocking(in_s->ring);
             }}
         };

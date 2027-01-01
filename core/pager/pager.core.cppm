@@ -19,12 +19,14 @@ import plexdb.pager.wal;
 // writes each batch with one WAL commit.
 namespace plexdb::pager {
     export struct Config {
-        U64 page_size                    = 4_kb;  // of a new database; an existing one keeps its own
-        U64 checkpoint_interval          = 1000;  // committed write transactions between checkpoints
+        U64 page_size = 4_kb; // new databases only
+        // checkpoint triggers: WAL size, write transactions
+        // @note the WAL doubles when full: stay below a power of two
+        U64 checkpoint_wal_bytes         = 48_mb;
+        U64 checkpoint_interval          = MAX_U64;
         U64 page_cache_pages             = 65536; // cached pages, excluding pinned ones
-        U64 group_commit_max_batch_tx    = 256;   // writers wait for the next batch beyond this
-        U64 group_commit_max_batch_bytes = 8_mb;
-        U64 wal_initial_bytes            = 4_mb; // preallocated on create; doubles whenever a batch does not fit
+        U64 group_commit_max_batch_bytes = 8_mb;  // further writers wait for the next batch
+        U64 wal_initial_bytes            = 4_mb;  // preallocated, doubles when full
         // @note bounds the file I/O a checkpoint holds, so WAL writes are not queued behind it
         U64 checkpoint_max_writes_in_flight = 8;
         U64 checkpoint_max_write_bytes      = 32_kb; // adjacent pages are written together up to this
@@ -60,14 +62,15 @@ namespace plexdb::pager {
     // Committed page versions. Nodes come from `arena` and are reused; page buffers are allocated
     // individually, so a transient peak is returned once its spares exceed a bound.
     struct PageVersions {
-        U64                           page_size = 0;
-        U64                           limit     = 0; // cached pages before eviction
-        DynamicMap<U64, CachedPage>   pages;
-        DynamicArray<RetiredVersions> retired; // evicted, still visible to older readers
-        VersionChain                  free;
-        U64                           spare_pages = 0; // free nodes still holding a page buffer
-        U64                           count       = 0; // versions allocated, including private pages
-        arena::Arena                  arena{1_mb};
+        U64                               page_size = 0;
+        U64                               limit     = 0; // cached pages before eviction
+        DynamicTaggedMap<U64, CachedPage> pages;
+        U64                               clock_hand = 0; // next entry of `pages` to sweep
+        DynamicDeque<RetiredVersions>     retired;        // evicted but visible to older readers, oldest ticket first
+        VersionChain                      free;
+        U64                               spare_pages = 0; // free nodes with a page buffer
+        U64                               count       = 0; // allocated, including private pages
+        arena::Arena                      arena{1_mb};
     };
 
     // ========================================================================
@@ -103,21 +106,28 @@ namespace plexdb::pager {
     };
 
     struct WriteState {
-        coroutine::Mutex             lock; // held by the active write transaction
-        U32                          generation   = 0;
-        U64                          base_seq     = 0; // the newest commit when it began
-        U64                          extent       = 0; // pages in the database as it sees it
-        U64                          saved_extent = 0; // restored on rollback
-        DynamicMap<U64, PrivatePage> pages;            // its private page copies
+        coroutine::Mutex                   lock; // held by the active write transaction
+        U32                                generation   = 0;
+        U64                                base_seq     = 0; // newest commit at begin
+        U64                                extent       = 0; // pages, as the transaction sees it
+        U64                                saved_extent = 0; // restored on rollback
+        S64                                timestamp    = 0; // newest handed out, also before a restart; written with every commit
+        DynamicTaggedMap<U64, PrivatePage> pages;
     };
 
     // ========================================================================
     // group commit
     // ========================================================================
     struct CommitBatch {
-        DynamicMap<U64, VersionNode*> pages; // newest version of each page in the batch
-        U64                           tx_count = 0;
-        U64                           max_seq  = 0;
+        DynamicTaggedMap<U64, VersionNode*> pages; // newest version in the batch
+        U64                                 tx_count = 0;
+        U64                                 max_seq  = 0;
+    };
+
+    // transactions of one flush, and the delay until each next commit
+    struct AnsweredWriters {
+        U64               count = 0;
+        DynamicArray<S64> return_us; // ascending, at most `count`
     };
 
     struct CommitQueue {
@@ -126,6 +136,13 @@ namespace plexdb::pager {
         coroutine::JobSet    flusher; // running while a batch is being written
         coroutine::WaitQueue durable_waiters;
         coroutine::WaitQueue space_waiters; // for room in the open batch
+        coroutine::WaitQueue arrivals;      // wakes the flusher when a transaction joins the open batch
+
+        AnsweredWriters answered;          // by the last flush
+        AnsweredWriters answered_before;   // by the flush before it
+        S64             answered_us   = 0; // end of the last flush
+        S64             last_flush_us = 0; // duration of the last flush
+        S64             flush_us      = 0; // shorter of the last two, ignores a single stall
     };
 
     // ========================================================================
@@ -134,12 +151,12 @@ namespace plexdb::pager {
     // @note copies cached versions across suspensions: each page of its WAL keeps the version
     // visible at `snap`, and is not evicted, until it ends
     struct CheckpointState {
-        bool                                  in_progress   = false;
-        bool                                  requested     = false; // by checkpoint(), for the flusher to start after its current commit
-        U32                                   segment       = 0;     // being copied into the db file
-        U64                                   snap          = 0;
-        const DynamicMap<U64, wal::FrameRef>* pages         = nullptr; // its WAL's index while running
-        U64                                   commits_since = 0;       // write transactions committed since the last one
+        bool                                        in_progress   = false;
+        bool                                        requested     = false; // by checkpoint()
+        U32                                         segment       = 0;     // segment being copied
+        U64                                         snap          = 0;
+        const DynamicTaggedMap<U64, wal::FrameRef>* pages         = nullptr; // WAL index of that segment
+        U64                                         commits_since = 0;       // write transactions since the last checkpoint
 
         coroutine::JobSet    job; // unless the flusher runs it
         coroutine::WaitQueue done_waiters;

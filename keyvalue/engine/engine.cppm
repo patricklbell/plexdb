@@ -110,7 +110,7 @@ export namespace keyvalue::engine {
 
     struct InMemoryEngine {
         btree::BTreeInMemory<IndexKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>> index;
-        DynamicMap<U64, blob::BlobInMemory>                                        blobs;
+        DynamicTaggedMap<U64, blob::BlobInMemory>                                  blobs;
         U64                                                                        next_blob_id = 0;
 
         InMemoryEngine()

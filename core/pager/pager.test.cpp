@@ -22,6 +22,8 @@ import plexdb.pager.types;
 import plexdb.pager.wal;
 import xxhash;
 import plexdb.test.pager_helpers;
+import plexdb.test.sim_disk;
+import plexdb.test.sim_io;
 
 using namespace plexdb;
 
@@ -454,7 +456,7 @@ PAGER_TEST_CASE("committed WAL replays after abrupt process exit", "[plexdb.page
         wal::PageWrite frame_write[1] = {
             {.page_idx = pidx, .data = buf.ptr}
         };
-        co_await wal::commit(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1});
+        co_await wal::commit(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1}, 0);
 
         os::process_exit(0);
     }
@@ -603,7 +605,7 @@ PAGER_TEST_CASE("SIGKILL after commit triggers WAL recovery", "[plexdb.pager.wal
         wal::PageWrite frame_write[1] = {
             {.page_idx = pidx, .data = buf.ptr}
         };
-        co_await wal::commit(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1});
+        co_await wal::commit(wal, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{frame_write, 1}, 0);
 
         os::signal_notify_safe(notifier);
         os::process_pause();
@@ -704,7 +706,7 @@ namespace {
         wal::PageWrite tx[1] = {
             {.page_idx = page_idx, .data = page}
         };
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx, 1});
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx, 1}, 0);
     }
 
     coroutine::Task<wal::LoadResult> wal_test_load(os::Handle wal_f, Wal& w) {
@@ -714,30 +716,19 @@ namespace {
 }
 
 PAGER_TEST_CASE("WAL commit issues one sync per write transaction and none for read-only", "[plexdb.pager.wal]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    REQUIRE(!os::is_zero_handle(db));
-    REQUIRE(!os::is_zero_handle(wal_f));
+    SimStorage storage;
+    os::Handle db    = sim_file(storage.disk, "db");
+    os::Handle wal_f = sim_file(storage.disk, "wal");
 
     Pager p;
 
-    co_await create_test_pager(p, db, wal_f, WAL_TEST_PAGE_SIZE);
-    p.config.checkpoint_interval = MAX_U64;
+    pager::Config config{.page_size = WAL_TEST_PAGE_SIZE, .checkpoint_interval = MAX_U64};
+    co_await create_test_pager(p, {.db = db, .wal = {wal_f}, .config = config}, storage.ctx);
 
-    U64                sync_count   = 0;
-    aio::FileIOContext counting_ctx = test_io_context(
-        aio::FileReadFunctor{[](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
-            co_await aio::file_read(g_test_sync_file_io_ctx, f, rng, out);
-        }},
-        aio::FileWriteFunctor{[](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
-            co_await aio::file_write(g_test_sync_file_io_ctx, f, rng, in);
-        }},
-        aio::FileSyncFunctor{[&sync_count](os::Handle f) -> coroutine::Task<> {
-            sync_count++;
-            co_await aio::file_sync(g_test_sync_file_io_ctx, f);
-        }}
-    );
-    p.storage.io = &counting_ctx;
+    U64  syncs_before = count_issued(storage.io, sim_ops(SimOpKind::Sync));
+    auto sync_count   = [&]() {
+        return count_issued(storage.io, sim_ops(SimOpKind::Sync)) - syncs_before;
+    };
 
     U64 pidx;
     {
@@ -746,7 +737,7 @@ PAGER_TEST_CASE("WAL commit issues one sync per write transaction and none for r
         os::memory_set(co_await rwpage(tx.handle, pidx), 0x5A, WAL_TEST_PAGE_SIZE);
         co_await pager::commit(move(tx));
     }
-    REQUIRE(sync_count == 1);
+    REQUIRE(sync_count() == 1);
 
     {
         pager::WriteTx tx = co_await pager::begin_write(p);
@@ -754,10 +745,9 @@ PAGER_TEST_CASE("WAL commit issues one sync per write transaction and none for r
         REQUIRE(r[0] == 0x5A);
         co_await pager::commit(move(tx));
     }
-    REQUIRE(sync_count == 1);
+    REQUIRE(sync_count() == 1);
     REQUIRE(p.checkpoint.commits_since == 1);
 
-    p.storage.io = &g_test_sync_file_io_ctx;
     co_await close_test_pager(p);
 }
 
@@ -778,8 +768,8 @@ PAGER_TEST_CASE("WAL recovery replays committed transactions up to a torn frame"
         wal::PageWrite tx2[1] = {
             {.page_idx = pages.b, .data = page_b}
         };
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1});
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx2, 1});
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1}, 0);
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx2, 1}, 0);
     }
 
     SECTION("intact WAL replays both transactions") {
@@ -814,7 +804,7 @@ PAGER_TEST_CASE("WAL frames appended before a commit become durable with it", "[
             {.page_idx = pages.b, .data = page_b}
         };
         co_await wal::append_frames(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{first, 1});
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{last, 1});
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{last, 1}, 0);
     }
 
     co_await wal_test_require(db, wal_f, pages, 0xA2, 0xB2);
@@ -832,8 +822,8 @@ PAGER_TEST_CASE("WAL reset discards committed frames", "[plexdb.pager.wal]") {
         wal::PageWrite tx1[1] = {
             {.page_idx = pages.a, .data = page_a}
         };
-        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1});
-        co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1);
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{tx1, 1}, 0);
+        co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1, 0);
     }
 
     co_await wal_test_require(db, wal_f, pages, 0x0A, 0x0B);
@@ -911,7 +901,7 @@ PAGER_TEST_CASE("WAL header copies survive a torn reset and report a damaged cur
     {
         Wal w = co_await create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
         co_await wal_test_commit(w, 1, 0xA1);
-        co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1);
+        co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1, 0);
         REQUIRE(w.header_slot == 1);
     }
 
@@ -986,14 +976,14 @@ PAGER_TEST_CASE("WAL shrinks at a reset once a generation used little of what a 
     REQUIRE(file_blocks() == 128);
 
     // the burst's own generation used most of it: kept
-    co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1);
+    co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1, 0);
     REQUIRE(file_blocks() == 128);
 
     // a quiet generation uses 2 + 2 * 5 = 12 blocks: back to the smallest doubling holding 24
     for (U64 i = 0; i < 5; i++) {
         co_await wal_test_commit(w, 1, U8(i));
     }
-    co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1);
+    co_await wal::reset(w, g_test_sync_file_io_ctx, w.header.generation + 1, 0);
     REQUIRE(file_blocks() == 32);
     REQUIRE(w.capacity_blocks == 32);
 
@@ -1009,9 +999,9 @@ PAGER_TEST_CASE("WAL shrinks at a reset once a generation used little of what a 
 namespace {
     constexpr U64 CACHE_TEST_PAGE_SIZE = 128;
 
-    coroutine::Task<> cache_test_pager(Pager& p, os::Handle db, os::Handle wal_f, pager::Config config) {
+    coroutine::Task<> cache_test_pager(Pager& p, os::Handle db, os::Handle wal_f, pager::Config config, aio::FileIOContext& io = g_test_sync_file_io_ctx) {
         config.page_size = CACHE_TEST_PAGE_SIZE;
-        co_await create_test_pager(p, {.db = db, .wal = {wal_f}, .config = config});
+        co_await create_test_pager(p, {.db = db, .wal = {wal_f}, .config = config}, io);
     }
 
     coroutine::Task<U64> cache_test_write(Pager& p, U64 pidx, U8 fill) {
@@ -1198,12 +1188,6 @@ PAGER_TEST_CASE("checkpoint interval is honoured with a WAL", "[plexdb.pager.cac
 // Group commit
 // ============================================================================
 namespace {
-    struct GatedSync {
-        bool                 closed = true;
-        U64                  syncs  = 0;
-        coroutine::WaitQueue pending;
-    };
-
     // A task started as a job, with somewhere for its result to land.
     template<typename T>
     struct Started {
@@ -1223,32 +1207,6 @@ namespace {
 
     bool finished(const coroutine::JobSet& job) {
         return !coroutine::running(job);
-    }
-
-    aio::FileIOContext make_gated_sync_context(GatedSync* gate) {
-        return test_io_context(
-            aio::FileReadFunctor{[](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
-                os::file_read(f, rng, out);
-                co_return;
-            }},
-            aio::FileWriteFunctor{[](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
-                os::file_write(f, rng, in);
-                co_return;
-            }},
-            aio::FileSyncFunctor{[gate](os::Handle f) -> coroutine::Task<> {
-                gate->syncs++;
-                if (gate->closed) {
-                    co_await coroutine::wait(gate->pending);
-                }
-                os::file_sync(f);
-            }}
-        );
-    }
-
-    coroutine::Task<> open_gate(GatedSync& gate) {
-        gate.closed = false;
-        coroutine::wake_all(gate.pending);
-        co_await settle();
     }
 
     coroutine::Task<> gc_write(Pager* p, U64 pidx, U8 fill) {
@@ -1271,17 +1229,17 @@ namespace {
 }
 
 PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are not blocked", "[plexdb.pager.group_commit]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    Pager    p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
+    SimStorage storage;
+    os::Handle db    = sim_file(storage.disk, "db");
+    os::Handle wal_f = sim_file(storage.disk, "wal");
+    Pager      p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64}, storage.ctx);
     auto pages = co_await gc_setup(p, 7);
 
-    GatedSync          gate{};
-    aio::FileIOContext gated = make_gated_sync_context(&gate);
-    p.storage.io             = &gated;
-    U64 frames_before        = p.storage.wals[p.storage.active].frame_count;
-    U64 durable_before       = p.marks.durable;
+    storage.io.history = {};
+    storage.io.holds   = sim_ops(SimOpKind::Sync);
+    U64 frames_before  = p.storage.wals[p.storage.active].frame_count;
+    U64 durable_before = p.marks.durable;
 
     // first writer leads and blocks in its fsync; the rest publish into the next batch,
     // the last two writing the same page
@@ -1291,7 +1249,7 @@ PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are
         coroutine::start(writers, gc_write(&p, pidx, U8(0x10 + i)));
         co_await settle();
     }
-    REQUIRE(gate.syncs == 1);
+    REQUIRE(count_issued(storage.io, sim_ops(SimOpKind::Sync)) == 1);
     REQUIRE(p.marks.visible == durable_before + 8);
     REQUIRE(p.marks.durable == durable_before);
     REQUIRE(writers.count == 8);
@@ -1300,14 +1258,14 @@ PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are
     // a reader during the flush sees the durable state and never waits
     REQUIRE(co_await gc_read(&p, pages[0], Via::ReadTx) == 0x00);
 
-    co_await open_gate(gate);
+    sim_release(storage.io);
+    co_await settle();
     REQUIRE(writers.count == 0);
-    REQUIRE(gate.syncs == 2);
+    REQUIRE(count_issued(storage.io, sim_ops(SimOpKind::Sync)) == 2);
     REQUIRE(p.marks.durable == durable_before + 8);
     // batch one: page 0; batch two: pages 1..6 once each, coalescing the two writes to page 6
     REQUIRE(p.storage.wals[p.storage.active].frame_count == frames_before + 1 + 6);
 
-    p.storage.io = &g_test_sync_file_io_ctx;
     for (U64 i = 0; i < 6; i++) {
         REQUIRE(co_await cache_test_read(p, pages[i], Via::ReadTx) == U8(0x10 + i));
     }
@@ -1316,15 +1274,15 @@ PAGER_TEST_CASE("group commit: concurrent writers share an fsync and readers are
 }
 
 PAGER_TEST_CASE("group commit: a writer returns once its batch is durable while later batches flush", "[plexdb.pager.group_commit]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    Pager    p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
+    SimStorage storage;
+    os::Handle db    = sim_file(storage.disk, "db");
+    os::Handle wal_f = sim_file(storage.disk, "wal");
+    Pager      p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64}, storage.ctx);
     auto pages = co_await gc_setup(p, 2);
 
-    GatedSync          gate{};
-    aio::FileIOContext gated = make_gated_sync_context(&gate);
-    p.storage.io             = &gated;
+    storage.io.history = {};
+    storage.io.holds   = sim_ops(SimOpKind::Sync);
 
     coroutine::JobSet first;
     coroutine::start(first, gc_write(&p, pages[0], 0x01));
@@ -1332,34 +1290,187 @@ PAGER_TEST_CASE("group commit: a writer returns once its batch is durable while 
     coroutine::JobSet second;
     coroutine::start(second, gc_write(&p, pages[1], 0x02));
     co_await settle();
-    REQUIRE(coroutine::waiter_count(gate.pending) == 1);
+    REQUIRE(storage.io.parked.length == 1);
 
     // release only the first batch's fsync; the flush moves on to the second batch and blocks
-    coroutine::wake_one(gate.pending);
+    sim_finish(storage.io);
     co_await settle();
     REQUIRE(finished(first));
     REQUIRE(!finished(second));
     REQUIRE(coroutine::running(p.commits.flusher));
-    REQUIRE(coroutine::waiter_count(gate.pending) == 1);
+    REQUIRE(storage.io.parked.length == 1);
 
-    co_await open_gate(gate);
+    sim_release(storage.io);
+    co_await settle();
     REQUIRE(finished(second));
     REQUIRE(!coroutine::running(p.commits.flusher));
 
-    p.storage.io = &g_test_sync_file_io_ctx;
+    co_await close_test_pager(p);
+}
+
+namespace {
+    // syncs and delays end on request
+    struct SteppedPager {
+        SimStorage        storage;
+        Pager             pager;
+        DynamicArray<U64> pages;
+        coroutine::JobSet writers;
+    };
+
+    constexpr S64 STEPPED_FLUSH_US = 100;
+
+    coroutine::Task<> open_stepped(SteppedPager* s) {
+        os::Handle db  = sim_file(s->storage.disk, "db");
+        os::Handle wal = sim_file(s->storage.disk, "wal");
+        co_await cache_test_pager(s->pager, db, wal, pager::Config{.checkpoint_interval = MAX_U64}, s->storage.ctx);
+        s->pages              = co_await gc_setup(s->pager, 4);
+        s->storage.io.history = {};
+        s->storage.io.holds   = [](const SimOp& op) {
+            return op.kind == SimOpKind::Sync || op.kind == SimOpKind::Delay;
+        };
+    }
+
+    U64 issued(const SteppedPager& s, SimOpKind kind) {
+        return count_issued(s.storage.io, sim_ops(kind));
+    }
+
+    // `count` writers commit `after_us` from now
+    coroutine::Task<> commit_stepped(SteppedPager* s, U64 count, S64 after_us) {
+        s->storage.io.now_us += after_us;
+        for (U64 i = 0; i < count; i++) {
+            coroutine::start(s->writers, gc_write(&s->pager, s->pages[i], 0x01));
+            co_await settle();
+        }
+    }
+
+    // ends the latest `kind`, `after_us` from now
+    coroutine::Task<> end_stepped(SteppedPager* s, SimOpKind kind, S64 after_us) {
+        SimIo& io   = s->storage.io;
+        U64    last = io.parked.length - 1;
+        REQUIRE(io.history.ops[io.parked[last].op].kind == kind);
+        io.now_us += after_us;
+        sim_finish(io, last);
+        co_await settle();
+    }
+}
+
+PAGER_TEST_CASE("group commit: a flush waits for as many writers as it was worth waiting for last time", "[plexdb.pager.group_commit]") {
+    SteppedPager s;
+    co_await open_stepped(&s);
+
+    // no measurements yet: no wait
+    co_await commit_stepped(&s, 1, 10 * STEPPED_FLUSH_US);
+    co_await commit_stepped(&s, 4, 0);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(issued(s, SimOpKind::Sync) == 2);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 0);
+    REQUIRE(issued(s, SimOpKind::Delay) == 0);
+
+    // all four return soon, split over two flushes: the second waits
+    co_await commit_stepped(&s, 4, 10);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 3);
+    REQUIRE(issued(s, SimOpKind::Sync) == 3);
+    REQUIRE(issued(s, SimOpKind::Delay) == 1);
+    co_await commit_stepped(&s, 1, 10);
+    REQUIRE(issued(s, SimOpKind::Sync) == 4);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 0);
+
+    // one never returns: the wait ends after one flush duration
+    co_await commit_stepped(&s, 3, 10);
+    REQUIRE(issued(s, SimOpKind::Sync) == 4);
+    REQUIRE(issued(s, SimOpKind::Delay) == 2);
+    const SimIo& io = s.storage.io;
+    REQUIRE(io.history.ops[io.parked[io.parked.length - 1].op].range.end == STEPPED_FLUSH_US - 10);
+    co_await end_stepped(&s, SimOpKind::Delay, STEPPED_FLUSH_US - 10);
+    REQUIRE(issued(s, SimOpKind::Sync) == 5);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 0);
+
+    // three of four returned: waits for two of three
+    co_await commit_stepped(&s, 1, 10);
+    REQUIRE(issued(s, SimOpKind::Sync) == 5);
+    co_await commit_stepped(&s, 1, 0);
+    REQUIRE(issued(s, SimOpKind::Sync) == 6);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 0);
+
+    // returns slower than a flush: no wait
+    for (S64 after_us : {STEPPED_FLUSH_US, S64(10)}) {
+        U64 syncs  = issued(s, SimOpKind::Sync);
+        U64 delays = issued(s, SimOpKind::Delay);
+        co_await commit_stepped(&s, 1, after_us);
+        CHECK(issued(s, SimOpKind::Sync) == syncs + 1);
+        CHECK(issued(s, SimOpKind::Delay) == delays);
+        co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    }
+
+    sim_release(s.storage.io);
+    co_await settle();
+    REQUIRE(s.writers.count == 0);
+    pager::validate(s.pager);
+    co_await close_test_pager(s.pager);
+}
+
+PAGER_TEST_CASE("group commit: a stalled flush does not lengthen the next wait", "[plexdb.pager.group_commit]") {
+    SteppedPager s;
+    co_await open_stepped(&s);
+    const SimIo& io = s.storage.io;
+
+    // two writers that return soon: waits for both
+    co_await commit_stepped(&s, 1, 10 * STEPPED_FLUSH_US);
+    co_await commit_stepped(&s, 2, 0);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    co_await commit_stepped(&s, 2, 10);
+    co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
+    co_await commit_stepped(&s, 1, 10);
+    co_await end_stepped(&s, SimOpKind::Sync, 100 * STEPPED_FLUSH_US);
+    REQUIRE(s.writers.count == 0);
+
+    U64 delays = issued(s, SimOpKind::Delay);
+    co_await commit_stepped(&s, 1, 10);
+    REQUIRE(issued(s, SimOpKind::Delay) == delays + 1);
+    CHECK(io.history.ops[io.parked[io.parked.length - 1].op].range.end == STEPPED_FLUSH_US - 10);
+
+    sim_release(s.storage.io);
+    co_await settle();
+    REQUIRE(s.writers.count == 0);
+    pager::validate(s.pager);
+    co_await close_test_pager(s.pager);
+}
+
+PAGER_TEST_CASE("a checkpoint starts once the WAL holds its limit", "[plexdb.pager.checkpoint]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    Pager    p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_wal_bytes = 20 * CACHE_TEST_PAGE_SIZE});
+    U64 page       = co_await cache_test_write(p, 0, 0x00);
+    U64 generation = p.storage.wals[p.storage.active].header.generation;
+
+    U64 writes = 0;
+    while (p.storage.wals[p.storage.active].header.generation == generation && writes < 100) {
+        co_await cache_test_write(p, page, U8(writes));
+        writes++;
+    }
+    CHECK(writes > 1);
+    CHECK(writes < 20);
+    CHECK(co_await cache_test_read(p, page, Via::ReadTx) == U8(writes - 1));
     co_await close_test_pager(p);
 }
 
 PAGER_TEST_CASE("group commit: a writer that writes nothing waits for the batch it read", "[plexdb.pager.group_commit]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    Pager    p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
+    SimStorage storage;
+    os::Handle db    = sim_file(storage.disk, "db");
+    os::Handle wal_f = sim_file(storage.disk, "wal");
+    Pager      p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64}, storage.ctx);
     auto pages = co_await gc_setup(p, 1);
 
-    GatedSync          gate{};
-    aio::FileIOContext gated = make_gated_sync_context(&gate);
-    p.storage.io             = &gated;
+    storage.io.history = {};
+    storage.io.holds   = sim_ops(SimOpKind::Sync);
 
     coroutine::JobSet writer;
     coroutine::start(writer, gc_write(&p, pages[0], 0x42));
@@ -1373,13 +1484,13 @@ PAGER_TEST_CASE("group commit: a writer that writes nothing waits for the batch 
 
     REQUIRE(co_await gc_read(&p, pages[0], Via::ReadTx) == 0x00);
 
-    co_await open_gate(gate);
+    sim_release(storage.io);
+    co_await settle();
     REQUIRE(finished(writer));
     REQUIRE(finished(noop_writer.job));
     REQUIRE(noop_writer.value == 0x42);
-    REQUIRE(gate.syncs == 1);
+    REQUIRE(count_issued(storage.io, sim_ops(SimOpKind::Sync)) == 1);
 
-    p.storage.io = &g_test_sync_file_io_ctx;
     co_await close_test_pager(p);
 }
 
@@ -1453,15 +1564,15 @@ PAGER_TEST_CASE("transactions: dropping a read transaction frees its reader slot
 }
 
 PAGER_TEST_CASE("group commit: an aborted writer discards its writes and waits for the batch it read", "[plexdb.pager.group_commit]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    Pager    p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64});
+    SimStorage storage;
+    os::Handle db    = sim_file(storage.disk, "db");
+    os::Handle wal_f = sim_file(storage.disk, "wal");
+    Pager      p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64}, storage.ctx);
     auto pages = co_await gc_setup(p, 2);
 
-    GatedSync          gate{};
-    aio::FileIOContext gated = make_gated_sync_context(&gate);
-    p.storage.io             = &gated;
+    storage.io.history = {};
+    storage.io.holds   = sim_ops(SimOpKind::Sync);
 
     coroutine::JobSet writer;
     coroutine::start(writer, gc_write(&p, pages[0], 0x42));
@@ -1472,40 +1583,37 @@ PAGER_TEST_CASE("group commit: an aborted writer discards its writes and waits f
     REQUIRE(!finished(aborted));
     REQUIRE(!p.writer.lock.held);
 
-    co_await open_gate(gate);
+    sim_release(storage.io);
+    co_await settle();
     REQUIRE(finished(writer));
     REQUIRE(finished(aborted));
-    REQUIRE(gate.syncs == 1);
+    REQUIRE(count_issued(storage.io, sim_ops(SimOpKind::Sync)) == 1);
 
-    p.storage.io = &g_test_sync_file_io_ctx;
     REQUIRE(co_await cache_test_read(p, pages[1], Via::ReadTx) == 0x00);
     co_await close_test_pager(p);
 }
 
 PAGER_TEST_CASE("group commit: checkpoint during concurrent transactions keeps data correct", "[plexdb.pager.group_commit]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    Pager    p;
-    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = 4, .page_cache_pages = 4});
+    SimStorage storage;
+    os::Handle db    = sim_file(storage.disk, "db");
+    os::Handle wal_f = sim_file(storage.disk, "wal");
+    Pager      p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = 4, .page_cache_pages = 4}, storage.ctx);
     auto pages = co_await gc_setup(p, 12);
-
-    GatedSync          gate{};
-    aio::FileIOContext gated = make_gated_sync_context(&gate);
-    p.storage.io             = &gated;
 
     for (U64 round = 0; round < 6; round++) {
         coroutine::JobSet writers;
+        storage.io.holds = sim_ops(SimOpKind::Sync);
         for (U64 i = 0; i < pages.length; i++) {
             coroutine::start(writers, gc_write(&p, pages[i], U8(round * 16 + i)));
             co_await settle();
         }
         REQUIRE(co_await gc_read(&p, pages[round], Via::ReadTx) == U8(round == 0 ? 0 : (round - 1) * 16 + round));
-        co_await open_gate(gate);
-        gate.closed = true;
+        sim_release(storage.io);
+        co_await settle();
         REQUIRE(writers.count == 0);
     }
 
-    p.storage.io = &g_test_sync_file_io_ctx;
     for (U64 i = 0; i < pages.length; i++) {
         REQUIRE(co_await cache_test_read(p, pages[i], Via::ReadTx) == U8(5 * 16 + i));
     }
@@ -1514,7 +1622,7 @@ PAGER_TEST_CASE("group commit: checkpoint during concurrent transactions keeps d
 
     Pager reopened;
 
-    co_await open_test_pager(reopened, db, wal_f);
+    co_await open_test_pager(reopened, {.db = db, .wal = {wal_f}, .config = TEST_PAGER_CONFIG}, storage.ctx);
     for (U64 i = 0; i < pages.length; i++) {
         REQUIRE(co_await cache_test_read(reopened, pages[i], Via::ReadTx) == U8(5 * 16 + i));
     }
@@ -2003,7 +2111,7 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
 
             auto reload_wal_index = [&]() {
                 clear(pager.storage.wals[pager.storage.active].wal_index);
-                run_test_task(wal::commit(pager.storage.wals[pager.storage.active], g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes.data(), n}));
+                run_test_task(wal::commit(pager.storage.wals[pager.storage.active], g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes.data(), n}, 0));
             };
 
             // Sequential one-write-at-a-time checkpoint, for comparison against
@@ -2016,9 +2124,9 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
                     U64 db_start = page_size * pair.first;
                     co_await aio::file_write(ctx, pager.storage.db, Rng1U64{.start = db_start, .end = db_start + page_size}, writes[pair.first - 1].data);
                 }
-                aio::file_resize(ctx, pager.storage.db, pager.writer.extent * page_size);
+                os::file_resize_zero(pager.storage.db, pager.writer.extent * page_size);
                 co_await aio::file_sync(ctx, pager.storage.db);
-                co_await wal::reset(pager.storage.wals[pager.storage.active], ctx, pager.storage.wals[pager.storage.active].header.generation + 1);
+                co_await wal::reset(pager.storage.wals[pager.storage.active], ctx, pager.storage.wals[pager.storage.active].header.generation + 1, 0);
                 clear(pager.storage.wals[pager.storage.active].wal_index);
             };
 
@@ -2044,60 +2152,16 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
 // checkpoint concurrency
 // ============================================================================
 
-namespace {
-    // Every read/write suspends and records itself here instead of completing
-    // immediately, so a test can drive completions in a chosen order rather
-    // than the sync backend's incidental FIFO ordering.
-    struct ManualOp {
-        os::Handle           file{};
-        Rng1U64              rng{};
-        void*                read_dst  = nullptr;
-        const void*          write_src = nullptr;
-        coroutine::WaitQueue waiter;
-    };
-
-    struct ManualIOState {
-        ManualOp ops[32]{};
-        U64      op_count = 0;
-    };
-
-    aio::FileIOContext make_manual_io_context(ManualIOState* state) {
-        return test_io_context(
-            aio::FileReadFunctor{[state](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
-                assert_true(state->op_count < 32, "manual io: too many concurrent ops");
-                ManualOp* op = &state->ops[state->op_count++];
-                op->file     = f;
-                op->rng      = rng;
-                op->read_dst = out;
-                co_await coroutine::wait(op->waiter);
-                os::file_read(op->file, op->rng, op->read_dst);
-            }},
-            aio::FileWriteFunctor{[state](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
-                assert_true(state->op_count < 32, "manual io: too many concurrent ops");
-                ManualOp* op  = &state->ops[state->op_count++];
-                op->file      = f;
-                op->rng       = rng;
-                op->write_src = in;
-                co_await coroutine::wait(op->waiter);
-                os::file_write(op->file, op->rng, op->write_src);
-            }},
-            aio::FileSyncFunctor{[](os::Handle f) -> coroutine::Task<> {
-                os::file_sync(f);
-                co_return;
-            }}
-        );
-    }
-}
-
 PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arrive out of order", "[plexdb.pager.transaction]") {
-    os::File db{os::file_tmp()};
-    os::File wal_f{os::file_tmp()};
-    REQUIRE(!os::is_zero_handle(db));
-    REQUIRE(!os::is_zero_handle(wal_f));
+    SimStorage storage;
+    os::Handle db    = sim_file(storage.disk, "db");
+    os::Handle wal_f = sim_file(storage.disk, "wal");
 
-    U64   page_size = 64;
-    Pager pager;
-    co_await create_test_pager(pager, db, wal_f, page_size);
+    U64           page_size = 64;
+    Pager         pager;
+    pager::Config config = TEST_PAGER_CONFIG;
+    config.page_size     = page_size;
+    co_await create_test_pager(pager, {.db = db, .wal = {wal_f}, .config = config}, storage.ctx);
     // pages 4..6 valid; bypasses new_page's bitmap bookkeeping
     pager.writer.extent      = 7;
     pager::Extent stored     = {.page_count = 7, .checksum = XXHash64::hash(&pager.writer.extent, sizeof(U64), 0)};
@@ -2117,41 +2181,28 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
         {                 .page_idx = 6,  .data = page3},
         {.page_idx = pager::EXTENT_PAGE, .data = extent},
     };
-    co_await wal::commit(pager.storage.wals[pager.storage.active], g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes, 4});
+    co_await wal::commit(pager.storage.wals[pager.storage.active], storage.ctx, TArrayView<const wal::PageWrite>{writes, 4}, 0);
     // @note pager.versions.pages stays empty, so every entry is uncached and
     // checkpoint must read them back from the WAL under concurrency.
 
-    ManualIOState      io_state{};
-    aio::FileIOContext manual_ctx = make_manual_io_context(&io_state);
-    pager.storage.io              = &manual_ctx;
-
+    storage.io.holds = [](const SimOp&) {
+        return true;
+    };
     coroutine::JobSet checkpoint_job;
     coroutine::start(checkpoint_job, pager::checkpoint(pager));
     co_await settle();
 
     while (coroutine::running(checkpoint_job)) {
-        U64 candidates[32];
-        U64 candidate_count = 0;
-        for (U64 i = 0; i < io_state.op_count; i++) {
-            if (!coroutine::empty(io_state.ops[i].waiter)) {
-                candidates[candidate_count++] = i;
-            }
-        }
-        REQUIRE(candidate_count > 0);
-        // Pick from the middle of the pending set rather than FIFO/LIFO order,
-        // so different iterations' reads and writes genuinely interleave
-        // instead of one iteration draining to completion before the next starts.
-        coroutine::wake_all(io_state.ops[candidates[candidate_count / 2]].waiter);
+        REQUIRE(storage.io.parked.length > 0);
+        // @note from the middle, so reads and writes of different pages interleave
+        sim_finish(storage.io, storage.io.parked.length / 2);
         co_await settle();
     }
-
-    pager.storage.io = &g_test_sync_file_io_ctx;
+    sim_release(storage.io);
 
     for (U64 i = 0; i < 3; i++) {
-        U8  readback[64] = {};
-        U64 offset       = page_size * writes[i].page_idx;
-        os::file_read(db, Rng1U64{.start = offset, .end = offset + page_size}, readback);
-        REQUIRE(os::memory_compare(readback, writes[i].data, page_size) == 0);
+        const U8* stored_page = storage.disk.files[file_of(db)].current.ptr + page_size * writes[i].page_idx;
+        REQUIRE(os::memory_compare(stored_page, writes[i].data, page_size) == 0);
     }
 
     co_await close_test_pager(pager);
@@ -2163,59 +2214,6 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
 // ============================================================================
 
 namespace {
-    // Writes to `gated` park until the test releases them; everything else completes at once.
-    struct GatedIO {
-        os::Handle           gated{};
-        bool                 open = false;
-        coroutine::WaitQueue parked;
-        U64                  writes        = 0;
-        U64                  in_flight     = 0;
-        U64                  max_in_flight = 0;
-    };
-
-    aio::FileIOContext make_gated_io_context(GatedIO* io) {
-        return test_io_context(
-            aio::FileReadFunctor{[](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
-                os::file_read(f, rng, out);
-                co_return;
-            }},
-            aio::FileWriteFunctor{[io](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
-                if (f != io->gated) {
-                    os::file_write(f, rng, in);
-                    co_return;
-                }
-                io->writes++;
-                io->in_flight++;
-                io->max_in_flight = max(io->max_in_flight, io->in_flight);
-                if (!io->open) {
-                    co_await coroutine::wait(io->parked);
-                }
-                os::file_write(f, rng, in);
-                io->in_flight--;
-            }},
-            aio::FileSyncFunctor{[](os::Handle f) -> coroutine::Task<> {
-                os::file_sync(f);
-                co_return;
-            }}
-        );
-    }
-
-    coroutine::Task<> release_gated(GatedIO& io) {
-        io.open = true;
-        coroutine::wake_all(io.parked);
-        co_await settle();
-    }
-
-    os::Handle copy_to_tmp(os::Handle src) {
-        os::Handle      dst = os::file_tmp();
-        U64             n   = os::file_get_stats(src).byte_count;
-        std::vector<U8> bytes(n);
-        os::file_read(src, Rng1U64{.start = 0, .end = n}, bytes.data());
-        os::file_resize_zero(dst, n);
-        os::file_write(dst, Rng1U64{.start = 0, .end = n}, bytes.data());
-        return dst;
-    }
-
     constexpr U64 SEGMENT_TEST_PAGE_SIZE = 128;
 
     coroutine::Task<> require_page(Pager& p, U64 idx, U8 expected) {
@@ -2227,20 +2225,18 @@ namespace {
         pager::end(tx);
     }
 
-    void require_db_page(os::Handle db, U64 idx, U8 expected) {
-        U8  buf[SEGMENT_TEST_PAGE_SIZE];
-        U64 offset = idx * SEGMENT_TEST_PAGE_SIZE;
-        os::file_read(db, Rng1U64{.start = offset, .end = offset + SEGMENT_TEST_PAGE_SIZE}, buf);
+    void require_db_page(const SimDisk& disk, os::Handle db, U64 idx, U8 expected) {
         for (U64 i = 0; i < SEGMENT_TEST_PAGE_SIZE; i++) {
-            REQUIRE(buf[i] == expected);
+            REQUIRE(disk.files[file_of(db)].current[idx * SEGMENT_TEST_PAGE_SIZE + i] == expected);
         }
     }
 }
 
 PAGER_TEST_CASE("background checkpoint lets commits become durable while it writes the db file", "[plexdb.pager.wal]") {
-    os::File db{os::file_tmp()};
-    os::File w1{os::file_tmp()};
-    os::File w2{os::file_tmp()};
+    SimStorage storage;
+    os::Handle db = sim_file(storage.disk, "db");
+    os::Handle w1 = sim_file(storage.disk, "wal0");
+    os::Handle w2 = sim_file(storage.disk, "wal1");
 
     pager::Config config{
         .page_size                       = SEGMENT_TEST_PAGE_SIZE,
@@ -2252,11 +2248,10 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
     co_await create_test_pager(p, {
                                       .db = db, .wal = {w1, w2},
                                            .config = config
-    });
-    GatedIO io{};
-    io.gated                     = db;
-    aio::FileIOContext gated_ctx = make_gated_io_context(&io);
-    p.storage.io                 = &gated_ctx;
+    },
+                               storage.ctx);
+    storage.io.history = {};
+    storage.io.holds   = sim_ops(SimOpKind::Write, db);
 
     // the extent (1), bitset (3) and pages 4 .. 11, all adjacent
     constexpr U64 PAGE_COUNT = 8;
@@ -2274,7 +2269,7 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
     REQUIRE(pages[PAGE_COUNT - 1] == pager::FIRST_BITSET_PAGE + PAGE_COUNT);
     REQUIRE(p.checkpoint.in_progress);
     REQUIRE(p.storage.active == 1);
-    REQUIRE(coroutine::waiter_count(io.parked) > 0);
+    REQUIRE(count_in_flight(storage.io, sim_ops(SimOpKind::Write, db)) == 2);
 
     // commits while the checkpoint is held in the middle of its db writes
     {
@@ -2294,14 +2289,14 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
     co_await require_page(p, pages[0], 0xEE);
 
     SECTION("a crash mid-checkpoint recovers the newest commit from the active segment") {
-        os::File db_copy{copy_to_tmp(db)};
-        os::File w1_copy{copy_to_tmp(w1)};
-        os::File w2_copy{copy_to_tmp(w2)};
-        Pager    recovered;
+        SimStorage left;
+        left.disk = after_failure(storage.disk, nullptr, {.kind = SimFailureKind::ProcessEnd});
+        Pager recovered;
         co_await open_test_pager(recovered, {
-                                                .db = db_copy, .wal = {w1_copy, w2_copy},
+                                                .db = db, .wal = {w1, w2},
                                                      .config = config
-        });
+        },
+                                 left.ctx);
         co_await require_page(recovered, pages[0], 0xEE);
         for (U64 i = 1; i + 1 < PAGE_COUNT; i++) {
             co_await require_page(recovered, pages[i], U8(0x10 + i));
@@ -2313,20 +2308,19 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
         co_await close_test_pager(recovered);
     }
 
-    co_await release_gated(io);
+    sim_release(storage.io);
+    co_await settle();
     REQUIRE(!p.checkpoint.in_progress);
     REQUIRE(p.storage.wals[0].frame_count == 0);
-    REQUIRE(io.max_in_flight <= 2);
     // header, then pages 1..9 in runs of two
-    REQUIRE(io.writes == 1 + 5);
+    REQUIRE(count_issued(storage.io, sim_ops(SimOpKind::Write, db)) == 1 + 5);
 
     // the db file holds the sealed segment's snapshot, not the newer commit
-    require_db_page(db, pages[0], 0x10);
+    require_db_page(storage.disk, db, pages[0], 0x10);
     for (U64 i = 1; i < PAGE_COUNT; i++) {
-        require_db_page(db, pages[i], U8(0x10 + i));
+        require_db_page(storage.disk, db, pages[i], U8(0x10 + i));
     }
 
-    p.storage.io = &g_test_sync_file_io_ctx;
     co_await close_test_pager(p);
 
     Pager reopened;
@@ -2334,10 +2328,49 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
     co_await open_test_pager(reopened, {
                                            .db = db, .wal = {w1, w2},
                                                 .config = config
-    });
+    },
+                             storage.ctx);
     co_await require_page(reopened, pages[0], 0xEE);
     co_await require_page(reopened, pages[PAGE_COUNT - 1], 0xDD);
     co_await close_test_pager(reopened);
+}
+
+PAGER_TEST_CASE("a db read that a checkpoint overwrites is not cached over the newer page", "[plexdb.pager.cache]") {
+    SimStorage storage;
+    os::Handle db = sim_file(storage.disk, "db");
+    os::Handle w1 = sim_file(storage.disk, "wal0");
+    os::Handle w2 = sim_file(storage.disk, "wal1");
+    Pager      p;
+    co_await create_test_pager(
+        p, {
+               .db = db, .wal = {w1, w2},
+                    .config = {.page_size = CACHE_TEST_PAGE_SIZE, .checkpoint_interval = 1, .page_cache_pages = 1}
+    },
+        storage.ctx
+    );
+    U64 page = co_await cache_test_write(p, 0, 0x01);
+    co_await settle();
+    co_await cache_test_write(p, 0, 0x00); // evicts it
+    co_await settle();
+
+    storage.io.holds = sim_ops(SimOpKind::Read, db);
+    Started<U8> reader;
+    start_into(reader, gc_read(&p, page, Via::ReadTx));
+    co_await settle();
+    REQUIRE(storage.io.parked.length == 1);
+    storage.io.holds = {};
+
+    co_await cache_test_write(p, page, 0x02);
+    co_await settle();
+    REQUIRE(!p.checkpoint.in_progress);
+    REQUIRE(storage.io.parked[0].raced);
+
+    sim_release(storage.io);
+    co_await settle();
+    REQUIRE(finished(reader.job));
+    CHECK(reader.value == 0x01);
+    CHECK(co_await gc_read(&p, page, Via::ReadTx) == 0x02);
+    co_await close_test_pager(p);
 }
 
 PAGER_TEST_CASE("two WAL segments alternate across checkpoints and recover the latest commits", "[plexdb.pager.wal]") {
@@ -2383,9 +2416,10 @@ PAGER_TEST_CASE("two WAL segments alternate across checkpoints and recover the l
 }
 
 PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cache stays bounded, and checkpoint() waits its turn", "[plexdb.pager.wal]") {
-    os::File db{os::file_tmp()};
-    os::File w1{os::file_tmp()};
-    os::File w2{os::file_tmp()};
+    SimStorage storage;
+    os::Handle db = sim_file(storage.disk, "db");
+    os::Handle w1 = sim_file(storage.disk, "wal0");
+    os::Handle w2 = sim_file(storage.disk, "wal1");
 
     constexpr U64 CACHE_PAGES = 16;
     pager::Config config{
@@ -2398,11 +2432,10 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
     co_await create_test_pager(p, {
                                       .db = db, .wal = {w1, w2},
                                            .config = config
-    });
-    GatedIO io{};
-    io.gated                     = db;
-    aio::FileIOContext gated_ctx = make_gated_io_context(&io);
-    p.storage.io                 = &gated_ctx;
+    },
+                               storage.ctx);
+    storage.io.history = {};
+    storage.io.holds   = sim_ops(SimOpKind::Write, db);
 
     U64 first;
     {
@@ -2445,7 +2478,8 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
     co_await settle();
     REQUIRE(coroutine::running(explicit_checkpoint));
 
-    co_await release_gated(io);
+    sim_release(storage.io);
+    co_await settle();
     REQUIRE(!coroutine::running(explicit_checkpoint));
     REQUIRE(!p.checkpoint.in_progress);
     REQUIRE(p.marks.checkpointed == p.marks.durable);
@@ -2453,10 +2487,9 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
         REQUIRE(length(wal.wal_index) == 0);
     }
     for (U64 c = 0; c < COMMITS; c++) {
-        require_db_page(db, pages[c], U8(0x40 + c));
+        require_db_page(storage.disk, db, pages[c], U8(0x40 + c));
     }
 
-    p.storage.io = &g_test_sync_file_io_ctx;
     co_await close_test_pager(p);
 
     Pager reopened;
@@ -2464,16 +2497,18 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
     co_await open_test_pager(reopened, {
                                            .db = db, .wal = {w1, w2},
                                                 .config = config
-    });
+    },
+                             storage.ctx);
     co_await require_page(reopened, first, 0x01);
     co_await require_page(reopened, pages[COMMITS - 1], U8(0x40 + COMMITS - 1));
     co_await close_test_pager(reopened);
 }
 
 PAGER_TEST_CASE("two WAL files recover in generation order", "[plexdb.pager.wal]") {
-    os::File db{os::file_tmp()};
-    os::File w1{os::file_tmp()};
-    os::File w2{os::file_tmp()};
+    SimStorage storage;
+    os::Handle db = sim_file(storage.disk, "db");
+    os::Handle w1 = sim_file(storage.disk, "wal0");
+    os::Handle w2 = sim_file(storage.disk, "wal1");
 
     pager::Config config{.page_size = SEGMENT_TEST_PAGE_SIZE, .checkpoint_interval = MAX_U64, .wal_initial_bytes = 8 * SEGMENT_TEST_PAGE_SIZE};
     U64           page;
@@ -2481,7 +2516,8 @@ PAGER_TEST_CASE("two WAL files recover in generation order", "[plexdb.pager.wal]
     co_await create_test_pager(p, {
                                       .db = db, .wal = {w1, w2},
                                            .config = config
-    });
+    },
+                               storage.ctx);
     {
         pager::WriteTx tx = co_await pager::begin_write(p);
         page              = co_await new_page(tx.handle);
@@ -2504,14 +2540,14 @@ PAGER_TEST_CASE("two WAL files recover in generation order", "[plexdb.pager.wal]
     REQUIRE(find(p.storage.wals[older].wal_index, page) != nullptr);
     REQUIRE(find(p.storage.wals[1 - older].wal_index, page) != nullptr);
 
-    os::File db_copy{copy_to_tmp(db)};
-    os::File w1_copy{copy_to_tmp(w1)};
-    os::File w2_copy{copy_to_tmp(w2)};
-    Pager    recovered;
+    SimStorage left;
+    left.disk = after_failure(storage.disk, nullptr, {.kind = SimFailureKind::ProcessEnd});
+    Pager recovered;
     co_await open_test_pager(recovered, {
-                                            .db = db_copy, .wal = {w1_copy, w2_copy},
+                                            .db = db, .wal = {w1, w2},
                                                  .config = config
-    });
+    },
+                             left.ctx);
     co_await require_page(recovered, page, 0x33);
 
     {

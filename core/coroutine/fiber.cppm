@@ -94,9 +94,9 @@ export namespace plexdb::coroutine::fiber {
     // addresses, so the table stays bounded by the peak number of live frames.
     inline const char* name_for(const void* frame) noexcept {
         // "0x" + hex digits for pointer + NUL
-        constexpr int                                     n     = static_cast<int>(sizeof(void*)) * 2;
-        static thread_local DynamicMap<U64, const char*>* names = new DynamicMap<U64, const char*>{};
-        U64                                               key   = reinterpret_cast<uintptr_t>(frame);
+        constexpr int                                           n     = static_cast<int>(sizeof(void*)) * 2;
+        static thread_local DynamicTaggedMap<U64, const char*>* names = new DynamicTaggedMap<U64, const char*>{};
+        U64                                                     key   = reinterpret_cast<uintptr_t>(frame);
         if (const char** found = find(*names, key)) {
             return *found;
         }

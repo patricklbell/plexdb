@@ -20,6 +20,8 @@ import plexdb.pager.types;
 // the file I/O queue stays mostly free for WAL writes.
 namespace plexdb::pager {
     static plugin::Stat stat_checkpoint{&pager_producer, "checkpoint.executed", plugin::StatType::Counter};
+    static plugin::Stat stat_checkpoint_us{&pager_producer, "checkpoint.duration_us"};
+    static plugin::Stat stat_checkpoint_pages{&pager_producer, "checkpoint.pages"};
 
     struct CheckpointPage {
         U64           page_idx;
@@ -93,6 +95,7 @@ namespace plexdb::pager {
         Wal&             wal       = storage.wals[segment];
         U64              page_size = storage.page_size;
         U64              snap      = state.snap;
+        S64              started   = os::monotonic_us();
 
         // @note heap, not scratch: other transactions run while this suspends
         DynamicArray<CheckpointPage> pages;
@@ -134,18 +137,20 @@ namespace plexdb::pager {
         }
 
         // the db file now holds the extent as of the checkpoint's snapshot
-        aio::file_resize(*storage.io, storage.db, co_await read_extent(storage) * page_size);
+        os::file_resize_zero(storage.db, co_await read_extent(storage) * page_size);
         co_await aio::file_sync(*storage.io, storage.db);
         // later misses read the db file, which now holds every page of the WAL; wait out reads
         // already in flight against it before its frames can be discarded
         state.pages = nullptr;
         clear(wal.wal_index);
         co_await coroutine::wait(storage.read_waiters, [&storage, segment] { return storage.reads_in_flight[segment] == 0; });
-        co_await wal::reset(wal, *storage.io, next_generation(storage));
+        co_await wal::reset(wal, *storage.io, next_generation(storage), pager.writer.timestamp);
 
         state.in_progress        = false;
         pager.marks.checkpointed = snap;
         plugin::stat(stat_checkpoint, 1);
+        plugin::stat(stat_checkpoint_us, os::monotonic_us() - started);
+        plugin::stat(stat_checkpoint_pages, pages.length);
         coroutine::wake_all(state.done_waiters);
     }
 

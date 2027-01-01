@@ -12,11 +12,6 @@ import plexdb.pager.types;
 import cql.engine.schema.store;
 
 namespace cql::engine {
-    S64 next_timestamp(MonotonicTimestampClock& clock) {
-        clock.last_us = max(S64(os::unix_us_now()), clock.last_us + 1);
-        return clock.last_us;
-    }
-
     void publish_schema(Versions<schema::Schema>& versions, schema::Schema next, U64 commit_seq) {
         next.version = versions.current.version != nullptr ? versions.current.version->value.version + 1 : 1;
         publish(versions, move(next), commit_seq);

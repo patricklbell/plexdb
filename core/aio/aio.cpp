@@ -12,41 +12,34 @@ import plexdb.arena;
 import plexdb.threads;
 import plexdb.os.uring;
 import plexdb.tagged_union;
+import plexdb.dynamic.containers;
 
 namespace plexdb::aio {
-    static FileResizeFunctor os_file_resize() {
-        return FileResizeFunctor{[](os::Handle file, U64 byte_count) {
-            os::file_resize_zero(file, byte_count);
-        }};
-    }
-
-    static FileSizeFunctor os_file_size() {
-        return FileSizeFunctor{[](os::Handle file) {
-            return os::file_get_stats(file).byte_count;
-        }};
+    FileIOContext::FileIOContext(FileReadFunctor read, FileWriteFunctor write, FileSyncFunctor sync, WakeAfterFunctor wake_after)
+        : read(plexdb::move(read))
+        , write(plexdb::move(write))
+        , sync(plexdb::move(sync))
+        , wake_after(plexdb::move(wake_after)) {
     }
 
     coroutine::Task<> file_read(FileIOContext& ctx, os::Handle file, Rng1U64 rng, void* dst) {
         assert_true(ctx.read && ctx.sync, "Invalid io ctx for read");
-        return ctx.read(file, rng, dst);
+        ZoneScopedNC("io::file_read", 0x40A0C0);
+        ZoneValue(rng.end - rng.start);
+        co_await ctx.read(file, rng, dst);
     }
 
     coroutine::Task<> file_write(FileIOContext& ctx, os::Handle file, Rng1U64 rng, const void* src) {
         assert_true(ctx.write && ctx.sync, "Invalid io ctx for write");
-        return ctx.write(file, rng, src);
+        ZoneScopedNC("io::file_write", 0x4080C0);
+        ZoneValue(rng.end - rng.start);
+        co_await ctx.write(file, rng, src);
     }
 
     coroutine::Task<> file_sync(FileIOContext& ctx, os::Handle file) {
         assert_true(!!ctx.sync, "Invalid io ctx for sync");
-        return ctx.sync(file);
-    }
-
-    void file_resize(FileIOContext& ctx, os::Handle file, U64 byte_count) {
-        ctx.resize(file, byte_count);
-    }
-
-    U64 file_size(FileIOContext& ctx, os::Handle file) {
-        return ctx.size(file);
+        ZoneScopedNC("io::file_sync", 0x4040C0);
+        co_await ctx.sync(file);
     }
 
     Pair<FileIOContext, EventConsumer> create_aio_async_file_io_context(os::AIOContext* aio_ctx, arena::Arena& arena, os::Poll& poll) {
@@ -106,7 +99,7 @@ namespace plexdb::aio {
         };
 
         return {
-            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), os_file_resize(), os_file_size()},
+            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), WakeAfterFunctor{}},
             plexdb::move(consumer)
         };
     }
@@ -148,16 +141,19 @@ namespace plexdb::aio {
         };
 
         struct State {
-            uring::Ring*         ring;
-            U64                  buf_size;
-            U32                  buf_count;
-            PendingOp*           ops;        // arena[buf_count]
-            bool*                buf_in_use; // arena[buf_count]
-            U32                  next_free_buf = 0;
-            coroutine::WaitQueue buf_waiters{};
-            coroutine::WaitQueue sync_completed[MAX_SYNC_SLOTS]{};
-            bool                 sync_in_use[MAX_SYNC_SLOTS]{};
-            U32                  next_sync_slot = 0;
+            uring::Ring*          ring;
+            U64                   buf_size;
+            U32                   buf_count;
+            PendingOp*            ops;        // arena[buf_count]
+            bool*                 buf_in_use; // arena[buf_count]
+            U32                   next_free_buf = 0;
+            coroutine::WaitQueue  buf_waiters{};
+            coroutine::WaitQueue  sync_completed[MAX_SYNC_SLOTS]{};
+            bool                  sync_in_use[MAX_SYNC_SLOTS]{};
+            coroutine::WaitQueue  sync_waiters{};
+            uring::DelayDuration  delay{};
+            coroutine::WaitQueue* delayed     = nullptr;
+            U64                   delay_token = 0; // latest delay
 
             U32 try_acquire_buf() {
                 U32 cur = next_free_buf;
@@ -189,6 +185,23 @@ namespace plexdb::aio {
             void release_buf(U32 idx) {
                 buf_in_use[idx] = false;
                 coroutine::wake_one(buf_waiters);
+            }
+
+            coroutine::Task<U32> acquire_sync_slot() {
+                for (;;) {
+                    for (U32 i = 0; i < MAX_SYNC_SLOTS; i++) {
+                        if (!sync_in_use[i]) {
+                            sync_in_use[i] = true;
+                            co_return i;
+                        }
+                    }
+                    co_await coroutine::wait(sync_waiters);
+                }
+            }
+
+            void release_sync_slot(U32 idx) {
+                sync_in_use[idx] = false;
+                coroutine::wake_one(sync_waiters);
             }
         };
 
@@ -246,13 +259,19 @@ namespace plexdb::aio {
 
         auto sync_fn = FileSyncFunctor{[state](os::Handle file) -> coroutine::Task<> {
             ZoneScopedNC("uring::fsync", 0x4040C0);
-            U32 sync_idx = state->next_sync_slot++ % MAX_SYNC_SLOTS;
-            assert_true_always(!state->sync_in_use[sync_idx], "too many syncs in flight");
-            state->sync_in_use[sync_idx] = true;
-
-            bool pushed = uring::sqe_push_file_sync(*state->ring, file, U64(sync_idx));
+            U32  sync_idx = co_await state->acquire_sync_slot();
+            bool pushed   = uring::sqe_push_file_sync(*state->ring, file, U64(sync_idx));
             assert_true_always(pushed, "failed to submit io_uring file sync SQE");
             co_await coroutine::wait(state->sync_completed[sync_idx]);
+        }};
+
+        auto wake_after_fn = WakeAfterFunctor{[state](coroutine::WaitQueue* queue, U64 microseconds) {
+            state->delayed = queue;
+            if (queue) {
+                state->delay = uring::delay_duration(microseconds);
+                bool pushed  = uring::sqe_push_delay(*state->ring, &state->delay, ++state->delay_token);
+                assert_true_always(pushed, "failed to submit io_uring delay SQE");
+            }
         }};
 
         EventConsumer consumer{
@@ -288,7 +307,13 @@ namespace plexdb::aio {
                         } else if constexpr (SameAs<T, uring::FileSyncEvent>) {
                             os::check_io("file sync", ev.result, 0);
                             coroutine::wake_all(state->sync_completed[ev.token]);
-                            state->sync_in_use[ev.token] = false;
+                            state->release_sync_slot(U32(ev.token));
+                        } else if constexpr (SameAs<T, uring::DelayEvent>) {
+                            // @note a replaced delay still completes
+                            if (ev.token == state->delay_token && state->delayed) {
+                                coroutine::wake_all(*state->delayed);
+                                state->delayed = nullptr;
+                            }
                         }
                     });
                 }
@@ -300,7 +325,7 @@ namespace plexdb::aio {
         };
 
         return {
-            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), os_file_resize(), os_file_size()},
+            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), plexdb::move(wake_after_fn)},
             plexdb::move(consumer)
         };
     }
@@ -319,8 +344,7 @@ namespace plexdb::aio {
                 os::file_sync(f);
                 co_return;
             }},
-            os_file_resize(),
-            os_file_size(),
+            WakeAfterFunctor{},
         };
     }
 

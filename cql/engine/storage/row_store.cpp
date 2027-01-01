@@ -32,12 +32,12 @@ namespace cql::engine::row_store {
     }
 
     static DynamicArray<U8> encode_clustering_of(const schema::Table& tbl, const Row& row, U64 count) {
-        DynamicArray<Evaluated> evals;
-        reserve(evals, count);
+        DynamicArray<ColumnValue> values;
+        reserve(values, count);
         for (U64 i = 0; i < count; i++) {
-            push_back(evals, Evaluated{row[tbl.clustering_key_col_indices[i]]});
+            push_back(values, row[tbl.clustering_key_col_indices[i]]);
         }
-        return key::encode_clustering_prefix(tbl, {evals.ptr, evals.length});
+        return key::encode_clustering_prefix(tbl, {values.ptr, values.length});
     }
 
     // @note rows the engine writes itself carry timestamp 0 and never expire
