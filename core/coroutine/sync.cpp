@@ -20,8 +20,8 @@ namespace plexdb::coroutine {
         return *this;
     }
 
-    // @note the waiters stay suspended until their frames are destroyed
     WaitQueue::~WaitQueue() {
+        assert_true(waiters.length == 0 || detail::unwinding(), "wait queue destroyed with coroutines waiting in it");
         while (unlink_front(waiters)) {
         }
     }
@@ -35,19 +35,12 @@ namespace plexdb::coroutine {
         resumed(suspension);
     }
 
-    detail::WaitAwaiter::~WaitAwaiter() {
-        if (suspension.waiter.pass_on && !suspension.resumed) {
-            wake_one(*queue);
-        }
-    }
-
     detail::WaitAwaiter wait(WaitQueue& q) {
         return detail::WaitAwaiter{.queue = &q, .suspension = {}};
     }
 
     void wake_one(WaitQueue& q) {
         if (detail::Waiter* w = unlink_front(q.waiters)) {
-            w->pass_on = true;
             schedule(*w);
         }
     }
@@ -67,20 +60,6 @@ namespace plexdb::coroutine {
     }
 
     // ========================================================================
-    // Event
-    // ========================================================================
-    void set(Event& e) {
-        e.is_set = true;
-        wake_all(e.waiters);
-    }
-
-    Task<> wait(Event& e) {
-        while (!e.is_set) {
-            co_await wait(e.waiters);
-        }
-    }
-
-    // ========================================================================
     // Mutex
     // ========================================================================
     bool detail::LockAwaiter::await_ready() {
@@ -92,15 +71,9 @@ namespace plexdb::coroutine {
         link_back(mutex->waiters.waiters, suspension.waiter);
     }
 
-    void detail::LockAwaiter::await_resume() {
+    LockGuard detail::LockAwaiter::await_resume() {
         resumed(suspension);
-    }
-
-    // @note woken means unlock() handed it the lock
-    detail::LockAwaiter::~LockAwaiter() {
-        if (suspension.waiter.woken && !suspension.resumed) {
-            unlock(*mutex);
-        }
+        return LockGuard{mutex};
     }
 
     detail::LockAwaiter lock(Mutex& m) {
@@ -122,6 +95,10 @@ namespace plexdb::coroutine {
             return;
         }
         wake_one(m.waiters);
+    }
+
+    void leave_locked(LockGuard&& guard) {
+        guard.mutex = nullptr;
     }
 
     LockGuard::~LockGuard() {

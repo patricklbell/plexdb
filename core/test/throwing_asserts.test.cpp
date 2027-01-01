@@ -1,3 +1,6 @@
+module;
+#include <exception>
+
 module plexdb.test.throwing_asserts;
 
 import plexdb.base;
@@ -9,7 +12,7 @@ static const char* g_thrown = nullptr;
 ThrowingAsserts::ThrowingAsserts() {
     g_thrown = nullptr;
     set_assert_handler([](const char* message, const char*, const char*, unsigned) {
-        if (!g_thrown) {
+        if (!g_thrown && std::uncaught_exceptions() == 0) {
             g_thrown = message;
             throw AssertFailed{message};
         }

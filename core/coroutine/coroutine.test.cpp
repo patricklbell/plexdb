@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <coroutine>
 #include <map>
 #include <optional>
@@ -12,6 +13,7 @@ import plexdb.base;
 import plexdb.coroutine;
 import plexdb.coroutine.fiber;
 import plexdb.debug;
+import plexdb.test.throwing_asserts;
 import plexdb.threads;
 
 using namespace plexdb;
@@ -23,14 +25,6 @@ namespace {
         while (has_ready()) {
             co_await yield();
         }
-    }
-
-    auto park(Waker& slot) {
-        return Awaitable{
-            [&slot](Waker w) { slot = w; },
-            []() {
-            }
-        };
     }
 
     Task<> throw_boom() {
@@ -98,6 +92,68 @@ TEST_CASE("Task move semantics", "[coroutine]") {
     REQUIRE(run(move(t2)) == 7);
 }
 
+TEST_CASE("a finished task has its result without a coroutine", "[coroutine]") {
+    Task<int> task = finished_task(20);
+    CHECK(task.await_ready());
+    Task<int> moved = move(task);
+    CHECK(run(move(moved)) == 20);
+    run(finished_task());
+}
+
+TEST_CASE("finished_result is empty for a coroutine that has not run", "[coroutine]") {
+    auto waits = []() -> Task<int> {
+        co_return 1;
+    };
+    Task<int> there = finished_task(20);
+    CHECK(*finished_result(there) == 20);
+    CHECK(run(move(there)) == 20);
+    Task<int> later = waits();
+    CHECK(!finished_result(later));
+    CHECK(run(move(later)) == 1);
+}
+
+TEST_CASE("map_result maps a result that is there and one that is waited for", "[coroutine]") {
+    WaitQueue queue;
+    auto      source = [&](bool waits) -> Task<int> {
+        if (!waits) {
+            return finished_task(20);
+        }
+        return [](WaitQueue& q) -> Task<int> {
+            co_await wait(q);
+            co_return 20;
+        }(queue);
+    };
+    auto twice = [](int x) {
+        return x * 2 + 0.5;
+    };
+
+    Task<double> mapped = map_result(source(false), twice);
+    CHECK(mapped.await_ready());
+    CHECK(run(move(mapped)) == 40.5);
+
+    double result = 0;
+    auto   waits  = [&]() -> Task<> {
+        result = co_await map_result(source(true), twice);
+    };
+    run([&]() -> Task<> {
+        JobSet jobs;
+        start(jobs, waits());
+        co_await settle();
+        CHECK(result == 0);
+        wake_all(queue);
+        co_await join(jobs);
+    }());
+    CHECK(result == 40.5);
+}
+
+TEST_CASE("map_result rethrows its task's exception", "[coroutine]") {
+    auto fails = []() -> Task<int> {
+        co_await throw_boom();
+        co_return 1;
+    };
+    CHECK_THROWS_AS(run(map_result(fails(), [](int x) { return x + 1; })), std::runtime_error);
+}
+
 TEST_CASE("Task<void> chaining", "[coroutine]") {
     int  counter = 0;
     auto step    = [&]() -> Task<> {
@@ -113,7 +169,7 @@ TEST_CASE("Task<void> chaining", "[coroutine]") {
     REQUIRE(counter == 3);
 }
 
-TEST_CASE("run rethrows the root task's exception", "[coroutine]") {
+TEST_CASE("run rethrows the main task's exception", "[coroutine]") {
     REQUIRE_THROWS_AS(run(throw_boom()), std::runtime_error);
 }
 
@@ -122,20 +178,20 @@ TEST_CASE("run rethrows the root task's exception", "[coroutine]") {
 // ============================================================================
 
 TEST_CASE("a woken coroutine runs after its waker, not inside it", "[coroutine][scheduler]") {
-    Waker            parked;
+    WaitQueue        parked;
     std::vector<int> order;
     auto             waiting_fn = [&]() -> Task<> {
-        co_await park(parked);
+        co_await wait(parked);
         order.push_back(2);
     };
     auto body = [&]() -> Task<> {
-        Job waiting;
+        JobSet waiting;
         start(waiting, waiting_fn());
         co_await settle();
-        REQUIRE(parked);
+        REQUIRE(!empty(parked));
 
-        wake(parked);
-        REQUIRE_FALSE(parked);
+        wake_all(parked);
+        REQUIRE(empty(parked));
         order.push_back(1);
         co_await join(waiting);
         order.push_back(3);
@@ -146,11 +202,11 @@ TEST_CASE("a woken coroutine runs after its waker, not inside it", "[coroutine][
 
 TEST_CASE("a woken coroutine may free the job that woke it", "[coroutine][scheduler]") {
     auto body = []() -> Task<> {
-        WaitQueue          idle;
-        bool               work_done  = false;
-        bool               after_wake = false;
-        std::optional<Job> worker{std::in_place};
-        auto               worker_fn = [&]() -> Task<> {
+        WaitQueue             idle;
+        bool                  work_done  = false;
+        bool                  after_wake = false;
+        std::optional<JobSet> worker{std::in_place};
+        auto                  worker_fn = [&]() -> Task<> {
             work_done = true;
             wake_all(idle);
             // still inside its own body after waking the owner
@@ -168,25 +224,100 @@ TEST_CASE("a woken coroutine may free the job that woke it", "[coroutine][schedu
     run(body());
 }
 
-TEST_CASE("a wake outside run() is picked up by the next run()", "[coroutine][scheduler]") {
-    Job   job;
-    Waker parked;
-    bool  resumed = false;
-    auto  job_fn  = [&]() -> Task<> {
-        co_await park(parked);
-        resumed = true;
+TEST_CASE("a job started outside run() runs in the next one", "[coroutine][scheduler]") {
+    JobSet jobs;
+    bool   ran    = false;
+    auto   job_fn = [&]() -> Task<> {
+        ran = true;
+        co_return;
     };
-    auto start_fn = [&]() -> Task<> {
-        start(job, job_fn());
-        co_await settle();
-    };
-    run(start_fn());
-    REQUIRE(parked);
+    start(jobs, job_fn());
+    REQUIRE_FALSE(ran);
+    run(join(jobs));
+    REQUIRE(ran);
+}
 
-    wake(parked);
-    REQUIRE_FALSE(resumed);
-    run(join(job));
-    REQUIRE(resumed);
+TEST_CASE("run asserts that no job outlives the main task", "[coroutine][scheduler]") {
+    if constexpr (!k_debug) {
+        SKIP("assert_true is compiled out");
+    }
+    WaitQueue   parked;
+    JobSet      jobs;
+    const char* reason = "";
+    auto        waits  = [&]() -> Task<> {
+        co_await wait(parked);
+    };
+    auto body = [&]() -> Task<> {
+        start(jobs, waits());
+        co_return;
+    };
+    {
+        ThrowingAsserts throwing;
+        try {
+            run(body());
+        } catch (const AssertFailed& failed) {
+            reason = failed.message;
+        }
+    }
+    wake_all(parked);
+    run(join(jobs));
+    CHECK(std::string_view(reason).starts_with("coroutine::run: the main task ended before a job"));
+    run(finished_task());
+}
+
+namespace {
+    struct Leaving {
+        std::vector<int>* order;
+        int               id;
+
+        ~Leaving() {
+            order->push_back(id);
+        }
+    };
+}
+
+TEST_CASE("an exception destroys running jobs, newest first and before what they use", "[coroutine][job]") {
+    bool             from_event_loop = GENERATE(false, true);
+    std::vector<int> order;
+    {
+        WaitQueue never;
+        Mutex     mutex;
+        auto      holds = [&]() -> Task<> {
+            Leaving   leaving{&order, 2};
+            LockGuard guard = co_await lock(mutex);
+            co_await wait(never);
+        };
+        auto waits = [&]() -> Task<> {
+            Leaving   leaving{&order, 3};
+            LockGuard guard = co_await lock(mutex);
+        };
+        auto starts_more = [&]() -> Task<> {
+            Leaving leaving{&order, 4};
+            JobSet  jobs;
+            start(jobs, waits());
+            co_await join(jobs);
+        };
+        auto body = [&]() -> Task<> {
+            Leaving leaving{&order, 1};
+            JobSet  jobs;
+            start(jobs, holds());
+            start(jobs, starts_more());
+            co_await settle();
+            if (!from_event_loop) {
+                throw std::runtime_error("stop");
+            }
+            co_await join(jobs);
+        };
+        auto block = []() -> bool {
+            throw std::runtime_error("stop");
+        };
+        CHECK_THROWS_AS(run(body(), block), std::runtime_error);
+        CHECK(!mutex.held);
+        CHECK(empty(mutex.waiters));
+        CHECK(empty(never));
+    }
+    CHECK(order == std::vector<int>{3, 4, 2, 1});
+    run(finished_task());
 }
 
 TEST_CASE("yield lets other ready coroutines run first", "[coroutine][scheduler]") {
@@ -196,7 +327,7 @@ TEST_CASE("yield lets other ready coroutines run first", "[coroutine][scheduler]
         co_return;
     };
     auto body = [&]() -> Task<> {
-        Job other;
+        JobSet other;
         start(other, other_fn());
         order.push_back(0);
         co_await yield();
@@ -208,71 +339,7 @@ TEST_CASE("yield lets other ready coroutines run first", "[coroutine][scheduler]
 }
 
 // ============================================================================
-// Awaitable
-// ============================================================================
-
-TEST_CASE("Awaitable suspends and resumes with result", "[coroutine]") {
-    Waker stored;
-    int   result = 0;
-
-    auto task_fn = [&]() -> Task<int> {
-        int v = co_await Awaitable{
-            [&](Waker w) { stored = w; },
-            [&]() -> int {
-                return result;
-            }
-        };
-        co_return v * 2;
-    };
-    auto body = [&]() -> Task<> {
-        Job  job;
-        int  out     = 0;
-        auto wrapper = [&]() -> Task<> {
-            out = co_await task_fn();
-        };
-        start(job, wrapper());
-        co_await settle();
-        REQUIRE(stored);
-        REQUIRE(running(job));
-
-        result = 21;
-        wake(stored); // simulates the event loop processing a completion
-        co_await join(job);
-        REQUIRE(out == 42);
-    };
-    run(body());
-}
-
-TEST_CASE("Awaitable forgets its waker only if destroyed before being woken", "[coroutine]") {
-    Waker stored;
-    int   deletes = 0;
-    auto  task_fn = [&]() -> Task<> {
-        co_await Awaitable{
-            [&](Waker w) { stored = w; },
-            []() {},
-            [d = &deletes]() {
-                (*d)++;
-            }
-        };
-    };
-    auto body = [&]() -> Task<> {
-        Job job;
-        start(job, task_fn());
-        co_await settle();
-        dangerously_cancel(job);
-        REQUIRE(deletes == 1);
-
-        start(job, task_fn());
-        co_await settle();
-        wake(stored);
-        dangerously_cancel(job);
-        REQUIRE(deletes == 1);
-    };
-    run(body());
-}
-
-// ============================================================================
-// WaitQueue / Event
+// WaitQueue
 // ============================================================================
 
 TEST_CASE("WaitQueue wakes in FIFO order, one or all", "[coroutine][sync]") {
@@ -285,7 +352,7 @@ TEST_CASE("WaitQueue wakes in FIFO order, one or all", "[coroutine][sync]") {
     auto body = [&]() -> Task<> {
         JobSet set;
         for (int i = 0; i < 3; i++) {
-            spawn(set, waiter(i));
+            start(set, waiter(i));
         }
         co_await settle();
         REQUIRE(waiter_count(q) == 3);
@@ -295,70 +362,33 @@ TEST_CASE("WaitQueue wakes in FIFO order, one or all", "[coroutine][sync]") {
         REQUIRE(order == std::vector<int>{0});
 
         wake_all(q);
-        co_await join_all(set);
+        co_await join(set);
         REQUIRE(order == std::vector<int>{0, 1, 2});
         REQUIRE(empty(q));
     };
     run(body());
 }
 
-TEST_CASE("destroying a waiting coroutine takes it off the queue", "[coroutine][sync]") {
+TEST_CASE("wait checks its condition now and after every wake", "[coroutine][sync]") {
     WaitQueue q;
+    int       value  = 0;
+    bool      waited = false;
     auto      waiter = [&]() -> Task<> {
-        co_await wait(q);
+        co_await wait(q, [&] { return value >= 2; });
+        waited = true;
     };
     auto body = [&]() -> Task<> {
-        JobSet set;
-        spawn(set, waiter());
-        spawn(set, waiter());
-        co_await settle();
-        REQUIRE(waiter_count(q) == 2);
-        dangerously_cancel_all(set);
-        REQUIRE(empty(q));
-    };
-    run(body());
-}
-
-TEST_CASE("a waiter destroyed after wake_one passes the wake on", "[coroutine][sync]") {
-    WaitQueue        q;
-    std::vector<int> order;
-    auto             waiter = [&](int id) -> Task<> {
-        co_await wait(q);
-        order.push_back(id);
-    };
-    auto body = [&]() -> Task<> {
-        Job first;
-        Job second;
-        start(first, waiter(0));
-        start(second, waiter(1));
-        co_await settle();
-
-        wake_one(q);
-        dangerously_cancel(first);
-        co_await join(second);
-        REQUIRE(order == std::vector<int>{1});
-    };
-    run(body());
-}
-
-TEST_CASE("Event wakes every waiter, and later waits return at once", "[coroutine][sync]") {
-    Event e;
-    int   woken  = 0;
-    auto  waiter = [&]() -> Task<> {
-        co_await wait(e);
-        woken++;
-    };
-    auto body = [&]() -> Task<> {
-        JobSet waiters;
-        spawn(waiters, waiter());
-        spawn(waiters, waiter());
-        co_await settle();
-        REQUIRE(woken == 0);
-
-        set(e);
-        co_await join_all(waiters);
-        REQUIRE(woken == 2);
-        co_await wait(e);
+        JobSet jobs;
+        start(jobs, waiter());
+        for (int i = 1; i <= 2; i++) {
+            co_await settle();
+            REQUIRE_FALSE(waited);
+            value = i;
+            wake_all(q);
+        }
+        co_await join(jobs);
+        REQUIRE(waited);
+        co_await wait(q, [&] { return value >= 2; });
     };
     run(body());
 }
@@ -371,15 +401,14 @@ TEST_CASE("Mutex hands the lock to waiters in order", "[coroutine][sync]") {
     Mutex            m;
     std::vector<int> order;
     auto             locker = [&](int id) -> Task<> {
-        co_await lock(m);
+        LockGuard guard = co_await lock(m);
         order.push_back(id);
-        unlock(m);
     };
     auto body = [&]() -> Task<> {
-        co_await lock(m);
+        leave_locked(co_await lock(m));
         JobSet set;
-        spawn(set, locker(1));
-        spawn(set, locker(2));
+        start(set, locker(1));
+        start(set, locker(2));
         co_await settle();
         REQUIRE(waiter_count(m.waiters) == 2);
 
@@ -388,59 +417,15 @@ TEST_CASE("Mutex hands the lock to waiters in order", "[coroutine][sync]") {
         REQUIRE(m.held);
         REQUIRE_FALSE(try_lock(m));
 
-        co_await join_all(set);
+        co_await join(set);
         REQUIRE(order == std::vector<int>{1, 2});
         REQUIRE_FALSE(m.held);
     };
     run(body());
 }
 
-TEST_CASE("LockGuard releases the lock when its coroutine is destroyed", "[coroutine][sync]") {
-    Mutex m;
-    Waker parked;
-    auto  holder = [&]() -> Task<> {
-        co_await lock(m);
-        LockGuard guard{&m};
-        co_await park(parked);
-    };
-    auto body = [&]() -> Task<> {
-        Job job;
-        start(job, holder());
-        co_await settle();
-        REQUIRE(m.held);
-        dangerously_cancel(job);
-        REQUIRE_FALSE(m.held);
-    };
-    run(body());
-}
-
-TEST_CASE("a lock waiter destroyed after the handoff passes the lock on", "[coroutine][sync]") {
-    Mutex            m;
-    std::vector<int> order;
-    auto             locker = [&](int id) -> Task<> {
-        co_await lock(m);
-        order.push_back(id);
-        unlock(m);
-    };
-    auto body = [&]() -> Task<> {
-        co_await lock(m);
-        Job first;
-        Job second;
-        start(first, locker(1));
-        start(second, locker(2));
-        co_await settle();
-
-        unlock(m);
-        dangerously_cancel(first);
-        co_await join(second);
-        REQUIRE(order == std::vector<int>{2});
-        REQUIRE_FALSE(m.held);
-    };
-    run(body());
-}
-
 // ============================================================================
-// Job / JobSet
+// JobSet
 // ============================================================================
 
 TEST_CASE("start schedules a job instead of running it inside the call", "[coroutine][job]") {
@@ -450,7 +435,7 @@ TEST_CASE("start schedules a job instead of running it inside the call", "[corou
         co_return;
     };
     auto body = [&]() -> Task<> {
-        Job job;
+        JobSet job;
         start(job, job_fn());
         REQUIRE_FALSE(started);
         REQUIRE(running(job));
@@ -463,7 +448,7 @@ TEST_CASE("start schedules a job instead of running it inside the call", "[corou
 
 TEST_CASE("join rethrows the job's exception", "[coroutine][job]") {
     auto body = []() -> Task<> {
-        Job job;
+        JobSet job;
         start(job, throw_boom());
         bool threw = false;
         try {
@@ -476,78 +461,24 @@ TEST_CASE("join rethrows the job's exception", "[coroutine][job]") {
     run(body());
 }
 
-TEST_CASE("cancel destroys a job wherever it is suspended", "[coroutine][job]") {
-    struct Guard {
-        bool& flag;
-        ~Guard() {
-            flag = true;
-        }
-    };
-    bool  destroyed = false;
-    Waker parked;
-    auto  inner = [&]() -> Task<> {
-        Guard g{destroyed};
-        co_await park(parked);
-    };
-    auto outer = [&]() -> Task<> {
-        co_await inner();
-    };
-    auto body = [&]() -> Task<> {
-        Job job;
-        start(job, outer());
-        co_await settle();
-        REQUIRE_FALSE(destroyed);
-        dangerously_cancel(job);
-        REQUIRE(destroyed);
-        REQUIRE_FALSE(running(job));
-    };
-    run(body());
-}
-
 TEST_CASE("JobSet jobs free themselves as they finish", "[coroutine][job]") {
-    Waker wakers[2];
-    auto  job_fn = [&](int idx) -> Task<> {
-        co_await park(wakers[idx]);
+    WaitQueue queues[2];
+    auto      job_fn = [&](int idx) -> Task<> {
+        co_await wait(queues[idx]);
     };
     auto body = [&]() -> Task<> {
         JobSet set;
-        spawn(set, job_fn(0));
-        spawn(set, job_fn(1));
+        start(set, job_fn(0));
+        start(set, job_fn(1));
         REQUIRE(set.count == 2);
         co_await settle();
 
-        wake(wakers[1]);
+        wake_all(queues[1]);
         co_await settle();
         REQUIRE(set.count == 1);
-        wake(wakers[0]);
-        co_await join_all(set);
+        wake_all(queues[0]);
+        co_await join(set);
         REQUIRE(set.count == 0);
-    };
-    run(body());
-}
-
-TEST_CASE("dangerously_cancel_all destroys what is still running", "[coroutine][job]") {
-    struct Guard {
-        int& count;
-        ~Guard() {
-            count++;
-        }
-    };
-    int   destroyed = 0;
-    Waker parked[2];
-    auto  job_fn = [&](int idx) -> Task<> {
-        Guard g{destroyed};
-        co_await park(parked[idx]);
-    };
-    auto body = [&]() -> Task<> {
-        {
-            JobSet set;
-            spawn(set, job_fn(0));
-            spawn(set, job_fn(1));
-            co_await settle();
-            dangerously_cancel_all(set);
-        }
-        REQUIRE(destroyed == 2);
     };
     run(body());
 }
@@ -557,11 +488,11 @@ TEST_CASE("dangerously_cancel_all destroys what is still running", "[coroutine][
 // ============================================================================
 
 TEST_CASE("when_all joins items finishing out of order", "[coroutine][combinators]") {
-    Waker            wakers[3];
+    WaitQueue        queues[3];
     std::vector<int> finished;
     int              items[3] = {0, 1, 2};
     auto             item_fn  = [&](int& idx) -> Task<> {
-        co_await park(wakers[idx]);
+        co_await wait(queues[idx]);
         finished.push_back(idx);
     };
     bool joined    = false;
@@ -570,23 +501,41 @@ TEST_CASE("when_all joins items finishing out of order", "[coroutine][combinator
         joined = true;
     };
     auto body = [&]() -> Task<> {
-        Job joiner;
+        JobSet joiner;
         start(joiner, joiner_fn());
         co_await settle();
-        REQUIRE(wakers[0]);
-        REQUIRE(wakers[1]);
-        REQUIRE(wakers[2]);
+        REQUIRE(!empty(queues[0]));
+        REQUIRE(!empty(queues[1]));
+        REQUIRE(!empty(queues[2]));
 
-        wake(wakers[2]);
+        wake_all(queues[2]);
         co_await settle();
         REQUIRE_FALSE(joined);
-        wake(wakers[0]);
+        wake_all(queues[0]);
         co_await settle();
         REQUIRE_FALSE(joined);
-        wake(wakers[1]);
+        wake_all(queues[1]);
         co_await join(joiner);
         REQUIRE(joined);
         REQUIRE(finished == std::vector<int>{2, 0, 1});
+    };
+    run(body());
+}
+
+TEST_CASE("when_all returns both results", "[coroutine][combinators]") {
+    WaitQueue queue;
+    auto      waits = [&]() -> Task<int> {
+        co_await wait(queue);
+        co_return 1;
+    };
+    auto wakes = [&]() -> Task<AutoString8> {
+        wake_all(queue);
+        co_return AutoString8("two");
+    };
+    auto body = [&]() -> Task<> {
+        auto [a, b] = co_await when_all(waits(), wakes());
+        CHECK(a == 1);
+        CHECK(b == "two");
     };
     run(body());
 }
@@ -617,115 +566,22 @@ TEST_CASE("when_all rethrows once every item has finished", "[coroutine][combina
 }
 
 TEST_CASE("when_all runs the tasks it is given at once", "[coroutine][combinators]") {
-    Waker waker;
-    int   order   = 0;
-    int   blocked = 0;
-    int   waking  = 0;
-    auto  blocks  = [&]() -> Task<> {
-        co_await park(waker);
+    WaitQueue waker;
+    int       order   = 0;
+    int       blocked = 0;
+    int       waking  = 0;
+    auto      blocks  = [&]() -> Task<> {
+        co_await wait(waker);
         blocked = ++order;
     };
     auto wakes = [&]() -> Task<> {
         waking = ++order;
-        wake(waker);
+        wake_all(waker);
         co_return;
     };
     run(when_all(blocks(), wakes()));
     CHECK(waking == 1);
     CHECK(blocked == 2);
-}
-
-// ============================================================================
-// Generator
-// ============================================================================
-
-TEST_CASE("Generator yields values via range-for", "[coroutine]") {
-    auto gen = []() -> Generator<int> {
-        co_yield 1;
-        co_yield 2;
-        co_yield 3;
-    }();
-
-    int sum = 0;
-    for (auto& val : gen) {
-        sum += val;
-    }
-    REQUIRE(sum == 6);
-}
-
-TEST_CASE("Generator next() API", "[coroutine]") {
-    auto gen = []() -> Generator<int> {
-        co_yield 10;
-        co_yield 20;
-    }();
-
-    auto a = gen.next();
-    REQUIRE(a.has_value());
-    REQUIRE(a.value() == 10);
-
-    auto b = gen.next();
-    REQUIRE(b.has_value());
-    REQUIRE(b.value() == 20);
-
-    auto c = gen.next();
-    REQUIRE_FALSE(c.has_value());
-}
-
-TEST_CASE("Generator empty", "[coroutine]") {
-    auto gen = []() -> Generator<int> {
-        co_return;
-    }();
-
-    auto val = gen.next();
-    REQUIRE_FALSE(val.has_value());
-
-    int  count = 0;
-    auto gen2  = []() -> Generator<int> {
-        co_return;
-    }();
-    for (auto& v : gen2) {
-        (void)v;
-        count++;
-    }
-    REQUIRE(count == 0);
-}
-
-TEST_CASE("Generator sequence with parameter", "[coroutine]") {
-    auto range = [](int start, int end) -> Generator<int> {
-        for (int i = start; i < end; i++) {
-            co_yield i;
-        }
-    };
-
-    int expected = 0;
-    for (auto& val : range(0, 5)) {
-        REQUIRE(val == expected);
-        expected++;
-    }
-    REQUIRE(expected == 5);
-}
-
-TEST_CASE("Generator early destruction", "[coroutine]") {
-    bool destroyed = false;
-    struct Guard {
-        bool& flag;
-        ~Guard() {
-            flag = true;
-        }
-    };
-
-    {
-        auto gen_fn = [&]() -> Generator<int> {
-            Guard g{destroyed};
-            co_yield 1;
-            co_yield 2;
-        };
-        auto gen = gen_fn();
-        auto val = gen.next();
-        REQUIRE(val.has_value());
-        REQUIRE(val.value() == 1);
-    }
-    REQUIRE(destroyed);
 }
 
 // ZoneProbe repeats tracy's zone end check (see plexdb.coroutine.fiber) next to a real zone.
@@ -764,17 +620,17 @@ namespace {
 }
 
 TEST_CASE("tracy fibers: a wake from another coroutine keeps both fibers' zones balanced", "[coroutine][tracy]") {
-    Waker parked{};
+    WaitQueue parked{};
 
     auto waiting_fn = [&]() -> Task<> {
         ZoneScopedN("waiting");
         ZoneProbe probe;
-        co_await park(parked);
+        co_await wait(parked);
         {
             ZoneScopedN("waiting::between");
             ZoneProbe between;
         }
-        co_await park(parked);
+        co_await wait(parked);
     };
     auto child_fn = [&]() -> Task<int> {
         ZoneScopedN("releasing::child");
@@ -785,24 +641,24 @@ TEST_CASE("tracy fibers: a wake from another coroutine keeps both fibers' zones 
         ZoneScopedN("releasing");
         ZoneProbe probe;
         co_await child_fn();
-        wake(parked);
+        wake_all(parked);
         ZoneNamedN(after_zone, "releasing::after", true);
         ZoneProbe after;
         co_await child_fn();
     };
     auto body = [&]() -> Task<> {
-        Job waiting;
-        Job releasing;
+        JobSet waiting;
+        JobSet releasing;
         start(waiting, waiting_fn());
         co_await settle();
-        REQUIRE(parked);
+        REQUIRE(!empty(parked));
 
         start(releasing, releasing_fn());
         co_await join(releasing);
         co_await settle();
         REQUIRE(running(waiting));
 
-        wake(parked);
+        wake_all(parked);
         co_await join(waiting);
     };
     run(body());
@@ -810,13 +666,13 @@ TEST_CASE("tracy fibers: a wake from another coroutine keeps both fibers' zones 
 }
 
 TEST_CASE("tracy fibers: when_all children with zones complete out of order", "[coroutine][tracy][combinators]") {
-    Waker wakers[3]{};
-    int   items[3] = {0, 1, 2};
+    WaitQueue queues[3]{};
+    int       items[3] = {0, 1, 2};
 
     auto make = [&](int& idx) -> Task<> {
         ZoneScopedN("child");
         ZoneProbe probe;
-        co_await park(wakers[idx]);
+        co_await wait(queues[idx]);
         ZoneNamedN(after_zone, "child::after", true);
         ZoneProbe after;
     };
@@ -828,58 +684,29 @@ TEST_CASE("tracy fibers: when_all children with zones complete out of order", "[
         ZoneProbe after;
     };
     auto body = [&]() -> Task<> {
-        Job joiner;
+        JobSet joiner;
         start(joiner, joiner_fn());
         co_await settle();
 
-        wake(wakers[1]);
-        wake(wakers[2]);
+        wake_all(queues[1]);
+        wake_all(queues[2]);
         co_await settle();
         REQUIRE(running(joiner));
-        wake(wakers[0]);
+        wake_all(queues[0]);
         co_await join(joiner);
     };
     run(body());
     require_fiber_state_balanced();
 }
 
-TEST_CASE("tracy fibers: cancelling a suspended job ends its zones in its own fiber", "[coroutine][tracy]") {
-    Waker parked{};
-
-    auto inner_fn = [&]() -> Task<> {
-        ZoneScopedN("victim::inner");
-        ZoneProbe probe;
-        co_await park(parked);
-    };
-    auto victim_fn = [&]() -> Task<> {
-        ZoneScopedN("victim");
-        ZoneProbe probe;
-        co_await inner_fn();
-    };
-    auto body = [&]() -> Task<> {
-        Job victim;
-        start(victim, victim_fn());
-        co_await settle();
-        REQUIRE(parked);
-
-        ZoneScopedN("killer");
-        ZoneProbe probe;
-        dangerously_cancel(victim);
-        ZoneNamedN(after_zone, "killer::after", true);
-        ZoneProbe after;
-    };
-    run(body());
-    require_fiber_state_balanced();
-}
-
 TEST_CASE("tracy fibers: a job started inside another coroutine", "[coroutine][tracy]") {
-    Waker parked{};
-    Job   started;
+    WaitQueue parked{};
+    JobSet    started;
 
     auto started_fn = [&]() -> Task<> {
         ZoneScopedN("started");
         ZoneProbe probe;
-        co_await park(parked);
+        co_await wait(parked);
         ZoneNamedN(after_zone, "started::after", true);
         ZoneProbe after;
     };
@@ -894,7 +721,7 @@ TEST_CASE("tracy fibers: a job started inside another coroutine", "[coroutine][t
     auto body = [&]() -> Task<> {
         co_await outer_fn();
         REQUIRE(running(started));
-        wake(parked);
+        wake_all(parked);
         co_await join(started);
     };
     run(body());
@@ -946,37 +773,25 @@ TEST_CASE("Debug frames resolve concurrently from several threads", "[coroutine]
 
 TEST_CASE("tracy fibers: a fiber's name stays readable after its frame is freed", "[coroutine][tracy]") {
     if constexpr (fiber::enabled) {
-        Waker       parked{};
-        const char* name  = nullptr;
-        const void* frame = nullptr;
-        auto        first = [&]() -> Task<> {
-            name = fiber::current();
-            co_await park(parked);
-        };
-        auto again = [&]() -> Task<> {
-            co_await park(parked);
+        const char* names[2]{};
+        auto        job_fn = [&](int idx) -> Task<> {
+            names[idx] = fiber::current();
+            co_return;
         };
         auto body = [&]() -> Task<> {
-            {
-                Job job;
-                start(job, first());
-                co_await settle();
-                // a task runs in its job's fiber
-                frame = job.frame.address();
-                dangerously_cancel(job);
-            }
-            REQUIRE(name != nullptr);
-            CHECK(name == fiber::name_for(frame));
-
             // a new frame of the same size usually reuses the freed address and its bytes
-            Job job;
-            start(job, again());
-            co_await settle();
-            CHECK(std::string_view(name).size() == 2 + sizeof(void*) * 2);
-            CHECK(std::string_view(name).starts_with("0x"));
-            dangerously_cancel(job);
+            for (int idx = 0; idx < 2; idx++) {
+                JobSet job;
+                start(job, job_fn(idx));
+                co_await join(job);
+            }
         };
         run(body());
+        for (const char* name : names) {
+            REQUIRE(name != nullptr);
+            CHECK(std::string_view(name).size() == 2 + sizeof(void*) * 2);
+            CHECK(std::string_view(name).starts_with("0x"));
+        }
     }
     require_fiber_state_balanced();
 }

@@ -9,7 +9,6 @@ import :internal;
 import plexdb.base;
 import plexdb.os;
 import plexdb.plugin;
-import plexdb.aio;
 import plexdb.coroutine;
 import plexdb.pager.wal;
 
@@ -22,21 +21,12 @@ namespace plexdb::pager {
     static plugin::Stat stat_commit_batch_pages{&pager_producer, "commit.batch_pages"};
     static plugin::Stat stat_commit_wait_us{&pager_producer, "commit.wait_us"}; // joining a batch to durable
 
-    // @note woken for every batch: waiters for a later one wait again
     coroutine::Task<> wait_durable(CommitQueue& commits, const Watermarks& marks, U64 seq) {
-        while (marks.durable < seq) {
-            co_await coroutine::wait(commits.durable_waiters);
-        }
+        return coroutine::wait(commits.durable_waiters, [&marks, seq] { return marks.durable >= seq; });
     }
 
     static bool open_batch_full(const CommitQueue& commits, const Config& config, U64 page_size) {
         return length(commits.open.pages) * page_size >= config.group_commit_max_batch_bytes;
-    }
-
-    static coroutine::Task<> expire(CommitQueue& commits, aio::FileIOContext& io, U64 microseconds, bool* expired) {
-        co_await io.delay(microseconds);
-        *expired = true;
-        coroutine::wake_all(commits.arrivals);
     }
 
     // number of answered writers to wait for to maximise commits per unit of time, predicted from
@@ -65,7 +55,7 @@ namespace plexdb::pager {
     // groups writers that would otherwise alternate flushes; waits at most one flush
     static coroutine::Task<> wait_for_returning_writers(CommitQueue& commits, const Config& config, Storage& storage) {
         S64 since_answer_us = os::monotonic_us() - commits.answered_us;
-        if (!storage.io->delay || since_answer_us >= commits.flush_us) {
+        if (!storage.io->wake_after || since_answer_us >= commits.flush_us) {
             co_return;
         }
         U64 target = returns_to_wait_for(commits, since_answer_us);
@@ -73,14 +63,13 @@ namespace plexdb::pager {
             co_return;
         }
         ZoneScopedNC("pager::batch_wait", 0xC0A040);
-        bool              expired = false;
-        coroutine::JobSet timer;
-        coroutine::spawn(timer, expire(commits, *storage.io, U64(commits.flush_us - since_answer_us), &expired));
         assert_true(target <= commits.answered.count, "waiting for writers that were not answered");
-        while (!expired && commits.answered.return_us.length < target && !open_batch_full(commits, config, storage.page_size)) {
-            co_await coroutine::wait(commits.arrivals);
-        }
-        coroutine::dangerously_cancel_all(timer);
+        S64 deadline_us = os::monotonic_us() + commits.flush_us - since_answer_us;
+        storage.io->wake_after(&commits.arrivals, U64(commits.flush_us - since_answer_us));
+        co_await coroutine::wait(commits.arrivals, [&] {
+            return commits.answered.return_us.length >= target || open_batch_full(commits, config, storage.page_size) || os::monotonic_us() >= deadline_us;
+        });
+        storage.io->wake_after(nullptr, 0);
     }
 
     static bool checkpoint_due(const CheckpointState& checkpoint, const Config& config, const Wal& wal) {
@@ -96,9 +85,7 @@ namespace plexdb::pager {
         Storage&         storage    = pager.storage;
         while (commits.open.tx_count > 0) {
             // a lone WAL is reset by its checkpoint, so nothing may be appended meanwhile
-            while (storage.wals.cap == 1 && checkpoint.in_progress) {
-                co_await coroutine::wait(checkpoint.done_waiters);
-            }
+            co_await coroutine::wait(checkpoint.done_waiters, [&] { return storage.wals.cap > 1 || !checkpoint.in_progress; });
 
             co_await wait_for_returning_writers(commits, pager.config, storage);
 
@@ -159,6 +146,10 @@ namespace plexdb::pager {
         }
     }
 
+    coroutine::Task<> wait_for_room(CommitQueue& commits, const Config& config, U64 page_size) {
+        return coroutine::wait(commits.space_waiters, [&commits, &config, page_size] { return !open_batch_full(commits, config, page_size); });
+    }
+
     coroutine::Task<U64> commit_transaction(Pager& pager) {
         assert_true(pager.writer.lock.held, "no active write transaction");
         WriteState&  writer  = pager.writer;
@@ -172,10 +163,6 @@ namespace plexdb::pager {
             unlock_writer(writer, pager.versions, pager.readers, pager.marks, pager.checkpoint);
             co_await wait_durable(commits, pager.marks, base_seq);
             co_return base_seq;
-        }
-
-        while (open_batch_full(commits, pager.config, pager.storage.page_size)) {
-            co_await coroutine::wait(commits.space_waiters);
         }
 
         U64 seq = ++pager.marks.visible;

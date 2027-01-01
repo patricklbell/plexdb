@@ -4,16 +4,6 @@
 
 #include <coroutine>
 
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#include <sanitizer/lsan_interface.h>
-#define IGNORE_LEAKS_IN_SCOPE() __lsan::ScopedDisabler ignore_leaks
-#endif
-#endif
-#ifndef IGNORE_LEAKS_IN_SCOPE
-#define IGNORE_LEAKS_IN_SCOPE() (void)0
-#endif
-
 import plexdb.base;
 import plexdb.aio;
 import plexdb.coroutine;
@@ -247,12 +237,12 @@ namespace {
             }
             coroutine::JobSet clients;
             for (U64 i = 0; i < w.writers; i++) {
-                coroutine::spawn(clients, run_writer(life, &p, w, i));
+                coroutine::start(clients, run_writer(life, &p, w, i));
             }
             for (U64 i = 0; i < w.readers; i++) {
-                coroutine::spawn(clients, run_reader(life, &p, w));
+                coroutine::start(clients, run_reader(life, &p, w));
             }
-            co_await coroutine::join_all(clients);
+            co_await coroutine::join(clients);
         }
         pager::validate(p);
         co_await pager::close(p);
@@ -459,11 +449,7 @@ TEST_CASE("an operation that fails stops the process before it answers a commit"
         failed.io.results = [id = op.id](const SimOp& other) {
             return other.id == id ? os::FileResult{.error = os::FileError::Device} : complete_result(other);
         };
-        {
-            // a stopped pager is never closed
-            IGNORE_LEAKS_IN_SCOPE();
-            run_life(failed, failed_disk, w, Promise{}, 0);
-        }
+        run_life(failed, failed_disk, w, Promise{}, 0);
         INFO(describe(disk, op).c_str);
         CHECK(contains(failed.problem, "failed: the storage device failed"));
         CHECK((failed.commits.length == 0 || newest_acked(failed) <= promise_at(life, Promise{}, at).acked));

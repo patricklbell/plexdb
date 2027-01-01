@@ -24,6 +24,8 @@ export namespace plexdb::pager {
     coroutine::Task<bool> open(Pager& pager, aio::FileIOContext& io, PagerOptions options);
     // ends the write transaction, if any, and waits for background work; no reader may be active
     coroutine::Task<> close(Pager& pager);
+    // waits until no commit is being written and no checkpoint runs in the background
+    coroutine::Task<> wait_idle(Pager& pager);
 
     // copies every durable commit into the db file and empties the WAL
     coroutine::Task<> checkpoint(Pager& pager);

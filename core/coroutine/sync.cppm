@@ -11,6 +11,7 @@ import :base;
 export namespace plexdb::coroutine {
     struct WaitQueue;
     struct Mutex;
+    struct LockGuard;
 }
 
 namespace plexdb::coroutine::detail {
@@ -23,31 +24,28 @@ namespace plexdb::coroutine::detail {
         }
         void await_suspend(std::coroutine_handle<> h);
         void await_resume();
-        ~WaitAwaiter();
     };
 
     struct [[nodiscard]] LockAwaiter {
         Mutex*     mutex;
         Suspension suspension;
 
-        bool await_ready();
-        void await_suspend(std::coroutine_handle<> h);
-        void await_resume();
-        ~LockAwaiter();
+        bool      await_ready();
+        void      await_suspend(std::coroutine_handle<> h);
+        LockGuard await_resume();
     };
 }
 
 export namespace plexdb::coroutine {
     // ========================================================================
     // WaitQueue
-    //   Coroutines parked until someone wakes them, FIFO. Like a condition variable without
-    //   the lock: nothing else runs between checking a condition and co_await wait(q), so no
-    //   wake is lost. A woken coroutine runs later, after other coroutines may have run, so
-    //   wait in a loop:
-    //     while (!ready) co_await wait(q);
+    //   Coroutines suspended until someone wakes them, FIFO: another coroutine, or
+    //   whoever handles an outside event.
     //
-    //   A waiter destroyed after being woken but before running passes its wake on to the
-    //   next waiter, so wake_one() is never lost to a cancelled coroutine.
+    //   A woken coroutine runs later, after others may have run, so a condition is checked
+    //   again: co_await wait(q, [&] { return done; }). Nothing else runs between the check and
+    //   the wait, so no wake is lost.
+    //
     //   @note movable only while empty: waiters point back at it
     // ========================================================================
     struct WaitQueue {
@@ -67,29 +65,34 @@ export namespace plexdb::coroutine {
     bool                empty(const WaitQueue& q);
     U64                 waiter_count(const WaitQueue& q);
 
-    // ========================================================================
-    // Event
-    //   Set once, waited on by any number of coroutines.
-    // ========================================================================
-    struct Event {
-        bool      is_set = false;
-        WaitQueue waiters;
-    };
+}
 
-    void   set(Event& e);
-    Task<> wait(Event& e);
+namespace plexdb::coroutine::detail {
+    template<typename Condition>
+    Task<> wait_until(WaitQueue& q, Condition condition) {
+        while (!condition()) {
+            co_await wait(q);
+        }
+    }
+}
+
+export namespace plexdb::coroutine {
+    // waits until condition() holds, checked now and after every wake
+    template<typename Condition>
+    Task<> wait(WaitQueue& q, Condition condition) {
+        if (condition()) {
+            return finished_task();
+        }
+        return detail::wait_until(q, move(condition));
+    }
 
     // ========================================================================
     // Mutex
-    //   FIFO lock with direct handoff: unlock() passes ownership to the oldest waiter, so
-    //   `held` stays true and no coroutine arriving meanwhile can take it first. A woken
-    //   waiter therefore owns the lock without re-checking.
+    //   FIFO lock, held until the guard is destroyed:
+    //     LockGuard guard = co_await lock(m);
     //
-    //   co_await lock(m) ... unlock(m), or a LockGuard to unlock even if the coroutine is
-    //   destroyed while holding it:
-    //     co_await lock(m);
-    //     LockGuard guard{&m};
-    //   A waiter destroyed after being handed the lock passes it on.
+    //   unlock() passes ownership to the oldest waiter, so `held` stays true and no coroutine
+    //   arriving meanwhile can take it first.
     // ========================================================================
     struct Mutex {
         bool      held = false;
@@ -99,6 +102,8 @@ export namespace plexdb::coroutine {
     detail::LockAwaiter lock(Mutex& m);
     bool                try_lock(Mutex& m);
     void                unlock(Mutex& m);
+    // the mutex stays locked until unlock(), for a lock that outlives the scope taking it
+    void leave_locked(LockGuard&& guard);
 
     struct [[nodiscard]] LockGuard {
         Mutex* mutex = nullptr;
