@@ -107,6 +107,7 @@ target_sources(plexdb_cql
             engine/schema/generated/builtin.cppm
             engine/execute/generated_tables.cppm
             engine/storage/row_store.cppm
+            engine/storage/partition_tree.cppm
             engine/storage/clustering_compare.cppm
             engine/storage/column_iterator.cppm
             engine/storage/locator.cppm
@@ -188,6 +189,7 @@ target_sources(plexdb_cql
         engine/schema/store.cpp
         engine/execute/generated_tables.cpp
         engine/storage/row_store.cpp
+        engine/storage/partition_tree.cpp
         engine/storage/clustering_compare.cpp
         engine/storage/column_iterator.cpp
         engine/storage/io.codec.cpp

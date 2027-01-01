@@ -29,7 +29,7 @@ namespace plexdb::arena {
             os::deallocate(x, x->page_size + HEADER_SIZE);
         }
 
-        for (ArenaPage *x = arena, *prev = nullptr; x != nullptr; x = prev) {
+        for (ArenaPage *x = arena->current, *prev = nullptr; x != nullptr; x = prev) {
             prev = x->prev;
             os::deallocate(x, x->page_size + HEADER_SIZE);
         }

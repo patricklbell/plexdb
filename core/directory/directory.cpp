@@ -8,14 +8,14 @@ import plexdb.btree;
 import plexdb.pager.types;
 
 namespace plexdb::directory {
-    using KeyPolicy   = btree::VarlenKeyPolicy<MAX_NAME_LENGTH>;
+    using KeyPolicy   = btree::VarlenKeyPolicy<>;
     using ValuePolicy = btree::FixedValuePolicy<sizeof(U64)>;
 
     template<pager::Handle H>
     using Tree = btree::BTreePaged<KeyPolicy, ValuePolicy, H>;
 
     static TArrayView<const U8, U16> key_of(String8 name) {
-        assert_true(name.length > 0 && name.length <= MAX_NAME_LENGTH, "directory names are 1 to 255 bytes");
+        assert_true_always(name.length > 0 && name.length <= MAX_NAME_LENGTH, "directory names are 1 to 255 bytes");
         return {reinterpret_cast<const U8*>(name.data), U16(name.length)};
     }
 

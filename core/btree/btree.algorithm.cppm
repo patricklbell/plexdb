@@ -9,8 +9,8 @@ export import plexdb.btree.paged.detail;
 
 import plexdb.base;
 import plexdb.os;
-import plexdb.arena;
 import plexdb.coroutine;
+import plexdb.dynamic.containers;
 
 import plexdb.btree.constraint;
 import plexdb.btree.policy;
@@ -20,910 +20,852 @@ import plexdb.btree.slots;
 import plexdb.btree.iterator;
 
 export namespace plexdb::btree {
-    // @note occupancy policy (fullness/underflow/split-point) lives here, not in
-    // btree.node — node/page code has no notion of the tree's order
-    template<KeyPolicy KP, ValuePolicy VP>
-    bool is_leaf_full(const Node* node, U32 node_size, KP kp, VP vp, U16 next_key_bytes, U16 next_val_bytes) noexcept {
-        auto page = leaf_page(node, node_size, kp, vp);
-        if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
-            return page.count >= page.capacity;
-        } else {
-            // leaf_page for varlen KP always returns SlottedLeafPage<true,true>
-            U16 needed = static_cast<U16>(sizeof(SlotEntry<true, true>) + next_key_bytes + next_val_bytes);
-            return free_bytes(page) < needed;
-        }
-    }
-
-    template<KeyPolicy KP>
-    bool is_internal_full(const Node* node, U32 node_size, KP kp, U16 next_key_bytes) noexcept {
-        auto page = internal_page(node, node_size, kp);
-        if constexpr (KP::is_fixed_size) {
-            return page.count >= page.capacity;
-        } else {
-            // @perf O(n): sums key lengths to compute compacted free space; insert_key
-            // compacts on demand so fragmented free_space() underestimates actual space.
-            const auto* slots           = page.slots();
-            U16         total_key_bytes = 0;
-            for (CountType i = 0; i < page.count; i++) {
-                total_key_bytes += slots[i].key_len;
-            }
-            U16 compacted_free = static_cast<U16>(page.usable_capacity() - total_key_bytes - page.slot_end);
-            U16 needed         = static_cast<U16>(sizeof(InternalSlotEntry) + next_key_bytes);
-            return compacted_free < needed;
-        }
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    bool is_underfull_leaf(const Node* node, U32 ns, KP kp, VP vp) noexcept {
-        auto page = leaf_page(node, ns, kp, vp);
-        return static_cast<U32>(used_bytes(page)) * 2 < capacity_bytes(page);
-    }
-
-    // @note fixed-size keys make every entry the same width, so two nodes each
-    // below half of a shared integer capacity always sum with one separator to
-    // at most that capacity (classic B-tree occupancy proof); varlen separators
-    // aren't uniform width, so the threshold must reserve max_key_bytes (see
-    // Header::max_key_bytes) worth of headroom for the merge's pulled-down
-    // separator instead of relying on that proof
-    template<KeyPolicy KP>
-    bool is_underfull_internal(const Node* node, U32 ns, KP kp, U16 max_key_bytes) noexcept {
-        auto page = internal_page(node, ns, kp);
-        if (page.count == 0) {
-            return true;
-        }
-        if constexpr (KP::is_fixed_size) {
-            return static_cast<U32>(used_bytes(page)) * 2 < capacity_bytes(page);
-        } else {
-            U16 reserve   = static_cast<U16>(sizeof(InternalSlotEntry) + max_key_bytes);
-            U16 cap       = capacity_bytes(page);
-            U16 threshold = max(cap, reserve) - reserve;
-            return static_cast<U32>(used_bytes(page)) * 2 < threshold;
-        }
-    }
-
-    // @note m follows the reference course's m = ceil((n+1)/2), but taken over
-    // n keys rather than n+1 since this implementation splits eagerly on
-    // descent (CLRS's strategy) rather than via the course's lazy virtual
-    // overflow node
-    template<KeyPolicy KP, ValuePolicy VP>
-    CountType split_index_leaf(const Node* node, U32 node_size, KP kp, VP vp) noexcept {
-        assert_true(node->key_count > 0, "split_index_leaf: cannot split an empty leaf");
-        if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
-            return static_cast<CountType>((node->key_count + 1) / 2);
-        } else {
-            // @perf O(n): scans all entries to find byte-balanced split point
-            auto      page = leaf_page(node, node_size, kp, vp);
-            U16       half = static_cast<U16>(used_bytes(page) / 2);
-            U16       acc  = 0;
-            CountType ret  = 0;
-            for (CountType i = 0; i < page.count; i++) {
-                acc += static_cast<U16>(key_at(page, i).length + value_at(page, i).length + sizeof(LeafSlotEntry));
-                if (acc >= half) {
-                    ret = static_cast<CountType>(i + 1);
-                    break;
-                }
-            }
-            if (ret == 0) {
-                ret = static_cast<CountType>(page.count / 2);
-            }
-            if (ret >= page.count) {
-                ret = static_cast<CountType>(page.count - 1);
-            }
-            return ret;
-        }
-    }
-
-    template<KeyPolicy KP>
-    CountType split_index_internal(const Node* node, U32 node_size, KP kp) noexcept {
-        assert_true(node->key_count > 0, "split_index_internal: cannot split an empty internal node");
-        if constexpr (KP::is_fixed_size) {
-            return static_cast<CountType>((node->key_count + 1) / 2);
-        } else {
-            // @perf O(n): two passes over slots to compute actual used bytes and split point
-            auto        page            = internal_page(node, node_size, kp);
-            const auto* slots           = page.slots();
-            U16         total_key_bytes = 0;
-            for (CountType i = 0; i < page.count; i++) {
-                total_key_bytes += slots[i].key_len;
-            }
-            U16       actual_used = static_cast<U16>(page.slot_end + total_key_bytes);
-            U16       half        = static_cast<U16>(actual_used / 2);
-            U16       acc         = 0;
-            CountType ret         = 0;
-            for (CountType i = 0; i < page.count; i++) {
-                acc += static_cast<U16>(slots[i].key_len + sizeof(InternalSlotEntry));
-                if (acc >= half) {
-                    ret = static_cast<CountType>(i + 1);
-                    break;
-                }
-            }
-            if (ret == 0) {
-                ret = static_cast<CountType>(page.count / 2);
-            }
-            // @note the key at ret - 1 moves up as the separator, so each half keeps a key only
-            // when 2 <= ret < count
-            assert_true(page.count >= 3, "split_index_internal: an internal node needs 3 keys to split");
-            return min(max(ret, CountType(2)), static_cast<CountType>(page.count - 1));
-        }
-    }
-
-    // @note compiled out unless PLEXDB_DEBUG
-    template<KeyPolicy KP, ValuePolicy VP>
-    void assert_sorted_leaf(const Node* node, U32 ns, KP kp, VP vp) noexcept {
-        if constexpr (k_debug) {
-            for (CountType i = 1; i < node->key_count; i++) {
-                auto ab = leaf_get_key_bytes(node, ns, kp, vp, static_cast<CountType>(i - 1));
-                auto bb = leaf_get_key_bytes(node, ns, kp, vp, i);
-                auto a  = read_key(kp, ab.ptr, ab.length);
-                auto b  = read_key(kp, bb.ptr, bb.length);
-                assert_true(compare_key(kp, a, b) == Ordering::Less, "leaf keys must be strictly increasing");
-            }
-        }
-    }
-
-    template<KeyPolicy KP>
-    void assert_sorted_internal(const Node* node, U32 ns, KP kp) noexcept {
-        if constexpr (k_debug) {
-            for (CountType i = 1; i < node->key_count; i++) {
-                auto a = internal_get_key(node, ns, kp, static_cast<CountType>(i - 1));
-                auto b = internal_get_key(node, ns, kp, i);
-                assert_true(compare_key(kp, a, b) == Ordering::Less, "internal separator keys must be strictly increasing");
-            }
-        }
-    }
-
-    template<KeyPolicy KP, ValuePolicy VP>
-    void transfer_from_left(Node* parent, Node* left, Node* node, CountType node_idx, U32 ns, KP kp, VP vp, bool is_leaf) noexcept {
-        assert_true(node_idx >= 1, "transfer_from_left requires a left sibling to exist");
-        CountType pre_parent_count = parent->key_count;
-
-        if (is_leaf) {
-            auto      left_page = leaf_page(left, ns, kp, vp);
-            auto      node_page = leaf_page(node, ns, kp, vp);
-            CountType ll        = static_cast<CountType>(left->key_count - 1);
-            auto      lk        = key_at(left_page, ll);
-            auto      lv        = value_at(left_page, ll);
-            assert_true(insert(node_page, 0, lk, lv), "transfer_from_left: insert (leaf) failed — target leaf unexpectedly full");
-            node->key_count = node_page.count;
-            internal_set_sep(parent, ns, kp, static_cast<CountType>(node_idx - 1), lk);
-            remove(left_page, ll);
-            left->key_count = left_page.count;
-        } else {
-            if constexpr (KP::is_fixed_size) {
-                using KT          = typename KP::key_type;
-                constexpr auto ks = KP::key_stride;
-                os::memory_shift_up(keys<KT>(node));
-                node->key_count++;
-                os::memory_shift_up(children(node, ns, ks));
-                children(node, ns, ks)[0]      = children(left, ns, ks)[left->key_count];
-                keys<KT>(node)[0]              = keys<KT>(parent)[node_idx - 1];
-                keys<KT>(parent)[node_idx - 1] = keys<KT>(left)[left->key_count - 1];
-                left->key_count--;
+    // ========================================================================
+    // overflow pages
+    // ========================================================================
+    template<BTree BT>
+    coroutine::Task<NodeRef> write_overflow(BT& t, TArrayView<const U8, U16> bytes) {
+        const U32 page_bytes = overflow_page_bytes(node_size(t));
+        NodeRef   first      = 0;
+        Node*     last       = nullptr;
+        for (U32 at = 0; at < bytes.length; at += page_bytes) {
+            NodeRef ref  = co_await create_leaf(t);
+            Node*   node = co_await update_node(t, ref);
+            os::memory_copy(node_data(node), bytes.ptr + at, min(page_bytes, bytes.length - at));
+            if (last == nullptr) {
+                first = ref;
             } else {
-                auto      parent_page = internal_page(parent, ns, kp);
-                auto      left_page   = internal_page(left, ns, kp);
-                auto      node_page   = internal_page(node, ns, kp);
-                CountType ll          = static_cast<CountType>(left->key_count - 1);
-                auto      sep         = key_at(parent_page, static_cast<CountType>(node_idx - 1));
-                auto      lk          = key_at(left_page, ll);
-                NodeRef   lc          = child_at(left_page, left->key_count);
-                assert_true(insert_key(node_page, 0, sep), "transfer_from_left: insert_key failed — target internal node unexpectedly full");
-                insert_child(node_page, 0, lc);
-                node->key_count = node_page.count;
-                replace_key(parent_page, static_cast<CountType>(node_idx - 1), lk);
-                remove(left_page, ll);
-                left->key_count = left_page.count;
+                last->next = ref;
             }
+            last = node;
         }
-
-        assert_true(parent->key_count == pre_parent_count, "transfer must not change the parent's key count");
-        if (is_leaf) {
-            assert_sorted_leaf(node, ns, kp, vp);
-            assert_sorted_leaf(left, ns, kp, vp);
-        } else {
-            assert_sorted_internal(node, ns, kp);
-            assert_sorted_internal(left, ns, kp);
-        }
-        assert_sorted_internal(parent, ns, kp);
+        co_return first;
     }
 
-    template<KeyPolicy KP, ValuePolicy VP>
-    void transfer_from_right(Node* parent, Node* right, Node* node, CountType node_idx, U32 ns, KP kp, VP vp, bool is_leaf) noexcept {
-        assert_true(node_idx < parent->key_count, "transfer_from_right requires a right sibling to exist");
-        CountType pre_parent_count = parent->key_count;
-
-        if (is_leaf) {
-            auto right_page = leaf_page(right, ns, kp, vp);
-            auto node_page  = leaf_page(node, ns, kp, vp);
-            auto rk         = key_at(right_page, 0);
-            auto rv         = value_at(right_page, 0);
-            assert_true(insert(node_page, node_page.count, rk, rv), "transfer_from_right: insert (leaf) failed — target leaf unexpectedly full");
-            node->key_count = node_page.count;
-            remove(right_page, 0);
-            right->key_count = right_page.count;
-            auto new_sep     = key_at(right_page, 0);
-            internal_set_sep(parent, ns, kp, node_idx, new_sep);
-        } else {
-            if constexpr (KP::is_fixed_size) {
-                using KT          = typename KP::key_type;
-                constexpr auto ks = KP::key_stride;
-                node->key_count++;
-                children(node, ns, ks)[node->key_count] = children(right, ns, ks)[0];
-                keys<KT>(node)[node->key_count - 1]     = keys<KT>(parent)[node_idx];
-                keys<KT>(parent)[node_idx]              = keys<KT>(right)[0];
-                os::memory_shift_down(view_shift_up(children(right, ns, ks)));
-                os::memory_shift_down(view_shift_up(keys<KT>(right)));
-                right->key_count--;
-            } else {
-                auto    parent_page = internal_page(parent, ns, kp);
-                auto    right_page  = internal_page(right, ns, kp);
-                auto    node_page   = internal_page(node, ns, kp);
-                auto    sep         = key_at(parent_page, node_idx);
-                auto    rk          = key_at(right_page, 0);
-                NodeRef rc          = child_at(right_page, 0);
-                assert_true(insert_key(node_page, node_page.count, sep), "transfer_from_right: insert_key failed — target internal node unexpectedly full");
-                insert_child(node_page, node_page.count, rc);
-                node->key_count = node_page.count;
-                replace_key(parent_page, node_idx, rk);
-                remove_front(right_page);
-                right->key_count = right_page.count;
-            }
+    // replaces as many bytes as were written
+    template<BTree BT>
+    coroutine::Task<void> update_overflow(BT& t, NodeRef ref, TArrayView<const U8, U16> bytes) {
+        const U32 page_bytes = overflow_page_bytes(node_size(t));
+        for (U32 at = 0; at < bytes.length; at += page_bytes) {
+            assert_true_always(ref != 0, "the overflow pages are shorter than the entry");
+            Node* node = co_await update_node(t, ref);
+            os::memory_copy(node_data(node), bytes.ptr + at, min(page_bytes, bytes.length - at));
+            ref = node->next;
         }
-
-        assert_true(parent->key_count == pre_parent_count, "transfer must not change the parent's key count");
-        if (is_leaf) {
-            assert_sorted_leaf(node, ns, kp, vp);
-            assert_sorted_leaf(right, ns, kp, vp);
-        } else {
-            assert_sorted_internal(node, ns, kp);
-            assert_sorted_internal(right, ns, kp);
-        }
-        assert_sorted_internal(parent, ns, kp);
-    }
-
-    template<BTree BT, KeyPolicy KP, ValuePolicy VP>
-    coroutine::Task<void> merge(BT& t, NodeRef a_ref, Node* a, Node* b, Node* parent, CountType a_idx, U32 ns, KP kp, VP vp, bool is_leaf) {
-        assert_true(a_idx < parent->key_count, "merge requires a valid separator between a and b");
-        CountType pre_parent_count = parent->key_count;
-
-        a->next = b->next;
-        if (a->next != 0) {
-            (co_await update_node(t, a->next))->prev = a_ref;
-        }
-
-        if constexpr (KP::is_fixed_size && VP::is_fixed_size) {
-            using KT          = typename KP::key_type;
-            constexpr auto ks = KP::key_stride;
-            constexpr auto vs = VP::value_stride;
-            if (!is_leaf) {
-                a->key_count++;
-                keys<KT>(a)[a->key_count - 1] = keys<KT>(parent)[a_idx];
-                os::memory_copy<false>(view_shift_up(children(a, ns, ks), a->key_count), children(b, ns, ks));
-            } else {
-                os::memory_copy<false>(view_shift_up(values(a, ns, ks, vs), a->key_count), values(b, ns, ks, vs));
-            }
-            os::memory_copy<false>(view_shift_up(keys<KT>(a), a->key_count), keys<KT>(b));
-            a->key_count += b->key_count;
-            CountType b_idx = static_cast<CountType>(a_idx + 1);
-            os::memory_shift_down(view_shift_up(keys<KT>(parent), b_idx));
-            os::memory_shift_down(view_shift_up(children(parent, ns, ks), static_cast<CountType>(b_idx + 1)));
-            parent->key_count--;
-        } else {
-            if (!is_leaf) {
-                auto a_page      = internal_page(a, ns, kp);
-                auto b_page      = internal_page(b, ns, kp);
-                auto parent_page = internal_page(parent, ns, kp);
-                auto ps          = key_at(parent_page, a_idx);
-                assert_true(insert_key(a_page, a_page.count, ps), "merge: insert_key (separator) failed — merged node unexpectedly full");
-                insert_child(a_page, a_page.count, child_at(b_page, 0));
-                for (CountType i = 0; i < b->key_count; i++) {
-                    assert_true(insert_key(a_page, a_page.count, key_at(b_page, i)), "merge: insert_key (b key) failed — merged node unexpectedly full");
-                    insert_child(a_page, a_page.count, child_at(b_page, static_cast<CountType>(i + 1)));
-                }
-                a->key_count = a_page.count;
-                assert_true(a->key_count >= 1, "merge: merged internal node has 0 keys — at least separator must be present");
-                remove(parent_page, a_idx);
-                parent->key_count = parent_page.count;
-            } else {
-                auto a_page      = leaf_page(a, ns, kp, vp);
-                auto b_page      = leaf_page(b, ns, kp, vp);
-                auto parent_page = internal_page(parent, ns, kp);
-                for (CountType i = 0; i < b->key_count; i++) {
-                    assert_true(insert(a_page, a_page.count, key_at(b_page, i), value_at(b_page, i)), "merge: insert (leaf) failed — merged leaf unexpectedly full");
-                }
-                a->key_count = a_page.count;
-                remove(parent_page, a_idx);
-                parent->key_count = parent_page.count;
-            }
-        }
-
-        assert_true(parent->key_count == pre_parent_count - 1, "merge must remove exactly one entry from the parent");
-        if (is_leaf) {
-            assert_sorted_leaf(a, ns, kp, vp);
-        } else {
-            assert_sorted_internal(a, ns, kp);
-        }
-        assert_sorted_internal(parent, ns, kp);
     }
 
     template<BTree BT>
-    coroutine::Task<void> insert_child_to_right(BT& t, U32 ns, Node* parent, CountType idx, TArrayView<const U8, U16> key_bytes, NodeRef child_ref, Node* child) {
+    coroutine::Task<void> read_overflow(BT& t, NodeRef ref, U8* out, U16 length) {
+        const U32 page_bytes = overflow_page_bytes(node_size(t));
+        for (U32 at = 0; at < length; at += page_bytes) {
+            assert_true_always(ref != 0, "the overflow pages are shorter than the entry");
+            const Node* node = co_await read_node(t, ref);
+            os::memory_copy(out + at, node_data(node), min(page_bytes, length - at));
+            ref = node->next;
+        }
+    }
+
+    template<BTree BT>
+    coroutine::Task<NodeRef> copy_overflow(BT& t, NodeRef ref, U16 length) {
+        UniquePtr<U8> bytes{os::allocate(length), length};
+        co_await read_overflow(t, ref, bytes.ptr, length);
+        co_return co_await write_overflow(t, {bytes.ptr, length});
+    }
+
+    template<BTree BT>
+    coroutine::Task<void> free_overflow(BT& t, NodeRef ref) {
+        while (ref != 0) {
+            NodeRef next = (co_await read_node(t, ref))->next;
+            co_await delete_node(t, ref);
+            ref = next;
+        }
+    }
+
+    // frees the overflow pages of an entry
+    // @note `cell` may point into a node, which stays in place while it is written
+    template<BTree BT>
+    coroutine::Task<void> free_cell(BT& t, auto page, Cell cell) {
+        if (has_overflow_key(page, cell)) {
+            co_await free_overflow(t, os::memory_cast<NodeRef>(cell.key));
+        }
+        if (has_overflow_value(page, cell)) {
+            co_await free_overflow(t, os::memory_cast<NodeRef>(cell.value));
+        }
+    }
+
+    // ========================================================================
+    // search
+    // ========================================================================
+    // Finishes a search that stopped at a key in overflow pages.
+    // @note reading them may evict the node, so it is read again each time
+    template<BinarySearchPolicy Policy, BTree BT>
+    coroutine::Task<CountType> search_overflow(BT& t, NodeRef ref, bool is_leaf, BTreeKeyType<BT> key, SearchRange r) {
         auto kp = key_policy(t);
-        internal_insert_entry(parent, ns, kp, idx, key_bytes, child_ref);
-        NodeRef prev_ref = internal_children(parent, ns, kp)[idx];
-        Node*   prev     = co_await update_node(t, prev_ref);
-        child->next      = prev->next;
-        child->prev      = prev_ref;
-        prev->next       = child_ref;
+        auto vp = value_policy(t);
+        U32  ns = node_size(t);
 
-        if (child->next != 0) {
-            (co_await update_node(t, child->next))->prev = child_ref;
+        UniquePtr<U8> bytes{os::allocate(NumericLimits<U16>::max()), NumericLimits<U16>::max()};
+        while (r.lo < r.hi) {
+            CountType mid  = middle(r);
+            Cell      cell = with_page(co_await read_node(t, ref), ns, kp, vp, is_leaf, [&](auto page) { return cell_at(page, mid); });
+            co_await read_overflow(t, os::memory_cast<NodeRef>(cell.key), bytes.ptr, cell.key_length);
+            narrow<Policy>(r, mid, compare_key(kp, read_key(kp, bytes.ptr, cell.key_length), key));
+            with_page(co_await read_node(t, ref), ns, kp, vp, is_leaf, [&](auto page) { search_page<Policy>(page, kp, key, r); });
         }
+        co_return r.lo;
     }
 
-    template<BTree BT, KeyPolicy KP, ValuePolicy VP>
-    coroutine::Task<void> split_child(BT& t, U32 ns, KP kp, VP vp, Node* parent, CountType child_idx, bool is_child_leaf) {
-        ZoneScopedN("btree::split");
-
-        NodeRef   left_ref  = internal_children(parent, ns, kp)[child_idx];
-        Node*     left      = co_await update_node(t, left_ref);
-        CountType pre_count = left->key_count;
-
-        NodeRef right_ref;
-        if (is_child_leaf) {
-            right_ref = co_await create_leaf(t);
-        } else {
-            right_ref = co_await create_internal(t);
-        }
-        Node* right = co_await update_node(t, right_ref);
-
-        TArrayView<const U8, U16> sep_key_bytes;
-        if (is_child_leaf) {
-            CountType m   = split_index_leaf(left, ns, kp, vp);
-            sep_key_bytes = leaf_get_key_bytes(left, ns, kp, vp, m);
-            leaf_copy_suffix(left, right, ns, kp, vp, m);
-            left->key_count = m;
-            assert_true(left->key_count >= 1, "split_child: leaf left half has 0 keys after split");
-            assert_true(right->key_count >= 1, "split_child: leaf right half has 0 keys after split");
-            assert_true(static_cast<CountType>(left->key_count + right->key_count) == pre_count, "split_child: leaf split must preserve the total key count");
-        } else {
-            CountType m = split_index_internal(left, ns, kp);
-            assert_true(m >= 2, "split_child: split_index_internal returned < 2, would leave internal left half empty");
-            assert_true(m < left->key_count, "split_child: split_index_internal returned left->key_count, would leave right half empty");
-            sep_key_bytes = internal_get_key_bytes(left, ns, kp, static_cast<CountType>(m - 1));
-            internal_copy_suffix(left, right, ns, kp, m);
-            left->key_count = static_cast<CountType>(m - 1);
-            assert_true(left->key_count >= 1, "split_child: internal left half has 0 keys after split");
-            assert_true(right->key_count >= 1, "split_child: internal right half has 0 keys after copy");
-            assert_true(static_cast<CountType>(left->key_count + right->key_count + 1) == pre_count, "split_child: internal split must preserve the total key count (separator extracted)");
-        }
-
-        if (is_child_leaf) {
-            assert_sorted_leaf(left, ns, kp, vp);
-            assert_sorted_leaf(right, ns, kp, vp);
-        } else {
-            assert_sorted_internal(left, ns, kp);
-            assert_sorted_internal(right, ns, kp);
-        }
-
-        co_await insert_child_to_right(t, ns, parent, child_idx, sep_key_bytes, right_ref, right);
+    template<BTree BT>
+    coroutine::Task<bool> equals_overflow(BT& t, NodeRef key_ref, U16 key_length, BTreeKeyType<BT> key) {
+        auto          kp = key_policy(t);
+        UniquePtr<U8> bytes{os::allocate(key_length), key_length};
+        co_await read_overflow(t, key_ref, bytes.ptr, key_length);
+        co_return compare_key(kp, read_key(kp, bytes.ptr, key_length), key) == Ordering::Equal;
     }
 
-    template<BTree BT, KeyPolicy KP, ValuePolicy VP>
-    coroutine::Task<bool> insert_recursive(BT& t, const Header& h, U32 ns, KP kp, VP vp, NodeRef n_ref, CountType depth, BTreeKeyType<BT> key, TArrayView<const U8, U16> value) {
-        assert_true(depth <= h.depth, "insert_recursive: depth must not exceed tree depth");
+    struct PathItem {
+        NodeRef   node;
+        CountType child_idx;
+    };
 
-        if (depth == h.depth) {
-            Node*     n      = co_await update_node(t, n_ref);
-            CountType idx    = leaf_bsearch_geq(n, ns, kp, vp, key);
-            bool      is_new = leaf_upsert(n, ns, kp, vp, idx, key, value);
-            assert_sorted_leaf(n, ns, kp, vp);
-            if (is_new) {
-                auto& hw = *(co_await update_header(t));
-                hw.size++;
-                hw.max_key_bytes = max(hw.max_key_bytes, stored_key_size(kp, key));
+    // the internal nodes from the root down to a node, and the child taken in each
+    struct Path {
+        static constexpr U64 MAX_DEPTH = 64;
+
+        PathItem items[MAX_DEPTH];
+        U64      length = 0;
+    };
+
+    inline void push(Path& path, PathItem item) {
+        assert_true_always(path.length < Path::MAX_DEPTH, "the tree is too deep");
+        path.items[path.length++] = item;
+    }
+    inline PathItem pop(Path& path) noexcept {
+        return path.items[--path.length];
+    }
+
+    // the leaf for `key`; fills `path` when there is one
+    template<BinarySearchPolicy Policy, BTree BT>
+    coroutine::Task<NodeRef> find_leaf(BT& t, BTreeKeyType<BT> key, Path* path = nullptr) {
+        auto   kp  = key_policy(t);
+        auto   vp  = value_policy(t);
+        U32    ns  = node_size(t);
+        Header h   = *(co_await read_header(t));
+        auto   ref = h.root;
+        for (U64 depth = 0; depth < h.depth; depth++) {
+            const Node* node = co_await read_node(t, ref);
+            assert_true(node->key_count >= 1, "an internal node has no keys");
+            SearchRange r{.lo = 0, .hi = node->key_count};
+            search_page<Policy>(internal_page(node, ns, kp, vp), kp, key, r);
+            if (r.lo < r.hi) {
+                r.lo = co_await search_overflow<Policy>(t, ref, false, key, r);
+                node = co_await read_node(t, ref);
             }
-            co_return is_new;
+            if (path != nullptr) {
+                push(*path, {.node = ref, .child_idx = r.lo});
+            }
+            ref = internal_child(node, ns, kp, vp, r.lo);
         }
+        co_return ref;
+    }
 
-        bool is_child_leaf = (depth + 1 == h.depth);
-        U16  key_bytes     = stored_key_size(kp, key);
-        U16  val_bytes     = static_cast<U16>(value.length);
+    // the position of the first key in the leaf that is not before `key`, or is after it
+    template<BinarySearchPolicy Policy, BTree BT>
+    coroutine::Task<CountType> find_in_leaf(BT& t, NodeRef ref, BTreeKeyType<BT> key) {
+        auto        kp   = key_policy(t);
+        const Node* node = co_await read_node(t, ref);
+        SearchRange r{.lo = 0, .hi = node->key_count};
+        search_page<Policy>(leaf_page(node, node_size(t), kp, value_policy(t)), kp, key, r);
+        co_return r.lo == r.hi ? r.lo : co_await search_overflow<Policy>(t, ref, true, key, r);
+    }
 
-        NodeRef child_ref;
-        {
-            const Node* n         = co_await read_node(t, n_ref);
-            CountType   child_idx = internal_bsearch_gt(n, ns, kp, key);
-            child_ref             = internal_children(n, ns, kp)[child_idx];
-            const Node* child     = co_await read_node(t, child_ref);
+    template<BTree BT>
+    coroutine::Task<bool> is_key_at(BT& t, NodeRef ref, CountType idx, BTreeKeyType<BT> key) {
+        auto        kp   = key_policy(t);
+        const Node* node = co_await read_node(t, ref);
+        if (idx >= node->key_count) {
+            co_return false;
+        }
+        auto page = leaf_page(node, node_size(t), kp, value_policy(t));
+        Cell cell = cell_at(page, idx);
+        if (has_overflow_key(page, cell)) {
+            co_return co_await equals_overflow(t, os::memory_cast<NodeRef>(cell.key), cell.key_length, key);
+        }
+        co_return compare_key(kp, read_key(kp, cell.key, cell.key_length), key) == Ordering::Equal;
+    }
 
-            bool child_full = is_child_leaf
-                                ? is_leaf_full(child, ns, kp, vp, key_bytes, val_bytes)
-                                : is_internal_full(child, ns, kp, max(h.max_key_bytes, key_bytes));
+    struct Position {
+        NodeRef   leaf;
+        CountType idx;
+        bool      found;
+    };
 
-            if (child_full) {
-                co_await split_child(t, ns, kp, vp, co_await update_node(t, n_ref), child_idx, is_child_leaf);
-                // Re-read parent to find correct child after split
-                const Node* n2       = co_await read_node(t, n_ref);
-                auto        sep      = internal_get_key(n2, ns, kp, child_idx);
-                bool        go_right = compare_key(kp, key, sep) != Ordering::Less;
-                if (go_right) {
-                    child_idx = static_cast<CountType>(child_idx + 1);
+    template<BTree BT>
+    coroutine::Task<Position> find_key(BT& t, BTreeKeyType<BT> key, Path* path = nullptr) {
+        constexpr auto policy = BinarySearchPolicy::GreaterEqual;
+
+        auto        kp   = key_policy(t);
+        NodeRef     leaf = co_await find_leaf<BinarySearchPolicy::Greater>(t, key, path);
+        auto        page = leaf_page(co_await read_node(t, leaf), node_size(t), kp, value_policy(t));
+        SearchRange r{.lo = 0, .hi = page.count};
+        search_page<policy>(page, kp, key, r);
+        if (r.lo < r.hi) {
+            r.lo = co_await search_overflow<policy>(t, leaf, true, key, r);
+            co_return Position{.leaf = leaf, .idx = r.lo, .found = co_await is_key_at(t, leaf, r.lo, key)};
+        }
+        if (r.lo == page.count) {
+            co_return Position{.leaf = leaf, .idx = r.lo, .found = false};
+        }
+        Cell cell  = cell_at(page, r.lo);
+        bool found = has_overflow_key(page, cell)
+                       ? co_await equals_overflow(t, os::memory_cast<NodeRef>(cell.key), cell.key_length, key)
+                       : compare_key(kp, read_key(kp, cell.key, cell.key_length), key) == Ordering::Equal;
+        co_return Position{.leaf = leaf, .idx = r.lo, .found = found};
+    }
+
+    template<BTree BT>
+    coroutine::Task<bool> find_impl(BT& t, BTreeKeyType<BT> key, U8* out_value, U16 max_size, U16* out_size) {
+        ZoneScopedN("btree::find");
+        Position at = co_await find_key(t, key);
+        if (!at.found) {
+            co_return false;
+        }
+        auto page = leaf_page(co_await read_node(t, at.leaf), node_size(t), key_policy(t), value_policy(t));
+        Cell cell = cell_at(page, at.idx);
+        U16  size = min(cell.value_length, max_size);
+        if (out_size) {
+            *out_size = cell.value_length;
+        }
+        if (has_overflow_value(page, cell)) {
+            co_await read_overflow(t, os::memory_cast<NodeRef>(cell.value), out_value, size);
+        } else {
+            os::memory_copy(out_value, cell.value, size);
+        }
+        co_return true;
+    }
+
+    // @note compiled out unless PLEXDB_DEBUG, and skips keys in overflow pages
+    template<KeyPolicy KP, ValuePolicy VP>
+    void assert_sorted(const Node* node, U32 ns, KP kp, VP vp, bool is_leaf) {
+        if constexpr (k_debug) {
+            with_page(node, ns, kp, vp, is_leaf, [&](auto page) {
+                for (CountType i = 1; i < page.count; i++) {
+                    Cell a = cell_at(page, static_cast<CountType>(i - 1));
+                    Cell b = cell_at(page, i);
+                    if (has_overflow_key(page, a) || has_overflow_key(page, b)) {
+                        continue;
+                    }
+                    Ordering ordering = compare_key(kp, read_key(kp, a.key, a.key_length), read_key(kp, b.key, b.key_length));
+                    assert_true(ordering == Ordering::Less, "the keys of a node must be strictly increasing");
                 }
-                child_ref = internal_children(n2, ns, kp)[child_idx];
-            }
+            });
         }
-
-        co_return co_await insert_recursive(t, h, ns, kp, vp, child_ref, static_cast<CountType>(depth + 1), key, value);
     }
 
+    // ========================================================================
+    // insert
+    // ========================================================================
+    // the stored bytes of a key that moves between nodes
+    struct OwnedKey {
+        UniquePtr<U8> bytes{};
+        U16           length = 0;
+    };
+
+    OwnedKey copy_key(const auto& page, const Cell& cell) {
+        U32      size = has_overflow_key(page, cell) ? U32(sizeof(NodeRef)) : U32(cell.key_length);
+        OwnedKey key{
+            .bytes  = UniquePtr<U8>{os::allocate(max(size, 1u)), max(size, 1u)},
+            .length = cell.key_length
+        };
+        os::memory_copy(key.bytes.ptr, cell.key, size);
+        return key;
+    }
+
+    inline Cell internal_cell(const OwnedKey& key, const NodeRef& child) noexcept {
+        return {.key_length = key.length, .value_length = sizeof(NodeRef), .key = key.bytes.ptr, .value = reinterpret_cast<const U8*>(&child)};
+    }
+
+    // the separator left of a leaf: a copy of its first key, with its own overflow pages
+    template<BTree BT>
+    coroutine::Task<OwnedKey> make_separator(BT& t, const Node* leaf) {
+        auto     page = leaf_page(leaf, node_size(t), key_policy(t), value_policy(t));
+        Cell     cell = cell_at(page, 0);
+        OwnedKey key  = copy_key(page, cell);
+        if (has_overflow_key(page, cell)) {
+            NodeRef copy = co_await copy_overflow(t, os::memory_cast<NodeRef>(cell.key), cell.key_length);
+            os::memory_copy(key.bytes.ptr, &copy, sizeof(copy));
+        }
+        co_return move(key);
+    }
+
+    template<BTree BT>
+    coroutine::Task<void> link_right_sibling(BT& t, NodeRef left_ref, Node* left, NodeRef right_ref, Node* right) {
+        right->prev = left_ref;
+        right->next = left->next;
+        left->next  = right_ref;
+        if (right->next != 0) {
+            (co_await update_node(t, right->next))->prev = right_ref;
+        }
+    }
+
+    // Inserts an entry into the node `ref`, which `path` leads to. A node without room is split, and
+    // the separator of its halves is inserted into its parent in turn.
+    template<BTree BT>
+    coroutine::Task<void> insert_cell(BT& t, Path& path, NodeRef ref, CountType idx, Cell cell, bool is_leaf) {
+        auto kp = key_policy(t);
+        auto vp = value_policy(t);
+        U32  ns = node_size(t);
+
+        OwnedKey separator;
+        NodeRef  right_ref = 0;
+        while (true) {
+            Node* node     = co_await update_node(t, ref);
+            bool  inserted = with_page(node, ns, kp, vp, is_leaf, [&](auto page) {
+                if (!has_room(page, cell)) {
+                    return false;
+                }
+                insert(page, idx, cell);
+                return true;
+            });
+            if (inserted) {
+                assert_sorted(node, ns, kp, vp, is_leaf);
+                co_return;
+            }
+
+            ZoneScopedN("btree::split");
+            NodeRef  new_ref = is_leaf ? co_await create_leaf(t) : co_await create_internal(t);
+            Node*    right   = co_await update_node(t, new_ref);
+            OwnedKey new_separator;
+            co_await link_right_sibling(t, ref, node, new_ref, right);
+            if (is_leaf) {
+                auto      page       = leaf_page(node, ns, kp, vp);
+                auto      right_page = leaf_page(right, ns, kp, vp);
+                CountType left_count = max(min(balanced_split(page), static_cast<CountType>(page.count - 1)), CountType(1));
+                append_suffix(right_page, page, left_count);
+                truncate(page, left_count);
+                new_separator = co_await make_separator(t, right);
+                if (idx <= left_count) {
+                    insert(page, idx, cell);
+                } else {
+                    insert(right_page, static_cast<CountType>(idx - left_count), cell);
+                }
+            } else {
+                // @note the key before the right half moves up, so each half keeps one only when
+                // 2 <= first_right < count
+                auto      page               = internal_page(node, ns, kp, vp);
+                auto      right_page         = internal_page(right, ns, kp, vp);
+                CountType first_right        = min(max(balanced_split(page), CountType(2)), static_cast<CountType>(page.count - 1));
+                CountType left_count         = static_cast<CountType>(first_right - 1);
+                *first_child_ptr(right_page) = child_at(page, first_right);
+                append_suffix(right_page, page, first_right);
+                new_separator = copy_key(page, cell_at(page, left_count));
+                truncate(page, left_count);
+                if (idx <= left_count) {
+                    insert(page, idx, cell);
+                } else {
+                    insert(right_page, static_cast<CountType>(idx - first_right), cell);
+                }
+            }
+            assert_true_always(node->key_count >= 1 && right->key_count >= 1, "a split must leave keys in both halves");
+            assert_sorted(node, ns, kp, vp, is_leaf);
+            assert_sorted(right, ns, kp, vp, is_leaf);
+
+            // @note `cell` points into the previous separator until here
+            separator = move(new_separator);
+            right_ref = new_ref;
+            cell      = internal_cell(separator, right_ref);
+            is_leaf   = false;
+            if (path.length == 0) {
+                NodeRef root_ref  = co_await create_internal(t);
+                auto    root_page = internal_page(co_await update_node(t, root_ref), ns, kp, vp);
+
+                *first_child_ptr(root_page) = ref;
+                insert(root_page, 0, cell);
+                Header& h = *(co_await update_header(t));
+                h.root    = root_ref;
+                h.depth++;
+                co_return;
+            }
+            PathItem parent = pop(path);
+            ref             = parent.node;
+            idx             = parent.child_idx;
+        }
+    }
+
+    // replaces a value with one of the same length
+    template<BTree BT>
+    coroutine::Task<void> overwrite_value(BT& t, NodeRef leaf, CountType idx, TArrayView<const U8, U16> value) {
+        auto vp   = value_policy(t);
+        auto page = leaf_page(co_await update_node(t, leaf), node_size(t), key_policy(t), vp);
+        Cell cell = cell_at(page, idx);
+        assert_true_always(cell.value_length == stored_value_size(vp, value), "the value does not have the length of the one it replaces");
+        if (has_overflow_value(page, cell)) {
+            co_await update_overflow(t, os::memory_cast<NodeRef>(cell.value), value);
+        } else {
+            write_value(vp, const_cast<U8*>(cell.value), value);
+        }
+    }
+
+    // false when the key was present, and only its value changed
     template<BTree BT>
     coroutine::Task<bool> insert_impl(BT& t, BTreeKeyType<BT> key, TArrayView<const U8, U16> value) {
         ZoneScopedN("btree::insert");
-        auto kp = key_policy(t);
-        auto vp = value_policy(t);
+        using KP = BTreeKP<BT>;
+        auto kp  = key_policy(t);
+        auto vp  = value_policy(t);
+        U32  ns  = node_size(t);
+        assert_true_always(is_node_size_valid(ns, kp, vp), "the nodes do not suit the entries");
+        U16 key_length   = stored_key_size(kp, key);
+        U16 value_length = stored_value_size(vp, value);
 
-        U32 ns        = node_size(t);
-        U16 key_bytes = stored_key_size(kp, key);
-        U16 val_bytes = static_cast<U16>(value.length);
-
-        {
-            const auto& h0           = *(co_await read_header(t));
-            bool        is_root_leaf = h0.depth == 0;
-            const Node* root         = co_await read_node(t, h0.root);
-            bool        root_full    = is_root_leaf
-                                         ? is_leaf_full(root, ns, kp, vp, key_bytes, val_bytes)
-                                         : is_internal_full(root, ns, kp, max(h0.max_key_bytes, key_bytes));
-            if (root_full) {
-                NodeRef new_root_ref                   = co_await create_internal(t);
-                Node*   new_root                       = co_await update_node(t, new_root_ref);
-                internal_children(new_root, ns, kp)[0] = h0.root;
-                co_await split_child(t, ns, kp, vp, new_root, 0, is_root_leaf);
-                auto& hw = *(co_await update_header(t));
-                hw.root  = new_root_ref;
-                hw.depth++;
+        Path     path;
+        Position at = co_await find_key(t, key, &path);
+        if (at.found) {
+            auto page = leaf_page(co_await update_node(t, at.leaf), ns, kp, vp);
+            Cell cell = cell_at(page, at.idx);
+            if (cell.value_length == value_length) {
+                co_await overwrite_value(t, at.leaf, at.idx, value);
+                co_return false;
             }
-        }
-        // @note re-read header after potential root split so insert_recursive uses the updated root/depth
-        const auto& h = *(co_await read_header(t));
-        co_return co_await insert_recursive(t, h, ns, kp, vp, h.root, 0, key, value);
-    }
-
-    template<bool Mutable>
-    struct Search {
-        Conditional<Mutable, Node*, const Node*> leaf         = nullptr;
-        CountType                                idx          = 0;
-        Conditional<Mutable, U8*, const U8*>     value        = nullptr;
-        U16                                      value_length = 0;
-        [[nodiscard]] constexpr explicit         operator bool() const noexcept {
-            return leaf != nullptr;
-        }
-    };
-
-    template<bool Mutable, BTree BT>
-    coroutine::Task<Search<Mutable>> search_impl(BT& t, BTreeKeyType<BT> key) {
-        ZoneScopedN("btree::search");
-        auto kp = key_policy(t);
-        auto vp = value_policy(t);
-
-        const auto& h  = *(co_await read_header(t));
-        U32         ns = node_size(t);
-
-        NodeRef n_ref = h.root;
-        for (CountType depth = 0; depth < h.depth; depth++) {
-            const Node* n   = co_await read_node(t, n_ref);
-            CountType   idx = internal_bsearch_gt(n, ns, kp, key);
-            n_ref           = internal_children(n, ns, kp)[idx];
+            co_await free_cell(t, page, cell);
+            remove(page, at.idx);
         }
 
-        if constexpr (Mutable) {
-            Node*     n   = co_await update_node(t, n_ref);
-            CountType idx = leaf_bsearch_geq(n, ns, kp, vp, key);
-            if (leaf_key_eq(n, ns, kp, vp, idx, key)) {
-                auto v = leaf_value_mut(n, ns, kp, vp, idx);
-                co_return Search<true>{n, idx, v.ptr, v.length};
-            }
-            co_return Search<true>{};
+        UniquePtr<U8> padded{};
+        if (value.length != value_length) {
+            padded = UniquePtr<U8>{os::allocate(value_length), value_length};
+            write_value(vp, padded.ptr, value);
+            value = {padded.ptr, value_length};
+        }
+        Cell cell{.key_length = key_length, .value_length = value_length, .key = nullptr, .value = value.ptr};
+        if constexpr (KP::is_fixed_size) {
+            cell.key = reinterpret_cast<const U8*>(&key);
         } else {
-            const Node* n   = co_await read_node(t, n_ref);
-            CountType   idx = leaf_bsearch_geq(n, ns, kp, vp, key);
-            if (leaf_key_eq(n, ns, kp, vp, idx, key)) {
-                auto v = leaf_value_const(n, ns, kp, vp, idx);
-                co_return Search<false>{n, idx, v.ptr, v.length};
-            }
-            co_return Search<false>{};
+            cell.key = key.ptr;
         }
+        NodeRef key_ref   = 0;
+        NodeRef value_ref = 0;
+        if constexpr (!KP::is_fixed_size || !BTreeVP<BT>::is_fixed_size) {
+            CellLimits limits = cell_limits(ns, kp, vp);
+            if (key_length > limits.key) {
+                key_ref  = co_await write_overflow(t, {cell.key, key_length});
+                cell.key = reinterpret_cast<const U8*>(&key_ref);
+            }
+            if (value_length > limits.value) {
+                value_ref  = co_await write_overflow(t, value);
+                cell.value = reinterpret_cast<const U8*>(&value_ref);
+            }
+        }
+        co_await insert_cell(t, path, at.leaf, at.idx, cell, true);
+        if (!at.found) {
+            (co_await update_header(t))->size++;
+        }
+        co_return !at.found;
     }
 
-    // Delete
-    struct RemoveStackItem {
-        NodeRef   node;
-        CountType idx;
-    };
+    template<BTree BT>
+    coroutine::Task<bool> update_impl(BT& t, BTreeKeyType<BT> key, TArrayView<const U8, U16> value) {
+        ZoneScopedN("btree::update");
+        Position at = co_await find_key(t, key);
+        if (at.found) {
+            co_await overwrite_value(t, at.leaf, at.idx, value);
+        }
+        co_return at.found;
+    }
+
+    // ========================================================================
+    // remove
+    // ========================================================================
+    // Moves one entry between two siblings, from `left` to `right` or back. The separator changes
+    // and may be longer, so its node, which `path` leads to, can split.
+    template<BTree BT>
+    coroutine::Task<void> move_between_siblings(
+        BT& t, Path& path, NodeRef parent_ref, CountType separator_idx, NodeRef left_ref, NodeRef right_ref, bool from_left, bool is_leaf
+    ) {
+        auto  kp          = key_policy(t);
+        auto  vp          = value_policy(t);
+        U32   ns          = node_size(t);
+        Node* left        = co_await update_node(t, left_ref);
+        Node* right       = co_await update_node(t, right_ref);
+        auto  parent_page = internal_page(co_await update_node(t, parent_ref), ns, kp, vp);
+
+        OwnedKey separator;
+        if (is_leaf) {
+            auto left_page  = leaf_page(left, ns, kp, vp);
+            auto right_page = leaf_page(right, ns, kp, vp);
+            if (from_left) {
+                CountType last = static_cast<CountType>(left_page.count - 1);
+                insert(right_page, 0, cell_at(left_page, last));
+                remove(left_page, last);
+            } else {
+                insert(left_page, left_page.count, cell_at(right_page, 0));
+                remove(right_page, 0);
+            }
+            separator          = co_await make_separator(t, right);
+            Cell old_separator = cell_at(parent_page, separator_idx);
+            if (has_overflow_key(parent_page, old_separator)) {
+                co_await free_overflow(t, os::memory_cast<NodeRef>(old_separator.key));
+            }
+        } else {
+            auto     left_page  = internal_page(left, ns, kp, vp);
+            auto     right_page = internal_page(right, ns, kp, vp);
+            OwnedKey lowered    = copy_key(parent_page, cell_at(parent_page, separator_idx));
+            NodeRef  child      = child_at(right_page, 0);
+            if (from_left) {
+                CountType last = static_cast<CountType>(left_page.count - 1);
+                separator      = copy_key(left_page, cell_at(left_page, last));
+                insert(right_page, 0, internal_cell(lowered, child));
+                *first_child_ptr(right_page) = child_at(left_page, left_page.count);
+                remove(left_page, last);
+            } else {
+                separator = copy_key(right_page, cell_at(right_page, 0));
+                insert(left_page, left_page.count, internal_cell(lowered, child));
+                *first_child_ptr(right_page) = child_at(right_page, 1);
+                remove(right_page, 0);
+            }
+        }
+        assert_sorted(left, ns, kp, vp, is_leaf);
+        assert_sorted(right, ns, kp, vp, is_leaf);
+
+        remove(parent_page, separator_idx);
+        co_await insert_cell(t, path, parent_ref, separator_idx, internal_cell(separator, right_ref), false);
+    }
+
+    // Moves the entries of `right` to `left` and deletes it. False when they do not fit.
+    template<BTree BT>
+    coroutine::Task<bool> merge_siblings(BT& t, NodeRef parent_ref, CountType separator_idx, NodeRef left_ref, NodeRef right_ref, bool is_leaf) {
+        auto  kp          = key_policy(t);
+        auto  vp          = value_policy(t);
+        U32   ns          = node_size(t);
+        Node* left        = co_await update_node(t, left_ref);
+        Node* right       = co_await update_node(t, right_ref);
+        auto  parent_page = internal_page(co_await update_node(t, parent_ref), ns, kp, vp);
+        Cell  separator   = cell_at(parent_page, separator_idx);
+        bool  merged      = with_page(left, ns, kp, vp, is_leaf, [&](auto left_page) {
+            return used_bytes(left_page) + with_page(right, ns, kp, vp, is_leaf, [](auto page) { return used_bytes(page); })
+                     + (is_leaf ? 0 : cell_bytes(parent_page, separator))
+                <= capacity_bytes(left_page);
+        });
+        if (!merged) {
+            co_return false;
+        }
+
+        if (is_leaf) {
+            append_suffix(leaf_page(left, ns, kp, vp), leaf_page(right, ns, kp, vp), 0);
+            if (has_overflow_key(parent_page, separator)) {
+                co_await free_overflow(t, os::memory_cast<NodeRef>(separator.key));
+            }
+        } else {
+            auto    left_page  = internal_page(left, ns, kp, vp);
+            auto    right_page = internal_page(right, ns, kp, vp);
+            NodeRef child      = child_at(right_page, 0);
+            separator.value    = reinterpret_cast<const U8*>(&child);
+            insert(left_page, left_page.count, separator);
+            append_suffix(left_page, right_page, 0);
+        }
+        assert_sorted(left, ns, kp, vp, is_leaf);
+
+        left->next = right->next;
+        if (left->next != 0) {
+            (co_await update_node(t, left->next))->prev = left_ref;
+        }
+        remove(parent_page, separator_idx);
+        co_await delete_node(t, right_ref);
+        co_return true;
+    }
+
+    // Refills the node `ref`, which `path` leads to, from a sibling or merges it with one. A merge
+    // takes an entry from the parent, which is refilled in turn.
+    // @note a node stays underfull when a sibling has nothing to spare and the two do not fit in one,
+    // which needs a long separator and never leaves a node empty
+    template<BTree BT>
+    coroutine::Task<void> rebalance(BT& t, Path& path, NodeRef ref) {
+        auto kp = key_policy(t);
+        auto vp = value_policy(t);
+        U32  ns = node_size(t);
+
+        auto is_node_underfull = [&](const Node* node, bool is_leaf) {
+            return node->key_count == 0 || with_page(node, ns, kp, vp, is_leaf, [](auto page) { return is_underfull(page); });
+        };
+        bool is_leaf = true;
+        while (true) {
+            const Node* node = co_await read_node(t, ref);
+            if (!is_node_underfull(node, is_leaf)) {
+                co_return;
+            }
+            if (path.length == 0) {
+                if (!is_leaf && node->key_count == 0) {
+                    NodeRef child = internal_child(node, ns, kp, vp, 0);
+                    Header& h     = *(co_await update_header(t));
+                    h.root        = child;
+                    h.depth--;
+                    co_await delete_node(t, ref);
+                }
+                co_return;
+            }
+
+            PathItem  parent_item = pop(path);
+            NodeRef   parent_ref  = parent_item.node;
+            CountType idx         = parent_item.child_idx;
+            auto      parent_page = internal_page(co_await read_node(t, parent_ref), ns, kp, vp);
+            NodeRef   left_ref    = idx > 0 ? child_at(parent_page, static_cast<CountType>(idx - 1)) : 0;
+            NodeRef   right_ref   = idx < parent_page.count ? child_at(parent_page, static_cast<CountType>(idx + 1)) : 0;
+            CountType left_sep    = static_cast<CountType>(idx - 1);
+            assert_true_always(left_ref != 0 || right_ref != 0, "a node must have a sibling");
+
+            // @note one large entry can fill half a node, and must not be taken
+            const NodeRef siblings[] = {left_ref, right_ref};
+            for (NodeRef sibling_ref : siblings) {
+                if (sibling_ref == 0) {
+                    continue;
+                }
+                const Node* sibling = co_await read_node(t, sibling_ref);
+                if (sibling->key_count < 2 || is_node_underfull(sibling, is_leaf)) {
+                    continue;
+                }
+                if (sibling_ref == left_ref) {
+                    co_await move_between_siblings(t, path, parent_ref, left_sep, left_ref, ref, true, is_leaf);
+                } else {
+                    co_await move_between_siblings(t, path, parent_ref, idx, ref, right_ref, false, is_leaf);
+                }
+                co_return;
+            }
+
+            bool merged = left_ref != 0 && co_await merge_siblings(t, parent_ref, left_sep, left_ref, ref, is_leaf);
+            merged      = merged || (right_ref != 0 && co_await merge_siblings(t, parent_ref, idx, ref, right_ref, is_leaf));
+            if (!merged) {
+                assert_true_always(node->key_count > 0, "an empty node was not refilled");
+                co_return;
+            }
+            ref     = parent_ref;
+            is_leaf = false;
+        }
+    }
 
     template<BTree BT>
     coroutine::Task<bool> remove_impl(BT& t, BTreeKeyType<BT> key) {
         ZoneScopedN("btree::remove");
-        auto kp = key_policy(t);
-        auto vp = value_policy(t);
-
-        const auto& h  = *(co_await read_header(t));
-        U32         ns = node_size(t);
-
-        Stack<RemoveStackItem> stack{};
-        Arena                  stack_arena{sizeof(decltype(stack)::Node) * h.depth};
-        NodeRef                node_ref = h.root;
-        for (CountType depth = 0; depth < h.depth; depth++) {
-            const Node* node = co_await read_node(t, node_ref);
-            assert_true(node->key_count >= 1, "remove_impl: internal node has key_count=0 — btree is corrupt");
-            CountType idx = internal_bsearch_gt(node, ns, kp, key);
-            push_front(stack_arena, stack, RemoveStackItem{node_ref, idx});
-            node_ref = internal_children(node, ns, kp)[idx];
+        Path     path;
+        Position at = co_await find_key(t, key, &path);
+        if (!at.found) {
+            co_return false;
         }
-
-        CountType idx;
-        {
-            const Node* node = co_await read_node(t, node_ref);
-            idx              = leaf_bsearch_geq(node, ns, kp, vp, key);
-            if (!leaf_key_eq(node, ns, kp, vp, idx, key)) {
-                co_return false;
-            }
-        }
-
-        Node* node = co_await update_node(t, node_ref);
-        leaf_remove(node, ns, kp, vp, idx);
-        assert_sorted_leaf(node, ns, kp, vp);
-
-        bool is_leaf = true;
-        while (true) {
-            bool underfull = is_leaf
-                               ? is_underfull_leaf(node, ns, kp, vp)
-                               : is_underfull_internal(node, ns, kp, h.max_key_bytes);
-            if (!underfull) {
-                break;
-            }
-
-            if (stack.length == 0) {
-                if (node->key_count != 0 || h.depth == 0) {
-                    break;
-                }
-                NodeRef new_root = internal_children(node, ns, kp)[0];
-                co_await delete_node(t, node_ref);
-                auto& hw = *(co_await update_header(t));
-                hw.root  = new_root;
-                hw.depth--;
-                hw.size--;
-                co_return true;
-            }
-
-            RemoveStackItem* item = front(stack);
-            pop_front(stack);
-            NodeRef&   parent_ref = item->node;
-            CountType& item_idx   = item->idx;
-            Node*      parent     = co_await update_node(t, parent_ref);
-
-            NodeRef left_ref = (item_idx > 0)
-                                 ? internal_children(parent, ns, kp)[item_idx - 1]
-                                 : 0;
-            Node*   left     = nullptr;
-            if (left_ref != 0) {
-                left = co_await update_node(t, left_ref);
-            }
-            // @note a single oversized varlen entry can make a node byte-wise
-            // "not underfull" with only one key; key_count >= 2 keeps a donor
-            // transfer from emptying it
-            bool left_has_spare = left && left->key_count >= 2
-                               && !(is_leaf ? is_underfull_leaf(left, ns, kp, vp) : is_underfull_internal(left, ns, kp, h.max_key_bytes));
-            if (left_has_spare) {
-                transfer_from_left(parent, left, node, item_idx, ns, kp, vp, is_leaf);
-                break;
-            }
-
-            NodeRef right_ref = (item_idx < parent->key_count)
-                                  ? internal_children(parent, ns, kp)[item_idx + 1]
-                                  : 0;
-            Node*   right     = nullptr;
-            if (right_ref != 0) {
-                right = co_await update_node(t, right_ref);
-            }
-            bool right_has_spare = right && right->key_count >= 2
-                                && !(is_leaf ? is_underfull_leaf(right, ns, kp, vp) : is_underfull_internal(right, ns, kp, h.max_key_bytes));
-            if (right_has_spare) {
-                transfer_from_right(parent, right, node, item_idx, ns, kp, vp, is_leaf);
-                break;
-            }
-
-            assert_true(left || right, "node must have at least one sibling.");
-
-            if (left) {
-                co_await merge(t, left_ref, left, node, parent, static_cast<CountType>(item_idx - 1), ns, kp, vp, is_leaf);
-                co_await delete_node(t, node_ref);
-            } else {
-                co_await merge(t, node_ref, node, right, parent, item_idx, ns, kp, vp, is_leaf);
-                co_await delete_node(t, right_ref);
-            }
-
-            node_ref = parent_ref;
-            node     = parent;
-            is_leaf  = false;
-        }
-
+        auto page = leaf_page(co_await update_node(t, at.leaf), node_size(t), key_policy(t), value_policy(t));
+        co_await free_cell(t, page, cell_at(page, at.idx));
+        remove(page, at.idx);
+        co_await rebalance(t, path, at.leaf);
         (co_await update_header(t))->size--;
         co_return true;
     }
 
     template<BTree BT>
     coroutine::Task<void> truncate_impl(BT& t) {
-        auto& h  = *(co_await update_header(t));
-        U32   ns = node_size(t);
-        auto  kp = key_policy(t);
+        auto kp = key_policy(t);
+        auto vp = value_policy(t);
+        U32  ns = node_size(t);
 
-        Node* n_root = co_await update_node(t, h.root);
-        if (h.depth > 0) {
-            NodeRef curr_ref = internal_children(n_root, ns, kp)[0];
-            for (CountType depth = 1; depth <= h.depth; depth++) {
-                const Node* curr = co_await read_node(t, curr_ref);
-                if (curr->prev == 0) {
-                    while (curr->next != 0) {
-                        NodeRef next_ref = curr->next;
-                        co_await delete_node(t, curr_ref);
-                        curr_ref = next_ref;
-                        curr     = co_await read_node(t, curr_ref);
-                    }
-                    if (depth != h.depth) {
-                        NodeRef right_most = internal_children(curr, ns, kp)[curr->key_count];
-                        co_await delete_node(t, curr_ref);
-                        curr_ref = right_most;
+        Header  old   = *(co_await read_header(t));
+        NodeRef first = old.root;
+        for (U64 depth = 0; depth <= old.depth; depth++) {
+            bool    is_leaf    = depth == old.depth;
+            NodeRef next_first = is_leaf ? 0 : internal_child(co_await read_node(t, first), ns, kp, vp, 0);
+            for (NodeRef ref = first; ref != 0;) {
+                Node* node = co_await update_node(t, ref);
+                for (CountType i = 0; i < node->key_count; i++) {
+                    if (is_leaf) {
+                        auto page = leaf_page(node, ns, kp, vp);
+                        co_await free_cell(t, page, cell_at(page, i));
                     } else {
-                        co_await delete_node(t, curr_ref);
-                    }
-                } else {
-                    assert_true(curr->next == 0, "first node in level must be left-most or right-most");
-                    while (curr->prev != 0) {
-                        NodeRef prev_ref = curr->prev;
-                        co_await delete_node(t, curr_ref);
-                        curr_ref = prev_ref;
-                        curr     = co_await read_node(t, curr_ref);
-                    }
-                    if (depth != h.depth) {
-                        NodeRef left_most = internal_children(curr, ns, kp)[0];
-                        co_await delete_node(t, curr_ref);
-                        curr_ref = left_most;
-                    } else {
-                        co_await delete_node(t, curr_ref);
+                        auto page = internal_page(node, ns, kp, vp);
+                        co_await free_cell(t, page, cell_at(page, i));
                     }
                 }
+                NodeRef next = node->next;
+                co_await delete_node(t, ref);
+                ref = next;
             }
+            first = next_first;
         }
 
-        NodeRef old_root_ref = h.root;
-        NodeRef new_root_ref = co_await create_leaf(t);
-        Node*   new_root     = co_await update_node(t, new_root_ref);
-        new_root->key_count  = 0;
-        new_root->prev       = 0;
-        new_root->next       = 0;
-
-        auto& hw         = *(co_await update_header(t));
-        hw.root          = new_root_ref;
-        hw.leaves        = new_root_ref;
-        hw.size          = 0;
-        hw.depth         = 0;
-        hw.max_key_bytes = 0;
-        co_await delete_node(t, old_root_ref);
+        NodeRef root                 = co_await create_leaf(t);
+        *(co_await update_header(t)) = Header{.depth = 0, .size = 0, .root = root, .leaves = root};
     }
 
-    // Iteration
+    // ========================================================================
+    // iteration
+    // ========================================================================
     template<BTree BT>
-    coroutine::Task<IteratorImpl<BTreeKP<BT>, BTreeVP<BT>>> begin_iterator_impl(BT& t) {
-        using Impl    = IteratorImpl<BTreeKP<BT>, BTreeVP<BT>>;
-        const auto& h = *(co_await read_header(t));
-        if (h.size == 0) {
-            co_return Impl{};
+    using IteratorOf = IteratorImpl<BTreeKP<BT>, BTreeVP<BT>>;
+
+    template<KeyPolicy KP, ValuePolicy VP>
+    void reset(IteratorImpl<KP, VP>& it) noexcept {
+        it.leaf_buf       = {};
+        it.overflow_key   = {};
+        it.overflow_value = {};
+        it.leaf           = nullptr;
+        it.ref            = 0;
+        it.idx            = 0;
+    }
+
+    template<BTree BT>
+    coroutine::Task<void> load_overflow(BT& t, IteratorOf<BT>& it) {
+        auto page = leaf_page(it.leaf, it.node_size, it.kp, it.vp);
+        Cell cell = cell_at(page, it.idx);
+        if (has_overflow_key(page, cell)) {
+            it.overflow_key = UniquePtr<U8>{os::allocate(cell.key_length), cell.key_length};
+            co_await read_overflow(t, os::memory_cast<NodeRef>(cell.key), it.overflow_key.ptr, cell.key_length);
         }
-
-        auto    kp    = key_policy(t);
-        auto    vp    = value_policy(t);
-        U32     ns    = node_size(t);
-        NodeRef n_ref = h.root;
-        for (CountType depth = 0; depth < h.depth; depth++) {
-            const Node* n = co_await read_node(t, n_ref);
-            assert_true(n->key_count > 0, "internal node must have at least one key");
-            n_ref = internal_children(n, ns, kp)[0];
+        if (has_overflow_value(page, cell)) {
+            it.overflow_value = UniquePtr<U8>{os::allocate(cell.value_length), cell.value_length};
+            co_await read_overflow(t, os::memory_cast<NodeRef>(cell.value), it.overflow_value.ptr, cell.value_length);
         }
+    }
 
-        const Node* n = co_await read_node(t, n_ref);
-        assert_true(n->key_count > 0, "leaf node must have at least one value");
+    // false when the entry is in overflow pages, which load_overflow() has to read next
+    template<KeyPolicy KP, ValuePolicy VP>
+    [[nodiscard]] bool set_position(IteratorImpl<KP, VP>& it, CountType idx) noexcept {
+        it.idx            = idx;
+        it.overflow_key   = {};
+        it.overflow_value = {};
+        auto page         = leaf_page(it.leaf, it.node_size, it.kp, it.vp);
+        Cell cell         = cell_at(page, idx);
+        return !has_overflow_key(page, cell) && !has_overflow_value(page, cell);
+    }
 
-        Impl it{};
-        it.node_size = ns;
-        it.leaf_buf  = UniquePtr<U8>{os::allocate(ns), ns};
-        os::memory_copy(it.leaf_buf.ptr, n, ns);
-        it.leaf = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
-        it.ref  = n_ref;
-        it.idx  = 0_u16;
-        it.kp   = kp;
-        it.vp   = vp;
+    template<BTree BT>
+    void copy_leaf(BT& t, IteratorOf<BT>& it, NodeRef ref, const Node* node) {
+        if (it.leaf_buf.ptr == nullptr) {
+            it.node_size = node_size(t);
+            it.leaf_buf  = UniquePtr<U8>{os::allocate(it.node_size), it.node_size};
+            it.leaf      = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
+            it.kp        = key_policy(t);
+            it.vp        = value_policy(t);
+        }
+        os::memory_copy(it.leaf_buf.ptr, node, it.node_size);
+        it.ref = ref;
+    }
+
+    // moves to the first entry of the leaf `ref`, or to the end when there is none
+    template<BTree BT>
+    coroutine::Task<void> enter_leaf_start(BT& t, IteratorOf<BT>& it, NodeRef ref) {
+        const Node* node = ref == 0 ? nullptr : co_await read_node(t, ref);
+        if (node == nullptr || node->key_count == 0) {
+            reset(it);
+            co_return;
+        }
+        copy_leaf(t, it, ref, node);
+        if (!set_position(it, 0)) {
+            co_await load_overflow(t, it);
+        }
+    }
+
+    template<BTree BT>
+    coroutine::Task<void> enter_leaf_end(BT& t, IteratorOf<BT>& it, NodeRef ref) {
+        const Node* node = ref == 0 ? nullptr : co_await read_node(t, ref);
+        if (node == nullptr || node->key_count == 0) {
+            reset(it);
+            co_return;
+        }
+        copy_leaf(t, it, ref, node);
+        if (!set_position(it, static_cast<CountType>(it.leaf->key_count - 1))) {
+            co_await load_overflow(t, it);
+        }
+    }
+
+    // Opens no transaction: one must be active when the tree is paged.
+    template<BTree BT>
+    coroutine::Task<void> next_iterator_inplace(BT& t, IteratorOf<BT>& it) {
+        assert_true(it.leaf != nullptr, "cannot advance past end");
+        if (it.idx + 1 < it.leaf->key_count) {
+            if (!set_position(it, static_cast<CountType>(it.idx + 1))) {
+                co_await load_overflow(t, it);
+            }
+        } else {
+            co_await enter_leaf_start(t, it, it.leaf->next);
+        }
+    }
+
+    // moves one entry back, and from the first one to the end
+    template<BTree BT>
+    coroutine::Task<void> prev_iterator_inplace(BT& t, IteratorOf<BT>& it) {
+        assert_true(it.leaf != nullptr, "cannot advance past end");
+        if (it.idx > 0) {
+            if (!set_position(it, static_cast<CountType>(it.idx - 1))) {
+                co_await load_overflow(t, it);
+            }
+        } else {
+            co_await enter_leaf_end(t, it, it.leaf->prev);
+        }
+    }
+
+    // the first or the last leaf
+    template<BTree BT>
+    coroutine::Task<NodeRef> find_edge_leaf(BT& t, bool last) {
+        Header  h   = *(co_await read_header(t));
+        NodeRef ref = h.root;
+        for (U64 depth = 0; depth < h.depth; depth++) {
+            auto page = internal_page(co_await read_node(t, ref), node_size(t), key_policy(t), value_policy(t));
+            ref       = child_at(page, last ? page.count : CountType(0));
+        }
+        co_return ref;
+    }
+
+    template<BTree BT>
+    coroutine::Task<IteratorOf<BT>> begin_iterator_impl(BT& t) {
+        IteratorOf<BT> it{};
+        co_await enter_leaf_start(t, it, co_await find_edge_leaf(t, false));
         co_return move(it);
     }
 
-    // Advances the iterator in place; opens no transaction — caller must ensure one is
-    // active if the iterator is backed by a paged btree.
     template<BTree BT>
-    coroutine::Task<void> next_iterator_inplace(
-        BT& t, IteratorImpl<BTreeKP<BT>, BTreeVP<BT>>& it
-    ) {
-        assert_true(it.leaf != nullptr, "cannot advance past end");
-
-        if (it.idx == it.leaf->key_count - 1) {
-            if (it.leaf->next != 0) {
-                NodeRef     next_ref  = it.leaf->next;
-                const Node* next_node = co_await read_node(t, next_ref);
-                os::memory_copy(it.leaf_buf.ptr, next_node, it.node_size);
-                it.leaf = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
-                it.ref  = next_ref;
-                it.idx  = 0_u16;
-            } else {
-                it.leaf_buf = {};
-                it.leaf     = nullptr;
-                it.ref      = 0;
-                it.idx      = 0;
-            }
-            co_return;
-        }
-
-        it.idx = static_cast<CountType>(it.idx + 1_u16);
-    }
-
-    // Moves the iterator one position backward in place. Falls off the start the same
-    // way next_iterator_inplace falls off the end: leaf=nullptr, ref=0, idx=0 — so it
-    // compares equal to end() and serves as the reverse-iteration sentinel.
-    template<BTree BT>
-    coroutine::Task<void> prev_iterator_inplace(
-        BT& t, IteratorImpl<BTreeKP<BT>, BTreeVP<BT>>& it
-    ) {
-        assert_true(it.leaf != nullptr, "cannot advance past end");
-
-        if (it.idx == 0) {
-            if (it.leaf->prev != 0) {
-                NodeRef     prev_ref  = it.leaf->prev;
-                const Node* prev_node = co_await read_node(t, prev_ref);
-                os::memory_copy(it.leaf_buf.ptr, prev_node, it.node_size);
-                it.leaf = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
-                it.ref  = prev_ref;
-                it.idx  = static_cast<CountType>(it.leaf->key_count - 1_u16);
-            } else {
-                it.leaf_buf = {};
-                it.leaf     = nullptr;
-                it.ref      = 0;
-                it.idx      = 0;
-            }
-            co_return;
-        }
-
-        it.idx = static_cast<CountType>(it.idx - 1_u16);
-    }
-
-    template<BTree BT>
-    coroutine::Task<IteratorImpl<BTreeKP<BT>, BTreeVP<BT>>> rbegin_iterator_impl(BT& t) {
-        using Impl    = IteratorImpl<BTreeKP<BT>, BTreeVP<BT>>;
-        const auto& h = *(co_await read_header(t));
-        if (h.size == 0) {
-            co_return Impl{};
-        }
-
-        auto    kp    = key_policy(t);
-        auto    vp    = value_policy(t);
-        U32     ns    = node_size(t);
-        NodeRef n_ref = h.root;
-        for (CountType depth = 0; depth < h.depth; depth++) {
-            const Node* n = co_await read_node(t, n_ref);
-            assert_true(n->key_count > 0, "internal node must have at least one key");
-            n_ref = internal_children(n, ns, kp)[n->key_count];
-        }
-
-        const Node* n = co_await read_node(t, n_ref);
-        assert_true(n->key_count > 0, "leaf node must have at least one value");
-
-        Impl it{};
-        it.node_size = ns;
-        it.leaf_buf  = UniquePtr<U8>{os::allocate(ns), ns};
-        os::memory_copy(it.leaf_buf.ptr, n, ns);
-        it.leaf = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
-        it.ref  = n_ref;
-        it.idx  = static_cast<CountType>(n->key_count - 1_u16);
-        it.kp   = kp;
-        it.vp   = vp;
+    coroutine::Task<IteratorOf<BT>> rbegin_iterator_impl(BT& t) {
+        IteratorOf<BT> it{};
+        co_await enter_leaf_end(t, it, co_await find_edge_leaf(t, true));
         co_return move(it);
     }
 
     template<SearchStrategy Strategy, BTree BT>
-    coroutine::Task<IteratorImpl<BTreeKP<BT>, BTreeVP<BT>>> search_iterator_impl(
-        BT& t, BTreeKeyType<BT> key
-    ) {
-        using Impl        = IteratorImpl<BTreeKP<BT>, BTreeVP<BT>>;
-        const auto& h     = *(co_await read_header(t));
-        auto        kp    = key_policy(t);
-        auto        vp    = value_policy(t);
-        U32         ns    = node_size(t);
-        NodeRef     n_ref = h.root;
+    coroutine::Task<IteratorOf<BT>> search_iterator_impl(BT& t, BTreeKeyType<BT> key) {
+        using Policy = BinarySearchPolicy;
         // @note a comparator may rank many keys equal to the search key (a prefix), so a search for
         // the first of them, or for the last key before them, descends left of an equal separator
-        constexpr bool descend_left = Strategy == SearchStrategy::FirstGreaterEqual || Strategy == SearchStrategy::LastLess;
-        for (CountType depth = 0; depth < h.depth; depth++) {
-            const Node* n   = co_await read_node(t, n_ref);
-            CountType   idx = descend_left ? internal_bsearch_geq(n, ns, kp, key) : internal_bsearch_gt(n, ns, kp, key);
-            n_ref           = internal_children(n, ns, kp)[idx];
-        }
+        constexpr bool   descend_left = Strategy == SearchStrategy::FirstGreaterEqual || Strategy == SearchStrategy::LastLess;
+        constexpr bool   after_equal  = Strategy == SearchStrategy::FirstGreater || Strategy == SearchStrategy::LastLessEqual;
+        constexpr bool   is_last      = Strategy == SearchStrategy::LastLess || Strategy == SearchStrategy::LastLessEqual;
+        constexpr Policy descent      = descend_left ? Policy::GreaterEqual : Policy::Greater;
+        constexpr Policy in_leaf      = after_equal ? Policy::Greater : Policy::GreaterEqual;
 
-        const Node* n     = co_await read_node(t, n_ref);
-        auto        mk_it = [&](const Node* src, NodeRef ref, CountType i) {
-            Impl it{};
-            it.node_size = ns;
-            it.leaf_buf  = UniquePtr<U8>{os::allocate(ns), ns};
-            os::memory_copy(it.leaf_buf.ptr, src, ns);
-            it.leaf = reinterpret_cast<const Node*>(it.leaf_buf.ptr);
-            it.ref  = ref;
-            it.idx  = i;
-            it.kp   = kp;
-            it.vp   = vp;
-            return it;
-        };
-
+        IteratorOf<BT> it{};
+        NodeRef        ref = co_await find_leaf<descent>(t, key);
+        CountType      idx = co_await find_in_leaf<in_leaf>(t, ref, key);
         if constexpr (Strategy == SearchStrategy::RequireEquality) {
-            CountType idx = leaf_bsearch_geq(n, ns, kp, vp, key);
-            if (leaf_key_eq(n, ns, kp, vp, idx, key)) {
-                co_return mk_it(n, n_ref, idx);
+            if (!co_await is_key_at(t, ref, idx, key)) {
+                co_return move(it);
             }
-            co_return {};
-        } else if constexpr (Strategy == SearchStrategy::FirstGreaterEqual) {
-            CountType idx = leaf_bsearch_geq(n, ns, kp, vp, key);
-            if (idx < n->key_count) {
-                co_return mk_it(n, n_ref, idx);
-            }
-            if (n->next != 0) {
-                NodeRef     nr = n->next;
-                const Node* nn = co_await read_node(t, nr);
-                co_return mk_it(nn, nr, 0_u16);
-            }
-            co_return {};
-        } else if constexpr (Strategy == SearchStrategy::FirstGreater) {
-            CountType idx = leaf_bsearch_gt(n, ns, kp, vp, key);
-            if (idx < n->key_count) {
-                co_return mk_it(n, n_ref, idx);
-            }
-            if (n->next != 0) {
-                NodeRef     nr = n->next;
-                const Node* nn = co_await read_node(t, nr);
-                co_return mk_it(nn, nr, 0_u16);
-            }
-            co_return {};
-        } else if constexpr (Strategy == SearchStrategy::LastLessEqual) {
-            CountType idx = leaf_bsearch_leq(n, ns, kp, vp, key);
-            if (idx < n->key_count) {
-                co_return mk_it(n, n_ref, idx);
-            }
-            if (n->prev != 0) {
-                NodeRef     pr = n->prev;
-                const Node* pp = co_await read_node(t, pr);
-                if (pp->key_count > 0) {
-                    co_return mk_it(pp, pr, static_cast<CountType>(pp->key_count - CountType{1}));
-                }
-            }
-            co_return {};
-        } else if constexpr (Strategy == SearchStrategy::LastLess) {
-            CountType idx = leaf_bsearch_lt(n, ns, kp, vp, key);
-            if (idx < n->key_count) {
-                co_return mk_it(n, n_ref, idx);
-            }
-            if (n->prev != 0) {
-                NodeRef     pr = n->prev;
-                const Node* pp = co_await read_node(t, pr);
-                if (pp->key_count > 0) {
-                    co_return mk_it(pp, pr, static_cast<CountType>(pp->key_count - CountType{1}));
-                }
-            }
-            co_return {};
         }
-        co_return {};
+        const Node* node = co_await read_node(t, ref);
+        if (is_last && idx == 0) {
+            co_await enter_leaf_end(t, it, node->prev);
+        } else if (!is_last && idx == node->key_count) {
+            co_await enter_leaf_start(t, it, node->next);
+        } else {
+            copy_leaf(t, it, ref, node);
+            if (!set_position(it, static_cast<CountType>(is_last ? idx - 1 : idx))) {
+                co_await load_overflow(t, it);
+            }
+        }
+        co_return move(it);
+    }
+
+    template<KeyPolicy KP, ValuePolicy VP>
+    typename KP::key_type iterator_key(const IteratorImpl<KP, VP>& it) noexcept {
+        Cell cell = cell_at(leaf_page(it.leaf, it.node_size, it.kp, it.vp), it.idx);
+        return read_key(it.kp, it.overflow_key.ptr ? it.overflow_key.ptr : cell.key, cell.key_length);
+    }
+
+    template<KeyPolicy KP, ValuePolicy VP>
+    TArrayView<const U8, U16> iterator_value(const IteratorImpl<KP, VP>& it) noexcept {
+        Cell cell = cell_at(leaf_page(it.leaf, it.node_size, it.kp, it.vp), it.idx);
+        return {it.overflow_value.ptr ? it.overflow_value.ptr : cell.value, cell.value_length};
     }
 }

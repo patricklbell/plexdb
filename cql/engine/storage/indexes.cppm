@@ -23,8 +23,8 @@ export namespace cql::engine {
     coroutine::Task<void> update_indexes(pager::WriteHandle tx, schema::Table* tbl, TArrayView<const U8, U16> pk_view, TArrayView<const U8, U16> ck_bytes, schema::IndexEntry entry_value, const DynamicArray<ColumnValue>& old_cv, const DynamicArray<bool>& old_present, const DynamicArray<ColumnValue>& new_cv, const DynamicArray<bool>& new_present);
 
     // adds an entry for every stored row; fails, adding nothing it can keep, when an entry would be
-    // longer than `max_key_bytes`
-    coroutine::Task<Optional<AutoString8>> backfill_index(pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx, U64 max_key_bytes);
+    // longer than MAX_STORED_KEY_BYTES
+    coroutine::Task<Optional<AutoString8>> backfill_index(pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx);
 
     struct IndexKeyLength {
         U64                  length = 0;
