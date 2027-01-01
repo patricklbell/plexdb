@@ -35,7 +35,7 @@ export namespace cql::engine {
     };
 
     // `plan` may be unconditional
-    Expected<ConditionalWrite, Failure> bind_conditional(const WritePlan& plan, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time);
+    Expected<ConditionalWrite, Failure> bind_conditional(const WritePlan& plan, const EvalContext& ctx, WriteTime time);
 
     enum class ConditionalForm : U8 {
         Statement,

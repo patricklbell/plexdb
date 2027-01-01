@@ -38,12 +38,12 @@ namespace cql::engine {
         };
     }
 
-    Expected<ConditionalWrite, Failure> bind_conditional(const WritePlan& plan, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time) {
+    Expected<ConditionalWrite, Failure> bind_conditional(const WritePlan& plan, const EvalContext& ctx, WriteTime time) {
         // @note batches report one row per statement
         if (type_matches_tag<planner::MutationPlan>(plan.change) && get<planner::MutationPlan>(plan.change).rows.lists_partitions) {
             return fail("IN on the partition key is not supported with conditional updates"_as);
         }
-        auto write = bind_write(plan, tx, ctx, time);
+        auto write = bind_write(plan, ctx, time);
         if (!write) {
             return Unexpected<Failure>{move(write.error())};
         }

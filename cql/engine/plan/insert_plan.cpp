@@ -5,6 +5,7 @@ import plexdb.tagged_union;
 
 import cql.engine.execute.json;
 import cql.engine.storage.io;
+import cql.engine.storage.partition;
 import cql.language.types;
 
 namespace cql::planner {
@@ -111,13 +112,6 @@ namespace cql::planner {
     // ========================================================================
     // binding
     // ========================================================================
-    Optional<AutoString8> key_length_error(U64 length, U64 stored_limit) {
-        if (length <= stored_limit) {
-            return {};
-        }
-        return "Key length of "_as + plexdb::to_str(length) + " is longer than maximum of " + plexdb::to_str(length > io::MAX_CQL_KEY_VALUE_BYTES ? io::MAX_CQL_KEY_VALUE_BYTES : stored_limit);
-    }
-
     static U64 text_or_blob_length(const ColumnValue& value) {
         if (type_matches_tag<AutoString8>(value)) {
             return get<AutoString8>(value).length;
@@ -136,7 +130,7 @@ namespace cql::planner {
         if (has_length && tbl.partition_key_col_indices.length == 1 && text_or_blob_length(value) == 0) {
             return "Key may not be empty"_as;
         }
-        return key_length_error(text_or_blob_length(value), io::MAX_CQL_KEY_VALUE_BYTES);
+        return engine::key_length_error(text_or_blob_length(value), io::MAX_CQL_KEY_VALUE_BYTES);
     }
 
     Expected<InsertedValues, AutoString8> bind_insert(const InsertPlan& plan, const schema::Table& tbl, const EvalContext& ctx) {

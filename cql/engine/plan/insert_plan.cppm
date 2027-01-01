@@ -37,7 +37,4 @@ export namespace cql::planner {
         bool           writes_clustering_row;
     };
     Expected<InsertedJson, AutoString8> bind_insert_json(const Insert::JsonClause& clause, const schema::Table& tbl, const EvalContext& ctx);
-
-    // @note reports Cassandra's limit if exceeded, otherwise the storage's
-    Optional<AutoString8> key_length_error(U64 length, U64 stored_limit);
 }

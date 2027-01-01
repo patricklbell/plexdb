@@ -49,7 +49,7 @@ export namespace cql::engine {
 
     // `batch_timestamp_us`: USING TIMESTAMP of the batch
     Expected<BoundWrite, Failure> bind_write(
-        const WritePlan& plan, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time, Optional<S64> batch_timestamp_us = {}
+        const WritePlan& plan, const EvalContext& ctx, WriteTime time, Optional<S64> batch_timestamp_us = {}
     );
 
     // the error the stored row gives a change that needs an element it does not hold, or empty

@@ -17,6 +17,7 @@ import cql.column_types;
 import cql.engine.storage.io;
 import cql.engine.storage.column_iterator;
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.engine.storage.locator;
 import cql.engine.plan.select_plan;
 import cql.engine.execute.arithmetic;
@@ -532,7 +533,7 @@ namespace cql::engine {
             if (live && !accept_row(p, row)) {
                 if (p.page_full) {
                     p.resume.source     = PageCursor::Source::Rows;
-                    p.resume.partition  = copy_bytes(range.start.partition_it.key());
+                    p.resume.partition  = partition_tree::key_of(range.start.partition_it);
                     p.resume.clustering = copy_bytes(clustering_key(range.start));
                 }
                 co_return false;

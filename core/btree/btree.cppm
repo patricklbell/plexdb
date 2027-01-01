@@ -18,8 +18,6 @@ import plexdb.btree.constraint;
 import plexdb.btree.node;
 
 export namespace plexdb::btree {
-    using plexdb::btree::max_varlen_key_bytes;
-
     // ========================================================================
     // Iterator<BT, T> — T is the value type returned by operator*
     // ========================================================================
@@ -43,15 +41,20 @@ export namespace plexdb::btree {
         }
 
         T operator*() const {
-            auto v = leaf_value_const(impl.leaf, impl.node_size, impl.kp, impl.vp, impl.idx);
-            T    val;
+            auto v = iterator_value(impl);
+            assert_true_always(v.length == sizeof(T), "the value does not have the size of T");
+            T val;
             os::memory_copy(&val, v.ptr, sizeof(T));
             return val;
         }
 
         BTreeKeyType<BT> key() const {
-            auto k = leaf_get_key_bytes(impl.leaf, impl.node_size, impl.kp, impl.vp, impl.idx);
-            return read_key(impl.kp, k.ptr, k.length);
+            return iterator_key(impl);
+        }
+
+        // valid until the iterator moves
+        TArrayView<const U8, U16> value() const {
+            return iterator_value(impl);
         }
 
         bool operator==(const Iterator& other) const {
@@ -67,26 +70,17 @@ export namespace plexdb::btree {
         co_await insert_impl(t, key, value);
     }
 
+    // overwrites a value in place
+    // @precondition a varlen value keeps its length, `insert` can change it
     template<BTree BT>
     coroutine::Task<bool> update(BT& t, BTreeKeyType<BT> key, TArrayView<const U8, U16> value) {
-        if (Search<true> s = co_await search_impl<true>(t, key)) {
-            os::memory_copy(s.value, value.ptr, value.length);
-            co_return true;
-        }
-        co_return false;
+        co_return co_await update_impl(t, key, value);
     }
 
+    // copies at most `max_size` bytes, `out_size` is the length of the whole value
     template<BTree BT>
     coroutine::Task<bool> find(BT& t, BTreeKeyType<BT> key, U8* out_value, U16 max_size, U16* out_size = nullptr) {
-        if (Search<false> s = co_await search_impl<false>(t, key)) {
-            U16 copy_len = min(s.value_length, max_size);
-            os::memory_copy(out_value, s.value, copy_len);
-            if (out_size) {
-                *out_size = s.value_length;
-            }
-            co_return true;
-        }
-        co_return false;
+        co_return co_await find_impl(t, key, out_value, max_size, out_size);
     }
 
     // ========================================================================
@@ -107,8 +101,10 @@ export namespace plexdb::btree {
     template<typename T, BTree BT>
         requires TriviallyCopyable<T> && TriviallyConstructible<T>
     coroutine::Task<Optional<T>> tfind(BT& t, BTreeKeyType<BT> key) {
-        T value;
-        if (co_await find(t, key, reinterpret_cast<U8*>(&value), sizeof(T))) {
+        T   value;
+        U16 size = 0;
+        if (co_await find(t, key, reinterpret_cast<U8*>(&value), sizeof(T), &size)) {
+            assert_true_always(size == sizeof(T), "the value does not have the size of T");
             co_return Optional{value};
         }
         co_return Optional<T>{};

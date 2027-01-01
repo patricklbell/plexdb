@@ -19,7 +19,7 @@ namespace cql::engine {
         pager::WriteHandle tx, const WritePlan& plan, const EvalContext& ctx, WriteTime time, RowSink sink
     ) {
         if (is_conditional(plan)) {
-            auto bound = bind_conditional(plan, tx, ctx, time);
+            auto bound = bind_conditional(plan, ctx, time);
             if (!bound) {
                 co_return move(bound.error());
             }
@@ -27,7 +27,7 @@ namespace cql::engine {
             push_back(writes, move(*bound));
             co_return co_await execute_conditional(tx, sink, time.now_ms, ConditionalForm::Statement, writes);
         }
-        auto bound = bind_write(plan, tx, ctx, time);
+        auto bound = bind_write(plan, ctx, time);
         if (!bound) {
             co_return move(bound.error());
         }
@@ -125,7 +125,7 @@ namespace cql::engine {
             EvalContext write_ctx = ctx;
             write_ctx.values      = write.values;
             if (conditional) {
-                auto bound = bind_conditional(*write.plan, tx, write_ctx, time);
+                auto bound = bind_conditional(*write.plan, write_ctx, time);
                 if (!bound) {
                     co_return move(bound.error());
                 }
@@ -133,7 +133,7 @@ namespace cql::engine {
                 push_back(conditional_writes, move(*bound));
                 continue;
             }
-            auto bound = bind_write(*write.plan, tx, write_ctx, time, bound_params->timestamp_us);
+            auto bound = bind_write(*write.plan, write_ctx, time, bound_params->timestamp_us);
             if (!bound) {
                 co_return move(bound.error());
             }

@@ -14,6 +14,7 @@ import plexdb.dynamic.tagged_union;
 import plexdb.dynamic.containers;
 
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.language.types;
 
 using namespace cql::column_types;
@@ -199,13 +200,13 @@ namespace cql::engine {
         start.reverse_clustering = reverse_clustering;
         start.single_partition   = partitions.is_equality;
         if (partitions.is_equality) {
-            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::RequireEquality>(start.partition_btree, partitions.begin);
+            start.partition_it = co_await partition_tree::seek<schema::PartitionEntry, SearchStrategy::RequireEquality>(start.partition_btree, *tbl, partitions.begin);
         } else if (!partitions.has_begin) {
             start.partition_it = co_await btree::begin<schema::PartitionEntry>(start.partition_btree);
         } else if (partitions.begin_inclusive) {
-            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::FirstGreaterEqual>(start.partition_btree, partitions.begin);
+            start.partition_it = co_await partition_tree::seek<schema::PartitionEntry, SearchStrategy::FirstGreaterEqual>(start.partition_btree, *tbl, partitions.begin);
         } else {
-            start.partition_it = co_await btree::find_it<schema::PartitionEntry, SearchStrategy::FirstGreater>(start.partition_btree, partitions.begin);
+            start.partition_it = co_await partition_tree::seek<schema::PartitionEntry, SearchStrategy::FirstGreater>(start.partition_btree, *tbl, partitions.begin);
         }
         assert_true(partitions.is_equality || !partitions.has_end, "partitions are read by name or to the last");
         co_await find_first_row(start, stop);

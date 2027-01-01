@@ -28,15 +28,22 @@ export namespace cql::schema {
     static_assert(sizeof(PartitionEntry) == 16);
 #pragma pack(pop)
 
-    // Keys of typed components compared per component; used by the partition, clustering and
-    // index BTrees
-    using ClusteringKeyPolicy = btree::VarlenKeyPolicy<NumericLimits<U16>::max(), clustering_compare::ClusteringKeyComparator>;
+    // Keys of typed components compared per component; used by the clustering and index BTrees
+    using ClusteringKeyPolicy = btree::VarlenKeyPolicy<clustering_compare::ClusteringKeyComparator>;
 
-    // Outer partition BTree: [bigint: Murmur3 token] ++ [partition-key columns] → PartitionEntry.
-    // Ordered by token, then key, as Cassandra orders partitions; see key::encode_partition_key.
+    struct PartitionKey {
+        S64 token;
+        U64 tie; // tells apart partitions that share a token
+
+        friend auto operator<=>(const PartitionKey&, const PartitionKey&) = default;
+    };
+
+    // Outer partition BTree: PartitionKey → PartitionEntry ++ [partition-key columns]. Ordered by
+    // token, then key, as Cassandra orders partitions.
+    // @note read and written through cql.engine.storage.partition_tree
     // Each tree is read or written through the handle type `H`.
     template<pager::Handle H>
-    using PartitionBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(PartitionEntry)>, H>;
+    using PartitionBTree = btree::BTreePaged<btree::FixedKeyPolicy<PartitionKey>, btree::VarlenValuePolicy, H>;
 
     // Inner clustering BTree: ck_bytes → row_page (U64)
     template<pager::Handle H>
@@ -60,10 +67,10 @@ export namespace cql::schema {
     template<pager::Handle H>
     using IndexBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(IndexEntry)>, H>;
 
-    // Deletions BTree: partition key → the page of a blob holding the partition's deletions, kept
-    // apart from its live rows so that reads never see them.
+    // Deletions BTree: PartitionKey → the page of a blob holding the partition's deletions ++
+    // [partition-key columns], kept apart from its live rows so that reads never see them.
     template<pager::Handle H>
-    using DeletionsBTree = btree::BTreePaged<ClusteringKeyPolicy, btree::FixedValuePolicy<sizeof(U64)>, H>;
+    using DeletionsBTree = PartitionBTree<H>;
 }
 
 // ============================================================================
@@ -71,7 +78,7 @@ export namespace cql::schema {
 // ============================================================================
 export namespace cql::schema {
     // The layout of stored keys, rows and schema rows.
-    constexpr U64 SCHEMA_FORMAT_VERSION = 8;
+    constexpr U64 SCHEMA_FORMAT_VERSION = 10;
 
     enum class KeyKind : U8 {
         None = 0,

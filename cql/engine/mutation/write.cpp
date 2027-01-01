@@ -247,7 +247,7 @@ namespace cql::engine {
     }
 
     Expected<BoundWrite, Failure> bind_write(
-        const WritePlan& plan, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time, Optional<S64> batch_timestamp_us
+        const WritePlan& plan, const EvalContext& ctx, WriteTime time, Optional<S64> batch_timestamp_us
     ) {
         ZoneScopedN("engine::bind_write");
         auto params = bind_parameters(*plan.using_parameters, ctx);
@@ -265,7 +265,7 @@ namespace cql::engine {
             if (!change) {
                 return move(change.error());
             }
-            if (Optional<AutoString8> error = planner::key_length_error(longest_key(*change), max_stored_key_bytes(tx))) {
+            if (Optional<AutoString8> error = key_length_error(longest_key(*change))) {
                 return error;
             }
             write.change = move(*change);
@@ -332,7 +332,7 @@ namespace cql::engine {
     static coroutine::Task<Optional<AutoString8>> apply_partition(
         pager::WriteHandle tx, schema::Table* tbl, const PartitionWrite& write, S64 now_ms
     ) {
-        if (Optional<AutoString8> error = oversized_key_error(tx, tbl, write)) {
+        if (Optional<AutoString8> error = oversized_key_error(tbl, write)) {
             co_return error;
         }
         co_await apply_partition_write(tx, tbl, write, now_ms);

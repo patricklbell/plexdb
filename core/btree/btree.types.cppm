@@ -20,10 +20,6 @@ export namespace plexdb::btree {
         U64     size;
         NodeRef root;
         NodeRef leaves;
-        // @note high-water mark of every inserted key's stored size; bounds how
-        // large a cascaded separator can be, since separators are always copies
-        // of previously-inserted keys, never synthesized
-        U16 max_key_bytes = 0;
     };
 
     enum class SearchStrategy {

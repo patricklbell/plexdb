@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/benchmark/catch_benchmark.hpp>
 #include <algorithm>
 #include <cstring>
@@ -10,6 +11,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.arena;
 import plexdb.btree;
+import plexdb.btree.node;
 import plexdb.btree.print;
 import plexdb.pager;
 import plexdb.test.pager_helpers;
@@ -394,8 +396,8 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
             Pager pager;
             co_await create_test_pager(pager, pfile, pfile_wal, 256_u64);
             pager::WriteTx tx = co_await pager::begin_write(pager);
-            header_page       = co_await btree::create_paged(tx.handle, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
-            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy<>, pager::WriteHandle> t(tx.handle, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
+            header_page       = co_await btree::create_paged(tx.handle, VarlenKeyPolicy<>{}, VarlenValuePolicy{});
+            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy, pager::WriteHandle> t(tx.handle, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy{});
 
             auto k = [](const char* s) {
                 return TArrayView<const U8, U16>{reinterpret_cast<const U8*>(s), static_cast<U16>(strlen(s))};
@@ -410,8 +412,8 @@ PAGER_TEST_CASE("insert", "[plexdb.btree.paged]") {
         {
             Pager pager;
             co_await open_test_pager(pager, pfile, pfile_wal);
-            pager::WriteTx                                                         tx = co_await pager::begin_write(pager);
-            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy<>, pager::WriteHandle> t(tx.handle, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy<>{});
+            pager::WriteTx                                                       tx = co_await pager::begin_write(pager);
+            BTreePaged<VarlenKeyPolicy<>, VarlenValuePolicy, pager::WriteHandle> t(tx.handle, header_page, VarlenKeyPolicy<>{}, VarlenValuePolicy{});
 
             auto k = [](const char* s) {
                 return TArrayView<const U8, U16>{reinterpret_cast<const U8*>(s), static_cast<U16>(strlen(s))};
@@ -615,16 +617,24 @@ PAGER_TEST_CASE("reverse iteration after splits and merges", "[plexdb.btree.page
     co_await close_test_pager(pager);
 }
 
-PAGER_TEST_CASE("keys of the largest varlen size split, merge and stay findable", "[plexdb.btree.paged]") {
+TEST_CASE("nodes with entries of any size are addressed with 16-bit offsets", "[plexdb.btree.paged]") {
+    CHECK(is_node_size_valid(64u << 10, VarlenKeyPolicy<>{}, VarlenValuePolicy{}));
+    CHECK(!is_node_size_valid(128u << 10, VarlenKeyPolicy<>{}, VarlenValuePolicy{}));
+    CHECK(!is_node_size_valid(128u << 10, FixedKeyPolicy<U64>{}, VarlenValuePolicy{}));
+    CHECK(is_node_size_valid(128u << 10, FixedKeyPolicy<U64>{}, FixedValuePolicy<8>{}));
+}
+
+PAGER_TEST_CASE("long varlen keys split, merge and stay findable", "[plexdb.btree.paged]") {
     using PartBTree = BTreePaged<VarlenKeyPolicy<>, FixedValuePolicy<16>, pager::WriteHandle>;
     os::File pfile(os::file_tmp());
     os::File pfile_wal{os::file_tmp()};
     Pager    pager;
     co_await create_test_pager(pager, pfile, pfile_wal, 4096_u64);
 
-    const U16 key_bytes = max_varlen_key_bytes(4096, 16);
-    REQUIRE(key_bytes >= 256);
-    constexpr U64 N   = 1200;
+    const U16 limit     = cell_limits(4096, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{}).key;
+    const U16 key_bytes = GENERATE_COPY(limit, U16(limit + 1), U16(10000));
+    CAPTURE(key_bytes);
+    constexpr U64 N   = 600;
     U64           rng = 0x9e3779b97f4a7c15;
     auto          key = [&](U64 i, U8* out) {
         rng = i * 0x9e3779b97f4a7c15 + 1;
@@ -642,6 +652,7 @@ PAGER_TEST_CASE("keys of the largest varlen size split, merge and stay findable"
     pager::WriteTx tx     = co_await pager::begin_write(pager);
     U64            header = co_await btree::create_paged(tx.handle, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
     PartBTree      t(tx.handle, header, VarlenKeyPolicy<>{}, FixedValuePolicy<16>{});
+    U64            empty_extent = pager.writer.extent;
     for (U64 i = 0; i < N; i++) {
         key(i, buf.ptr);
         co_await insert(t, TArrayView<const U8, U16>{buf.ptr, key_bytes}, TArrayView<const U8, U16>{value, 16});
@@ -659,6 +670,10 @@ PAGER_TEST_CASE("keys of the largest varlen size split, merge and stay findable"
         bool found = co_await find(t, TArrayView<const U8, U16>{buf.ptr, key_bytes}, out, 16, &size);
         CHECK(found == (i % 2 == 1));
     }
+
+    // no overflow page is left behind
+    co_await btree::truncate(t);
+    CHECK(pager.writer.extent == empty_extent);
     co_await pager::commit(move(tx));
     co_await close_test_pager(pager);
 }
