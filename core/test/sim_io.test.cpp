@@ -41,7 +41,7 @@ static U64 begin(SimIo& io, SimOp op) {
         clear(io.history.ops);
         clear(io.history.events);
     }
-    op.id = io.disk->op_count++;
+    op.id = io.disk->op_count;
     U64 n = io.history.ops.length;
     push_back(io.history.ops, move(op));
     record(io, n, false);

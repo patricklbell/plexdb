@@ -51,9 +51,9 @@ export {
 
     struct SimDisk {
         DynamicArray<SimFile>  files;
-        DynamicArray<SimWrite> unsynced; // in the order they were issued
-        DynamicArray<SimSync>  syncs;    // in flight
-        U64                    op_count = 0;
+        DynamicArray<SimWrite> unsynced;     // in the order they were issued
+        DynamicArray<SimSync>  syncs;        // in flight
+        U64                    op_count = 0; // the next id: a write may outlive the process that issued it
     };
 
     // a new empty file. Its handle is its index, so it names the same file on copies of the disk

@@ -44,6 +44,7 @@ os::Handle sim_file(SimDisk& disk, const char* name) {
 }
 
 void issue(SimDisk& disk, const SimOp& op) {
+    disk.op_count = max(disk.op_count, op.id + 1);
     if (op.kind == SimOpKind::Write) {
         push_back(disk.unsynced, SimWrite{.op = op, .completed = false});
     } else if (op.kind == SimOpKind::Resize) {
