@@ -12,6 +12,7 @@ import plexdb.arena;
 import plexdb.threads;
 import plexdb.os.uring;
 import plexdb.tagged_union;
+import plexdb.dynamic.containers;
 
 namespace plexdb::aio {
     static FileResizeFunctor os_file_resize() {
@@ -139,9 +140,10 @@ namespace plexdb::aio {
             co_await one(Chunk{.rng = rng, .offset = 0});
             co_return;
         }
-        U64               count  = (total + buf_size - 1) / buf_size;
-        threads::Scope    sc     = threads::scratch();
-        TArrayView<Chunk> chunks = {arena::push_array_no_zero<Chunk>(*sc.arena, count), count};
+        // @note heap, not scratch: other operations run while this suspends
+        U64                 count = (total + buf_size - 1) / buf_size;
+        DynamicArray<Chunk> chunks;
+        resize(chunks, count);
         for (U64 i = 0; i < count; i++) {
             U64 start = rng.start + i * buf_size;
             chunks[i] = Chunk{
@@ -149,7 +151,7 @@ namespace plexdb::aio {
                 .offset = start - rng.start
             };
         }
-        co_await coroutine::when_all(chunks, one);
+        co_await coroutine::when_all(TArrayView<Chunk>{chunks.ptr, chunks.length}, one);
     }
 
     Pair<FileIOContext, EventConsumer> create_uring_async_file_io_context(uring::Ring* ring, arena::Arena& arena, os::Poll& poll) {
@@ -174,7 +176,8 @@ namespace plexdb::aio {
             U32                  next_free_buf = 0;
             coroutine::WaitQueue buf_waiters{};
             coroutine::Waker     sync_wakers[MAX_SYNC_SLOTS]{};
-            U32                  next_sync_slot = 0;
+            bool                 sync_in_use[MAX_SYNC_SLOTS]{};
+            coroutine::WaitQueue sync_waiters{};
             uring::DelayDuration delay{};
             coroutine::Waker     delay_waker{};
             U64                  delay_token = 0; // of the latest delay
@@ -204,6 +207,23 @@ namespace plexdb::aio {
             void release_buf(U32 idx) {
                 buf_in_use[idx] = false;
                 coroutine::wake_one(buf_waiters);
+            }
+
+            coroutine::Task<U32> acquire_sync_slot() {
+                for (;;) {
+                    for (U32 i = 0; i < MAX_SYNC_SLOTS; i++) {
+                        if (!sync_in_use[i]) {
+                            sync_in_use[i] = true;
+                            co_return i;
+                        }
+                    }
+                    co_await coroutine::wait(sync_waiters);
+                }
+            }
+
+            void release_sync_slot(U32 idx) {
+                sync_in_use[idx] = false;
+                coroutine::wake_one(sync_waiters);
             }
         };
 
@@ -265,7 +285,7 @@ namespace plexdb::aio {
 
         auto sync_fn = FileSyncFunctor{[state](os::Handle file) -> coroutine::Task<> {
             ZoneScopedNC("uring::fsync", 0x4040C0);
-            U32  sync_idx = state->next_sync_slot++ % MAX_SYNC_SLOTS;
+            U32  sync_idx = co_await state->acquire_sync_slot();
             bool pushed   = uring::sqe_push_file_sync(*state->ring, file, U64(sync_idx));
             assert_true_always(pushed, "failed to submit io_uring file sync SQE");
             co_await coroutine::Awaitable{
@@ -323,7 +343,8 @@ namespace plexdb::aio {
                             state->release_buf(ev.buffer_idx);
                         } else if constexpr (SameAs<T, uring::FileSyncEvent>) {
                             os::check_io("file sync", ev.result, 0);
-                            coroutine::wake(state->sync_wakers[U32(ev.token) % MAX_SYNC_SLOTS]);
+                            coroutine::wake(state->sync_wakers[ev.token]);
+                            state->release_sync_slot(U32(ev.token));
                         } else if constexpr (SameAs<T, uring::DelayEvent>) {
                             // @note an earlier delay that was cancelled still completes
                             if (ev.token == state->delay_token) {
