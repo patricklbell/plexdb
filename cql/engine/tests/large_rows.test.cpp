@@ -3,7 +3,7 @@
 
 import plexdb.base;
 import plexdb.dynamic.containers;
-import plexdb.test.sim_io;
+import plexdb.test.random;
 
 import cql.engine;
 import cql.test.engine_helpers;
@@ -118,7 +118,7 @@ TEST_CASE("any columns of a row of any length read back", "[cql.engine][large_ro
 
     U64 seed = GENERATE(1_u64, 2_u64, 3_u64, 4_u64, 5_u64, 6_u64);
     CAPTURE(seed);
-    SimRng   rng{.state = seed * 0x9E3779B97F4A7C15_u64};
+    SimRng   rng = rng_of(seed);
     Database d;
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k text, c int, s text STATIC, t int STATIC, a text, m map<int, text>, z text, PRIMARY KEY (k, c));");

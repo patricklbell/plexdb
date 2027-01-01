@@ -11,7 +11,7 @@ import plexdb.dynamic.containers;
 import plexdb.threads;
 import plexdb.arena;
 import plexdb.test.pager_helpers;
-import plexdb.test.sim_io;
+import plexdb.test.random;
 
 using namespace plexdb;
 using namespace plexdb::blob;
@@ -469,7 +469,7 @@ PAGER_TEST_CASE("a forward reader fills in the ranges it is asked for", "[plexdb
 
     U64 seed = GENERATE(1_u64, 2_u64, 3_u64, 4_u64);
     CAPTURE(seed);
-    SimRng           rng{.state = seed * 0x9E3779B97F4A7C15_u64};
+    SimRng           rng = rng_of(seed);
     DynamicArray<U8> buffer;
     for (U64 round = 0; round < 50; round++) {
         DynamicArray<U8> model(1 + below(rng, 10 * PAGE_SIZE));
