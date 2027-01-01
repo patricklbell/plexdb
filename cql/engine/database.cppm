@@ -34,13 +34,15 @@ export namespace cql::engine {
     // the one token of the ring, which the node owns whole
     inline constexpr char NODE_TOKEN[] = "0";
 
-    // Hands out write timestamps, in microseconds, each greater than the last: with one writer at a
-    // time, timestamp order is commit order.
+    // Hands out write timestamps, in microseconds, each greater than the last, also across restarts:
+    // with one writer at a time, timestamp order is commit order.
     struct MonotonicTimestampClock {
-        S64 last_us = 0;
+        S64 last_us  = 0;
+        S64 limit_us = 0; // a stored limit, which every timestamp handed out before a restart is below
     };
 
-    S64 next_timestamp(MonotonicTimestampClock& clock);
+    // @note may store a new limit in `tx`, which must be the transaction that uses the timestamp
+    coroutine::Task<S64> next_timestamp(MonotonicTimestampClock& clock, pager::WriteHandle tx);
 
     struct Database {
         Pager*                     pager = nullptr;

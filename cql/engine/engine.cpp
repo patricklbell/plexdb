@@ -209,7 +209,7 @@ namespace cql::engine {
         }
         // @note taken once the transaction begins, so server timestamps follow commit order
         WriteTime time{
-            .timestamp_us = options.timestamp_us ? *options.timestamp_us : next_timestamp(database.timestamp_clock),
+            .timestamp_us = options.timestamp_us ? *options.timestamp_us : co_await next_timestamp(database.timestamp_clock, snapshot.tx.handle),
             .now_ms       = S64(os::unix_ms_now()),
         };
         Optional<AutoString8> call_error;
@@ -270,7 +270,7 @@ namespace cql::engine {
         const schema::Schema&  current = snapshot.schema.version->value;
         pager::WriteHandle     tx      = snapshot.tx.handle;
         schema::store::Changes changes;
-        WriteTime              time{.timestamp_us = next_timestamp(database.timestamp_clock), .now_ms = S64(os::unix_ms_now())};
+        WriteTime              time{.timestamp_us = co_await next_timestamp(database.timestamp_clock, tx), .now_ms = S64(os::unix_ms_now())};
         ExecutionResult        result = co_await execute_ddl(current, tx, time, keyspace, changes, stmt);
         if (type_matches_tag<Failure>(result)) {
             co_await pager::abort(move(snapshot.tx));

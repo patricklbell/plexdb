@@ -87,8 +87,6 @@ namespace cql::test {
     void reopen(Database& d) {
         unload(d);
         run_test_task(close_test_pager(d.pager));
-        // @note write timestamps only grow across a restart if the clock does
-        os::sleep_ms(1000);
         d.pager.~Pager();
         new (&d.pager) Pager{};
         run_test_task(open_test_pager(d.pager, {.db = d.db, .wal = {d.wal}, .config = TEST_PAGER_CONFIG}, d.storage.ctx));
