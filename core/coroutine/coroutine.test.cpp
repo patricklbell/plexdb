@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <coroutine>
 #include <map>
 #include <optional>
@@ -261,6 +262,61 @@ TEST_CASE("run asserts that no job outlives the main task", "[coroutine][schedul
     wake_all(parked);
     run(join(jobs));
     CHECK(std::string_view(reason).starts_with("coroutine::run: the main task ended before a job"));
+    run(finished_task());
+}
+
+namespace {
+    struct Leaving {
+        std::vector<int>* order;
+        int               id;
+
+        ~Leaving() {
+            order->push_back(id);
+        }
+    };
+}
+
+TEST_CASE("an exception destroys running jobs, newest first and before what they use", "[coroutine][job]") {
+    bool             from_event_loop = GENERATE(false, true);
+    std::vector<int> order;
+    {
+        WaitQueue never;
+        Mutex     mutex;
+        auto      holds = [&]() -> Task<> {
+            Leaving   leaving{&order, 2};
+            LockGuard guard = co_await lock(mutex);
+            co_await wait(never);
+        };
+        auto waits = [&]() -> Task<> {
+            Leaving   leaving{&order, 3};
+            LockGuard guard = co_await lock(mutex);
+        };
+        auto starts_more = [&]() -> Task<> {
+            Leaving leaving{&order, 4};
+            JobSet  jobs;
+            start(jobs, waits());
+            co_await join(jobs);
+        };
+        auto body = [&]() -> Task<> {
+            Leaving leaving{&order, 1};
+            JobSet  jobs;
+            start(jobs, holds());
+            start(jobs, starts_more());
+            co_await settle();
+            if (!from_event_loop) {
+                throw std::runtime_error("stop");
+            }
+            co_await join(jobs);
+        };
+        auto block = []() -> bool {
+            throw std::runtime_error("stop");
+        };
+        CHECK_THROWS_AS(run(body(), block), std::runtime_error);
+        CHECK(!mutex.held);
+        CHECK(empty(mutex.waiters));
+        CHECK(empty(never));
+    }
+    CHECK(order == std::vector<int>{3, 4, 2, 1});
     run(finished_task());
 }
 

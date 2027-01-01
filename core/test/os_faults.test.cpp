@@ -7,8 +7,6 @@ module;
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 module plexdb.test.os_faults;
 
@@ -34,38 +32,6 @@ FileSizeLimit::FileSizeLimit(U64 byte_count) {
 FileSizeLimit::~FileSizeLimit() {
     limit_file_size(previous);
     signal(SIGXFSZ, SIG_DFL);
-}
-
-static int g_result = -1; // where a child process writes its result
-
-[[noreturn]] static void end_child(String8 result) {
-    bool sent = write(g_result, result.data, result.length) == S64(result.length);
-    _exit(sent ? 0 : 1);
-}
-
-AutoString8 in_child_process(const AutoFunctor<AutoString8()>& body) {
-    int ends[2];
-    assert_true_always(pipe(ends) == 0, "cannot create a pipe");
-    pid_t child = fork();
-    assert_true_always(child >= 0, "cannot fork");
-    if (child == 0) {
-        g_result = ends[1];
-        set_assert_handler([](const char* message, const char*, const char*, unsigned) { end_child(message); });
-        end_child(body());
-    }
-    close(ends[1]);
-    AutoString8 result;
-    char        part[4_kb];
-    for (S64 count = read(ends[0], part, sizeof(part)); count > 0; count = read(ends[0], part, sizeof(part))) {
-        result = result + String8{part, U64(count)};
-    }
-    close(ends[0]);
-    int status = 0;
-    waitpid(child, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        return fmt("the child process ended with status %d", status);
-    }
-    return result;
 }
 
 static U32 number_of(SystemCall call) {

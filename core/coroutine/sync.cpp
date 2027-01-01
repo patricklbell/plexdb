@@ -21,7 +21,9 @@ namespace plexdb::coroutine {
     }
 
     WaitQueue::~WaitQueue() {
-        assert_true(waiters.length == 0, "wait queue destroyed with coroutines waiting in it");
+        assert_true(waiters.length == 0 || detail::unwinding(), "wait queue destroyed with coroutines waiting in it");
+        while (unlink_front(waiters)) {
+        }
     }
 
     void detail::WaitAwaiter::await_suspend(std::coroutine_handle<> h) {

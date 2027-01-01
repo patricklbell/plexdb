@@ -1,5 +1,6 @@
 module;
 #include <coroutine>
+#include <exception>
 
 #include <plexdb/macros/macros.h>
 
@@ -13,7 +14,10 @@ namespace plexdb::coroutine::detail {
     static thread_local Scheduler g_scheduler;
 
     Waiter::~Waiter() {
-        assert_true(list == nullptr, "a coroutine was destroyed while it waits");
+        assert_true(list == nullptr || unwinding(), "a coroutine was destroyed while it waits");
+        if (list) {
+            unlink(*this);
+        }
     }
 
     void link_back(WaiterList& list, Waiter& waiter) {
@@ -60,6 +64,14 @@ namespace plexdb::coroutine::detail {
         return g_scheduler;
     }
 
+    bool unwinding() noexcept {
+#ifdef PLEXDB_EXCEPTIONS
+        return std::uncaught_exceptions() > 0;
+#else
+        return false;
+#endif
+    }
+
     RunScope::RunScope()
         : scheduler(&g_scheduler) {
         assert_true(!scheduler->running, "run() is already active on this thread: it must not be nested");
@@ -67,6 +79,8 @@ namespace plexdb::coroutine::detail {
     }
 
     RunScope::~RunScope() {
+        Conditional<k_debug, debug::FrameLink, debug::EmptyFrame> none{};
+        debug::restore_frame(none);
         scheduler->running = false;
     }
 

@@ -12,7 +12,6 @@ import plexdb.pager;
 import plexdb.pager.types;
 import plexdb.dynamic.containers;
 import plexdb.test.pager_helpers;
-import plexdb.test.os_faults;
 import plexdb.test.random;
 import plexdb.test.sim_disk;
 import plexdb.test.sim_io;
@@ -450,13 +449,10 @@ TEST_CASE("an operation that fails stops the process before it answers a commit"
         failed.io.results = [id = op.id](const SimOp& other) {
             return other.id == id ? os::FileResult{.error = os::FileError::Device} : complete_result(other);
         };
-        AutoString8 ending = in_child_process([&]() {
-            run_life(failed, failed_disk, w, Promise{}, 0);
-            bool early = failed.commits.length > 0 && newest_acked(failed) > promise_at(life, Promise{}, at).acked;
-            return early ? "answered a commit that could be lost"_as : failed.problem;
-        });
+        run_life(failed, failed_disk, w, Promise{}, 0);
         INFO(describe(disk, op).c_str);
-        CHECK(contains(ending, "failed: the storage device failed"));
+        CHECK(contains(failed.problem, "failed: the storage device failed"));
+        CHECK((failed.commits.length == 0 || newest_acked(failed) <= promise_at(life, Promise{}, at).acked));
     }
 }
 

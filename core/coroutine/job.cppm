@@ -22,8 +22,10 @@ namespace plexdb::coroutine::detail {
     // ========================================================================
     struct JobFrame {
         struct promise_type {
-            JobSet* set = nullptr;
-            Waiter  start;
+            JobSet*       set   = nullptr;
+            promise_type* older = nullptr; // in `set`
+            promise_type* newer = nullptr;
+            Waiter        start;
 #ifdef PLEXDB_EXCEPTIONS
             std::exception_ptr exception;
 #endif
@@ -73,14 +75,15 @@ export namespace plexdb::coroutine {
     // ========================================================================
     // JobSet
     //   Jobs: tasks that run on their own, next to the coroutine that started them. Each is
-    //   scheduled rather than run inside start(), and frees itself when it finishes, so the
-    //   set only counts what is still running.
-    //   @invariant a job runs to its end
+    //   scheduled rather than run inside start(), and frees itself when it finishes.
+    //   @invariant a job runs to its end, unless an exception destroys its set. That destroys
+    //   the jobs still running, newest first, as the scope they were started in unwinds
     //   @note movable only while empty: its jobs point back at it
     // ========================================================================
     struct JobSet {
-        U64       count = 0;
-        WaitQueue changed; // woken whenever a job finishes
+        U64                             count  = 0;
+        detail::JobFrame::promise_type* newest = nullptr;
+        WaitQueue                       changed; // woken whenever a job finishes
 #ifdef PLEXDB_EXCEPTIONS
         std::exception_ptr exception; // the first a job threw, until join()
 #endif
@@ -153,32 +156,18 @@ export namespace plexdb::coroutine {
 }
 
 namespace plexdb::coroutine::detail {
-    // An exception that leaves run() is like a process that stops: what was running never runs
-    // again, and leaks.
-    struct MainJob {
-        Scheduler& scheduler;
-        JobSet     jobs;
-        bool       finished = false;
-
-        explicit MainJob(Scheduler& s);
-        MainJob(const MainJob&)            = delete;
-        MainJob& operator=(const MainJob&) = delete;
-        ~MainJob();
-    };
-
     template<typename Block>
     void run_main(Scheduler& s, Task<> task, Block& block) {
-        MainJob main{s};
-        start(main.jobs, move(task));
+        JobSet main;
+        start(main, move(task));
         while (true) {
             run_ready(s);
-            if (!running(main.jobs)) {
+            if (!running(main)) {
                 break;
             }
             assert_true_always(block(), "coroutine::run: the main task waits on nothing that can wake it");
         }
-        rethrow_failure(main.jobs);
-        main.finished = true;
+        rethrow_failure(main);
         assert_true(s.unfinished_jobs == 0, "coroutine::run: the main task ended before a job: join it first");
     }
 

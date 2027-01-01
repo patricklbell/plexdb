@@ -74,7 +74,28 @@ namespace {
         }
     }
 
-    void cause_simulated(Fault fault, os::FileResult result) {
+    // what stopped the process, empty on success
+    AutoString8 failure_of(IoRunner& runner, Fault fault) {
+        AutoString8 path = AutoString8(fmt("plexdb_aio_faults_%llu", U64(os::get_process_info()->pid)));
+        U8          bytes[BYTES]{};
+        {
+            os::File file{os::file_open(path)};
+            os::file_write(file, {.start = 0, .end = BYTES / 2}, bytes);
+        }
+        AutoString8 reason;
+        {
+            ThrowingAsserts throwing;
+            try {
+                run_io(runner, cause(runner.ctx, fault, path, bytes));
+            } catch (const AssertFailed& failed) {
+                reason = AutoString8(failed.message);
+            }
+        }
+        os::file_delete(path);
+        return reason;
+    }
+
+    AutoString8 simulated_failure_of(Fault fault, os::FileResult result) {
         SimStorage storage;
         os::Handle file = sim_file(storage.disk);
         U8         bytes[BYTES]{};
@@ -83,23 +104,29 @@ namespace {
             return result;
         };
 
-        switch (fault) {
-            case Fault::ShortRead:
-            case Fault::ReadRefused:
-                coroutine::run(aio::file_read(storage.ctx, file, {.start = 0, .end = BYTES}, bytes));
-                break;
-            case Fault::ShortWrite:
-            case Fault::WriteRefused:
-            case Fault::DeviceFull:
-                coroutine::run(aio::file_write(storage.ctx, file, {.start = 0, .end = BYTES}, bytes));
-                break;
-            case Fault::SyncRefused:
-                coroutine::run(aio::file_sync(storage.ctx, file));
-                break;
-            case Fault::ResizeRefused:
-                os::file_resize_zero(file, BYTES);
-                break;
+        ThrowingAsserts throwing;
+        try {
+            switch (fault) {
+                case Fault::ShortRead:
+                case Fault::ReadRefused:
+                    coroutine::run(aio::file_read(storage.ctx, file, {.start = 0, .end = BYTES}, bytes));
+                    break;
+                case Fault::ShortWrite:
+                case Fault::WriteRefused:
+                case Fault::DeviceFull:
+                    coroutine::run(aio::file_write(storage.ctx, file, {.start = 0, .end = BYTES}, bytes));
+                    break;
+                case Fault::SyncRefused:
+                    coroutine::run(aio::file_sync(storage.ctx, file));
+                    break;
+                case Fault::ResizeRefused:
+                    os::file_resize_zero(file, BYTES);
+                    break;
+            }
+        } catch (const AssertFailed& failed) {
+            return AutoString8(failed.message);
         }
+        return {};
     }
 }
 
@@ -122,28 +149,14 @@ TEST_CASE("a file operation that fails or is cut short stops the process", "[ple
     IoBackend backend = GENERATE(IoBackend::Sync, IoBackend::Aio, IoBackend::Uring, IoBackend::Sim);
     INFO(name_of(backend));
     if (backend == IoBackend::Sim) {
-        CHECK(in_child_process([&c]() {
-                  cause_simulated(c.fault, c.result);
-                  return "completed"_as;
-              })
-              == c.reason);
+        CHECK(simulated_failure_of(c.fault, c.result) == c.reason);
         return;
     }
     if (backend == IoBackend::Aio && c.fault == Fault::DeviceFull) {
         SKIP("Linux AIO refuses devices");
     }
-    AutoString8 path = AutoString8(fmt("plexdb_aio_faults_%llu", U64(os::get_process_info()->pid)));
-    U8          bytes[BYTES]{};
-    {
-        os::File file{os::file_open(path)};
-        os::file_write(file, {.start = 0, .end = BYTES / 2}, bytes);
-    }
-    AutoString8 reason = in_child_process([&]() {
-        bool ran = with_backend(backend, [&](IoRunner& runner) { run_io(runner, cause(runner.ctx, c.fault, path, bytes)); });
-        return ran ? "completed"_as : "unavailable"_as;
-    });
-    os::file_delete(path);
-    if (reason == "unavailable") {
+    AutoString8 reason;
+    if (!with_backend(backend, [&](IoRunner& runner) { reason = failure_of(runner, c.fault); })) {
         SKIP("unavailable");
     }
     CHECK(reason == c.reason);

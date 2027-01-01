@@ -30,6 +30,20 @@ namespace plexdb::coroutine {
 #endif
     }
 
+    static void leave_set(JobPromise& p) {
+        JobSet& jobs = *p.set;
+        if (p.newer) {
+            p.newer->older = p.older;
+        } else {
+            jobs.newest = p.older;
+        }
+        if (p.older) {
+            p.older->newer = p.newer;
+        }
+        jobs.count--;
+        detail::thread_scheduler().unfinished_jobs--;
+    }
+
     // @note the frame is suspended at its end here, so freeing it is safe
     std::coroutine_handle<> JobPromise::FinalAwaiter::await_suspend(JobHandle h) noexcept {
         JobPromise&             p    = h.promise();
@@ -40,8 +54,7 @@ namespace plexdb::coroutine {
             jobs.exception = p.exception;
         }
 #endif
-        jobs.count--;
-        detail::thread_scheduler().unfinished_jobs--;
+        leave_set(p);
         wake_all(jobs.changed);
         h.destroy();
         return next;
@@ -67,12 +80,21 @@ namespace plexdb::coroutine {
     }
 
     JobSet::~JobSet() {
-        assert_true_always(!running(*this), "job set destroyed with jobs running: join them first");
+        assert_true_always(!running(*this) || detail::unwinding(), "job set destroyed with jobs running: join them first");
+        while (JobPromise* p = newest) {
+            leave_set(*p);
+            JobHandle::from_promise(*p).destroy();
+        }
     }
 
     void start(JobSet& jobs, Task<> task) {
         JobPromise& p = job_frame(move(task)).handle.promise();
         p.set         = &jobs;
+        p.older       = jobs.newest;
+        if (p.older) {
+            p.older->newer = &p;
+        }
+        jobs.newest = &p;
         jobs.count++;
         detail::thread_scheduler().unfinished_jobs++;
         detail::schedule(p.start);
@@ -90,18 +112,6 @@ namespace plexdb::coroutine {
             std::rethrow_exception(exception);
         }
 #endif
-    }
-
-    detail::MainJob::MainJob(Scheduler& s)
-        : scheduler(s) {
-    }
-
-    detail::MainJob::~MainJob() {
-        if (!finished) {
-            scheduler.ready           = {};
-            scheduler.unfinished_jobs = 0;
-            jobs.count                = 0;
-        }
     }
 
     Task<> join(JobSet& jobs) {

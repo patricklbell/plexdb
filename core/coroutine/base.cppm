@@ -60,6 +60,9 @@ namespace plexdb::coroutine::detail {
 
     Scheduler& thread_scheduler();
 
+    // whether an exception is destroying what is in scope, suspended coroutines included
+    bool unwinding() noexcept;
+
     // Marks the thread's scheduler as driven by one run() for its lifetime.
     struct RunScope {
         Scheduler* scheduler;

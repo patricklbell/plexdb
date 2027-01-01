@@ -54,7 +54,7 @@ namespace {
     // @note FAIL rather than FAIL_CHECK: execution must not continue past a broken invariant.
     // With exceptions enabled it aborts only the current test case (coroutine promises carry the
     // exception to the awaiter); without them Catch2 terminates the process.
-    // @note ignored once the test has failed: unwinding destroys job sets that are still running
+    // @note ignored while the test fails already: destructors then find things left unfinished
     void catch2_assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number) {
         if (std::uncaught_exceptions() > 0) {
             return;

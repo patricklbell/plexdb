@@ -38,6 +38,9 @@ Two properties need the machinery in `base.cppm`:
 A coroutine that has started runs to its end: there is no cancel, and destroying one while it waits
 asserts. So code after a `co_await` always runs, and no `co_await` needs cleanup of its own.
 
+Only an exception does destroy waiting coroutines, like everything else in the scopes it leaves: a
+`JobSet` destroys the jobs it still has, newest first. Builds without exceptions never do.
+
 Ending work early is therefore up to what it waits on. For example, an operation can fail, a
 condition can also check a flag or a deadline, or the waiter can return an error and leave the
 operation to finish unobserved. Whatever is still running has to be joined at some point, and what
