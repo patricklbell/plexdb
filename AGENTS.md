@@ -31,7 +31,7 @@ Module layers: `cql.parsers` → `cql.engine` (see `cql/engine/README.md`) → `
 
 Non-obvious invariants:
 - Tables with clustering keys use a two-level BTree: the partition BTree value points to a per-partition clustering BTree root (plus an optional static row page). Tables without clustering keys store the row blob page directly in the partition BTree value.
-- Partition, clustering and index keys are compared per component (`clustering_compare::ClusteringKeyComparator`), not by `memcmp`. A partition key is its token followed by its columns. Any change to stored key or record layout must bump `schema::SCHEMA_FORMAT_VERSION`.
+- Partition, clustering and index keys are compared per component (`clustering_compare::ClusteringKeyComparator`), not by `memcmp`. A partition key is its token followed by its columns, but the partition and deletions BTrees are keyed by the token and a tie, with the columns in the value: use `partition_tree`. Any change to stored key or record layout must bump `schema::SCHEMA_FORMAT_VERSION`.
 - Row count from `btree::size` is incorrect for filtered or range queries; always count from actual iteration.
 
 ## Guarantees

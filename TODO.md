@@ -12,12 +12,9 @@
     - Partitions with clustering keys: each has a B-tree of its own with a header page and a root
       page, so a partition of one row takes three pages. Keep the header beside the partition entry,
       and small partitions inline.
-    - Varlen internal nodes: the child array is sized for 1-byte keys and wastes most of the page;
-      store children beside their keys.
     - Changes the storage format. Benchmark cache hit rate, file and WAL size, and point reads,
       updates and partition scans, with rows of about 100 B, 1 KB and over a page.
 - Default page cache size from the memory available, not a fixed 65536 pages (`--page-cache-pages`)
-- B-tree insert/delete should be modified for varlen key case to use two passes which avoids pre-emptive splitting
 - BTree prefix optimization: extend the BTree API to avoid serializing the full key
     - Keys use the same serialization as column values, compared by a type-aware comparator policy on
       `VarlenKeyPolicy` (`core/btree/btree.policy.cppm`). This deliberately gives up the

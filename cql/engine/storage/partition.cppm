@@ -9,6 +9,7 @@ import plexdb.dynamic.containers;
 import plexdb.pager;
 
 import cql.column_types;
+import cql.engine.storage.partition_tree;
 import cql.engine.schema;
 import cql.engine.storage.cells;
 
@@ -36,13 +37,12 @@ export namespace cql::engine {
         DynamicArray<RowWrite>    rows;
     };
 
-    // the longest partition or clustering key the table trees hold on this database's pages,
-    // at most Cassandra's 65535 bytes
-    U64 max_stored_key_bytes(pager::ReadHandle tx);
+    // the longest encoded partition, clustering or index key that can be stored
+    constexpr U64 MAX_STORED_KEY_BYTES = partition_tree::MAX_KEY_BYTES;
 
     // why `write` cannot be stored: a partition, clustering or index key longer than
-    // max_stored_key_bytes
-    Optional<AutoString8> oversized_key_error(pager::ReadHandle tx, const schema::Table* tbl, const PartitionWrite& write);
+    // MAX_STORED_KEY_BYTES
+    Optional<AutoString8> oversized_key_error(const schema::Table* tbl, const PartitionWrite& write);
 
     // Merges `write` into the stored partition and maintains the table's secondary indexes.
     coroutine::Task<void> apply_partition_write(pager::WriteHandle tx, schema::Table* tbl, const PartitionWrite& write, S64 now_ms);

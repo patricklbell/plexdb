@@ -22,7 +22,7 @@ namespace cql::engine {
         String8 session_keyspace, RowSink sink, const auto& stmt
     ) {
         if (is_conditional(stmt)) {
-            auto planned = plan_conditional(schema, tx, ctx, time, session_keyspace, stmt.using_parameters, stmt);
+            auto planned = plan_conditional(schema, ctx, time, session_keyspace, stmt.using_parameters, stmt);
             if (!planned) {
                 co_return move(planned.error());
             }
@@ -30,7 +30,7 @@ namespace cql::engine {
             push_back(writes, move(*planned));
             co_return co_await execute_conditional(tx, sink, time.now_ms, ConditionalForm::Statement, writes);
         }
-        auto planned = plan_write(schema, tx, ctx, time, session_keyspace, stmt.using_parameters, stmt);
+        auto planned = plan_write(schema, ctx, time, session_keyspace, stmt.using_parameters, stmt);
         if (!planned) {
             co_return move(planned.error());
         }
@@ -153,7 +153,7 @@ namespace cql::engine {
         for (const auto& statement : stmt.statements) {
             Optional<Failure> failure = visit(statement.value, [&](const auto& s) -> Optional<Failure> {
                 if (conditional) {
-                    auto planned = plan_conditional(schema, tx, ctx, time, session_keyspace, effective_parameters(stmt, s), s);
+                    auto planned = plan_conditional(schema, ctx, time, session_keyspace, effective_parameters(stmt, s), s);
                     if (!planned) {
                         return move(planned.error());
                     }
@@ -161,7 +161,7 @@ namespace cql::engine {
                     push_back(conditional_writes, move(*planned));
                     return {};
                 }
-                auto planned = plan_write(schema, tx, ctx, time, session_keyspace, effective_parameters(stmt, s), s);
+                auto planned = plan_write(schema, ctx, time, session_keyspace, effective_parameters(stmt, s), s);
                 if (!planned) {
                     return move(planned.error());
                 }

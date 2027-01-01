@@ -15,6 +15,7 @@ import cql.language.types;
 import cql.engine.storage.indexes;
 import cql.engine.storage.io;
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.engine.storage.rows;
 
 namespace cql::engine {
@@ -320,12 +321,12 @@ namespace cql::engine {
 
     static coroutine::Task<void> load_partition(PartitionState& p) {
         auto partitions = schema::partition_btree(*p.tbl, p.tx);
-        p.entry         = co_await btree::tfind<schema::PartitionEntry>(partitions, key_view(p.pk));
+        p.entry         = co_await partition_tree::find<schema::PartitionEntry>(partitions, *p.tbl, key_view(p.pk));
         if (p.tbl->deletions_page == 0) {
             co_return;
         }
         auto          deletions = schema::deletions_btree(*p.tbl, p.tx);
-        Optional<U64> page      = co_await btree::tfind<U64>(deletions, key_view(p.pk));
+        Optional<U64> page      = co_await partition_tree::find<U64>(deletions, *p.tbl, key_view(p.pk));
         if (!page) {
             co_return;
         }
@@ -363,7 +364,7 @@ namespace cql::engine {
             co_await rewrite_static(p.tx, entry, p.tbl, keys);
         }
         auto partitions = schema::partition_btree(*p.tbl, p.tx);
-        co_await btree::tinsert(partitions, key_view(p.pk), entry);
+        co_await partition_tree::put(partitions, *p.tbl, key_view(p.pk), entry);
         p.entry = entry;
     }
 
@@ -429,7 +430,7 @@ namespace cql::engine {
             } else if (!page) {
                 p.entry->data_page = written;
                 auto partitions    = schema::partition_btree(*tbl, p.tx);
-                co_await btree::tinsert(partitions, key_view(p.pk), *p.entry);
+                co_await partition_tree::put(partitions, *p.tbl, key_view(p.pk), *p.entry);
             }
             IndexView new_view = index_view(p, ck, row, is_regular_slot, true);
             co_await update_indexes(p.tx, tbl, key_view(p.pk), ck, schema::IndexEntry{static_page, written}, old_view.values, old_view.present, new_view.values, new_view.present);
@@ -441,7 +442,7 @@ namespace cql::engine {
             co_await remove_blob(p.tx, *page);
             if (ck_less) {
                 auto partitions = schema::partition_btree(*tbl, p.tx);
-                co_await btree::remove(partitions, key_view(p.pk));
+                co_await partition_tree::remove<schema::PartitionEntry>(partitions, *p.tbl, key_view(p.pk));
                 p.entry = {};
             } else {
                 auto tree = clustering_tree(p);
@@ -496,7 +497,7 @@ namespace cql::engine {
         if (p.entry && !live && !has_rows) {
             co_await remove_blob(p.tx, p.entry->static_page);
             auto partitions = schema::partition_btree(*tbl, p.tx);
-            co_await btree::remove(partitions, key_view(p.pk));
+            co_await partition_tree::remove<schema::PartitionEntry>(partitions, *p.tbl, key_view(p.pk));
             p.entry = {};
         }
         if (p.entry) {
@@ -551,14 +552,14 @@ namespace cql::engine {
         if (is_empty(p.deleted)) {
             if (p.deletions_page != 0) {
                 co_await remove_blob(p.tx, p.deletions_page);
-                co_await btree::remove(tree, key_view(p.pk));
+                co_await partition_tree::remove<U64>(tree, *p.tbl, key_view(p.pk));
             }
             co_return;
         }
         DynamicArray<U8> buf  = encode_deletions_record(p.tbl, p.deleted);
         U64              page = co_await write_blob_in_place(p.tx, p.deletions_page, buf.ptr, buf.length);
         if (p.deletions_page == 0) {
-            co_await btree::tinsert(tree, key_view(p.pk), page);
+            co_await partition_tree::put(tree, *p.tbl, key_view(p.pk), page);
         }
     }
 
@@ -645,11 +646,6 @@ namespace cql::engine {
         };
     }
 
-    U64 max_stored_key_bytes(pager::ReadHandle tx) {
-        constexpr U16 value_bytes = U16(max(sizeof(schema::PartitionEntry), max(sizeof(schema::IndexEntry), sizeof(U64))));
-        return min(io::MAX_CQL_KEY_VALUE_BYTES, U64(btree::max_varlen_key_bytes(U32(pager::page_size(*tx.pager)), value_bytes)));
-    }
-
     // @note names Cassandra's limit when the key exceeds it, and the storage's otherwise
     static AutoString8 key_length_error(U64 length, U64 limit) {
         U64 named = length > io::MAX_CQL_KEY_VALUE_BYTES ? io::MAX_CQL_KEY_VALUE_BYTES : limit;
@@ -680,8 +676,8 @@ namespace cql::engine {
         );
     }
 
-    Optional<AutoString8> oversized_key_error(pager::ReadHandle tx, const schema::Table* tbl, const PartitionWrite& write) {
-        U64 limit = max_stored_key_bytes(tx);
+    Optional<AutoString8> oversized_key_error(const schema::Table* tbl, const PartitionWrite& write) {
+        constexpr U64 limit = MAX_STORED_KEY_BYTES;
         if (write.pk.length > limit) {
             return key_length_error(write.pk.length, limit);
         }
@@ -711,7 +707,7 @@ namespace cql::engine {
 
     coroutine::Task<cells::Row> read_live_row(pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, TArrayView<const U8, U16> ck) {
         auto                             partitions = schema::partition_btree(*tbl, tx);
-        Optional<schema::PartitionEntry> entry      = co_await btree::tfind<schema::PartitionEntry>(partitions, pk);
+        Optional<schema::PartitionEntry> entry      = co_await partition_tree::find<schema::PartitionEntry>(partitions, *tbl, pk);
         if (!entry) {
             co_return cells::empty_row(tbl->cols.length);
         }
@@ -727,7 +723,7 @@ namespace cql::engine {
         pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, S64 now_ms
     ) {
         auto                             partitions = schema::partition_btree(*tbl, tx);
-        Optional<schema::PartitionEntry> entry      = co_await btree::tfind<schema::PartitionEntry>(partitions, pk);
+        Optional<schema::PartitionEntry> entry      = co_await partition_tree::find<schema::PartitionEntry>(partitions, *tbl, pk);
         if (!entry || !schema::has_clustering_keys(*tbl)) {
             co_return Optional<LiveRow>{};
         }
@@ -748,14 +744,14 @@ namespace cql::engine {
         {
             auto partitions = schema::partition_btree(*tbl, tx);
             for (auto it = co_await btree::begin<schema::PartitionEntry>(partitions); it != btree::end<schema::PartitionEntry>(partitions); co_await it.advance()) {
-                push_back(keys, copy_key(it.key()));
+                push_back(keys, partition_tree::key_of(it));
             }
         }
         // @note a partition in both trees is rewritten twice, which changes nothing the second time
         if (tbl->deletions_page != 0) {
             auto deletions = schema::deletions_btree(*tbl, tx);
             for (auto it = co_await btree::begin<U64>(deletions); it != btree::end<U64>(deletions); co_await it.advance()) {
-                push_back(keys, copy_key(it.key()));
+                push_back(keys, partition_tree::key_of(it));
             }
         }
         for (DynamicArray<U8>& pk : keys) {

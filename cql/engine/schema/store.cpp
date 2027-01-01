@@ -374,7 +374,7 @@ namespace cql::schema::store {
     }
 
     static coroutine::Task<U64> create_partition_btree(pager::WriteHandle tx) {
-        co_return co_await btree::create_paged(tx, ClusteringKeyPolicy{}, btree::FixedValuePolicy<sizeof(PartitionEntry)>{});
+        co_return co_await btree::create_paged(tx, btree::FixedKeyPolicy<PartitionKey>{}, btree::VarlenValuePolicy<>{});
     }
 
     coroutine::Task<void> open(pager::WriteHandle tx) {

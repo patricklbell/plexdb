@@ -15,6 +15,7 @@ import plexdb.dynamic.containers;
 import cql.column_types;
 import cql.engine.storage.io;
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.engine.storage.rows;
 import cql.language.types;
 
@@ -264,15 +265,10 @@ namespace cql::engine {
         auto part_end   = btree::end<schema::PartitionEntry>(partitions);
 
         while (part_it != part_end) {
-            DynamicArray<U8> pk_bytes;
-            {
-                auto pk_key = part_it.key();
-                resize(pk_bytes, U64(pk_key.length));
-                os::memory_copy(pk_bytes.ptr, pk_key.ptr, pk_key.length);
-            }
-            auto pk_view = TArrayView<const U8, U16>(pk_bytes.ptr, static_cast<U16>(pk_bytes.length));
+            DynamicArray<U8> pk_bytes = partition_tree::key_of(part_it);
+            auto             pk_view  = TArrayView<const U8, U16>(pk_bytes.ptr, static_cast<U16>(pk_bytes.length));
 
-            schema::PartitionEntry entry = *part_it;
+            schema::PartitionEntry entry = partition_tree::entry_of(part_it);
 
             // @note a static column is indexed once per partition, under an empty clustering key
             bool per_row = schema::has_clustering_keys(*tbl) && !tbl->cols[ci].is_static;

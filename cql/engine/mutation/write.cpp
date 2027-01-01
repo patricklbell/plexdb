@@ -237,7 +237,7 @@ namespace cql::engine {
     }
 
     WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Insert& stmt
     ) {
         ZoneScopedN("engine::plan_insert");
@@ -278,7 +278,7 @@ namespace cql::engine {
         CellStamp      stamp  = cell_stamp(params, tbl.options.default_ttl_ms, time);
         PartitionWrite write  = inserted_row(tbl, move(*values), writes_clustering_row(tbl, columns->names), stamp);
         U64            length = max(write.pk.length, write.rows.length > 0 ? write.rows[0].ck.length : 0);
-        if (auto error = key_length_error(length, max_stored_key_bytes(tx))) {
+        if (auto error = key_length_error(length, MAX_STORED_KEY_BYTES)) {
             return fail(move(*error));
         }
         return PlannedWrite{.keyspace = resolved.keyspace_name, .table = resolved.table, .stamp = stamp, .change = move(write)};
@@ -299,20 +299,20 @@ namespace cql::engine {
     }
 
     static WriteResult planned_mutation(
-        const ResolvedTable& resolved, pager::ReadHandle tx, Expected<planner::MutationPlan, AutoString8> plan,
+        const ResolvedTable& resolved, Expected<planner::MutationPlan, AutoString8> plan,
         const CellStamp& stamp
     ) {
         if (!plan) {
             return fail(move(plan.error()));
         }
-        if (auto error = longest_key_error(plan->rows, max_stored_key_bytes(tx))) {
+        if (auto error = longest_key_error(plan->rows, MAX_STORED_KEY_BYTES)) {
             return fail(move(*error));
         }
         return PlannedWrite{.keyspace = resolved.keyspace_name, .table = resolved.table, .stamp = stamp, .change = move(*plan)};
     }
 
     WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Update& stmt
     ) {
         ZoneScopedN("engine::plan_update");
@@ -324,13 +324,13 @@ namespace cql::engine {
             return fail(move(*error));
         }
         return planned_mutation(
-            resolved, tx, planner::plan_update(stmt, *resolved.table, ctx),
+            resolved, planner::plan_update(stmt, *resolved.table, ctx),
             cell_stamp(params, resolved.table->options.default_ttl_ms, time)
         );
     }
 
     WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Delete& stmt
     ) {
         ZoneScopedN("engine::plan_delete");
@@ -348,7 +348,7 @@ namespace cql::engine {
         if (auto error = parameters_error(*resolved.table, params)) {
             return fail(move(*error));
         }
-        return planned_mutation(resolved, tx, planner::plan_delete(stmt, *resolved.table, ctx), cell_stamp(params, 0, time));
+        return planned_mutation(resolved, planner::plan_delete(stmt, *resolved.table, ctx), cell_stamp(params, 0, time));
     }
 
     // ========================================================================
@@ -403,7 +403,7 @@ namespace cql::engine {
     static coroutine::Task<Optional<AutoString8>> apply_partition(
         pager::WriteHandle tx, schema::Table* tbl, const PartitionWrite& write, S64 now_ms
     ) {
-        if (Optional<AutoString8> error = oversized_key_error(tx, tbl, write)) {
+        if (Optional<AutoString8> error = oversized_key_error(tbl, write)) {
             co_return error;
         }
         co_await apply_partition_write(tx, tbl, write, now_ms);

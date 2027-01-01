@@ -33,15 +33,15 @@ export namespace cql::engine {
 
     // `params` is the USING clause in effect, which a batch may supply
     WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Insert& stmt
     );
     WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Update& stmt
     );
     WriteResult plan_write(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Delete& stmt
     );
 

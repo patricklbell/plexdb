@@ -43,15 +43,15 @@ export namespace cql::engine {
     using ConditionalResult = Expected<ConditionalWrite, Failure>;
 
     ConditionalResult plan_conditional(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Insert& stmt
     );
     ConditionalResult plan_conditional(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Update& stmt
     );
     ConditionalResult plan_conditional(
-        const schema::Schema& schema, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time,
+        const schema::Schema& schema, const EvalContext& ctx, WriteTime time,
         String8 session_keyspace, const UsingParameters& params, const Delete& stmt
     );
 
