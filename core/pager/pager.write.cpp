@@ -29,34 +29,36 @@ namespace plexdb::pager {
         writer.base_seq     = marks.visible;
     }
 
-    static U8* access(PrivatePage& page, PageVersions& versions, bool write) {
-        if (write && !page.dirty) {
-            VersionNode* node = alloc_version(versions, 0, false);
-            os::memory_copy(node->value.data, page.node->value.data, versions.page_size);
-            page = {.node = node, .dirty = true};
+    static U8* find_private(WriteState& writer, U64 idx, bool write) {
+        PrivatePage* page = find(writer.pages, idx);
+        if (!page) {
+            return nullptr;
         }
-        return page.node->value.data;
+        page->dirty |= write;
+        return page->node->value.data;
     }
 
     coroutine::Task<U8*> writer_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx, bool write) {
-        if (PrivatePage* page = find(writer.pages, idx)) {
-            return coroutine::finished_task(access(*page, versions, write));
+        if (U8* data = find_private(writer, idx, write)) {
+            return coroutine::finished_task(data);
         }
         return coroutine::map_result(cached_page(versions, storage, idx), [&writer, &versions, idx, write](CachedPage* cached) {
-            // @note another access may have added the page while this one waited for it
-            PrivatePage* page = find(writer.pages, idx);
-            if (!page) {
-                cached->referenced = true;
-                page               = insert(writer.pages, idx, PrivatePage{.node = cached->versions.top});
+            // @note another access may have copied the page while this one waited for it
+            if (U8* data = find_private(writer, idx, write)) {
+                return data;
             }
-            return access(*page, versions, write);
+            cached->referenced = true;
+            VersionNode* node  = alloc_version(versions, 0, false);
+            os::memory_copy(node->value.data, cached->versions.top->value.data, versions.page_size);
+            insert(writer.pages, idx, PrivatePage{.node = node, .dirty = write});
+            return node->value.data;
         });
     }
 
     void private_page_zeroed(WriteState& writer, PageVersions& versions, U64 idx) {
-        PrivatePage* page = find(writer.pages, idx);
-        if (page && page->dirty) {
+        if (PrivatePage* page = find(writer.pages, idx)) {
             os::memory_zero(page->node->value.data, versions.page_size);
+            page->dirty = true;
             return;
         }
         insert(writer.pages, idx, PrivatePage{.node = alloc_version(versions, 0, true), .dirty = true});
@@ -75,18 +77,12 @@ namespace plexdb::pager {
         return count;
     }
 
-    static void free_private_copy(PageVersions& versions, const PrivatePage& page) {
-        if (page.dirty) {
-            free_version(versions, page.node);
-        }
-    }
-
     // @note a version from the still-open batch is replaced in place: no snapshot can see it
     // (seq > durable) and no writer holds it, so the batch writes one frame per page
     void publish(WriteState& writer, PageVersions& versions, const CheckpointState& checkpoint, U64 horizon, U64 seq, CommitQueue* commits) {
         for (auto& pair : writer.pages) {
             if (!is_written(writer, pair.first, pair.second)) {
-                free_private_copy(versions, pair.second);
+                free_version(versions, pair.second.node);
                 continue;
             }
             CachedPage* page = find(versions.pages, pair.first);
@@ -113,7 +109,7 @@ namespace plexdb::pager {
 
     void release_private_pages(WriteState& writer, PageVersions& versions) {
         for (auto& pair : writer.pages) {
-            free_private_copy(versions, pair.second);
+            free_version(versions, pair.second.node);
         }
         clear(writer.pages);
     }

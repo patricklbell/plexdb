@@ -161,9 +161,7 @@ namespace plexdb::pager {
 
     void free_all(PageVersions& versions, WriteState& writer) {
         for (auto& pair : writer.pages) {
-            if (pair.second.dirty) {
-                os::deallocate(pair.second.node->value.data, versions.page_size);
-            }
+            os::deallocate(pair.second.node->value.data, versions.page_size);
         }
         for (RetiredVersions& retired : versions.retired) {
             deallocate_pages(retired.versions, versions.page_size);
