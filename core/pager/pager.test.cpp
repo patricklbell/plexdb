@@ -1119,6 +1119,49 @@ PAGER_TEST_CASE("rollback discards private copies and leaves committed versions 
     co_await close_test_pager(p);
 }
 
+PAGER_TEST_CASE("pages that cannot be evicted yet do not slow down later transactions", "[plexdb.pager.cache]") {
+    constexpr U64 PAGES = 2000;
+    constexpr U64 LIMIT = 8;
+    os::File      db{os::file_tmp()};
+    os::File      wal_f{os::file_tmp()};
+    Pager         p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.checkpoint_interval = MAX_U64, .page_cache_pages = LIMIT});
+
+    // its snapshot is older than every page written below, which pins them
+    pager::ReadTx old = co_await pager::begin_read(p);
+    {
+        pager::WriteTx tx = co_await pager::begin_write(p);
+        for (U64 i = 0; i < PAGES; i++) {
+            co_await new_page(tx.handle);
+        }
+        co_await pager::commit(move(tx));
+    }
+    REQUIRE(length(p.versions.pages) > PAGES);
+
+    for (U64 i = 0; i < 20; i++) {
+        for (auto& pair : p.versions.pages) {
+            pair.second.referenced = true;
+        }
+        pager::ReadTx tx = co_await pager::begin_read(p);
+        pager::end(tx);
+        // the sweep clears the flag of each page it inspects
+        U64 inspected = 0;
+        for (const auto& pair : p.versions.pages) {
+            inspected += U64(!pair.second.referenced);
+        }
+        CHECK(inspected < 100);
+    }
+
+    pager::end(old);
+    for (U64 i = 0; i < PAGES && length(p.versions.pages) > LIMIT; i++) {
+        pager::ReadTx tx = co_await pager::begin_read(p);
+        pager::end(tx);
+    }
+    CHECK(length(p.versions.pages) <= LIMIT);
+    pager::validate(p);
+    co_await close_test_pager(p);
+}
+
 PAGER_TEST_CASE("page cache eviction stays within its limit and keeps data correct", "[plexdb.pager.cache]") {
     os::File db{os::file_tmp()};
     os::File wal_f{os::file_tmp()};

@@ -22,7 +22,7 @@ namespace plexdb::pager {
     static plugin::Stat stat_cache_versions{&pager_producer, "cache.versions"};
 
     static constexpr U64 MAX_SPARE_PAGES            = 1024;
-    static constexpr U64 EVICT_BASE_INSPECTIONS     = 64;
+    static constexpr U64 EVICT_BASE_INSPECTIONS     = 16;
     static constexpr U64 EVICT_INSPECTIONS_PER_PAGE = 4;
 
     VersionNode* alloc_version(PageVersions& versions, U64 seq, bool zero) {
@@ -118,8 +118,11 @@ namespace plexdb::pager {
     }
 
     // clock sweep: pages referenced since the last pass are kept once
-    // @note bounded per call, so the cache can exceed its limit while pages are pinned
+    // @note inspects in proportion to the pages added since the last call, not to the excess: pages
+    // pinned by a checkpoint keep the cache over its limit for as long as it runs
     void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const WriteState& writer, const CheckpointState& checkpoint) {
+        const U64 added      = max(length(versions.pages), versions.swept_count) - versions.swept_count;
+        versions.swept_count = length(versions.pages);
         if (length(versions.pages) <= versions.limit) {
             return;
         }
@@ -127,7 +130,7 @@ namespace plexdb::pager {
         U64 oldest  = horizon(readers, marks);
         U64 excess  = length(versions.pages) - versions.limit;
         U64 evicted = 0;
-        for (U64 left = EVICT_BASE_INSPECTIONS + excess * EVICT_INSPECTIONS_PER_PAGE; left > 0 && evicted < excess; left--) {
+        for (U64 left = EVICT_BASE_INSPECTIONS + added * EVICT_INSPECTIONS_PER_PAGE; left > 0 && evicted < excess; left--) {
             if (versions.clock_hand >= length(versions.pages)) {
                 versions.clock_hand = 0;
             }
@@ -150,6 +153,7 @@ namespace plexdb::pager {
             remove(versions.pages, idx);
             evicted++;
         }
+        versions.swept_count = length(versions.pages);
         plugin::stat(stat_cache_evicted, evicted);
         plugin::stat(stat_cache_pages, length(versions.pages));
         plugin::stat(stat_cache_versions, versions.count);
@@ -170,6 +174,7 @@ namespace plexdb::pager {
         clear(versions.retired);
         clear(versions.pages);
         versions.free        = {};
+        versions.swept_count = 0;
         versions.spare_pages = 0;
         versions.count       = 0;
     }
