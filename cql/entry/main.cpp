@@ -41,6 +41,7 @@ struct Options {
     bool                    use_uring = true;  // for the network
     bool                    sync_io   = false; // file I/O blocks the event loop
     U64                     max_connection_requests;
+    U64                     max_requests;
     AutoString8             auth_file; // empty: no authentication
     AutoString8             tls_cert;  // empty: no TLS
     AutoString8             tls_key;
@@ -74,6 +75,7 @@ int main(int argc, char* argv[]) {
 
     native::ServerConfig server_config{};
     server_config.max_in_flight_per_connection = options->max_connection_requests;
+    server_config.max_in_flight                = options->max_requests;
     if (options->auth_file.length > 0) {
         auto credentials = native::load_credentials(options->auth_file);
         if (!credentials) {
@@ -162,8 +164,9 @@ int main(int argc, char* argv[]) {
 
         native::SchemaChangeSubscribers subscribers;
         native::RequestTasks            requests;
+        native::RequestSlots            request_slots{.limit = server_config.max_in_flight};
         auto                            handle_connection = [&](const tcp::Request& req) {
-            return native::handle_connection(database, prepared_statements, server_config, subscribers, requests, req);
+            return native::handle_connection(database, prepared_statements, server_config, subscribers, requests, request_slots, req);
         };
         auto tcp_server = tcp::create_tcp_server(&handle_connection, loop, options->use_uring, options->network_budget);
 
@@ -210,6 +213,9 @@ static Expected<Options, int> parse_options(int argc, char* argv[]) {
     );
     U64 max_connection_requests_arg = argparse::add_option(
         arg_parser, "--max-connection-requests", "", "Maximum requests of one connection executing concurrently", "128"
+    );
+    U64 max_requests_arg = argparse::add_option(
+        arg_parser, "--max-requests", "", "Maximum requests of all connections executing concurrently", "1024"
     );
     U64 no_uring_arg          = argparse::add_flag(arg_parser, "--no-uring", "-U", "Disable io_uring and use synchronous socket I/O");
     U64 sync_io_arg           = argparse::add_flag(arg_parser, "--sync-io", "", "Block the server on each file read, write and sync, one at a time (for debugging and tracing)");
@@ -277,6 +283,7 @@ static Expected<Options, int> parse_options(int argc, char* argv[]) {
         .use_uring               = !argparse::has_flag(args, no_uring_arg),
         .sync_io                 = argparse::has_flag(args, sync_io_arg),
         .max_connection_requests = u64_from_str(text(max_connection_requests_arg)),
+        .max_requests            = u64_from_str(text(max_requests_arg)),
         .auth_file               = AutoString8(text(auth_file_arg)),
         .tls_cert                = AutoString8(text(tls_cert_arg)),
         .tls_key                 = AutoString8(text(tls_key_arg)),

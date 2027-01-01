@@ -129,6 +129,7 @@ target_sources(plexdb_cql
             parsers/parsers.cppm
             native/native.cppm
             native/request.cppm
+            native/request_slots.cppm
             native/tracing.cppm
             native/secure_transport.cppm
             native/session.cppm
@@ -215,6 +216,7 @@ target_sources(plexdb_cql
         parsers/parsers.cpp
         native/native.cpp
         native/request.cpp
+        native/request_slots.cpp
         native/tracing.cpp
         native/secure_transport.cpp
         native/session.cpp
