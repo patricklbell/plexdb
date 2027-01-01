@@ -80,14 +80,13 @@ export namespace cql::planner {
 
     struct ProjectionPlan {
         DynamicArray<SelectNode>           nodes;
-        DynamicArray<U32>                  outputs; // the root node of each result column
+        DynamicArray<U32>                  outputs; // root node of each result column
         DynamicArray<engine::ResultColumn> columns;
         U32                                aggregate_slots = 0;
         bool                               is_aggregate    = false;
     };
 
-    // types a SELECT clause and gives its nodes; an empty clause (SELECT *) selects the table's
-    // columns. The result is empty when the clause holds a term whose value depends on the request
+    // SELECT * when empty; no result when a term depends on bound values
     Expected<Optional<ProjectionPlan>, AutoString8> plan_projection(const Select::SelectClause& select, const schema::Table& tbl);
     Expected<ProjectionPlan, AutoString8>           bind_projection(const Select::SelectClause& select, const schema::Table& tbl, const EvalContext& ctx);
 }

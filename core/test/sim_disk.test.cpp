@@ -85,7 +85,7 @@ static SimSync take_sync(SimDisk& disk, U64 id) {
     return {};
 }
 
-// ends the writes `sync` covers, making durable those that `reaches_disk` picks by their number
+// completes `sync`; `reaches_disk` picks the writes that become durable
 static void settle(SimDisk& disk, const SimSync& sync, auto&& reaches_disk) {
     DynamicArray<SimWrite> kept;
     U64                    n = 0;
@@ -136,12 +136,12 @@ U64 hash_of(const SimDisk& disk) {
 // ============================================================================
 // power loss
 // ============================================================================
-// after none and all of the writes, for each write in turn
+// after none, all, and each prefix of the writes
 enum PowerLoss : U64 {
     OnlyThis,
     AllButThis,
-    FirstHalf,  // of its sectors, and all others
-    SecondHalf, // of its sectors, and all others
+    FirstHalf,  // first half of its sectors, and all others
+    SecondHalf, // second half of its sectors, and all others
     Garbage,    // and all others
     POWER_LOSS_COUNT,
 };
@@ -150,7 +150,7 @@ static U64 power_loss_count(const SimDisk& disk) {
     return disk.unsynced.length == 0 ? 1 : 2 + disk.unsynced.length * POWER_LOSS_COUNT;
 }
 
-// the durable contents only
+// durable contents only
 static SimDisk powered_off(const SimDisk& disk) {
     SimDisk left;
     left.op_count = disk.op_count;
@@ -250,7 +250,7 @@ static U64 in_flight_writes(const SimDisk& disk) {
     return count;
 }
 
-// none of the writes in flight, all of them, or only the start of one. A resize is done or not
+// none, all, or a prefix of the writes in flight; resizes are all or nothing
 static U64 process_end_count(const SimDisk& disk) {
     U64 in_flight = in_flight_writes(disk);
     return in_flight == 0 ? 1 : 2 + in_flight;
@@ -293,7 +293,7 @@ static const SimSync& sync_of(const SimDisk& disk, U64 id) {
     return disk.syncs[0];
 }
 
-// @note a failed write is the process ending with part of it done, which is counted there
+// @note a partial write is covered by the process ending
 static U64 failed_op_count(const SimDisk& before, const SimOp* completing) {
     if (!completing || completing->kind != SimOpKind::Sync) {
         return 0;
@@ -301,7 +301,7 @@ static U64 failed_op_count(const SimDisk& before, const SimOp* completing) {
     return 1 + sync_of(before, completing->id).covers.length;
 }
 
-// none of what the sync covers reached the disk, or all but one of it did
+// the sync persisted none of its writes, or all but one
 static SimDisk after_failed_sync(const SimDisk& before, const SimOp& op, U64 outcome) {
     SimDisk left = before;
     settle(left, take_sync(left, op.id), [&](U64 n) { return outcome > 0 && n != outcome - 1; });

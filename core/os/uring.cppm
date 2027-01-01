@@ -161,8 +161,8 @@ export namespace plexdb::uring {
     bool sqe_push_file_write(Ring& ring, os::Handle file, U32 buffer_idx, U64 file_offset, U32 count, U64 token);
     bool sqe_push_file_sync(Ring& ring, os::Handle file, U64 token);
 
-    // completes as a DelayEvent once `duration` has passed
-    // @note read by the kernel at submission, so `duration` must stay valid until then
+    // completes as a DelayEvent
+    // @note must stay valid until submission
     struct DelayDuration {
         alignas(8) U8 bytes[16];
     };

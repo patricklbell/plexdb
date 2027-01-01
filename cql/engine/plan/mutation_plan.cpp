@@ -14,7 +14,7 @@ namespace cql::planner {
         return Unexpected<AutoString8>{move(message)};
     }
 
-    // `update` with `term` as its value
+    // `update` with value `term`
     static UpdateResult with_value(PlannedUpdate update, const TermWithIdentifiers& term, AutoString8 name, type::Type type) {
         auto value = plan_value(term, move(name), move(type));
         if (!value) {
@@ -84,7 +84,7 @@ namespace cql::planner {
         return fail("UDT column "_as + col.name + " does not have a field named " + field);
     }
 
-    // the key of `col[index]`
+    // key of `col[index]`
     static Expected<PlannedValue, AutoString8> plan_element_key(const SimpleSelection::Subscript& subscript, const schema::Column& col) {
         bool       is_list = type_matches_tag<type::List>(col.type.value);
         type::Type type    = is_list ? type::create_basic(type::Basic::int_) : *type::contained_type(col.type, type_matches_tag<type::Map>(col.type.value));
@@ -353,14 +353,14 @@ namespace cql::planner {
     // binding
     // ========================================================================
     using Change = decltype(ColumnUpdate::change);
-    // empty when the request leaves the column unchanged, as an unset value does
+    // empty when unset
     using ChangeResult = Expected<Optional<Change>, AutoString8>;
 
     static bool is_absent(const ColumnValue& value) {
         return type_matches_tag<Null>(value);
     }
 
-    // empty when the key is unset
+    // empty when unset
     static Expected<Optional<ColumnValue>, AutoString8> bind_element_key(const PlannedValue& planned, const schema::Column& col, const EvalContext& ctx) {
         auto key = bind_value(planned, ctx);
         if (key && *key && is_absent(**key)) {
@@ -380,7 +380,7 @@ namespace cql::planner {
                 return Remove{.elements = move(value)};
             case Kind::SetField:
                 return SetField{.field = update.field, .value = move(value)};
-            // @note counters wrap, so negating in unsigned arithmetic keeps the smallest amount defined
+            // @note counters wrap: unsigned negation is defined for the minimum
             case Kind::AddToCounter:
                 return AddToCounter{.amount = get<S64>(value)};
             case Kind::SubtractFromCounter:
@@ -405,7 +405,7 @@ namespace cql::planner {
             if (!bound) {
                 return fail(move(bound.error()));
             }
-            // @note as in Cassandra, removing an unset list index does nothing
+            // @note as in Cassandra, an unset list index removes nothing
             if (!*bound && update.kind == Kind::RemoveElement && type_matches_tag<type::List>(col.type.value)) {
                 return Optional<Change>{};
             }

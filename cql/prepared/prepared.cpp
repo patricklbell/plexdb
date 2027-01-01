@@ -31,16 +31,15 @@ namespace cql::prepared {
 
     // ========================================================================
     // bind variables
-    //   Visits every bind marker of a statement in query-text order, the order Cassandra numbers
-    //   positional markers in, and gives each its index and type.
+    //   visits bind markers in query-text order, as Cassandra does, and sets index and type
     // ========================================================================
     struct BindWalker {
         const schema::Schema&      schema;
         String8                    keyspace;
         const schema::Table*       tbl       = nullptr;
         DynamicArray<BindVariable> variables = {};
-        AutoString8                error{""};         // a marker cannot be typed (unknown column, uninferable position)
-        AutoString8                missing_table{""}; // set when a referenced table does not exist
+        AutoString8                error{""};         // untypable marker
+        AutoString8                missing_table{""}; // missing table
 
         void fail(AutoString8&& message) {
             if (error.length == 0) {
@@ -647,14 +646,14 @@ namespace cql::prepared {
 
     using BindVariables = Expected<DynamicArray<BindVariable>, AutoString8>;
 
-    // numbers the markers of `statement`; fails when one cannot be typed
+    // fails on an untypable marker
     static BindVariables collect_bind_variables(const schema::Schema& schema, Statement& statement, String8 current_keyspace) {
         BindWalker walker{.schema = schema, .keyspace = current_keyspace};
         walker.walk(statement);
         if (walker.error.length > 0) {
             return Unexpected<AutoString8>{move(walker.error)};
         }
-        // @note without markers, planning reports the missing table itself
+        // @note without markers, planning reports the missing table
         if (walker.missing_table.length > 0 && walker.variables.length > 0) {
             return Unexpected<AutoString8>{move(walker.missing_table)};
         }

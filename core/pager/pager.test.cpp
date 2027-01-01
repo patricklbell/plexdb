@@ -1309,7 +1309,7 @@ PAGER_TEST_CASE("group commit: a writer returns once its batch is durable while 
 }
 
 namespace {
-    // syncs and delays end when the test says so
+    // syncs and delays end on request
     struct SteppedPager {
         SimStorage        storage;
         Pager             pager;
@@ -1334,7 +1334,7 @@ namespace {
         return count_issued(s.storage.io, sim_ops(kind));
     }
 
-    // `count` writers commit, `after_us` from now
+    // `count` writers commit `after_us` from now
     coroutine::Task<> commit_stepped(SteppedPager* s, U64 count, S64 after_us) {
         s->storage.io.now_us += after_us;
         for (U64 i = 0; i < count; i++) {
@@ -1343,7 +1343,7 @@ namespace {
         }
     }
 
-    // ends the latest sync or delay, `after_us` from now
+    // ends the latest `kind`, `after_us` from now
     coroutine::Task<> end_stepped(SteppedPager* s, SimOpKind kind, S64 after_us) {
         SimIo& io   = s->storage.io;
         U64    last = io.parked.length - 1;
@@ -1358,7 +1358,7 @@ PAGER_TEST_CASE("group commit: a flush waits for as many writers as it was worth
     SteppedPager s;
     co_await open_stepped(&s);
 
-    // nothing is known about the writers yet, so the first is flushed at once and the others after it
+    // no measurements yet: no wait
     co_await commit_stepped(&s, 1, 10 * STEPPED_FLUSH_US);
     co_await commit_stepped(&s, 4, 0);
     co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
@@ -1367,7 +1367,7 @@ PAGER_TEST_CASE("group commit: a flush waits for as many writers as it was worth
     REQUIRE(s.writers.count == 0);
     REQUIRE(issued(s, SimOpKind::Delay) == 0);
 
-    // all four return soon, split over two flushes: the second waits for the one the first answered
+    // all four return soon, split over two flushes: the second waits
     co_await commit_stepped(&s, 4, 10);
     co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
     REQUIRE(s.writers.count == 3);
@@ -1378,7 +1378,7 @@ PAGER_TEST_CASE("group commit: a flush waits for as many writers as it was worth
     co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
     REQUIRE(s.writers.count == 0);
 
-    // one of the four does not come back: the wait ends as long after the answer as a flush takes
+    // one never returns: the wait ends after one flush duration
     co_await commit_stepped(&s, 3, 10);
     REQUIRE(issued(s, SimOpKind::Sync) == 4);
     REQUIRE(issued(s, SimOpKind::Delay) == 2);
@@ -1389,7 +1389,7 @@ PAGER_TEST_CASE("group commit: a flush waits for as many writers as it was worth
     co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
     REQUIRE(s.writers.count == 0);
 
-    // three of four returned, so two of these three are waited for
+    // three of four returned: waits for two of three
     co_await commit_stepped(&s, 1, 10);
     REQUIRE(issued(s, SimOpKind::Sync) == 5);
     co_await commit_stepped(&s, 1, 0);
@@ -1397,7 +1397,7 @@ PAGER_TEST_CASE("group commit: a flush waits for as many writers as it was worth
     co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
     REQUIRE(s.writers.count == 0);
 
-    // writers that take longer than a flush to return are not waited for
+    // returns slower than a flush: no wait
     for (S64 after_us : {STEPPED_FLUSH_US, S64(10)}) {
         U64 syncs  = issued(s, SimOpKind::Sync);
         U64 delays = issued(s, SimOpKind::Delay);
@@ -1419,7 +1419,7 @@ PAGER_TEST_CASE("group commit: a stalled flush does not lengthen the next wait",
     co_await open_stepped(&s);
     const SimIo& io = s.storage.io;
 
-    // two writers that return soon, so that a flush waits for both
+    // two writers that return soon: waits for both
     co_await commit_stepped(&s, 1, 10 * STEPPED_FLUSH_US);
     co_await commit_stepped(&s, 2, 0);
     co_await end_stepped(&s, SimOpKind::Sync, STEPPED_FLUSH_US);
@@ -2198,7 +2198,7 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
 
     while (coroutine::running(checkpoint_job)) {
         REQUIRE(storage.io.parked.length > 0);
-        // from the middle, so that the reads and writes of different pages interleave
+        // @note from the middle, so reads and writes of different pages interleave
         sim_finish(storage.io, storage.io.parked.length / 2);
         co_await settle();
     }

@@ -30,14 +30,13 @@ namespace {
     enum class Fault {
         ShortRead,    // the file ends inside the range
         ReadRefused,  // the handle is not open for reading
-        ShortWrite,   // the file may not grow over the whole range
+        ShortWrite,   // file may not grow over the whole range
         WriteRefused, // the handle is not open for writing
         DeviceFull,
-        SyncRefused, // the handle cannot be synced
+        SyncRefused, // handle cannot be synced
     };
 
-    // what stopped the process, or empty when the operation reported success
-    // caps how far this process may grow a file, for as long as it lives
+    // caps file growth of this process while alive
     struct FileSizeLimit {
         rlimit before{};
 
@@ -90,7 +89,7 @@ namespace {
         }
     }
 
-    // what stopped the process, or empty when the operation reported success
+    // what stopped the process, empty on success
     AutoString8 failure_of(IoRunner& runner, Fault fault) {
         AutoString8 path = AutoString8(fmt("plexdb_aio_faults_%llu", (unsigned long long)os::get_process_info()->pid));
         U8          bytes[BYTES]{};

@@ -10,9 +10,9 @@ import cql.language.term_text;
 namespace cql::planner {
     struct SelectionLowering {
         const schema::Table& tbl;
-        const EvalContext*   ctx; // null while the request's values are not known
+        const EvalContext*   ctx; // null before binding
         ProjectionPlan&      projection;
-        // a term's value was needed and is not known, which leaves the projection meaningless
+        // needed a value before binding; the projection is invalid
         bool needs_values = false;
     };
 

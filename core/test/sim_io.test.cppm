@@ -13,11 +13,10 @@ import plexdb.test.sim_disk;
 
 using namespace plexdb;
 
-// File I/O on a simulated disk, in simulated time. See core/test/README.md for which kind of test
-// to write with it.
+// file I/O on a simulated disk in simulated time
 export {
     struct SimEvent {
-        U64  op        = 0; // into SimHistory::ops
+        U64  op        = 0; // index into SimHistory::ops
         bool completes = false;
         S64  at_us     = 0;
     };
@@ -27,7 +26,7 @@ export {
         DynamicArray<SimEvent> events;
     };
 
-    // microseconds, either end included
+    // microseconds, inclusive
     struct SimLatency {
         Rng1U64 access = {};
         Rng1U64 sync   = {};
@@ -36,35 +35,33 @@ export {
     using SimOpFilter = AutoFunctor<bool(const SimOp&)>;
 
     struct SimParked {
-        U64              op     = 0; // into SimHistory::ops
+        U64              op     = 0; // index into SimHistory::ops
         bool             held   = false;
         S64              due_us = 0;
-        void*            out    = nullptr; // of a read
-        const void*      in     = nullptr; // of a write
-        bool             raced  = false;   // a read that a write to the same bytes overlapped
+        void*            out    = nullptr; // read buffer
+        const void*      in     = nullptr; // write data
+        bool             raced  = false;   // overlapped by a write
         coroutine::Waker waker{};
     };
 
-    // Without latency, an operation that is not held completes as it is issued. With it, each stays
-    // in flight for a random time and needs sim_run, which moves time on to the next completion.
-    // A read overlapped by a write to the same bytes returns garbage, as nothing says which it sees.
-    // Two such writes are an error.
-    // @note several may drive one disk, one after the other
+    // without latency, operations complete when issued unless held; with it, sim_run completes them
+    // @note a read racing with a write returns garbage, racing writes assert
+    // @note several may use one disk, one at a time
     struct SimIo {
         SimDisk*                disk = nullptr;
         SimLatency              latency{};
         SimRng                  rng{};
         S64                     now_us = 0;
-        SimOpFilter             holds{};  // stays in flight until sim_finish or sim_release
-        DynamicArray<SimParked> parked{}; // in the order they were issued
+        SimOpFilter             holds{};  // held until sim_finish or sim_release
+        DynamicArray<SimParked> parked{}; // in issue order
         SimHistory              history{};
-        bool                    forgets = false; // drops its history when idle, for runs too long to trace
+        bool                    forgets = false; // drops history when idle
     };
 
     // @note `io` and its disk must outlive the context
     aio::FileIOContext sim_io_context(SimIo * io);
 
-    // a disk of its own, with the context to open files on it
+    // owns its disk
     struct SimStorage {
         SimDisk            disk;
         SimIo              io{.disk = &disk};
@@ -75,7 +72,7 @@ export {
         SimStorage& operator=(const SimStorage&) = delete;
     };
 
-    // completes the operation due next; false if none is in flight or all are held
+    // completes the next operation due; false if none can
     bool sim_step(SimIo & io);
 
     template<typename T>
@@ -87,7 +84,7 @@ export {
 
     // completes the nth operation in flight
     void sim_finish(SimIo & io, U64 nth = 0);
-    // completes every operation in flight, and holds no more
+    // completes all and stops holding
     void sim_release(SimIo & io);
 
     SimOpFilter sim_ops(SimOpKind kind);
@@ -101,6 +98,6 @@ export {
     // ========================================================================
     void replay(SimDisk & disk, const SimHistory& history, const SimEvent& event);
 
-    // the `lines` events before event `at`, and a few after it
+    // `lines` events before `at`, and a few after
     AutoString8 trace(const SimDisk& disk, const SimHistory& history, U64 at, U64 lines = 40);
 }

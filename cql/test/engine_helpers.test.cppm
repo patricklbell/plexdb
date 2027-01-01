@@ -33,7 +33,7 @@ export namespace cql::test {
     // the columns' names, joined by ", "
     AutoString8 column_names(const CollectedRows& rows);
 
-    // A database on a simulated disk, with its catalog loaded.
+    // database on a simulated disk
     struct Database {
         SimStorage       storage;
         os::Handle       db  = sim_file(storage.disk, "db");
@@ -63,9 +63,8 @@ export namespace cql::test {
     // the rows `select` returns, joined by " | "
     AutoString8 select_text(Database& d, String8 cql, String8 user = "");
 
-    // prepares the statement, unless `cache` holds it, and runs it with `values`
+    // prepares on a cache miss
     engine::ExecutionResult run_prepared(Database& d, prepared::PreparedCache& cache, String8 cql, const DynamicArray<Term>& values, engine::RowSink sink);
-    // runs a statement that is already prepared, as a request does that found it in the cache
     engine::ExecutionResult run_prepared(Database& d, const prepared::PreparedStatement& prepared, const DynamicArray<Term>& values, engine::RowSink sink);
 
     // creates the keyspace `ks`

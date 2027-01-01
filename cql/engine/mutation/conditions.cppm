@@ -36,8 +36,7 @@ export namespace cql::engine {
         DynamicArray<ColumnValue> values;
     };
 
-    // an IF condition whose values are not known yet
-    // @note refers to the statement it was planned from
+    // unbound IF condition
     struct PlannedCondition {
         struct Element {
             const Term* key;
@@ -47,8 +46,8 @@ export namespace cql::engine {
         U64                                                                            col_idx;
         Operator                                                                       op;
         TaggedUnion<ResolvedCondition::WholeColumn, Element, ResolvedCondition::Field> part;
-        type::Type                                                                     type;  // as in ResolvedCondition
-        const Term*                                                                    value; // the list of an IN
+        type::Type                                                                     type;  // see ResolvedCondition
+        const Term*                                                                    value; // list for IN
     };
 
     struct IfRowExists {};

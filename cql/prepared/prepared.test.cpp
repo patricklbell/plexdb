@@ -89,7 +89,7 @@ TEST_CASE("one plan runs with the values of each request", "[cql.prepared]") {
     CHECK(select_prepared(d, *read, terms(int_term(1), int_term(0), UNSET)) == "0, [0, 9] | 1, [10, 9] | 2, [20, 9] | 3, [30, 9]");
     CHECK(select_prepared(d, *read, terms(int_term(2), int_term(0), int_term(5))) == "");
 
-    // a selection with a marker has its columns only once it is bound
+    // columns are known once bound
     auto shifted = prepare(d, cache, "SELECT c + (int)? FROM ks.t WHERE k = 1 AND c = 1;");
     CHECK(!shifted->result);
     CHECK(select_prepared(d, *shifted, terms(int_term(5))) == "6");
@@ -168,14 +168,14 @@ TEST_CASE("a prepared statement outlives a schema change", "[cql.prepared][schem
     auto all      = prepare(d, cache, "SELECT * FROM ks.t WHERE k = ?;");
     auto update   = prepare(d, cache, "UPDATE ks.t SET v = ? WHERE k = 1 AND c = 2;");
 
-    // the handles hold plans for the schema before these changes, as requests in progress do
+    // handles planned before these changes
     exec(d, "ALTER TABLE ks.t ADD a int;");
     CHECK(select_prepared(d, *by_index, terms(int_term(3))) == "2");
     CHECK(select_prepared(d, *by_key, terms(int_term(1))) == "3");
     exec_prepared(d, *update, terms(int_term(4)));
     CHECK(select_prepared(d, *by_index, terms(int_term(4))) == "2");
 
-    // the cache plans again, unless the client must learn new metadata
+    // replans, unless the metadata changed
     auto refreshed = prepared::find(cache, d.database, by_key->id);
     REQUIRE(refreshed);
     CHECK(refreshed->plan.schema_version > by_key->plan.schema_version);
@@ -214,7 +214,7 @@ TEST_CASE("the cache evicts the least recently used statement", "[cql.prepared]"
     CHECK(prepared::find(cache, d.database, oldest->id));
     CHECK(prepared::find(cache, d.database, next->id));
 
-    // a request holds the statement it runs, whatever the cache drops
+    // handles outlive eviction
     for (U64 i = 0; i < prepared::MAX_LIVE_PREPARED_STATEMENTS; i++) {
         statement(2000 + i);
     }

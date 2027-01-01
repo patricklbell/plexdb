@@ -278,7 +278,7 @@ namespace cql {
         Evaluated out = visit(term.value, [&](const auto& v) -> Evaluated {
             return evaluate_term_content(v, ctx);
         });
-        // @note a bound value has no parentheses, whatever encloses its marker
+        // @note bound values have no parentheses
         out.parentheses = type_matches_tag<BindMarker>(term.value) ? U8(0) : term.parentheses;
         return out;
     }

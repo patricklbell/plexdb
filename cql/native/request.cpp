@@ -61,8 +61,7 @@ namespace cql::native {
         bool          skip = false;
     };
 
-    // `statements` is one statement, or with a `batch` kind those of a BATCH request
-    // @note a kind makes a batch even of one statement
+    // `batch`: run as a BATCH, even for one statement
     static coroutine::Task<RequestOutcome> execute_and_respond(
         Connection& c, engine::Database& database, S16 stream, Optional<Batch::Kind> batch,
         DynamicArray<engine::BoundStatement> statements, String8 keyspace, engine::RequestOptions options,
@@ -89,8 +88,7 @@ namespace cql::native {
         co_return outcome;
     }
 
-    // Decodes the request's values for markers of the types `variables`. Empty once a response has
-    // been sent.
+    // empty once a response was sent
     static coroutine::Task<Optional<DynamicArray<Term>>> decode_values(
         Connection& c, S16 stream, Reader& r, const RawQueryParameters& raw,
         const DynamicArray<prepared::BindVariable>& variables, RequestTrace& trace
@@ -196,7 +194,7 @@ namespace cql::native {
             co_return {};
         }
 
-        // @note held until the response is sent, as other requests may evict it from the cache
+        // @note held until the response is sent: the cache may evict it
         prepared::PreparedHandle statement = prepared::find(cache, database, prepared_id_from_bytes(id));
         if (!statement) {
             co_await send_unprepared(c, stream, id);
@@ -223,7 +221,7 @@ namespace cql::native {
         DynamicArray<RawValue> values;
     };
 
-    // what the statements of a BATCH request refer to while they execute
+    // owns what executing BATCH statements refer to
     struct BatchChildStatement {
         prepared::PreparedHandle  prepared; // empty for query text
         prepared::ParsedStatement parsed;

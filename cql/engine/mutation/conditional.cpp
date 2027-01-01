@@ -39,7 +39,7 @@ namespace cql::engine {
     }
 
     Expected<ConditionalWrite, Failure> bind_conditional(const WritePlan& plan, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time) {
-        // @note a conditional batch reports the row of each of its statements
+        // @note batches report one row per statement
         if (type_matches_tag<planner::MutationPlan>(plan.change) && get<planner::MutationPlan>(plan.change).rows.lists_partitions) {
             return fail("IN on the partition key is not supported with conditional updates"_as);
         }

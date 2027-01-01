@@ -34,7 +34,7 @@ export namespace cql::engine {
 
         bool reverse_clustering = false;
 
-        // the index that finds the rows, if any, and the encoded value to look up
+        // index to use and the encoded value to look up
         const schema::Index* index = nullptr;
         DynamicArray<U8>     index_key_prefix;
     };

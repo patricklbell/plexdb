@@ -24,7 +24,7 @@ namespace cql::planner {
         return false;
     }
 
-    // an INSERT that names only the partition key and static columns writes no clustering row
+    // partition key and static columns only: no clustering row
     static bool writes_clustering_row(const schema::Table& tbl, const DynamicArray<ColumnName>& names) {
         for (const ColumnName& name : names) {
             const schema::Column& col = tbl.cols[*schema::find_column(tbl, name.identifier)];
@@ -70,8 +70,7 @@ namespace cql::planner {
         return writes_clustering_row(tbl, names) ? missing_key_part(tbl, tbl.clustering_key_col_indices, names) : Optional<AutoString8>{};
     }
 
-    // @note a string constant for a tuple column is the tuple's string form; in parentheses it is a
-    // tuple of one string
+    // @note a string for a tuple column is its text form, a parenthesised one is a one-element tuple
     static Expected<PlannedValue, AutoString8> plan_inserted(const Term& term, const schema::Column& col) {
         const Literal* literal = type_matches_tag<Literal>(term.value) ? &get<Literal>(term.value) : nullptr;
         if (!literal || !type_matches_tag<AutoString8>(literal->value) || !type_matches_tag<type::Tuple>(col.type.value) || term.parentheses > 0) {

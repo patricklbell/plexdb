@@ -66,7 +66,7 @@ namespace cql::key {
         return out;
     }
 
-    // `value_at` gives the value of the key column at a position in the key
+    // `value_at`: value by position in the key
     static S64 partition_token(const schema::Table& tbl, auto&& value_at) {
         bool composite = tbl.partition_key_col_indices.length > 1;
         return hash_partition_components([&](io::Writer w) {

@@ -117,11 +117,8 @@ namespace plexdb::pager {
         }
     }
 
-    // evicts down to the limit, sweeping on from where the last call stopped; a page referenced
-    // since the hand last passed it gets a second chance
-    // @note looks at a bounded number of pages, so transactions do not each pay for a sweep of the
-    // whole cache while a reader or checkpoint pins it; the cache is over its limit until later
-    // calls catch up
+    // clock sweep: pages referenced since the last pass are kept once
+    // @note bounded per call, so the cache can exceed its limit while pages are pinned
     void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const WriteState& writer, const CheckpointState& checkpoint) {
         if (length(versions.pages) <= versions.limit) {
             return;

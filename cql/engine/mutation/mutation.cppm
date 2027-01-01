@@ -17,7 +17,7 @@ import cql.language.statements;
 
 using namespace plexdb;
 
-// @note after a Failure some rows may already be written, the caller must abort `tx`
+// @note the caller must abort `tx` on Failure: rows may be written
 export namespace cql::engine {
     coroutine::Task<ExecutionResult> execute_write(
         pager::WriteHandle tx, const WritePlan& plan, const EvalContext& ctx, WriteTime time, RowSink sink
@@ -25,10 +25,10 @@ export namespace cql::engine {
 
     struct BatchedWrite {
         const WritePlan*       plan;
-        TArrayView<const Term> values; // what the request gives the statement's markers
+        TArrayView<const Term> values; // by marker index
     };
 
-    // `params` is the USING clause of the batch, whose own values are those of `ctx`
+    // `params`: USING clause of the batch, values from `ctx`
     coroutine::Task<ExecutionResult> execute_batch(
         pager::WriteHandle tx, Batch::Kind kind, const UsingParameters& params, const DynamicArray<BatchedWrite>& batched,
         const EvalContext& ctx, WriteTime time, RowSink sink

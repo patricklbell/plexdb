@@ -121,8 +121,7 @@ namespace cql::engine {
         }
     }
 
-    // the statement's own plan when it was made for `schema`, otherwise one made now and kept in
-    // `replanned`
+    // the statement's plan if made for `schema`, otherwise a new one in `replanned`
     static Expected<const StatementPlan*, Failure> current_plan(
         const BoundStatement& bound, const schema::Schema& schema, String8 keyspace, Optional<StatementPlan>& replanned
     ) {
@@ -159,7 +158,7 @@ namespace cql::engine {
         );
     }
 
-    // runs `statements` as a batch of `kind`, or the only one of them when there is no kind
+    // without `kind`, runs the only statement
     static coroutine::Task<ExecutionResult> run_writes(
         const schema::Schema& schema, pager::WriteHandle tx, Optional<Batch::Kind> kind,
         TArrayView<const BoundStatement> statements, String8 keyspace, EvalContext ctx, WriteTime time, RowSink sink

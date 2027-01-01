@@ -21,7 +21,7 @@ static void record(SimIo& io, U64 op, bool completes) {
     push_back(io.history.events, SimEvent{.op = op, .completes = completes, .at_us = io.now_us});
 }
 
-// marks reads that `op` races with; whether `op` is itself a read that races
+// marks reads racing with `op`; returns whether `op` is one
 static bool races(SimIo& io, const SimOp& op) {
     bool raced = false;
     for (SimParked& p : io.parked) {
@@ -99,7 +99,7 @@ static coroutine::Task<> run_op(SimIo* io, SimOp op, void* out, const void* in) 
     co_await coroutine::Awaitable{
         [io, op = parked.op](coroutine::Waker w) { find_parked(*io, op)->waker = w; },
         []() {},
-        // the operation still completes, as the kernel would complete it
+        // @note the kernel would complete it too
         [io, op = parked.op]() {
             if (SimParked* p = find_parked(*io, op)) {
                 p->waker = {};

@@ -8,8 +8,7 @@ import cql.language.statements;
 
 using namespace plexdb;
 
-// what makes a WHERE clause invalid whatever its values: an unknown column, an operator its column
-// does not take, or restrictions that contradict each other
+// errors independent of values: unknown columns, unsupported operators, contradictions
 export namespace cql::planner {
     Optional<AutoString8> select_where_error(const Select& stmt, const schema::Table& tbl);
     // for UPDATE and DELETE, whose WHERE restricts only primary key columns

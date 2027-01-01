@@ -8,7 +8,7 @@ import plexdb.base;
 using namespace plexdb;
 
 SimRng rng_of(U64 seed) {
-    // splitmix64, which never leaves xorshift's stuck state of 0 for a seed in use
+    // splitmix64: avoids xorshift's stuck state of 0
     U64 z = seed + 0x9E3779B97F4A7C15;
     z     = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
     z     = (z ^ (z >> 27)) * 0x94D049BB133111EB;

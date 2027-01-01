@@ -13,42 +13,42 @@ import cql.language.types;
 using namespace plexdb;
 using namespace cql::column_types;
 
-// the relations of a WHERE clause: what each compares, and its values once a request gives them
+// WHERE relations and their bound values
 export namespace cql::planner {
-    // rows a statement may name by the IN lists of its primary key columns
+    // limit on rows named by primary key IN lists
     constexpr U64 MAX_IN_COMBINATIONS = 100'000;
 
-    // what a value of a relation is compared with
+    // target of a comparison
     struct Compared {
-        AutoString8           name; // such as `c` or `key(m)`
+        AutoString8           name; // e.g. `c` or `key(m)`
         type::Type            type;
-        const schema::Column* col = nullptr; // when it is a whole column
+        const schema::Column* col = nullptr; // whole columns only
     };
 
-    // one value for each thing compared
+    // one value per target
     using ValueTuple = DynamicArray<ColumnValue>;
-    // the tuples an IN lists, one for any other operator
+    // tuples of an IN, otherwise one
     using ValueTuples = DynamicArray<ValueTuple>;
 
-    // @note refers to the statement and the schema it was planned from
     struct PlannedRelation {
         const WhereClause::Relation* relation;
         Operator                     op;
-        // in the table, in the order the relation names them
+        // table column indices, in relation order
         DynamicArray<U64>      columns;
         DynamicArray<Compared> compared;
-        // the values, when they are the same in every request
+        // set when constant
         Optional<ValueTuples> constant;
     };
 
-    // `where` passes `where_error`. Fails on constants a column cannot be compared with
+    // @precondition `where` passes `where_error`
+    // fails on constants of the wrong type
     Expected<DynamicArray<PlannedRelation>, AutoString8> plan_relations(const WhereClause& where, const schema::Table& tbl);
 
-    // each relation's values, or why the request's values cannot be compared
+    // values by relation, or why they cannot be compared
     Expected<DynamicArray<ValueTuples>, AutoString8> bind_relations(
         const DynamicArray<PlannedRelation>& relations, const schema::Table& tbl, const EvalContext& ctx
     );
 
-    // whether a row passes `relation`. `row` holds one value per table column
+    // `row` holds one value per table column
     bool passes(const PlannedRelation& relation, const ValueTuples& values, const schema::Table& tbl, TArrayView<const ColumnValue> row);
 }

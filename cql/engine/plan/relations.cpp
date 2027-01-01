@@ -63,7 +63,7 @@ namespace cql::planner {
         return {};
     }
 
-    // the elements of a list as the query writes it, or of one bound to a marker
+    // elements of a literal or bound list
     static const DynamicArray<Term>* elements_of(const Term& list) {
         if (type_matches_tag<TupleLiteral>(list.value)) {
             return &get<TupleLiteral>(list.value).elements;
@@ -77,7 +77,7 @@ namespace cql::planner {
         if (const DynamicArray<Term>* elements = elements_of(bound)) {
             reserve(tuples, elements->length);
             for (const Term& element : *elements) {
-                // @note a null in an IN list matches nothing
+                // @note null in an IN list matches nothing
                 if (is_null(evaluate(element, ctx))) {
                     continue;
                 }
@@ -249,7 +249,7 @@ namespace cql::planner {
             if (!values) {
                 return fail(move(values.error()));
             }
-            // @note every combination of the values of a primary key's IN lists is looked up
+            // @note every combination of primary key IN values is looked up
             if (r.op == Operator::in && tbl.cols[r.columns[0]].key_kind != schema::KeyKind::None) {
                 combinations *= max(values->length, U64(1));
             }
@@ -292,7 +292,7 @@ namespace cql::planner {
         return !is_absent(value) && !is_absent(other) && satisfies(compare_typed_values(value, other, type), op);
     }
 
-    // compares column by column, and is false when it reaches a null before the columns differ
+    // column by column; false at a null before the columns differ
     static bool passes_tuple(const PlannedRelation& r, const ValueTuple& tuple, TArrayView<const ColumnValue> row) {
         S32 order = 0;
         for (U64 i = 0; i < tuple.length && order == 0; i++) {

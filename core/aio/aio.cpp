@@ -140,7 +140,7 @@ namespace plexdb::aio {
             co_await one(Chunk{.rng = rng, .offset = 0});
             co_return;
         }
-        // @note heap, not scratch: other operations run while this suspends
+        // @note heap: other operations use scratch while this suspends
         U64                 count = (total + buf_size - 1) / buf_size;
         DynamicArray<Chunk> chunks;
         resize(chunks, count);
@@ -180,7 +180,7 @@ namespace plexdb::aio {
             coroutine::WaitQueue sync_waiters{};
             uring::DelayDuration delay{};
             coroutine::Waker     delay_waker{};
-            U64                  delay_token = 0; // of the latest delay
+            U64                  delay_token = 0; // latest delay
 
             U32 try_acquire_buf() {
                 U32 cur = next_free_buf;
@@ -346,7 +346,7 @@ namespace plexdb::aio {
                             coroutine::wake(state->sync_wakers[ev.token]);
                             state->release_sync_slot(U32(ev.token));
                         } else if constexpr (SameAs<T, uring::DelayEvent>) {
-                            // @note an earlier delay that was cancelled still completes
+                            // @note a cancelled delay still completes
                             if (ev.token == state->delay_token) {
                                 coroutine::wake(state->delay_waker);
                             }

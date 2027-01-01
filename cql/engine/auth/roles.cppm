@@ -63,7 +63,7 @@ export namespace cql::engine::auth {
         AutoString8                        name;
         bool                               superuser = false;
         DynamicArray<AutoString8>          roles;       // `name` first
-        DynamicTaggedMap<AutoString8, U16> permissions; // of all of `roles`, by resource key
+        DynamicTaggedMap<AutoString8, U16> permissions; // of all `roles`, by resource key
     };
 
     // every role by name

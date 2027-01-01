@@ -81,8 +81,8 @@ export namespace plexdb::wal {
         U64 group_seq       = 0;
         U64 frame_count     = 0; // frames written in this generation (committed or not)
 
-        DynamicTaggedMap<U64, FrameRef> wal_index = {}; // page_idx → latest committed frame
-        DynamicTaggedMap<U64, FrameRef> pending   = {}; // written, not yet committed
+        DynamicTaggedMap<U64, FrameRef> wal_index = {}; // latest committed frame by page_idx
+        DynamicTaggedMap<U64, FrameRef> pending   = {}; // written, not committed
     };
 
     enum class LoadResult : U8 {

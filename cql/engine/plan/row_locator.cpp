@@ -20,11 +20,11 @@ namespace cql::planner {
     // ========================================================================
     // what WHERE says of one key column
     struct KeyRestriction {
-        U64  relation = 0; // the one that fixes the column
+        U64  relation = 0; // relation that fixes the column
         bool equal    = false;
         bool in       = false;
-        bool in_one   = false; // IN a list the query writes with one value
-        bool compared = false; // by <, <=, > or >=
+        bool in_one   = false; // IN with one literal value
+        bool compared = false; // <, <=, > or >=
         bool contains = false; // CONTAINS or CONTAINS KEY
     };
 
@@ -41,12 +41,12 @@ namespace cql::planner {
         DynamicArray<KeyRestriction> clustering;
     };
 
-    // whether the relation compares whole columns, rather than their token or an entry of a map
+    // whole columns, not a token or map entry
     static bool compares_columns(const PlannedRelation& r) {
         return type_matches_tag<WhereClause::ColumnExpressionRelation>(r.relation->value) || type_matches_tag<WhereClause::TupleExpressionRelation>(r.relation->value);
     }
 
-    // how many values or tuples the query writes in an IN list; none for `IN ?`
+    // literal values or tuples in an IN list, 0 for `IN ?`
     static U64 written_values(const PlannedRelation& r) {
         if (type_matches_tag<WhereClause::TupleExpressionRelation>(r.relation->value)) {
             const auto& tuples = get<WhereClause::TupleExpressionRelation>(r.relation->value);
@@ -75,7 +75,7 @@ namespace cql::planner {
             if (!compares_columns(r)) {
                 continue;
             }
-            // @note an inequality on several columns bounds the first of them
+            // @note a multi-column inequality bounds its first column
             for (U64 c = 0; c < (is_inequality(r.op) ? 1 : r.columns.length); c++) {
                 Optional<U64> partition  = position_in(tbl.partition_key_col_indices, r.columns[c]);
                 Optional<U64> clustering = position_in(tbl.clustering_key_col_indices, r.columns[c]);
@@ -132,7 +132,7 @@ namespace cql::planner {
         return false;
     }
 
-    // the relations that fix the first `n` columns, in key order
+    // relations that fix the first `n` columns, in key order
     static DynamicArray<U64> fixing_relations(const DynamicArray<KeyRestriction>& key, U64 n) {
         DynamicArray<U64> relations;
         for (U64 i = 0; i < n; i++) {
@@ -146,8 +146,7 @@ namespace cql::planner {
     // ========================================================================
     // keys
     // ========================================================================
-    // every combination of a tuple of each of `relations`, joined in their order. The last varies
-    // fastest
+    // every combination of tuples of `relations`, last varies fastest
     static ValueTuples value_combinations(const DynamicArray<U64>& relations, const DynamicArray<ValueTuples>& values) {
         ValueTuples combinations;
         push_back(combinations, ValueTuple{});
@@ -298,8 +297,8 @@ namespace cql::planner {
     // ========================================================================
     // row plan
     // ========================================================================
-    // Whether every row of the fixed partitions and the clustering ranges passes `r`. False for
-    // anything they do not express: a SELECT filters by it, and an UPDATE or DELETE fails.
+    // every row in the fixed partitions and clustering ranges passes `r`; otherwise SELECT filters and
+    // UPDATE and DELETE fail
     static bool is_located(const PlannedRelation& r, const KeyRestrictions& keys, const schema::Table& tbl) {
         if (!compares_columns(r)) {
             return false;
@@ -371,7 +370,7 @@ namespace cql::planner {
         return nullptr;
     }
 
-    // the index that answers `r`, or null
+    // index that answers `r`, or null
     static const schema::Index* answering_index(const PlannedRelation& r, const schema::Table& tbl) {
         const U64 ci = r.columns[0];
         if (type_matches_tag<WhereClause::SubscriptedRelation>(r.relation->value)) {
@@ -444,7 +443,7 @@ namespace cql::planner {
             const schema::Index*   index    = answering_index(r, tbl);
             const bool             is_entry = type_matches_tag<WhereClause::SubscriptedRelation>(r.relation->value);
             if (is_entry || (compares_columns(r) && col.key_kind == schema::KeyKind::None)) {
-                // @note only an equality is known to match few rows of a second index
+                // @note only equality is assumed selective on a second index
                 bool answered = index != nullptr && (!plan.index || (r.op == Operator::eq && !is_entry));
                 two_indexed_columns |= answered && plan.index && plan.index->index->col_idx != r.columns[0];
                 rows.needs_allow_filtering |= !answered;

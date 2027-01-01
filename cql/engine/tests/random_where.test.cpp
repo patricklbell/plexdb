@@ -15,9 +15,8 @@ using namespace plexdb;
 using namespace cql;
 using namespace cql::test;
 
-// Model test: random WHERE clauses over a table whose rows are known. A SELECT returns exactly the
-// rows that pass, in clustering order, whole or paged, and a DELETE removes exactly those. Values
-// written in the query, bound one by one and bound as whole lists all mean the same.
+// model test: random WHERE clauses on known rows. SELECT returns exactly the matching rows in order,
+// whole or paged, DELETE removes exactly those, however the values are given
 namespace {
     constexpr U64  CLUSTERING_COLUMNS          = 3;
     constexpr U64  PARTITIONS                  = 3;
@@ -46,11 +45,11 @@ namespace {
         DynamicArray<Array<S64, CLUSTERING_COLUMNS>> values;
     };
 
-    // how a query gives its values
+    // how values are given
     enum class Binding : U8 {
         Written,
-        Values, // a marker for each
-        Lists,  // a marker for each tuple, and for the whole list of an IN
+        Values, // a marker per value
+        Lists,  // a marker per tuple or IN list
     };
 
     AutoString8 value_text(S64 value, Binding binding, DynamicArray<Term>& bound) {

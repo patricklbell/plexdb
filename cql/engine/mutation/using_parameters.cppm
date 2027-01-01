@@ -18,7 +18,7 @@ export namespace cql::engine {
 
     bool has_timestamp(const UsingParameters& params);
 
-    // empty where the request gives none
+    // empty when absent or unset
     struct WriteParameters {
         Optional<S64> ttl_seconds;
         Optional<S64> timestamp_us;

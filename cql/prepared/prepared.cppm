@@ -22,8 +22,7 @@ export namespace cql::prepared {
         bool operator==(const BindVariable&) const = default;
     };
 
-    // `bind_variables` are in query-text order, the order bound values arrive in, and each marker of
-    // `statement` holds its index among them
+    // `bind_variables`: in query-text order, indexed by the markers of `statement`
     struct ParsedStatement {
         Statement                  statement;
         DynamicArray<BindVariable> bind_variables;
@@ -36,12 +35,12 @@ export namespace cql::prepared {
     // ========================================================================
     // prepared statement cache
     // ========================================================================
-    // @note never changes once made, so a request may keep using one the cache has dropped
+    // @note immutable, outlives eviction while in use
     struct PreparedStatement {
         U64                        id;
         AutoString8                query;
-        AutoString8                keyspace;            // unqualified names resolve against it
-        Statement                  statement      = {}; // names qualified
+        AutoString8                keyspace;            // for unqualified names
+        Statement                  statement      = {}; // qualified
         DynamicArray<BindVariable> bind_variables = {};
         engine::StatementPlan      plan           = {}; // refers to `statement`
         AutoString8                table_keyspace = {};
@@ -49,7 +48,7 @@ export namespace cql::prepared {
         // Bind indices of every partition key component, in partition key order; empty unless
         // each component is bound by exactly one marker.
         DynamicArray<U16> pk_indices = {};
-        // a SELECT's result metadata, when it does not depend on the bound values
+        // SELECT result metadata, if independent of bound values
         Optional<engine::ResultMetadata> result             = {};
         U64                              result_metadata_id = 0;
     };
@@ -57,8 +56,7 @@ export namespace cql::prepared {
     using PreparedHandle = Shared<PreparedStatement>;
 
     constexpr U64 MAX_PREPARED_STATEMENTS = 1024;
-    // @note the least recently used entry is evicted past this load factor; clients re-prepare on
-    // UNPREPARED.
+    // @note evicts the least recently used past this load factor
     constexpr U64 MAX_LIVE_PREPARED_STATEMENTS = MAX_PREPARED_STATEMENTS * 3 / 4;
 
     struct CachedStatement {
@@ -74,7 +72,6 @@ export namespace cql::prepared {
     using PrepareResult = TaggedUnion<PreparedHandle, engine::Failure>;
 
     PrepareResult prepare(PreparedCache& cache, engine::Database& database, String8 query, String8 keyspace);
-    // empty when the id is unknown, or a schema change altered what the client was told of its
-    // values or results; the client must then prepare again
+    // empty when unknown, or when a schema change altered its metadata
     PreparedHandle find(PreparedCache& cache, engine::Database& database, U64 id);
 }

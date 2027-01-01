@@ -27,7 +27,7 @@ export namespace cql::engine {
         DynamicArray<ResultColumn> columns;
     };
 
-    // empty when the result columns depend on the request's values
+    // empty when columns depend on bound values
     Optional<ResultMetadata> result_metadata(const planner::SelectPlan& plan);
 
     // runs a SELECT, delivering one page of its rows to `sink` within the read transaction `tx`

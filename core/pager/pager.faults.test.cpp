@@ -19,17 +19,16 @@ import plexdb.test.throwing_asserts;
 
 using namespace plexdb;
 
-// A life is one process: it opens the database, runs transactions and closes it. Each is run once on
-// a simulated disk and recorded; a failure is then applied at a point of the recording, and the next
-// life must find what the clients of the last one were promised.
+// a life is one process: open, transactions, close. It is recorded on a simulated disk, a failure
+// is applied at a recorded event, and the next life checks what was promised
 namespace {
-    constexpr U64 PAGE_SIZE      = 1024; // two sectors, so a page can tear
+    constexpr U64 PAGE_SIZE      = 1024; // two sectors, so pages can tear
     constexpr U64 SLOTS          = 4;
     constexpr U64 DIRECTORY_PAGE = pager::FIRST_BITSET_PAGE + 1;
     constexpr U64 LIFE_US        = 1'000'000'000;
 
-    // what the database holds: a page per slot, filled with the stamp of its last write. The
-    // directory page says which, so that slots can move to new pages
+    // expected contents: one page per slot, filled with a stamp. The directory page maps slots to
+    // pages
     using Stamps = Array<U64, SLOTS>;
 
     struct Workload {
@@ -85,7 +84,7 @@ namespace {
     // ========================================================================
     // one life
     // ========================================================================
-    // the states a life may find, oldest first, and the oldest it must: a client was answered there
+    // states a life may find, oldest first, and the oldest acknowledged
     struct Promise {
         DynamicArray<Stamps> states = {Stamps{}};
         U64                  acked  = 0;
@@ -93,12 +92,12 @@ namespace {
 
     struct Commit {
         Stamps stamps;
-        U64    acked_at = MAX_U64; // events recorded when it was answered
+        U64    acked_at = MAX_U64; // event count when acknowledged
     };
 
     struct Life {
         SimIo                io;
-        DynamicArray<Commit> commits; // the first is what opening found
+        DynamicArray<Commit> commits; // first is the state at open
         U64                  opened_at  = MAX_U64;
         U64                  last_stamp = 0;
         AutoString8          problem;
@@ -127,7 +126,7 @@ namespace {
         }
     }
 
-    // writes one to three slots, some to a new page, then commits or, now and then, does not
+    // writes one to three slots, sometimes to a new page; sometimes rolls back
     coroutine::Task<> run_tx(Life* life, Pager* p, SimRng* rng) {
         pager::WriteTx    tx     = co_await pager::begin_write(*p);
         Stamps            stamps = life->commits[life->commits.length - 1].stamps;
@@ -164,7 +163,7 @@ namespace {
         SimRng rng = rng_of(w.seed * 64 + id);
         for (U64 i = 0; i < w.txs_per_writer; i++) {
             co_await run_tx(life, p, &rng);
-            // @note a page being loaded belongs to no list that validate() counts
+            // @note validate() does not count pages being loaded
             if (w.latency.access.end == 0) {
                 pager::validate(*p);
             }
@@ -174,7 +173,7 @@ namespace {
         }
     }
 
-    // reads the same snapshot twice, while writers commit
+    // reads the same snapshot twice while writers commit
     coroutine::Task<> run_reader(Life* life, Pager* p, Workload w) {
         for (U64 i = 0; i < w.txs_per_writer; i++) {
             U64           acked = newest_acked(*life);
@@ -246,7 +245,7 @@ namespace {
         co_await pager::close(p);
     }
 
-    // `depth` lives came before, which sets the clock as an earlier one would have left it
+    // `depth` earlier lives set the clock
     void run_life(Life& life, SimDisk& disk, const Workload& w, const Promise& promise, U64 depth) {
         life.io.disk    = &disk;
         life.io.latency = w.latency;
@@ -272,7 +271,7 @@ namespace {
         }
     }
 
-    // what was promised when the life ended at event `at`
+    // promised state at event `at`
     Promise promise_at(const Life& life, const Promise& before, U64 at) {
         if (at < life.opened_at) {
             return before;
@@ -290,11 +289,10 @@ namespace {
     // ========================================================================
     // one failure
     // ========================================================================
-    // a failure, and how to find it in a life
     struct Ending {
         const Life& life;
-        U64         at;     // the event it comes before
-        SimDisk     before; // as of `at`
+        U64         at;     // applied before this event
+        SimDisk     before; // disk at `at`
     };
 
     const SimOp* completing_at(const Life& life, U64 at) {
@@ -304,20 +302,18 @@ namespace {
         return &life.io.history.ops[life.io.history.events[at].op];
     }
 
-    // @note with one WAL, a commit whose sync failed can be left half applied by losing power during
-    // the recovery, so only the state after the recovery is promised
+    // @note with one WAL, power loss during recovery can half apply a commit whose sync failed
     bool holds_through_recovery(const Workload& w, SimFailure failure) {
         return w.two_wals || failure.kind != SimFailureKind::FailedOp;
     }
 
-    // whether the event changes what a failure leaves, so that one just before it is worth trying
+    // whether the event changes what a failure leaves
     bool matters(const SimHistory& history, const SimEvent& event) {
         SimOpKind kind = history.ops[event.op].kind;
         return event.completes ? kind == SimOpKind::Sync || kind == SimOpKind::Write : kind == SimOpKind::Write || kind == SimOpKind::Resize;
     }
 
-    // Lives on `left`, then again on what losing power at any event of that life leaves.
-    // Returns what went wrong, or nothing.
+    // a life on `left`, then one after power loss at each of its events; returns the error, or empty
     AutoString8 check_recovery(const SimDisk& left, const Workload& w, const Promise& promise, U64 depth, bool through_recovery, DynamicTaggedSet<U64>& seen) {
         U64 key = hash_of(left) ^ hash(promise.acked * 2 + U64(through_recovery)) ^ hash(depth);
         if (!insert(seen, key)) {
@@ -365,7 +361,7 @@ namespace {
         return fmt("%s\n%s, before event %llu of %llu:\n%s", ran.c_str, failure, e.at, e.life.io.history.events.length, events.c_str) + problem;
     }
 
-    // every failure at `at`; returns what went wrong, or nothing
+    // every failure at `at`; returns the error, or empty
     AutoString8 check_every_failure(const Ending& e, const Workload& w, const Promise& before, U64 depth, DynamicTaggedSet<U64>& seen) {
         const SimOp* completing = completing_at(e.life, e.at);
         Promise      promise    = promise_at(e.life, before, e.at);
@@ -382,7 +378,7 @@ namespace {
 }
 
 // ============================================================================
-// directed: every failure at every event
+// directed
 // ============================================================================
 TEST_CASE("every failure at every event leaves every answered commit", "[plexdb.pager.faults][directed]") {
     struct Schedule {
@@ -427,8 +423,7 @@ TEST_CASE("every failure at every event leaves every answered commit", "[plexdb.
 }
 
 namespace {
-    // Creates the database on `start`, then again on what every failure at every event of that
-    // leaves, `failures` deep.
+    // creates the database on `start`, then retries after every failure at every event, `failures` deep
     AutoString8 interrupt_creation(const SimDisk& start, U64 failures, U64 depth, DynamicTaggedSet<U64>& seen) {
         const Workload nothing{};
         SimDisk        disk = start;
@@ -452,7 +447,7 @@ namespace {
                     if (failures > 1) {
                         problem = interrupt_creation(left, failures - 1, depth + 1, seen);
                     } else {
-                        // the database must also be usable, and stay so
+                        // stays usable
                         Workload use{.writers = 1, .txs_per_writer = 1};
                         Life     next;
                         run_life(next, left, use, Promise{}, depth + 1);
@@ -508,7 +503,7 @@ namespace {
         return w;
     }
 
-    // the operations in flight at a point of a history
+    // operations in flight at a point of a history
     struct InFlight {
         const SimHistory& history;
         DynamicArray<U64> ops;
@@ -578,8 +573,7 @@ namespace {
         return !f.opened && f.disk.unsynced.length > 0;
     }
 
-    // moments where the pager juggles several things at once. Each must come up, so that a change
-    // that stops them from happening is noticed
+    // states with several operations at once; each must be reached
     struct Moment {
         const char* name;
         bool (*holds)(const InFlight&);
@@ -606,7 +600,7 @@ namespace {
         }
     }
 
-    // a failure at `e`, one of those counted or a random loss of power; `text` says which
+    // failure at `e`, described by `text`
     SimDisk random_failure(const Ending& e, SimRng& rng, AutoString8& text, bool& through_recovery, const Workload& w) {
         if (one_in(rng, 3)) {
             text             = "power lost, unsynced sectors kept at random"_as;
@@ -620,8 +614,7 @@ namespace {
         return after_failure(e.before, completing, failure);
     }
 
-    // Runs `check(seed, max_txs)` for every seed. A failing one is run again with fewer
-    // transactions, to report the shortest run that fails.
+    // `check(seed, max_txs)` for every seed; reports the fewest transactions that fail
     template<typename Check>
     void for_each_seed(U64 count, Check check) {
         constexpr U64 MAX_TXS = 8;
@@ -645,7 +638,7 @@ namespace {
 }
 
 // ============================================================================
-// random workloads, failures aimed at the moments above
+// random workloads, failures aimed at those states
 // ============================================================================
 TEST_CASE("failures while several operations overlap leave every answered commit", "[plexdb.pager.faults][random_directed]") {
     U64 hits[MOMENT_COUNT] = {};
@@ -662,7 +655,7 @@ TEST_CASE("failures while several operations overlap leave every answered commit
             return describe(w) + "\n" + life.problem + "\n" + trace(disk, history, history.events.length);
         }
 
-        // one event for each moment, every one equally likely
+        // a random event per state, equally likely
         U64      chosen[MOMENT_COUNT];
         U64      seen_moments[MOMENT_COUNT] = {};
         SimDisk  replayed                   = empty_disk();
@@ -708,7 +701,7 @@ TEST_CASE("failures while several operations overlap leave every answered commit
 }
 
 // ============================================================================
-// random workloads and failures, one life after another on the same disk
+// random workloads and failures, successive lives on one disk
 // ============================================================================
 TEST_CASE("a database that keeps failing keeps every answered commit", "[plexdb.pager.faults][random]") {
     for_each_seed(400, [](U64 seed, U64 max_txs) -> AutoString8 {
@@ -717,7 +710,7 @@ TEST_CASE("a database that keeps failing keeps every answered commit", "[plexdb.
         SimDisk       disk  = empty_disk();
         Promise       promise;
         AutoString8   story;
-        // every life opens the same files, so they share what open() checks
+        // @note same files every life, so open() checks are shared
         bool two_wals = !one_in(rng, 4);
         for (U64 n = 0; n < LIVES; n++) {
             Workload w  = random_workload(rng, max_txs);
@@ -740,7 +733,7 @@ TEST_CASE("a database that keeps failing keeps every answered commit", "[plexdb.
             AutoString8 failure;
             bool        through_recovery = true;
             SimDisk     left             = random_failure(e, rng, failure, through_recovery, w);
-            // what a lone WAL leaves of a failed sync is only promised if recovery then completes
+            // @note a lone WAL after a failed sync is only promised once recovery completes
             if (!through_recovery) {
                 failure = "power lost, unsynced sectors kept at random"_as;
                 left    = after_random_power_loss(e.before, rng);
@@ -754,10 +747,10 @@ TEST_CASE("a database that keeps failing keeps every answered commit", "[plexdb.
 }
 
 // ============================================================================
-// files that must not be opened
+// files that open() refuses
 // ============================================================================
 namespace {
-    // a whole database; the slots hold something
+    // a valid database
     SimDisk used_disk(U64 seed) {
         SimDisk disk = empty_disk();
         Life    life;
@@ -766,7 +759,7 @@ namespace {
         return disk;
     }
 
-    // why opening the disk's database is refused, or empty when it opens
+    // refusal message, or empty when it opens
     AutoString8 refusal(SimDisk& disk) {
         Life life;
         run_life(life, disk, {}, Promise{}, 9);

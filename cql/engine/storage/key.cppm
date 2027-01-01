@@ -22,7 +22,7 @@ export namespace cql::key {
     // @note clustering-key bytes are not memcmp-orderable; always compare via this.
     Ordering compare_clustering(const schema::Table& tbl, TArrayView<const U8, U16> a, TArrayView<const U8, U16> b);
 
-    // `values` holds the clustering columns in key order, only the first few for a prefix
+    // `values`: clustering columns in key order, possibly a prefix
     DynamicArray<U8> encode_clustering(const schema::Table& tbl, TArrayView<const ColumnValue, U64> values);
     DynamicArray<U8> encode_clustering_prefix(const schema::Table& tbl, TArrayView<const ColumnValue, U64> values);
 
@@ -35,7 +35,7 @@ export namespace cql::key {
     // Partition key: the token component, then the partition-key columns, so distinct keys
     // sharing a token stay distinct. Also the partition component of every index key.
     DynamicArray<U8> encode_partition_key(const schema::Table& tbl, TArrayView<const ColumnValue, U64> row_values);
-    // `key_values` holds only the partition-key columns, in key order
+    // `key_values`: partition key columns in key order
     DynamicArray<U8> encode_partition_key_columns(const schema::Table& tbl, TArrayView<const ColumnValue, U64> key_values);
     // compares equal to every partition key with this token, so a first-greater-equal seek on
     // it finds the first of them

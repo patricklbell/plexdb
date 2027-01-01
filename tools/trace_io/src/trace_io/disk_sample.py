@@ -1,7 +1,7 @@
 import signal
 import time
 
-# @note fields of a /proc/diskstats line after the device name
+# /proc/diskstats field numbers, after the device name
 DISKSTATS = {"rd_ios": 0, "rd_sec": 2, "rd_ms": 3, "wr_ios": 4, "wr_merges": 5, "wr_sec": 6, "wr_ms": 7, "in_flight": 8,
              "io_ms": 9, "weighted_ms": 10, "flush_ios": 15, "flush_ms": 16}
 

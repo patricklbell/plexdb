@@ -14,7 +14,6 @@ import cql.language.statements;
 using namespace plexdb;
 
 export namespace cql::planner {
-    // @note refers to the statement and the schema it was planned from
     struct SelectPlan {
         const Select*           statement;
         const schema::Keyspace* keyspace;
@@ -23,15 +22,15 @@ export namespace cql::planner {
         bool                    reverse_clustering = false;
         // GROUP BY's primary key prefix: rows with equal values in these columns form one group
         DynamicArray<U64> group_by = {};
-        // empty when it depends on the request's values
+        // empty when dependent on bound values
         Optional<ProjectionPlan> projection = {};
     };
 
     Expected<SelectPlan, AutoString8> plan_select(const Select& stmt, const schema::Keyspace& keyspace, schema::Table& tbl);
 
-    // a SELECT with the values of one request
+    // bound SELECT
     struct BoundSelect {
-        DynamicArray<ValueTuples> values; // of each of the plan's relations
+        DynamicArray<ValueTuples> values; // by relation
         engine::RowLocator        locator;
         ProjectionPlan            projection          = {}; // when the plan has none
         U64                       limit               = MAX_U64;

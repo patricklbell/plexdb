@@ -38,13 +38,13 @@ def total(xs):
 def report(args):
     events = read_events(args.events)
     requests = read_requests(events)
-    # the load, without the pauses in which the client sets up or warms up
+    # excludes client pauses
     load = [[a, b - PAUSE_NS] for a, b in union([(a, b + PAUSE_NS) for a, b, *_ in requests])]
 
     wall = total(load)
     asleep = intersect(union(spans_of(events, "loop::epoll_wait")), load)
     io = intersect(union([s for name in IO for s in spans_of(events, name)]), load)
-    # an asynchronous backend submits when the loop blocks; a synchronous one never does
+    # only asynchronous backends submit from the loop
     blocking = not events["loop::file_submit"]
     stopped = union(asleep + io) if blocking else asleep
     disk = total(intersect(stopped, io))

@@ -20,7 +20,7 @@ namespace plexdb::pager {
     static plugin::Stat stat_wal_bytes{&pager_producer, "wal.bytes"};               // the active WAL file's size
     static plugin::Stat stat_commit_batch_tx{&pager_producer, "commit.batch_tx"};
     static plugin::Stat stat_commit_batch_pages{&pager_producer, "commit.batch_pages"};
-    static plugin::Stat stat_commit_wait_us{&pager_producer, "commit.wait_us"}; // from joining a batch to it being durable
+    static plugin::Stat stat_commit_wait_us{&pager_producer, "commit.wait_us"}; // joining a batch to durable
 
     // @note woken for every batch: waiters for a later one wait again
     coroutine::Task<> wait_durable(CommitQueue& commits, const Watermarks& marks, U64 seq) {
@@ -39,9 +39,8 @@ namespace plexdb::pager {
         coroutine::wake_all(commits.arrivals);
     }
 
-    // How many writers the last flush answered to wait for, 0 for none: as many as make the commits
-    // per unit of time highest, if they return as the group before them did and a flush takes as
-    // long as the last ones.
+    // number of answered writers to wait for to maximise commits per unit of time, predicted from
+    // the previous group's return times
     static U64 returns_to_wait_for(const CommitQueue& commits, S64 since_answer_us) {
         const AnsweredWriters& before   = commits.answered_before;
         U64                    returned = commits.answered.return_us.length;
@@ -63,9 +62,7 @@ namespace plexdb::pager {
         return target;
     }
 
-    // Lets writers answered by the last flush join the open batch. Flushing at once would split
-    // clients that wait for each response into two groups, each waiting out the other's flush.
-    // @note never longer than a flush, all that missing them costs
+    // groups writers that would otherwise alternate flushes; waits at most one flush
     static coroutine::Task<> wait_for_returning_writers(CommitQueue& commits, const Config& config, Storage& storage) {
         S64 since_answer_us = storage.io->now_us() - commits.answered_us;
         if (!storage.io->delay || since_answer_us >= commits.flush_us) {

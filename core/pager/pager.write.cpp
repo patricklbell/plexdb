@@ -13,7 +13,7 @@ import plexdb.coroutine;
 
 namespace plexdb::pager {
     static plugin::Stat stat_tx_rolled_back{&pager_producer, "transaction.rolled_back", plugin::StatType::Counter};
-    static plugin::Stat stat_lock_wait_us{&pager_producer, "transaction.lock_wait_us"}; // contended acquisitions only
+    static plugin::Stat stat_lock_wait_us{&pager_producer, "transaction.lock_wait_us"}; // contended only
     static plugin::Stat stat_commit_coalesced{&pager_producer, "commit.coalesced_pages", plugin::StatType::Counter};
 
     coroutine::Task<> lock_writer(WriteState& writer, const Watermarks& marks) {

@@ -20,7 +20,7 @@ export {
         ~ThrowingAsserts();
     };
 
-    // the message of the assert that threw in the current ThrowingAsserts, or nullptr
-    // @note a job that nobody joins keeps what it threw to itself
+    // message of the assert thrown in the current ThrowingAsserts, or nullptr
+    // @note not set by jobs that are never joined
     const char* first_failed_assert();
 }

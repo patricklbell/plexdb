@@ -137,7 +137,7 @@ export namespace plexdb::plugin {
         }
     }
 
-    // False while nothing listens: check it before building a message that is costly to format.
+    // false without consumers; check before formatting costly messages
     inline bool listening() {
         if constexpr (enabled) {
             return has_consumers.load(std::memory_order_acquire);

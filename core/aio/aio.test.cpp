@@ -16,7 +16,7 @@ import plexdb.test.sim_io;
 using namespace plexdb;
 
 namespace {
-    // a file of the backend's kind, gone at the end of the test
+    // deleted at the end of the test
     struct TestFile {
         os::File   real;
         os::Handle handle;
@@ -61,8 +61,7 @@ namespace {
 
     constexpr U64 REGION_BYTES = 16 * BACKEND_BUFFER_BYTES;
 
-    // Reads, writes and syncs at random in its own part of the file, which `model` mirrors.
-    // Reports the first read that returns something else.
+    // random reads, writes and syncs in its own part of the file; reports the first wrong read
     coroutine::Task<> random_client(aio::FileIOContext& ctx, os::Handle file, U64 region, U64 seed, U8* model, AutoString8* problem) {
         constexpr U64 OPS = 40;
         SimRng        rng = rng_of(seed);
@@ -149,7 +148,6 @@ TEST_CASE("a cancelled delay does not end the next one", "[plexdb.aio][directed]
     }
 }
 
-// also holds the simulator to what the real backends do
 TEST_CASE("concurrent file operations agree with memory", "[plexdb.aio][random]") {
     IoBackend backend = GENERATE(from_range(IO_BACKENDS));
     INFO(name_of(backend));

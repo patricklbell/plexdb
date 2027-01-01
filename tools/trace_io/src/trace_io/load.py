@@ -13,7 +13,7 @@ def connect(port):
 
 
 def mark(s, name):
-    # the pause splits the phases in a trace
+    # separates phases
     s.execute(f"SELECT * FROM io.kv WHERE k = {-abs(hash(name)) % 1000 - 1}")
     time.sleep(0.3)
 

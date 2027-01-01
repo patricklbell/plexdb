@@ -22,16 +22,15 @@ import cql.language.statements;
 using namespace plexdb;
 
 export namespace cql::engine {
-    // one INSERT, UPDATE or DELETE
-    // @note refers to the statement and the schema it was planned from
+    // unbound INSERT, UPDATE or DELETE
     struct WritePlan {
         const schema::Keyspace* keyspace;
         schema::Table*          table;
         const UsingParameters*  using_parameters;
-        S64                     default_ttl_ms; // without a USING TTL
-        // @note the columns of an INSERT JSON are known only once its text is
+        S64                     default_ttl_ms; // without USING TTL
+        // @note INSERT JSON columns are known once its text is bound
         TaggedUnion<planner::InsertPlan, const Insert::JsonClause*, planner::MutationPlan> change;
-        Optional<CheckPlan>                                                                check; // its IF clause
+        Optional<CheckPlan>                                                                check; // IF clause
     };
 
     bool is_conditional(const WritePlan& plan);
@@ -40,15 +39,15 @@ export namespace cql::engine {
     Expected<WritePlan, Failure> plan_write(const schema::Schema& schema, const Update& stmt, String8 session_keyspace);
     Expected<WritePlan, Failure> plan_write(const schema::Schema& schema, const Delete& stmt, String8 session_keyspace);
 
-    // a write with the values of one request, ready to apply. Leaves out its IF clause
+    // bound write, without its IF clause
     struct BoundWrite {
         String8                                             keyspace;
         schema::Table*                                      table;
         CellStamp                                           stamp;
-        TaggedUnion<PartitionWrite, planner::BoundMutation> change; // an INSERT writes one partition
+        TaggedUnion<PartitionWrite, planner::BoundMutation> change; // INSERT writes one partition
     };
 
-    // `batch_timestamp_us` is the USING TIMESTAMP of the batch the write belongs to
+    // `batch_timestamp_us`: USING TIMESTAMP of the batch
     Expected<BoundWrite, Failure> bind_write(
         const WritePlan& plan, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time, Optional<S64> batch_timestamp_us = {}
     );

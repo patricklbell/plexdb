@@ -49,7 +49,7 @@ export namespace cql {
 
     struct BindMarker {
         AutoString8 identifier;
-        U32         index = 0; // among the statement's markers in query-text order, set by `cql.prepared`
+        U32         index = 0; // in query-text order, set by `cql.prepared`
     };
 
     // ========================================================================
@@ -177,7 +177,7 @@ export namespace cql {
         TaggedUnion<TOIUnaryMinus, TOIBinaryArithmetic> value;
     };
 
-    // whether `matches` holds for any term directly inside `term`, a Term or TermWithIdentifiers
+    // whether `matches` holds for a direct child of `term`
     template<typename T, typename Matches>
     bool any_operand(const T& term, Matches&& matches) {
         auto any = [&](const DynamicArray<Term>& terms) {
@@ -316,7 +316,7 @@ export namespace cql {
             DynamicArray<ColumnName> columns;
             Operator                 operator_;
             DynamicArray<Term>       values;
-            // `IN ?`: the one value is a marker for the whole list
+            // `IN ?`: one marker for the whole list
             bool values_bound_as_list = false;
         };
         struct TokenRelation {

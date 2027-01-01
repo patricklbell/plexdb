@@ -24,7 +24,7 @@ namespace cql::engine {
         WriteParameters bound;
         for (const UpdateParameter& p : params) {
             const bool is_ttl = p.kind == UpdateParameter::Kind::TTL;
-            // @note a null or unset TTL means none, not the table's default
+            // @note null or unset TTL means none, not the table default
             if (is_ttl && type_matches_tag<BindMarker>(p.value) && is_null_or_unset(evaluate(Term{.value = get<BindMarker>(p.value)}, ctx))) {
                 bound.ttl_seconds = 0;
                 continue;

@@ -9,8 +9,7 @@ using namespace plexdb;
 using namespace cql;
 using namespace cql::column_types;
 
-// @note sets and maps iterate in the order their elements were added, which equality and hash
-// must not depend on
+// @note sets and maps iterate in insertion order
 TEST_CASE("NestedColumnValue set equality and hash are independent of insertion order", "[cql.language.column_value]") {
     DynamicTaggedSet<NestedColumnValue> a{};
     insert(a, NestedColumnValue{ColumnValue{S64(1)}});

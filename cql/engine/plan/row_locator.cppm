@@ -11,30 +11,29 @@ import cql.engine.schema;
 
 using namespace plexdb;
 
-// which of a WHERE clause's relations find its rows, and the keys their values then give
+// relations that locate rows, and the keys they bind to
 export namespace cql::planner {
     struct IndexLookup {
         const schema::Index* index;
-        U64                  relation; // whose value is looked up
+        U64                  relation; // relation whose value is looked up
     };
 
-    // relations are named by their position in `relations`
-    // @note refers to the statement and the schema it was planned from
+    // by position in `relations`
     struct RowPlan {
         DynamicArray<PlannedRelation> relations;
-        // those that fix the whole partition key, in key order; none when it is not fixed
+        // fix the whole partition key, in key order, or empty
         DynamicArray<U64> partition;
-        // those that fix the leading clustering columns, in key order
+        // fix the leading clustering columns, in key order
         DynamicArray<U64> clustering;
-        // those that bound the clustering column after the fixed ones
+        // bound the next clustering column
         DynamicArray<U64> slices;
-        // those a row must still pass once it is found
+        // filters
         DynamicArray<U64>     filters;
         Optional<IndexLookup> index;
 
         bool names_rows           = true; // every clustering column is fixed
         bool restricts_clustering = false;
-        // named by IN
+        // by IN
         bool lists_partitions = false;
         bool lists_clustering = false;
     };
@@ -50,17 +49,17 @@ export namespace cql::planner {
     };
 
     SelectedRows plan_selected_rows(DynamicArray<PlannedRelation> relations, const schema::Table& tbl);
-    // the plan has no filters: its keys are exactly the rows WHERE selects
+    // no filters: the keys are exactly the selected rows
     Expected<RowPlan, AutoString8> plan_mutated_rows(DynamicArray<PlannedRelation> relations, const schema::Table& tbl);
 
     enum class IndexUse : U8 {
-        None, // no index, or an empty value, which none holds
+        None, // no index, or an empty value, which is never indexed
         Lookup,
-        NullValue, // a null matches nothing, but no index says so
+        NullValue, // @note null matches nothing, but only this case reports it
     };
     IndexUse index_use(const RowPlan& plan, const DynamicArray<ValueTuples>& values);
 
-    // `values` is what bind_relations gives for `plan.relations`
-    // @invariant clustering ranges are disjoint, in stored order; an empty IN list leaves none
+    // `values` comes from bind_relations
+    // @invariant clustering ranges are disjoint and in stored order, none for an empty IN
     engine::RowLocator bind_locator(const RowPlan& plan, const DynamicArray<ValueTuples>& values, const schema::Table& tbl);
 }

@@ -20,7 +20,7 @@ export {
     };
     inline constexpr IoBackend IO_BACKENDS[] = {IoBackend::Sync, IoBackend::Aio, IoBackend::Uring, IoBackend::Sim};
 
-    // small, so that a few operations use them up
+    // small, to exhaust them
     inline constexpr U64 BACKEND_BUFFER_BYTES = 4096;
     inline constexpr U32 BACKEND_QUEUE_DEPTH  = 8;
 
@@ -28,12 +28,12 @@ export {
         aio::FileIOContext ctx;
         aio::EventConsumer consumer{};
         os::Poll*          poll = nullptr;
-        SimStorage*        sim  = nullptr; // of IoBackend::Sim, which has latency
+        SimStorage*        sim  = nullptr; // IoBackend::Sim only
     };
 
     const char* name_of(IoBackend backend);
 
-    // false, without calling `body`, where the system lacks the backend
+    // false when the system lacks the backend; `body` is not called
     bool with_backend(IoBackend backend, AutoFunctor<void(IoRunner&)> body);
 
     template<typename T>

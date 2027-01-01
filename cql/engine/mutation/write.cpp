@@ -158,8 +158,8 @@ namespace cql::engine {
         return false;
     }
 
-    // why the IF clause cannot check the one row `mutation` names
-    // @note `kind` names the statement in messages: "updates" or "deletions"
+    // why IF cannot apply to the row of `mutation`, or empty
+    // @note `kind` is "updates" or "deletions"
     static Optional<AutoString8> checked_rows_error(const planner::MutationPlan& mutation, const CheckPlan& check, const schema::Table& tbl, String8 kind) {
         if (mutation.rows.lists_partitions) {
             return "IN on the partition key is not supported with conditional "_as + kind;

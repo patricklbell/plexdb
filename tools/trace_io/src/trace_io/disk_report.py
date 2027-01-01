@@ -6,7 +6,7 @@ def report(args):
     rows = [{k: int(v) for k, v in r.items()} for r in csv.DictReader(open(args.disk))]
     tx = args.transactions
 
-    # busy window: first..last sample whose flush counter advanced
+    # first to last flush
     adv = [i for i in range(1, len(rows)) if rows[i]['flush_ios'] > rows[i - 1]['flush_ios']]
     if not adv:
         raise SystemExit("the device never flushed while sampled")

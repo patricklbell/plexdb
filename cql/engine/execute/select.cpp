@@ -83,7 +83,7 @@ namespace cql::engine {
         const planner::ProjectionPlan* projection;
         SelectOutput                   output;
         RowRead                        read;
-        U64                            limit; // rows (or groups) this page may still return under LIMIT
+        U64                            limit; // rows or groups left under LIMIT
         U64                            per_partition_limit;
         U64                            page_size;
         S64                            now_unix_ms;
@@ -94,9 +94,9 @@ namespace cql::engine {
         DynamicArray<ColumnValue>      projected       = {};
         DynamicArray<SortedRow>        sorted          = {};
         Group                          group           = {};
-        DynamicArray<ColumnValue>      partition       = {}; // the partition key of the last row (or group) counted
+        DynamicArray<ColumnValue>      partition       = {}; // of the last row or group counted
         U64                            partition_count = 0;
-        U64                            in_position     = 0; // the IN-list position of the partition being read
+        U64                            in_position     = 0; // position in the partition key IN list
         // set when the page is full and rows may remain; `resume` is then where the next page starts
         bool       page_full = false;
         PageCursor resume    = {};

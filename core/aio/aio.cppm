@@ -110,9 +110,9 @@ export namespace plexdb::aio {
         FileResizeFunctor resize; // zero-fills when growing
         FileSizeFunctor   size;
         // @optional
-        // @note one at a time: cancel or await a delay before starting the next
+        // @note at most one pending
         DelayFunctor delay{};
-        // microseconds on the clock that `delay` waits on
+        // microseconds, same clock as `delay`
         ClockFunctor now_us{&os::monotonic_us};
     };
 

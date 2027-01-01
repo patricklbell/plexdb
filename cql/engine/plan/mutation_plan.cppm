@@ -53,7 +53,7 @@ export namespace cql::planner {
         TaggedUnion<Assign, ClearColumn, AddToCounter, Append, Prepend, Remove, SetElement, RemoveElement, SetField> change;
     };
 
-    // a ColumnUpdate whose values are not known yet
+    // unbound ColumnUpdate
     struct PlannedUpdate {
         enum class Kind : U8 {
             Assign,
@@ -78,7 +78,6 @@ export namespace cql::planner {
     struct DeleteRows {};
 
     // what an UPDATE or DELETE does to each of `rows`
-    // @note refers to the statement and the schema it was planned from
     struct MutationPlan {
         RowPlan                                              rows;
         TaggedUnion<DynamicArray<PlannedUpdate>, DeleteRows> change;
@@ -87,9 +86,9 @@ export namespace cql::planner {
     Expected<MutationPlan, AutoString8> plan_update(const Update& stmt, const schema::Table& tbl);
     Expected<MutationPlan, AutoString8> plan_delete(const Delete& stmt, const schema::Table& tbl);
 
-    // a mutation with the values of one request
+    // bound mutation
     struct BoundMutation {
-        engine::RowLocator                                  locator; // whose partitions are fixed
+        engine::RowLocator                                  locator; // partitions are fixed
         TaggedUnion<DynamicArray<ColumnUpdate>, DeleteRows> change;
     };
 

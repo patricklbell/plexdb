@@ -34,7 +34,7 @@ export namespace cql::engine {
         Optional<RowCheck> check; // empty for an unconditional statement of a conditional batch
     };
 
-    // `plan` may be of an unconditional statement
+    // `plan` may be unconditional
     Expected<ConditionalWrite, Failure> bind_conditional(const WritePlan& plan, pager::ReadHandle tx, const EvalContext& ctx, WriteTime time);
 
     enum class ConditionalForm : U8 {

@@ -26,11 +26,10 @@ export namespace cql::engine {
         PageRequest       page = {};
     };
 
-    // a statement and the values a request gives its markers
+    // statement and its bound values
     struct BoundStatement {
         const Statement* statement;
-        // made from `statement`. Without one, or when the schema has changed since, the statement is
-        // planned as it executes
+        // planned at execution when missing or made for another schema
         const StatementPlan*   plan = nullptr;
         TArrayView<const Term> values{};
     };
@@ -40,7 +39,7 @@ export namespace cql::engine {
         Database& database, BoundStatement bound, String8 keyspace, RowSink sink, RequestOptions options = {}
     );
 
-    // runs INSERT, UPDATE and DELETE statements as one batch
+    // INSERT, UPDATE and DELETE only
     coroutine::Task<ExecutionResult> execute_batch(
         Database& database, Batch::Kind kind, DynamicArray<BoundStatement> statements, String8 keyspace, RowSink sink,
         RequestOptions options = {}
