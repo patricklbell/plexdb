@@ -124,6 +124,7 @@ target_sources(plexdb_core
         coroutine/sync.cpp
         argparse/argparse.cpp
         arena/arena.cpp
+        base/containers.cpp
         base/math.cpp
         base/string.cpp
         base/types.cpp
@@ -132,6 +133,7 @@ target_sources(plexdb_core
         blob/implementations/blob.paged.detail.cpp
         debug/debug.cpp
         directory/directory.cpp
+        dynamic/containers.cpp
         net/ipv4.cpp
         os/aio.cpp
         os/core.cpp

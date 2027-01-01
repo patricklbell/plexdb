@@ -6,6 +6,21 @@ export module plexdb.dynamic.containers;
 import plexdb.base;
 import plexdb.os.core;
 
+namespace plexdb::detail {
+    template<typename T>
+    void copy_construct(T* dst, const T* src, U64 count) {
+        if constexpr (TriviallyCopyable<T>) {
+            if (count > 0) {
+                os::memory_copy(static_cast<void*>(dst), src, count * sizeof(T));
+            }
+        } else {
+            for (U64 i = 0; i < count; ++i) {
+                new (dst + i) T(src[i]);
+            }
+        }
+    }
+}
+
 export namespace plexdb {
     // ========================================================================
     // array
@@ -50,9 +65,7 @@ export namespace plexdb {
             , capacity(0) {
             if (other.length > 0) {
                 reserve(*this, other.length);
-                for (Size i = 0; i < other.length; ++i) {
-                    new (ptr + i) T(other.ptr[i]);
-                }
+                detail::copy_construct(ptr, other.ptr, other.length);
                 length = other.length;
             }
         }
@@ -70,9 +83,7 @@ export namespace plexdb {
             if (this != &other) {
                 clear(*this);
                 reserve(*this, other.length);
-                for (Size i = 0; i < other.length; ++i) {
-                    new (ptr + i) T(other.ptr[i]);
-                }
+                detail::copy_construct(ptr, other.ptr, other.length);
                 length = other.length;
             }
             return *this;
@@ -174,10 +185,13 @@ export namespace plexdb {
         Size bytes   = new_capacity * sizeof(T);
         T*   new_ptr = reinterpret_cast<T*>(os::allocate(bytes));
 
-        // move-construct into new memory
-        for (Size i = 0; i < arr.length; ++i) {
-            new (new_ptr + i) T(move(arr.ptr[i]));
-            arr.ptr[i].~T();
+        if constexpr (TriviallyCopyable<T>) {
+            detail::copy_construct(new_ptr, arr.ptr, arr.length);
+        } else {
+            for (Size i = 0; i < arr.length; ++i) {
+                new (new_ptr + i) T(move(arr.ptr[i]));
+                arr.ptr[i].~T();
+            }
         }
 
         os::deallocate(arr.ptr);
@@ -261,8 +275,10 @@ export namespace plexdb {
 
     template<typename T, typename Size>
     void clear(DynamicArray<T, Size>& arr) {
-        for (Size i = 0; i < arr.length; ++i) {
-            arr.ptr[i].~T();
+        if constexpr (!TriviallyCopyable<T>) {
+            for (Size i = 0; i < arr.length; ++i) {
+                arr.ptr[i].~T();
+            }
         }
 
         arr.length = 0;
@@ -327,144 +343,29 @@ export namespace plexdb {
     }
 
     // ========================================================================
-    // hash index
-    //   Open addressed table from hashes to positions in a dense array its owner keeps. Holds part
-    //   of each hash, so it grows and erases without looking at the entries.
-    // ========================================================================
-    constexpr U64 HASH_INDEX_INITIAL_CELLS = 16;
-
-    struct HashCell {
-        U32 tag      = 0;
-        U32 position = 0; // 1 + position in the entries, 0 when empty
-    };
-
-    struct HashIndex {
-        DynamicArray<HashCell> cells; // a power of two, at most 3/4 used
-    };
-
-    // @note the top bits pick the cell, so hashes that differ only in their low bits spread out
-    inline U32 hash_tag(U64 hash) {
-        return U32((hash * 0x9E3779B97F4A7C15_u64) >> 32);
-    }
-
-    inline U64 home_cell(const HashIndex& index, U32 tag) {
-        return (U64(tag) * index.cells.length) >> 32;
-    }
-
-    // the cell of the entry with this tag for which `matches(position)` holds, or MAX_U64
-    template<typename Matches>
-    U64 find_cell(const HashIndex& index, U32 tag, Matches matches) {
-        if (index.cells.length == 0) {
-            return MAX_U64;
-        }
-        U64 mask = index.cells.length - 1;
-        for (U64 i = home_cell(index, tag);; i = (i + 1) & mask) {
-            HashCell cell = index.cells.ptr[i];
-            if (cell.position == 0) {
-                return MAX_U64;
-            }
-            if (cell.tag == tag && matches(U64(cell.position - 1))) {
-                return i;
-            }
-        }
-    }
-
-    inline void place_cell(HashIndex& index, HashCell cell) {
-        U64 mask = index.cells.length - 1;
-        U64 i    = home_cell(index, cell.tag);
-        while (index.cells.ptr[i].position != 0) {
-            i = (i + 1) & mask;
-        }
-        index.cells.ptr[i] = cell;
-    }
-
-    // makes room for `count` entries in total
-    inline void reserve(HashIndex& index, U64 count) {
-        U64 cell_count = max(index.cells.length, HASH_INDEX_INITIAL_CELLS);
-        while (count * 4 > cell_count * 3) {
-            cell_count *= 2;
-        }
-        if (cell_count == index.cells.length) {
-            return;
-        }
-        DynamicArray<HashCell> old = move(index.cells);
-        index.cells                = DynamicArray<HashCell>(cell_count);
-        for (HashCell cell : old) {
-            if (cell.position != 0) {
-                place_cell(index, cell);
-            }
-        }
-    }
-
-    // adds the entry at `position`, the last one
-    inline void insert_cell(HashIndex& index, U32 tag, U64 position) {
-        assert_true(position < MAX_U32, "too many entries for a hash index");
-        reserve(index, position + 1);
-        place_cell(index, HashCell{.tag = tag, .position = U32(position + 1)});
-    }
-
-    // moves later cells back over the hole, so a probe never has to skip one
-    inline void erase_cell(HashIndex& index, U64 hole) {
-        U64 mask = index.cells.length - 1;
-        for (U64 i = (hole + 1) & mask; index.cells.ptr[i].position != 0; i = (i + 1) & mask) {
-            U64 distance = (i - home_cell(index, index.cells.ptr[i].tag)) & mask;
-            if (distance >= ((i - hole) & mask)) {
-                index.cells.ptr[hole] = index.cells.ptr[i];
-                hole                  = i;
-            }
-        }
-        index.cells.ptr[hole] = HashCell{};
-    }
-
-    // erases the cell at `cell_idx` and points the last entry's cell at the position it frees,
-    // which the owner must fill with that entry
-    inline U64 erase_and_relocate_last(HashIndex& index, U64 cell_idx, U32 last_tag, U64 last) {
-        U64 position = index.cells.ptr[cell_idx].position - 1;
-        erase_cell(index, cell_idx);
-        if (position != last) {
-            U64 last_cell = find_cell(index, last_tag, [last](U64 p) { return p == last; });
-
-            index.cells.ptr[last_cell].position = U32(position + 1);
-        }
-        return position;
-    }
-
-    // forgets every entry; `count` is how many there were
-    // @note clearing costs as much as the table is large, so one far too large for its last use is
-    // released rather than cleared each time from then on
-    inline bool clear(HashIndex& index, U64 count) {
-        bool oversized = index.cells.length > 4 * HASH_INDEX_INITIAL_CELLS && count * 16 < index.cells.length;
-        if (oversized) {
-            index.cells = DynamicArray<HashCell>();
-        } else if (count > 0) {
-            os::memory_zero(index.cells.ptr, index.cells.length * sizeof(HashCell));
-        }
-        return oversized;
-    }
-
-    // ========================================================================
-    // map
-    //   Entries are contiguous and in insertion order until one is removed, which moves the last
-    //   entry into its place.
-    //   @note inserting or removing invalidates iterators and pointers to values
+    // tagged map
+    //   Hash map of contiguous entries, found through a tagged index. They are in insertion order
+    //   until one is removed, which moves the last entry into its place.
+    //   @note inserting or removing invalidates iterators and pointers to values; values stay put
+    //   in a MapFixedChained
     // ========================================================================
     template<typename K, typename V>
-    struct DynamicMap;
+    struct DynamicTaggedMap;
 
     template<typename K, typename V, typename KArgs, typename VArgs>
-    V& insert(DynamicMap<K, V>& map, KArgs&& key, VArgs&& value);
+    V& insert(DynamicTaggedMap<K, V>& map, KArgs&& key, VArgs&& value);
 
     template<typename K, typename V>
-    struct DynamicMap {
+    struct DynamicTaggedMap {
         using Key   = K;
         using Value = V;
 
         DynamicArray<Pair<K, V>> entries;
-        HashIndex                index;
+        DynamicArray<TaggedCell> cells;
 
-        DynamicMap() = default;
+        DynamicTaggedMap() = default;
 
-        DynamicMap(std::initializer_list<Pair<K, V>> init) {
+        DynamicTaggedMap(std::initializer_list<Pair<K, V>> init) {
             for (const Pair<K, V>& p : init) {
                 insert(*this, p.first, p.second);
             }
@@ -484,98 +385,26 @@ export namespace plexdb {
         }
     };
 
-    template<typename K, typename V>
-    U64 find_cell(const DynamicMap<K, V>& map, const K& key) {
-        return find_cell(map.index, hash_tag(hash(key)), [&map, &key](U64 i) { return map.entries.ptr[i].first == key; });
-    }
-
-    template<typename K, typename V>
-    U64 length(const DynamicMap<K, V>& map) {
-        return map.entries.length;
-    }
-
-    template<typename K, typename V>
-    V* find(DynamicMap<K, V>& map, const K& key) {
-        U64 cell = find_cell(map, key);
-        return cell == MAX_U64 ? nullptr : &map.entries[map.index.cells[cell].position - 1].second;
-    }
-
-    template<typename K, typename V>
-    const V* find(const DynamicMap<K, V>& map, const K& key) {
-        U64 cell = find_cell(map, key);
-        return cell == MAX_U64 ? nullptr : &map.entries[map.index.cells[cell].position - 1].second;
-    }
-
-    // the value of `key`, default constructed if there was none
-    template<typename K, typename V>
-    V& find_or_insert(DynamicMap<K, V>& map, const K& key) {
-        V* found = find(map, key);
-        return found != nullptr ? *found : insert(map, key, V{});
-    }
-
-    template<typename K, typename V>
-    bool remove(DynamicMap<K, V>& map, const K& key) {
-        U64 cell = find_cell(map, key);
-        if (cell == MAX_U64) {
-            return false;
-        }
-        U64 last     = map.entries.length - 1;
-        U64 position = erase_and_relocate_last(map.index, cell, hash_tag(hash(map.entries[last].first)), last);
-        if (position != last) {
-            map.entries[position] = move(map.entries[last]);
-        }
-        pop_back(map.entries);
-        return true;
-    }
-
-    template<typename K, typename V, typename KArgs, typename VArgs>
-    V& insert(DynamicMap<K, V>& map, KArgs&& key, VArgs&& value) {
-        if (V* found = find(map, key)) {
-            *found = forward<VArgs>(value);
-            return *found;
-        }
-        U32 tag = hash_tag(hash(key));
-        emplace_back(map.entries, forward<KArgs>(key), forward<VArgs>(value));
-        U64 position = map.entries.length - 1;
-        insert_cell(map.index, tag, position);
-        return map.entries[position].second;
-    }
-
-    template<typename K, typename V>
-    void clear(DynamicMap<K, V>& map) {
-        if (clear(map.index, map.entries.length)) {
-            map.entries = DynamicArray<Pair<K, V>>();
-        } else {
-            clear(map.entries);
-        }
-    }
-
-    template<typename K, typename V>
-    void reserve(DynamicMap<K, V>& map, U64 count) {
-        reserve(map.entries, count);
-        reserve(map.index, count);
-    }
-
     // ========================================================================
-    // set
-    //   Ordered and invalidated as DynamicMap is.
+    // tagged set
+    //   Ordered and invalidated as DynamicTaggedMap is.
     // ========================================================================
     template<typename K>
-    struct DynamicSet;
+    struct DynamicTaggedSet;
 
     template<typename K>
-    bool insert(DynamicSet<K>& set, const K& key);
+    bool insert(DynamicTaggedSet<K>& set, const K& key);
 
     template<typename K>
-    struct DynamicSet {
+    struct DynamicTaggedSet {
         using Key = K;
 
-        DynamicArray<K> entries;
-        HashIndex       index;
+        DynamicArray<K>          entries;
+        DynamicArray<TaggedCell> cells;
 
-        DynamicSet() = default;
+        DynamicTaggedSet() = default;
 
-        DynamicSet(std::initializer_list<K> init) {
+        DynamicTaggedSet(std::initializer_list<K> init) {
             for (const K& k : init) {
                 insert(*this, k);
             }
@@ -594,55 +423,144 @@ export namespace plexdb {
             return entries.end();
         }
     };
+}
 
+namespace plexdb::detail {
+    // makes room for `count` entries in total
+    void reserve_cells(DynamicArray<TaggedCell>& cells, U64 count);
+    // empties the cells of `count` entries; true if it released them, as far too many for that use
+    bool clear_cells(DynamicArray<TaggedCell>& cells, U64 count);
+
+    template<typename K, typename V>
+    const K& key_of(const DynamicTaggedMap<K, V>& map, U64 position) {
+        return map.entries.ptr[position].first;
+    }
     template<typename K>
-    U64 find_cell(const DynamicSet<K>& set, const K& key) {
-        return find_cell(set.index, hash_tag(hash(key)), [&set, &key](U64 i) { return set.entries.ptr[i] == key; });
+    const K& key_of(const DynamicTaggedSet<K>& set, U64 position) {
+        return set.entries.ptr[position];
+    }
+
+    template<typename Table>
+    U64 find_position(const Table& table, const typename Table::Key& key) {
+        return tagged_find(table.cells, hash(key), [&](U64 position) { return key_of(table, position) == key; });
+    }
+
+    // indexes the last entry
+    template<typename Table>
+    void index_last(Table& table) {
+        U64 last = table.entries.length - 1;
+        if (tagged_capacity(table.cells.length) <= last) {
+            reserve_cells(table.cells, last + 1);
+        }
+        tagged_insert(table.cells, hash(key_of(table, last)), last);
+    }
+
+    template<typename Table>
+    bool remove_entry(Table& table, const typename Table::Key& key) {
+        U64 position = find_position(table, key);
+        if (position == MAX_U64) {
+            return false;
+        }
+        U64 last = table.entries.length - 1;
+        tagged_remove(table.cells, hash(key_of(table, position)), position);
+        if (position != last) {
+            tagged_move(table.cells, hash(key_of(table, last)), last, position);
+            table.entries[position] = move(table.entries[last]);
+        }
+        pop_back(table.entries);
+        return true;
+    }
+
+    template<typename Table>
+    void clear_entries(Table& table) {
+        if (clear_cells(table.cells, table.entries.length)) {
+            table.entries = {};
+        } else {
+            clear(table.entries);
+        }
+    }
+}
+
+export namespace plexdb {
+    template<typename K, typename V>
+    U64 length(const DynamicTaggedMap<K, V>& map) {
+        return map.entries.length;
+    }
+
+    template<typename K, typename V>
+    V* find(DynamicTaggedMap<K, V>& map, const K& key) {
+        U64 position = detail::find_position(map, key);
+        return position == MAX_U64 ? nullptr : &map.entries[position].second;
+    }
+
+    template<typename K, typename V>
+    const V* find(const DynamicTaggedMap<K, V>& map, const K& key) {
+        U64 position = detail::find_position(map, key);
+        return position == MAX_U64 ? nullptr : &map.entries[position].second;
+    }
+
+    template<typename K, typename V, typename KArgs, typename VArgs>
+    V& insert(DynamicTaggedMap<K, V>& map, KArgs&& key, VArgs&& value) {
+        if (V* found = find(map, key)) {
+            *found = forward<VArgs>(value);
+            return *found;
+        }
+        emplace_back(map.entries, forward<KArgs>(key), forward<VArgs>(value));
+        detail::index_last(map);
+        return map.entries[map.entries.length - 1].second;
+    }
+
+    // the value of `key`, default constructed if there was none
+    template<typename K, typename V>
+    V& find_or_insert(DynamicTaggedMap<K, V>& map, const K& key) {
+        V* found = find(map, key);
+        return found != nullptr ? *found : insert(map, key, V{});
+    }
+
+    template<typename K, typename V>
+    bool remove(DynamicTaggedMap<K, V>& map, const K& key) {
+        return detail::remove_entry(map, key);
+    }
+
+    template<typename K, typename V>
+    void clear(DynamicTaggedMap<K, V>& map) {
+        detail::clear_entries(map);
+    }
+
+    template<typename K, typename V>
+    void reserve(DynamicTaggedMap<K, V>& map, U64 count) {
+        reserve(map.entries, count);
+        detail::reserve_cells(map.cells, count);
     }
 
     template<typename K>
-    U64 length(const DynamicSet<K>& set) {
+    U64 length(const DynamicTaggedSet<K>& set) {
         return set.entries.length;
     }
 
     template<typename K>
-    bool contains(const DynamicSet<K>& set, const K& key) {
-        return find_cell(set, key) != MAX_U64;
+    bool contains(const DynamicTaggedSet<K>& set, const K& key) {
+        return detail::find_position(set, key) != MAX_U64;
     }
 
     template<typename K>
-    bool remove(DynamicSet<K>& set, const K& key) {
-        U64 cell = find_cell(set, key);
-        if (cell == MAX_U64) {
-            return false;
-        }
-        U64 last     = set.entries.length - 1;
-        U64 position = erase_and_relocate_last(set.index, cell, hash_tag(hash(set.entries[last])), last);
-        if (position != last) {
-            set.entries[position] = move(set.entries[last]);
-        }
-        pop_back(set.entries);
-        return true;
-    }
-
-    template<typename K>
-    bool insert(DynamicSet<K>& set, const K& key) {
+    bool insert(DynamicTaggedSet<K>& set, const K& key) {
         if (contains(set, key)) {
             return false;
         }
-        U32 tag = hash_tag(hash(key));
         push_back(set.entries, key);
-        insert_cell(set.index, tag, set.entries.length - 1);
+        detail::index_last(set);
         return true;
     }
 
     template<typename K>
-    void clear(DynamicSet<K>& set) {
-        if (clear(set.index, set.entries.length)) {
-            set.entries = DynamicArray<K>();
-        } else {
-            clear(set.entries);
-        }
+    bool remove(DynamicTaggedSet<K>& set, const K& key) {
+        return detail::remove_entry(set, key);
+    }
+
+    template<typename K>
+    void clear(DynamicTaggedSet<K>& set) {
+        detail::clear_entries(set);
     }
 
     // ========================================================================
@@ -891,7 +809,7 @@ export namespace plexdb {
         static constexpr bool value = false;
     };
     template<typename T>
-    struct IsDynamicSetHelper<DynamicSet<T>> {
+    struct IsDynamicSetHelper<DynamicTaggedSet<T>> {
         static constexpr bool value = true;
     };
     template<typename T>
@@ -899,7 +817,7 @@ export namespace plexdb {
         static constexpr bool value = false;
     };
     template<typename U, typename V>
-    struct IsDynamicMapHelper<DynamicMap<U, V>> {
+    struct IsDynamicMapHelper<DynamicTaggedMap<U, V>> {
         static constexpr bool value = true;
     };
 
@@ -928,7 +846,7 @@ export namespace plexdb {
 
     template<typename K, typename... Vs>
     struct ExpandDynamicMapValuesHelper<K, TypeList<Vs...>> {
-        using type = TypeList<DynamicMap<K, Vs>...>;
+        using type = TypeList<DynamicTaggedMap<K, Vs>...>;
     };
 
     template<typename Ks, typename Vs>
@@ -958,7 +876,7 @@ export namespace plexdb {
 
     template<typename... Ts>
     struct ExpandDynamicSetHelper<TypeList<Ts...>> {
-        using type = TypeList<DynamicSet<Ts>...>;
+        using type = TypeList<DynamicTaggedSet<Ts>...>;
     };
 
     template<typename Ts>

@@ -31,8 +31,8 @@ namespace cql::engine::auth {
 
     static DynamicArray<AutoString8> read_text_set(ColumnValue& v) {
         DynamicArray<AutoString8> out;
-        if (type_matches_tag<DynamicSet<NestedColumnValue>>(v)) {
-            for (NestedColumnValue& e : get<DynamicSet<NestedColumnValue>>(v)) {
+        if (type_matches_tag<DynamicTaggedSet<NestedColumnValue>>(v)) {
+            for (NestedColumnValue& e : get<DynamicTaggedSet<NestedColumnValue>>(v)) {
                 push_back(out, AutoString8(get<AutoString8>(e.value)));
             }
         }
@@ -43,7 +43,7 @@ namespace cql::engine::auth {
         if (values.length == 0) {
             return ColumnValue{Null{}};
         }
-        DynamicSet<NestedColumnValue> set{};
+        DynamicTaggedSet<NestedColumnValue> set{};
         for (const AutoString8& v : values) {
             insert(set, NestedColumnValue{text_value(v)});
         }
@@ -185,12 +185,12 @@ namespace cql::engine::auth {
     }
 
     coroutine::Task<Principals> load_principals(const schema::Schema& schema, pager::ReadHandle tx) {
-        DynamicMap<AutoString8, Role> roles;
+        DynamicTaggedMap<AutoString8, Role> roles;
         for (Role& role : co_await read_all_roles(schema, tx)) {
             AutoString8 name = role.name;
             insert(roles, move(name), move(role));
         }
-        DynamicMap<AutoString8, DynamicArray<PermissionEntry>> held;
+        DynamicTaggedMap<AutoString8, DynamicArray<PermissionEntry>> held;
         for (PermissionEntry& entry : co_await read_all_permissions(schema, tx)) {
             AutoString8 role = entry.role;
             push_back(find_or_insert(held, role), move(entry));

@@ -132,7 +132,7 @@ namespace cql::engine {
         return {};
     }
 
-    using OptionMap = DynamicMap<NestedColumnValue, NestedColumnValue>;
+    using OptionMap = DynamicTaggedMap<NestedColumnValue, NestedColumnValue>;
 
     static Optional<String8> sub_option(const OptionMap& options, String8 name) {
         const NestedColumnValue* value = find(options, NestedColumnValue{ColumnValue{AutoString8(name)}});

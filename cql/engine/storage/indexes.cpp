@@ -38,11 +38,11 @@ namespace cql::engine {
                 for (const auto& e : v) {
                     push_back(out, CollectionIndexEntry{e, NestedColumnValue{}, false});
                 }
-            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedSet<NestedColumnValue>>) {
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     push_back(out, CollectionIndexEntry{*it, NestedColumnValue{}, false});
                 }
-            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>) {
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     push_back(out, CollectionIndexEntry{(*it).first, (*it).second, true});
                 }

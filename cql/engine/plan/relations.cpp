@@ -306,7 +306,7 @@ namespace cql::planner {
     }
 
     static bool passes_entry(const ColumnValue& map, const PlannedRelation& r, const ValueTuple& entry) {
-        using Map = DynamicMap<NestedColumnValue, NestedColumnValue>;
+        using Map = DynamicTaggedMap<NestedColumnValue, NestedColumnValue>;
         if (is_absent(map)) {
             return false;
         }

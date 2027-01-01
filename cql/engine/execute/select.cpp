@@ -149,7 +149,7 @@ namespace cql::engine {
             return (!bounds(from) || compare_typed_values(key, *from, key_type) >= 0) && (!bounds(to) || compare_typed_values(key, *to, key_type) <= 0);
         };
         if (is_map) {
-            const auto& map = get<DynamicMap<NestedColumnValue, NestedColumnValue>>(collection);
+            const auto& map = get<DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>(collection);
             if (!e.slice) {
                 for (const auto* entry : sorted_map_entries(map, key_type)) {
                     if (compare_typed_values(entry->first.value, *from, key_type) == 0) {
@@ -158,7 +158,7 @@ namespace cql::engine {
                 }
                 return Null{};
             }
-            DynamicMap<NestedColumnValue, NestedColumnValue> out{};
+            DynamicTaggedMap<NestedColumnValue, NestedColumnValue> out{};
             for (const auto* entry : sorted_map_entries(map, key_type)) {
                 if (in_range(entry->first.value)) {
                     insert(out, entry->first, entry->second);
@@ -166,7 +166,7 @@ namespace cql::engine {
             }
             return length(out) == 0 ? ColumnValue{Null{}} : ColumnValue{move(out)};
         }
-        const auto& set = get<DynamicSet<NestedColumnValue>>(collection);
+        const auto& set = get<DynamicTaggedSet<NestedColumnValue>>(collection);
         if (!e.slice) {
             for (const auto* element : sorted_set_elements(set, key_type)) {
                 if (compare_typed_values(element->value, *from, key_type) == 0) {
@@ -175,7 +175,7 @@ namespace cql::engine {
             }
             return Null{};
         }
-        DynamicSet<NestedColumnValue> out{};
+        DynamicTaggedSet<NestedColumnValue> out{};
         for (const auto* element : sorted_set_elements(set, key_type)) {
             if (in_range(element->value)) {
                 insert(out, *element);

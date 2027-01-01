@@ -15,8 +15,8 @@ using namespace cql::column_types;
 
 namespace cql::engine {
     struct StoredBytes {
-        DynamicMap<AutoString8, U64> by_cell;
-        U64                          total = 0;
+        DynamicTaggedMap<AutoString8, U64> by_cell;
+        U64                                total = 0;
     };
 
     static U64 stored_bytes(const ColumnValue& value, const type::Type& type) {

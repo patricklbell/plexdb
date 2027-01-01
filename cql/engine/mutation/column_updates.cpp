@@ -13,7 +13,7 @@ namespace cql::engine {
     using namespace planner;
 
     using List = DynamicArray<NestedColumnValue>;
-    using Set  = DynamicSet<NestedColumnValue>;
+    using Set  = DynamicTaggedSet<NestedColumnValue>;
 
     // ========================================================================
     // elements

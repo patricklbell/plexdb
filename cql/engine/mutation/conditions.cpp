@@ -7,8 +7,8 @@ import cql.language.column_value;
 
 namespace cql::engine {
     using List = DynamicArray<NestedColumnValue>;
-    using Set  = DynamicSet<NestedColumnValue>;
-    using Map  = DynamicMap<NestedColumnValue, NestedColumnValue>;
+    using Set  = DynamicTaggedSet<NestedColumnValue>;
+    using Map  = DynamicTaggedMap<NestedColumnValue, NestedColumnValue>;
 
     static Unexpected<Failure> fail_syntax(AutoString8 message) {
         return Unexpected<Failure>{

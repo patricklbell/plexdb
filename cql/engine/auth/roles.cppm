@@ -60,14 +60,14 @@ export namespace cql::engine::auth {
 
     // a role and what it may do, with every role granted to it directly or through others
     struct Principal {
-        AutoString8                  name;
-        bool                         superuser = false;
-        DynamicArray<AutoString8>    roles;       // `name` first
-        DynamicMap<AutoString8, U16> permissions; // of all of `roles`, by resource key
+        AutoString8                        name;
+        bool                               superuser = false;
+        DynamicArray<AutoString8>          roles;       // `name` first
+        DynamicTaggedMap<AutoString8, U16> permissions; // of all of `roles`, by resource key
     };
 
     // every role by name
-    using Principals = DynamicMap<AutoString8, Principal>;
+    using Principals = DynamicTaggedMap<AutoString8, Principal>;
 
     coroutine::Task<Principals> load_principals(const schema::Schema& schema, pager::ReadHandle tx);
 

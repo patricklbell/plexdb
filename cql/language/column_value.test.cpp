@@ -12,12 +12,12 @@ using namespace cql::column_types;
 // @note sets and maps iterate in the order their elements were added, which equality and hash
 // must not depend on
 TEST_CASE("NestedColumnValue set equality and hash are independent of insertion order", "[cql.language.column_value]") {
-    DynamicSet<NestedColumnValue> a{};
+    DynamicTaggedSet<NestedColumnValue> a{};
     insert(a, NestedColumnValue{ColumnValue{S64(1)}});
     insert(a, NestedColumnValue{ColumnValue{S64(2)}});
     insert(a, NestedColumnValue{ColumnValue{S64(3)}});
 
-    DynamicSet<NestedColumnValue> b{};
+    DynamicTaggedSet<NestedColumnValue> b{};
     insert(b, NestedColumnValue{ColumnValue{S64(3)}});
     insert(b, NestedColumnValue{ColumnValue{S64(1)}});
     insert(b, NestedColumnValue{ColumnValue{S64(2)}});
@@ -30,11 +30,11 @@ TEST_CASE("NestedColumnValue set equality and hash are independent of insertion 
 }
 
 TEST_CASE("NestedColumnValue map equality and hash are independent of insertion order", "[cql.language.column_value]") {
-    DynamicMap<NestedColumnValue, NestedColumnValue> a{};
+    DynamicTaggedMap<NestedColumnValue, NestedColumnValue> a{};
     insert(a, NestedColumnValue{ColumnValue{AutoString8("k1")}}, NestedColumnValue{ColumnValue{S64(1)}});
     insert(a, NestedColumnValue{ColumnValue{AutoString8("k2")}}, NestedColumnValue{ColumnValue{S64(2)}});
 
-    DynamicMap<NestedColumnValue, NestedColumnValue> b{};
+    DynamicTaggedMap<NestedColumnValue, NestedColumnValue> b{};
     insert(b, NestedColumnValue{ColumnValue{AutoString8("k2")}}, NestedColumnValue{ColumnValue{S64(2)}});
     insert(b, NestedColumnValue{ColumnValue{AutoString8("k1")}}, NestedColumnValue{ColumnValue{S64(1)}});
 
@@ -46,11 +46,11 @@ TEST_CASE("NestedColumnValue map equality and hash are independent of insertion 
 }
 
 TEST_CASE("NestedColumnValue set inequality still detected across insertion orders", "[cql.language.column_value]") {
-    DynamicSet<NestedColumnValue> a{};
+    DynamicTaggedSet<NestedColumnValue> a{};
     insert(a, NestedColumnValue{ColumnValue{S64(1)}});
     insert(a, NestedColumnValue{ColumnValue{S64(2)}});
 
-    DynamicSet<NestedColumnValue> b{};
+    DynamicTaggedSet<NestedColumnValue> b{};
     insert(b, NestedColumnValue{ColumnValue{S64(3)}});
     insert(b, NestedColumnValue{ColumnValue{S64(1)}});
 

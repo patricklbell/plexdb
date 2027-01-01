@@ -292,7 +292,7 @@ namespace cql::column_types {
                     }
                 }
                 return true;
-            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedSet<NestedColumnValue>>) {
                 // @note iteration order is bucket-layout-dependent, so membership-check both
                 // directions rather than walking in lockstep.
                 if (!type_matches_tag<T>(b.value)) {
@@ -308,7 +308,7 @@ namespace cql::column_types {
                     }
                 }
                 return true;
-            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>) {
                 if (!type_matches_tag<T>(b.value)) {
                     return false;
                 }
@@ -353,7 +353,7 @@ namespace cql::column_types {
                     h = mix_hash(h, hash(el));
                 }
                 return h;
-            } else if constexpr (SameAs<T, DynamicSet<NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedSet<NestedColumnValue>>) {
                 // @note commutative combination keeps this order-independent, matching the
                 // membership-based operator== above.
                 U64 h = 0x2_u64;
@@ -361,7 +361,7 @@ namespace cql::column_types {
                     h += mix_hash(0x2_u64, hash(*it));
                 }
                 return h;
-            } else if constexpr (SameAs<T, DynamicMap<NestedColumnValue, NestedColumnValue>>) {
+            } else if constexpr (SameAs<T, DynamicTaggedMap<NestedColumnValue, NestedColumnValue>>) {
                 U64 h = 0x3_u64;
                 for (auto it = v.begin(); it != v.end(); ++it) {
                     U64 pair_h = mix_hash(hash((*it).first), hash((*it).second));

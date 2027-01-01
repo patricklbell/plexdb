@@ -44,10 +44,10 @@ namespace cql::engine {
         row[L::rpc_address]     = address_of(node);
         row[L::rpc_port]        = ColumnValue{S32(node.native_port)};
         row[L::schema_version]  = ColumnValue{schema.digest};
-        DynamicSet<NestedColumnValue> tokens{};
+        DynamicTaggedSet<NestedColumnValue> tokens{};
         insert(tokens, NestedColumnValue{text_value(NODE_TOKEN)});
         row[L::tokens]     = ColumnValue{move(tokens)};
-        row[L::extensions] = ColumnValue{DynamicMap<NestedColumnValue, NestedColumnValue>{}};
+        row[L::extensions] = ColumnValue{DynamicTaggedMap<NestedColumnValue, NestedColumnValue>{}};
         return row;
     }
 
@@ -103,7 +103,7 @@ namespace cql::engine {
     static void trace_session_rows(const LocalNode& node, const RecentTraces& traces, const schema::Table& tbl, DynamicArray<Row>& out) {
         using S = spec::system_traces::sessions;
         for (const TraceSession& session : traces.sessions) {
-            DynamicMap<NestedColumnValue, NestedColumnValue> parameters;
+            DynamicTaggedMap<NestedColumnValue, NestedColumnValue> parameters;
             for (const auto& [name, value] : session.parameters) {
                 insert(parameters, NestedColumnValue{text_value(name)}, NestedColumnValue{text_value(value)});
             }

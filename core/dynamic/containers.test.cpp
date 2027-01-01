@@ -17,8 +17,8 @@ TEST_CASE("remove_value keeps the order of the other elements", "[plexdb.dynamic
     CHECK(names.length == 2);
 }
 
-TEST_CASE("DynamicSet holds each key once until it is removed", "[containers][dynamicset]") {
-    DynamicSet<U64> set;
+TEST_CASE("DynamicTaggedSet holds each key once until it is removed", "[containers][dynamicset]") {
+    DynamicTaggedSet<U64> set;
     CHECK_FALSE(contains(set, 0_u64));
     CHECK_FALSE(remove(set, 0_u64));
 
@@ -50,9 +50,9 @@ static U64 hash(const CollidingKey& key) {
 template<typename K>
 static void check_against_model(U64 seed, U64 key_count) {
     INFO("seed " << seed);
-    std::mt19937_64    rng{seed};
-    std::map<U64, U64> model;
-    DynamicMap<K, U64> map;
+    std::mt19937_64          rng{seed};
+    std::map<U64, U64>       model;
+    DynamicTaggedMap<K, U64> map;
     for (U64 step = 0; step < 20'000; step++) {
         U64 key = rng() % key_count;
         U64 op  = rng() % 100;
@@ -80,7 +80,7 @@ static void check_against_model(U64 seed, U64 key_count) {
     CHECK(seen == model.size());
 }
 
-TEST_CASE("DynamicMap agrees with a reference map under random operations", "[core.dynamic.map]") {
+TEST_CASE("DynamicTaggedMap agrees with a reference map under random operations", "[core.dynamic.map]") {
     for (U64 seed = 1; seed <= 4; seed++) {
         check_against_model<U64>(seed, 40);
         check_against_model<U64>(seed, 5000);
@@ -88,13 +88,13 @@ TEST_CASE("DynamicMap agrees with a reference map under random operations", "[co
     }
 }
 
-TEST_CASE("DynamicMap can be used again after a move or after shrinking on clear", "[core.dynamic.map]") {
-    DynamicMap<U64, U64> map;
+TEST_CASE("DynamicTaggedMap can be used again after a move or after shrinking on clear", "[core.dynamic.map]") {
+    DynamicTaggedMap<U64, U64> map;
     for (U64 i = 0; i < 1000; i++) {
         insert(map, i, i * 2);
     }
 
-    DynamicMap<U64, U64> moved = move(map);
+    DynamicTaggedMap<U64, U64> moved = move(map);
     CHECK(length(moved) == 1000);
     CHECK(length(map) == 0);
     CHECK(find(map, 1_u64) == nullptr);
@@ -102,14 +102,14 @@ TEST_CASE("DynamicMap can be used again after a move or after shrinking on clear
     CHECK(*find(map, 1_u64) == 5);
     CHECK(*find(moved, 1_u64) == 2);
 
-    DynamicMap<U64, U64> copy = moved;
+    DynamicTaggedMap<U64, U64> copy = moved;
     remove(moved, 7_u64);
     CHECK(*find(copy, 7_u64) == 14);
 
     clear(moved);
     insert(moved, 3_u64, 4_u64);
     clear(moved);
-    CHECK(moved.index.cells.length == 0);
+    CHECK(moved.cells.length == 0);
     CHECK(find(moved, 3_u64) == nullptr);
     insert(moved, 3_u64, 6_u64);
     CHECK(*find(moved, 3_u64) == 6);
