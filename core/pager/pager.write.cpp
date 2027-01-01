@@ -125,6 +125,7 @@ namespace plexdb::pager {
         plugin::message(pager_producer, plugin::Level::Debug, "pager: transaction rolled back");
         plugin::stat(stat_tx_rolled_back, 1);
         pager.writer.extent = pager.writer.saved_extent;
+        reopen_written_blocks(pager.writer, pager.versions);
         release_private_pages(pager.writer, pager.versions);
         unlock_writer(pager.writer, pager.versions, pager.readers, pager.marks, pager.checkpoint);
     }

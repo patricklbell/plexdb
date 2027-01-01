@@ -34,8 +34,8 @@ struct Options {
 // the options, or the code to exit with after printing help or an error
 static Expected<Options, int> parse_options(int argc, char* argv[]);
 static void                   assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number);
-static void                   crash_handler(int signal_number);
-static void                   signal_handler(int);
+static void                   crash_handler(os::Signal signal);
+static void                   signal_handler(os::Signal);
 
 int main(int argc, char* argv[]) {
     threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
@@ -134,18 +134,18 @@ static void assert_handler(const char* msg, const char* file_name, const char* f
 #endif
 }
 
-static void crash_handler(int signal_number) {
+static void crash_handler(os::Signal signal) {
     // @note reporting can deadlock if the crash was inside the allocator
     os::process_exit_after(5);
-    debug::write_stderr("Fatal signal %d\n", signal_number);
+    debug::write_stderr("Fatal signal: %s\n", os::signal_name(signal));
     debug::write_stack_stderr(1);
     debug::write_async_stack_stderr();
     // @note the crash handler is one-shot, so this takes the default action even if the signal
     // was sent rather than raised by a fault
-    os::signal_raise(signal_number);
+    os::signal_raise(signal);
 }
 
-static void signal_handler(int) {
+static void signal_handler(os::Signal) {
     g_signal_count += 1;
     if (g_signal_count > 1) {
         os::process_exit(1);

@@ -30,6 +30,45 @@ namespace plexdb::pager {
         return versions.page_size / sizeof(U64);
     }
 
+    // pages in a block, its free-map page included
+    static U64 block_stride(const PageVersions& versions) {
+        return entries_per_bitset(versions) * PAGES_PER_ENTRY + 1;
+    }
+
+    // the first block that may have a free page, or `block_count` if all are full
+    static U64 first_open_block(const FreeMap& free_map, U64 block_count) {
+        for (U64 word = 0; word < free_map.full.length; word++) {
+            if (~free_map.full[word] != 0) {
+                return min(word * PAGES_PER_ENTRY + bit_count_trailing_zeros(~free_map.full[word]), block_count);
+            }
+        }
+        return min(free_map.full.length * PAGES_PER_ENTRY, block_count);
+    }
+
+    static void mark_full(FreeMap& free_map, U64 block) {
+        U64 word = block / PAGES_PER_ENTRY;
+        if (word >= free_map.full.length) {
+            resize(free_map.full, word + 1);
+        }
+        free_map.full[word] |= 1_u64 << (block % PAGES_PER_ENTRY);
+    }
+
+    static void mark_open(FreeMap& free_map, U64 block) {
+        U64 word = block / PAGES_PER_ENTRY;
+        if (word < free_map.full.length) {
+            free_map.full[word] &= ~(1_u64 << (block % PAGES_PER_ENTRY));
+        }
+    }
+
+    void reopen_written_blocks(WriteState& writer, const PageVersions& versions) {
+        const U64 STRIDE = block_stride(versions);
+        for (const auto& pair : writer.pages) {
+            if (pair.first >= FIRST_BITSET_PAGE && (pair.first - FIRST_BITSET_PAGE) % STRIDE == 0 && pair.second.dirty) {
+                mark_open(writer.free_map, (pair.first - FIRST_BITSET_PAGE) / STRIDE);
+            }
+        }
+    }
+
     static coroutine::Task<U64*> rwbitset(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx) {
         co_return reinterpret_cast<U64*>(co_await writer_page(writer, versions, storage, idx, true));
     }
@@ -42,26 +81,34 @@ namespace plexdb::pager {
 
     coroutine::Task<U64> allocate_page(WriteState& writer, PageVersions& versions, Storage& storage) {
         ZoneScopedN("pager::new_page");
-        const U64 ENTRIES = entries_per_bitset(versions);
-        const U64 STRIDE  = ENTRIES * PAGES_PER_ENTRY + 1;
-        U64       extent  = writer.extent;
+        const U64 ENTRIES     = entries_per_bitset(versions);
+        const U64 STRIDE      = block_stride(versions);
+        U64       extent      = writer.extent;
+        U64       block_count = ceil_div(extent - FIRST_BITSET_PAGE, STRIDE);
 
-        for (U64 bitset_page = FIRST_BITSET_PAGE; bitset_page < extent; bitset_page += STRIDE) {
-            U64* bitset = co_await rwbitset(writer, versions, storage, bitset_page);
+        U64 block;
+        while ((block = first_open_block(writer.free_map, block_count)) < block_count) {
+            U64        bitset_page = FIRST_BITSET_PAGE + block * STRIDE;
+            const U64* bitset      = reinterpret_cast<const U64*>(co_await writer_page(writer, versions, storage, bitset_page, false));
 
-            for (U64 entry_idx = 0; entry_idx < ENTRIES; entry_idx++) {
-                if (~bitset[entry_idx] != 0) {
-                    U64 bit_idx = bit_count_trailing_zeros(~bitset[entry_idx]);
-                    bitset[entry_idx] |= 1_u64 << bit_idx;
-
-                    U64 free_page = bitset_page + 1 + PAGES_PER_ENTRY * entry_idx + bit_idx;
-                    if (free_page >= extent) {
-                        co_await set_extent(writer, versions, storage, free_page + 1);
-                    }
-                    private_page_zeroed(writer, versions, free_page);
-                    co_return free_page;
-                }
+            U64 entry_idx = 0;
+            while (entry_idx < ENTRIES && bitset[entry_idx] == MAX_U64) {
+                entry_idx++;
             }
+            if (entry_idx == ENTRIES) {
+                mark_full(writer.free_map, block);
+                continue;
+            }
+
+            U64 bit_idx = bit_count_trailing_zeros(~bitset[entry_idx]);
+            (co_await rwbitset(writer, versions, storage, bitset_page))[entry_idx] |= 1_u64 << bit_idx;
+
+            U64 free_page = bitset_page + 1 + PAGES_PER_ENTRY * entry_idx + bit_idx;
+            if (free_page >= extent) {
+                co_await set_extent(writer, versions, storage, free_page + 1);
+            }
+            private_page_zeroed(writer, versions, free_page);
+            co_return free_page;
         }
 
         assert_true((extent - FIRST_BITSET_PAGE) % STRIDE == 0, "bitset correctly aligned");
@@ -82,7 +129,7 @@ namespace plexdb::pager {
         ZoneScopedN("pager::delete_page");
         assert_true(idx < writer.extent && idx > FIRST_BITSET_PAGE, "page out of range");
         const U64 ENTRIES = entries_per_bitset(versions);
-        const U64 STRIDE  = ENTRIES * PAGES_PER_ENTRY + 1;
+        const U64 STRIDE  = block_stride(versions);
 
         U64 bitset_page = ((idx - FIRST_BITSET_PAGE) / STRIDE) * STRIDE + FIRST_BITSET_PAGE;
         assert_true(idx != bitset_page, "invalid delete page");
@@ -93,6 +140,7 @@ namespace plexdb::pager {
         U64 bit_idx    = bitset_idx % PAGES_PER_ENTRY;
         assert_true(bitset[entry_idx] & 1_u64 << bit_idx, "trying to delete page marked as deleted");
         bitset[entry_idx] &= ~(1_u64 << bit_idx);
+        mark_open(writer.free_map, (bitset_page - FIRST_BITSET_PAGE) / STRIDE);
 
         // @invariant a free page is zeroed, in the WAL too, so new_page() always returns zeroes
         // @note goes through writer_page so the pre-delete version stays cached for older snapshots
