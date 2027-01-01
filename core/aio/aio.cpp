@@ -26,95 +26,70 @@ namespace plexdb::aio {
         assert_true(ctx.read && ctx.sync, "Invalid io ctx for read");
         ZoneScopedNC("io::file_read", 0x40A0C0);
         ZoneValue(rng.end - rng.start);
-        os::check_io("file read", co_await ctx.read(file, rng, dst), S64(rng.end - rng.start));
+        co_await ctx.read(file, rng, dst);
     }
 
     coroutine::Task<> file_write(FileIOContext& ctx, os::Handle file, Rng1U64 rng, const void* src) {
         assert_true(ctx.write && ctx.sync, "Invalid io ctx for write");
         ZoneScopedNC("io::file_write", 0x4080C0);
         ZoneValue(rng.end - rng.start);
-        os::check_io("file write", co_await ctx.write(file, rng, src), S64(rng.end - rng.start));
+        co_await ctx.write(file, rng, src);
     }
 
     coroutine::Task<> file_sync(FileIOContext& ctx, os::Handle file) {
         assert_true(!!ctx.sync, "Invalid io ctx for sync");
         ZoneScopedNC("io::file_sync", 0x4040C0);
-        os::check_io("file sync", co_await ctx.sync(file), 0);
-    }
-
-    // an operation in flight, and where its coroutine expects the result
-    struct Waiter {
-        coroutine::Waker waker{};
-        S64*             result = nullptr;
-    };
-
-    static auto wait_for(Waiter* waiter, S64* result) {
-        return coroutine::Awaitable{
-            [waiter, result](coroutine::Waker w) { *waiter = Waiter{.waker = w, .result = result}; },
-            []() {},
-            [waiter]() {
-                *waiter = {};
-            }
-        };
-    }
-
-    static void deliver(Waiter& waiter, const char* operation, S64 result, S64 expected) {
-        if (waiter.result == nullptr) {
-            os::check_io(operation, result, expected);
-            return;
-        }
-        *waiter.result = result;
-        coroutine::wake(waiter.waker);
-        waiter = {};
+        co_await ctx.sync(file);
     }
 
     Pair<FileIOContext, EventConsumer> create_aio_async_file_io_context(os::AIOContext* aio_ctx, arena::Arena& arena, os::Poll& poll) {
         assert_true(aio_ctx && static_cast<bool>(*aio_ctx), "invalid os aio ctx, cannot create async io file io interface");
 
-        struct PendingOp {
-            Waiter      waiter;
-            const char* operation;
-            S64         byte_count;
-        };
-
         struct State {
             os::AIOContext*      aio_ctx;
-            PendingOp*           ops; // arena[max_ops]
+            coroutine::Waker*    wakers; // arena[max_ops]
             coroutine::WaitQueue slot_waiters{};
         };
 
         U64   max_events = aio_ctx->max_ops;
-        auto* ops        = default_construct_placement_array(arena::push_array_no_zero<PendingOp>(arena, max_events), max_events);
-        auto* completed  = arena::push_array_no_zero<os::AIOCompletion>(arena, max_events);
-        auto* state      = new (arena::push_array_no_zero<State>(arena, 1)) State{aio_ctx, ops};
+        auto* wakers     = default_construct_placement_array(arena::push_array_no_zero<coroutine::Waker>(arena, max_events), max_events);
+        auto* completed  = arena::push_array_no_zero<U64>(arena, max_events);
+        auto* state      = new (arena::push_array_no_zero<State>(arena, 1)) State{aio_ctx, wakers};
 
         os::poll_unblock_on(poll, aio_ctx->notifier);
 
-        auto perform = [state](const char* operation, U64 byte_count, auto submit) -> coroutine::Task<S64> {
-            S64 slot;
-            while ((slot = submit()) == os::AIO_SLOTS_BUSY) {
-                co_await coroutine::wait(state->slot_waiters);
-            }
-            if (slot < 0) {
-                co_return slot;
-            }
-            PendingOp& op = state->ops[slot];
-            op            = PendingOp{.waiter = {}, .operation = operation, .byte_count = S64(byte_count)};
-            S64 result    = 0;
-            co_await wait_for(&op.waiter, &result);
-            co_return result;
+        auto wait_for_completion = [](State* state, U64 slot) {
+            return coroutine::Awaitable{
+                [state, slot](coroutine::Waker w) { state->wakers[slot] = w; },
+                []() {},
+                [state, slot]() {
+                    state->wakers[slot] = {};
+                }
+            };
         };
 
-        auto read_fn = FileReadFunctor{[state, perform](os::Handle f, Rng1U64 rng, void* out) {
-            return perform("file read", rng.end - rng.start, [=]() { return os::aio_submit_read(*state->aio_ctx, f, rng, out); });
+        auto read_fn = FileReadFunctor{[state, wait_for_completion](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
+            U64 slot;
+            while ((slot = os::aio_submit_read(*state->aio_ctx, f, rng, out)) == os::INVALID_AIO_SLOT) {
+                co_await coroutine::wait(state->slot_waiters);
+            }
+            co_await wait_for_completion(state, slot);
         }};
 
-        auto write_fn = FileWriteFunctor{[state, perform](os::Handle f, Rng1U64 rng, const void* in) {
-            return perform("file write", rng.end - rng.start, [=]() { return os::aio_submit_write(*state->aio_ctx, f, rng, in); });
+        auto write_fn = FileWriteFunctor{[state, wait_for_completion](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
+            U64 slot;
+            while ((slot = os::aio_submit_write(*state->aio_ctx, f, rng, in)) == os::INVALID_AIO_SLOT) {
+                co_await coroutine::wait(state->slot_waiters);
+            }
+            co_await wait_for_completion(state, slot);
         }};
 
-        auto sync_fn = FileSyncFunctor{[state, perform](os::Handle f) {
-            return perform("file sync", 0, [=]() { return os::aio_submit_sync(*state->aio_ctx, f); });
+        auto sync_fn = FileSyncFunctor{[state, wait_for_completion](os::Handle f) -> coroutine::Task<> {
+            U64 slot;
+            while ((slot = os::aio_submit_sync(*state->aio_ctx, f)) == os::INVALID_AIO_SLOT) {
+                co_await coroutine::wait(state->slot_waiters);
+            }
+            co_await wait_for_completion(state, slot);
         }};
 
         EventConsumer consumer{
@@ -127,8 +102,7 @@ namespace plexdb::aio {
 
                 U32 n = os::aio_collect_completions(*state->aio_ctx, completed, state->aio_ctx->max_ops);
                 for (U32 i = 0; i < n; i++) {
-                    PendingOp& op = state->ops[completed[i].slot];
-                    deliver(op.waiter, op.operation, completed[i].result, op.byte_count);
+                    coroutine::wake(state->wakers[completed[i]]);
                     coroutine::wake_one(state->slot_waiters);
                 }
             }}
@@ -143,16 +117,15 @@ namespace plexdb::aio {
     struct Chunk {
         Rng1U64 rng;
         U64     offset; // of rng.start within the whole range
-        S64     result = 0;
     };
 
-    // runs `one` on pieces of `rng` of at most `buf_size` bytes, concurrently. Returns the bytes done,
-    // or the first error
+    // runs `one` on pieces of `rng` of at most `buf_size` bytes, concurrently
     template<typename OneFn>
-    static coroutine::Task<S64> in_chunks(U64 buf_size, Rng1U64 rng, OneFn one) {
+    static coroutine::Task<> in_chunks(U64 buf_size, Rng1U64 rng, OneFn one) {
         U64 total = rng.end - rng.start;
         if (total <= buf_size) {
-            co_return co_await one(Chunk{.rng = rng, .offset = 0});
+            co_await one(Chunk{.rng = rng, .offset = 0});
+            co_return;
         }
         // @note heap: other operations use scratch while this suspends
         U64                 count = ceil_div(total, buf_size);
@@ -165,17 +138,7 @@ namespace plexdb::aio {
                 .offset = start - rng.start
             };
         }
-        co_await coroutine::when_all(TArrayView<Chunk>{chunks.ptr, chunks.length}, [&one](Chunk& c) -> coroutine::Task<> {
-            c.result = co_await one(c);
-        });
-        S64 done = 0;
-        for (const Chunk& c : chunks) {
-            if (c.result < 0) {
-                co_return c.result;
-            }
-            done += c.result;
-        }
-        co_return done;
+        co_await coroutine::when_all(TArrayView<Chunk>{chunks.ptr, chunks.length}, one);
     }
 
     Pair<FileIOContext, EventConsumer> create_uring_async_file_io_context(uring::Ring* ring, arena::Arena& arena, os::Poll& poll) {
@@ -186,9 +149,9 @@ namespace plexdb::aio {
         // @note the completion copies a read out and releases the buffer itself: the woken
         // coroutine runs later, and may be destroyed before it does
         struct PendingOp {
-            Waiter waiter;
-            void*  dst;
-            U32    byte_count;
+            coroutine::Waker waker;
+            void*            dst;
+            U32              byte_count;
         };
 
         struct State {
@@ -199,7 +162,7 @@ namespace plexdb::aio {
             bool*                buf_in_use; // arena[buf_count]
             U32                  next_free_buf = 0;
             coroutine::WaitQueue buf_waiters{};
-            Waiter               syncs[MAX_SYNC_SLOTS]{};
+            coroutine::Waker     sync_wakers[MAX_SYNC_SLOTS]{};
             bool                 sync_in_use[MAX_SYNC_SLOTS]{};
             coroutine::WaitQueue sync_waiters{};
             uring::DelayDuration delay{};
@@ -260,7 +223,17 @@ namespace plexdb::aio {
         auto* in_use = arena::push_array<bool>(arena, buf_count);
         auto* state  = new (arena::push_array_no_zero<State>(arena, 1)) State{ring, buf_size, buf_count, ops, in_use};
 
-        auto read_one_buffer = [state](os::Handle file, Rng1U64 rng, void* dst) -> coroutine::Task<S64> {
+        auto wait_for_buffer_op = [](State* s, U32 buf_idx) {
+            return coroutine::Awaitable{
+                [s, buf_idx](coroutine::Waker w) { s->ops[buf_idx].waker = w; },
+                []() {},
+                [s, buf_idx]() {
+                    s->ops[buf_idx].waker = {};
+                }
+            };
+        };
+
+        auto read_one_buffer = [state, wait_for_buffer_op](os::Handle file, Rng1U64 rng, void* dst) -> coroutine::Task<> {
             U32 buf_idx                    = co_await state->acquire_buf();
             state->ops[buf_idx].dst        = dst;
             state->ops[buf_idx].byte_count = U32(rng.end - rng.start);
@@ -268,18 +241,16 @@ namespace plexdb::aio {
             ZoneScopedN("uring::file_read");
             bool pushed = uring::sqe_push_file_read(*state->ring, file, buf_idx, rng.start, U32(rng.end - rng.start), U64(buf_idx));
             assert_true_always(pushed, "failed to submit io_uring file read SQE");
-            S64 result = 0;
-            co_await wait_for(&state->ops[buf_idx].waiter, &result);
-            co_return result;
+            co_await wait_for_buffer_op(state, buf_idx);
         };
 
-        auto read_fn = FileReadFunctor{[state, read_one_buffer](os::Handle file, Rng1U64 rng, void* dst) -> coroutine::Task<S64> {
-            co_return co_await in_chunks(state->buf_size, rng, [file, dst, &read_one_buffer](const Chunk& c) -> coroutine::Task<S64> {
-                co_return co_await read_one_buffer(file, c.rng, static_cast<U8*>(dst) + c.offset);
+        auto read_fn = FileReadFunctor{[state, read_one_buffer](os::Handle file, Rng1U64 rng, void* dst) -> coroutine::Task<> {
+            co_await in_chunks(state->buf_size, rng, [file, dst, &read_one_buffer](const Chunk& c) -> coroutine::Task<> {
+                co_await read_one_buffer(file, c.rng, static_cast<U8*>(dst) + c.offset);
             });
         }};
 
-        auto write_one_buffer = [state](os::Handle file, Rng1U64 rng, const void* src) -> coroutine::Task<S64> {
+        auto write_one_buffer = [state, wait_for_buffer_op](os::Handle file, Rng1U64 rng, const void* src) -> coroutine::Task<> {
             U32 buf_idx = co_await state->acquire_buf();
 
             U32 count = U32(rng.end - rng.start);
@@ -290,25 +261,27 @@ namespace plexdb::aio {
             ZoneScopedN("uring::file_write");
             bool pushed = uring::sqe_push_file_write(*state->ring, file, buf_idx, rng.start, count, U64(buf_idx));
             assert_true_always(pushed, "failed to submit io_uring file write SQE");
-            S64 result = 0;
-            co_await wait_for(&state->ops[buf_idx].waiter, &result);
-            co_return result;
+            co_await wait_for_buffer_op(state, buf_idx);
         };
 
-        auto write_fn = FileWriteFunctor{[state, write_one_buffer](os::Handle file, Rng1U64 rng, const void* src) -> coroutine::Task<S64> {
-            co_return co_await in_chunks(state->buf_size, rng, [file, src, &write_one_buffer](const Chunk& c) -> coroutine::Task<S64> {
-                co_return co_await write_one_buffer(file, c.rng, static_cast<const U8*>(src) + c.offset);
+        auto write_fn = FileWriteFunctor{[state, write_one_buffer](os::Handle file, Rng1U64 rng, const void* src) -> coroutine::Task<> {
+            co_await in_chunks(state->buf_size, rng, [file, src, &write_one_buffer](const Chunk& c) -> coroutine::Task<> {
+                co_await write_one_buffer(file, c.rng, static_cast<const U8*>(src) + c.offset);
             });
         }};
 
-        auto sync_fn = FileSyncFunctor{[state](os::Handle file) -> coroutine::Task<S64> {
+        auto sync_fn = FileSyncFunctor{[state](os::Handle file) -> coroutine::Task<> {
             ZoneScopedNC("uring::fsync", 0x4040C0);
             U32  sync_idx = co_await state->acquire_sync_slot();
             bool pushed   = uring::sqe_push_file_sync(*state->ring, file, U64(sync_idx));
             assert_true_always(pushed, "failed to submit io_uring file sync SQE");
-            S64 result = 0;
-            co_await wait_for(&state->syncs[sync_idx], &result);
-            co_return result;
+            co_await coroutine::Awaitable{
+                [s = state, sync_idx](coroutine::Waker w) { s->sync_wakers[sync_idx] = w; },
+                []() {},
+                [s = state, sync_idx]() {
+                    s->sync_wakers[sync_idx] = {};
+                }
+            };
         }};
 
         auto delay_fn = DelayFunctor{[state](U64 microseconds) -> coroutine::Task<> {
@@ -344,18 +317,20 @@ namespace plexdb::aio {
                         using T = RemoveCVRef<decltype(ev)>;
                         if constexpr (SameAs<T, uring::FileReadEvent>) {
                             auto& op = state->ops[ev.buffer_idx];
-                            // @note without a waiter `dst` may be gone
-                            if (op.waiter.result && op.dst && ev.result > 0) {
-                                os::memory_copy(op.dst, state->ring->buffers + U64(ev.buffer_idx) * state->buf_size, U64(ev.result));
+                            os::check_io("file read", ev.result, op.byte_count);
+                            // @note `dst` is gone if the coroutine was destroyed, which clears its waker
+                            if (op.waker && op.dst) {
+                                os::memory_copy(op.dst, state->ring->buffers + U64(ev.buffer_idx) * state->buf_size, op.byte_count);
                             }
-                            deliver(op.waiter, "file read", ev.result, op.byte_count);
+                            coroutine::wake(op.waker);
                             state->release_buf(ev.buffer_idx);
                         } else if constexpr (SameAs<T, uring::FileWriteEvent>) {
-                            auto& op = state->ops[ev.buffer_idx];
-                            deliver(op.waiter, "file write", ev.result, op.byte_count);
+                            os::check_io("file write", ev.result, state->ops[ev.buffer_idx].byte_count);
+                            coroutine::wake(state->ops[ev.buffer_idx].waker);
                             state->release_buf(ev.buffer_idx);
                         } else if constexpr (SameAs<T, uring::FileSyncEvent>) {
-                            deliver(state->syncs[ev.token], "file sync", ev.result, 0);
+                            os::check_io("file sync", ev.result, 0);
+                            coroutine::wake(state->sync_wakers[ev.token]);
                             state->release_sync_slot(U32(ev.token));
                         } else if constexpr (SameAs<T, uring::DelayEvent>) {
                             // @note a cancelled delay still completes
@@ -380,14 +355,17 @@ namespace plexdb::aio {
 
     FileIOContext create_sync_file_io_context() {
         return FileIOContext{
-            FileReadFunctor{[](os::Handle f, Rng1U64 rng, void* dst) -> coroutine::Task<S64> {
-                co_return os::file_try_read(f, rng, dst);
+            FileReadFunctor{[](os::Handle f, Rng1U64 rng, void* dst) -> coroutine::Task<> {
+                os::file_read(f, rng, dst);
+                co_return;
             }},
-            FileWriteFunctor{[](os::Handle f, Rng1U64 rng, const void* src) -> coroutine::Task<S64> {
-                co_return os::file_try_write(f, rng, src);
+            FileWriteFunctor{[](os::Handle f, Rng1U64 rng, const void* src) -> coroutine::Task<> {
+                os::file_write(f, rng, src);
+                co_return;
             }},
-            FileSyncFunctor{[](os::Handle f) -> coroutine::Task<S64> {
-                co_return os::file_try_sync(f);
+            FileSyncFunctor{[](os::Handle f) -> coroutine::Task<> {
+                os::file_sync(f);
+                co_return;
             }},
             DelayFunctor{},
         };

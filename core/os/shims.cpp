@@ -9,8 +9,9 @@ namespace plexdb::os {
         return !is_zero_handle(handle) && handle.u64[0] >= FIRST_SHIMMED_HANDLE;
     }
 
-    Shims::Shims(ClockShim clock_ns, SleepShim sleep_ms, RandomShim random_bytes, FileResizeShim file_resize, FileSizeShim file_size)
-        : clock_ns(move(clock_ns))
+    Shims::Shims(ClockShim monotonic_ns, ClockShim unix_ns, SleepShim sleep_ms, RandomShim random_bytes, FileResizeShim file_resize, FileSizeShim file_size)
+        : monotonic_ns(move(monotonic_ns))
+        , unix_ns(move(unix_ns))
         , sleep_ms(move(sleep_ms))
         , random_bytes(move(random_bytes))
         , file_resize(move(file_resize))

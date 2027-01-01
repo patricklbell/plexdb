@@ -34,10 +34,10 @@ export {
     };
 
     using SimOpFilter  = AutoFunctor<bool(const SimOp&)>;
-    using SimOpResults = AutoFunctor<S64(const SimOp&)>;
+    using SimOpResults = AutoFunctor<os::FileResult(const SimOp&)>;
 
     // what an operation that did all it was asked returns
-    S64 complete_result(const SimOp& op);
+    os::FileResult complete_result(const SimOp& op);
 
     struct SimParked {
         U64              op     = 0; // index into SimHistory::ops
@@ -47,7 +47,6 @@ export {
         const void*      in     = nullptr; // write data
         bool             raced  = false;   // overlapped by a write
         coroutine::Waker waker{};
-        S64*             result = nullptr;
     };
 
     // without latency, operations complete when issued unless held; with it, sim_run completes them

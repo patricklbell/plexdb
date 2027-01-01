@@ -99,6 +99,7 @@ target_sources(plexdb_core
             expected/expected.cppm
             os/aio.cppm
             os/core.cppm
+            os/errors.cppm
             os/os.cppm
             os/signal.cppm
             os/socket.cppm
@@ -143,6 +144,7 @@ target_sources(plexdb_core
         net/ipv4.cpp
         os/aio.cpp
         os/core.cpp
+        os/errors.cpp
         os/signal.cpp
         os/socket.cpp
         os/sysinfo.cpp

@@ -12,28 +12,41 @@ import plexdb.os.shims;
 
 namespace plexdb::os {
 #if PLEXDB_OS_LINUX
-    // @note every clock in this file goes through here
-    static S64 clock_ns(clockid_t id) {
-#if CORE_ENABLE_SHIMS
-        if (Shims* shims = current_shims()) {
-            return shims->clock_ns(id);
-        }
-#endif
+    static S64 read_clock(clockid_t id) {
         struct timespec ts;
         clock_gettime(id, &ts);
         return S64(ts.tv_sec) * 1'000'000'000 + S64(ts.tv_nsec);
     }
 
+    // @note everything below reads time through these two
+    static S64 monotonic_ns() {
+#if CORE_ENABLE_SHIMS
+        if (Shims* shims = current_shims()) {
+            return shims->monotonic_ns();
+        }
+#endif
+        return read_clock(CLOCK_MONOTONIC);
+    }
+
+    static S64 unix_ns() {
+#if CORE_ENABLE_SHIMS
+        if (Shims* shims = current_shims()) {
+            return shims->unix_ns();
+        }
+#endif
+        return read_clock(CLOCK_REALTIME);
+    }
+
     S64 monotonic_us() {
-        return clock_ns(CLOCK_MONOTONIC) / 1000;
+        return monotonic_ns() / 1000;
     }
 
     U64 unix_ms_now() {
-        return U64(clock_ns(CLOCK_REALTIME)) / 1'000'000;
+        return U64(unix_ns()) / 1'000'000;
     }
 
     S64 unix_us_now() {
-        return clock_ns(CLOCK_REALTIME) / 1000;
+        return unix_ns() / 1000;
     }
 
     S64 unix_days_now() {
@@ -41,7 +54,7 @@ namespace plexdb::os {
     }
 
     S64 unix_ns_since_midnight_now() {
-        return clock_ns(CLOCK_REALTIME) % 86'400'000'000'000;
+        return unix_ns() % 86'400'000'000'000;
     }
 #endif
 }

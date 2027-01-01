@@ -15,6 +15,8 @@ module;
 
 module plexdb.os.uring;
 
+import plexdb.os.errors;
+
 import plexdb.base;
 import plexdb.os.socket;
 
@@ -503,7 +505,7 @@ namespace plexdb::uring {
                 case TYPE_FILE_READ: {
                     return CQE{
                         FileReadEvent{
-                                      .result     = result,
+                                      .result     = os::to_file_result(result),
                                       .buffer_idx = static_cast<U32>(data & 0xFFFFFFFF),
                                       .token      = data >> 32,
                                       }
@@ -512,7 +514,7 @@ namespace plexdb::uring {
                 case TYPE_FILE_WRITE: {
                     return CQE{
                         FileWriteEvent{
-                                       .result     = result,
+                                       .result     = os::to_file_result(result),
                                        .buffer_idx = static_cast<U32>(data & 0xFFFFFFFF),
                                        .token      = data >> 32,
                                        }
@@ -521,7 +523,7 @@ namespace plexdb::uring {
                 case TYPE_FILE_SYNC: {
                     return CQE{
                         FileSyncEvent{
-                                      .result = result,
+                                      .result = os::to_file_result(result),
                                       .token  = data,
                                       }
                     };

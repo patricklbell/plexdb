@@ -94,12 +94,10 @@ export namespace plexdb::aio {
     // ========================================================================
     // File I/O
     // ========================================================================
-    // operations return the bytes done (0 for sync) or a negated errno. The functions below stop
-    // the process on any result but the complete one, so their callers never see a failure
-    // @invariant a backend stops the process itself when an operation nobody waits for any more fails
-    using FileReadFunctor  = AutoFunctor<coroutine::Task<S64>(os::Handle, Rng1U64 rng, void* out)>;
-    using FileWriteFunctor = AutoFunctor<coroutine::Task<S64>(os::Handle, Rng1U64 rng, const void* in)>;
-    using FileSyncFunctor  = AutoFunctor<coroutine::Task<S64>(os::Handle)>;
+    // @invariant one that fails or is cut short stops the process as it completes (os::check_io)
+    using FileReadFunctor  = AutoFunctor<coroutine::Task<>(os::Handle, Rng1U64 rng, void* out)>;
+    using FileWriteFunctor = AutoFunctor<coroutine::Task<>(os::Handle, Rng1U64 rng, const void* in)>;
+    using FileSyncFunctor  = AutoFunctor<coroutine::Task<>(os::Handle)>;
     using DelayFunctor     = AutoFunctor<coroutine::Task<>(U64 microseconds)>;
 
     struct FileIOContext {

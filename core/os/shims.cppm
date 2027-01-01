@@ -13,14 +13,15 @@ export namespace plexdb::os {
 
     bool is_shimmed(Handle handle);
 
-    using ClockShim      = AutoFunctor<S64(int clock_id)>; // nanoseconds, of a CLOCK_* constant
+    using ClockShim      = AutoFunctor<S64()>; // nanoseconds
     using SleepShim      = AutoFunctor<void(U32 ms)>;
     using RandomShim     = AutoFunctor<void(U8* out, U64 count)>;
-    using FileResizeShim = AutoFunctor<S64(Handle, U64 byte_count)>; // 0 or a negated errno
+    using FileResizeShim = AutoFunctor<FileResult(Handle, U64 byte_count)>;
     using FileSizeShim   = AutoFunctor<U64(Handle)>;
 
     struct Shims {
-        ClockShim      clock_ns;
+        ClockShim      monotonic_ns;
+        ClockShim      unix_ns;
         SleepShim      sleep_ms;
         RandomShim     random_bytes;
         FileResizeShim file_resize;
@@ -28,7 +29,7 @@ export namespace plexdb::os {
         Shims*         previous;
 
         // @note no defaults: a test that leaves one out does not compile
-        Shims(ClockShim clock_ns, SleepShim sleep_ms, RandomShim random_bytes, FileResizeShim file_resize, FileSizeShim file_size);
+        Shims(ClockShim monotonic_ns, ClockShim unix_ns, SleepShim sleep_ms, RandomShim random_bytes, FileResizeShim file_resize, FileSizeShim file_size);
         Shims(const Shims&)            = delete;
         Shims& operator=(const Shims&) = delete;
         ~Shims();

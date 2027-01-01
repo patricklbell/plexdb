@@ -4,12 +4,7 @@ import plexdb.base;
 import plexdb.os.core;
 
 export namespace plexdb::os {
-    inline constexpr S64 AIO_SLOTS_BUSY = MIN_S64;
-
-    struct AIOCompletion {
-        U64 slot;
-        S64 result; // bytes, or a negated errno
-    };
+    inline constexpr U64 INVALID_AIO_SLOT = MAX_U64;
 
     // @todo hide implementation
     struct AIOContext {
@@ -36,11 +31,13 @@ export namespace plexdb::os {
     Handle aio_notifier_create();
     void   aio_notifier_drain(Handle notifier);
 
-    // the operation's slot, a negated errno, or AIO_SLOTS_BUSY until one in flight completes
-    S64 aio_submit_read(AIOContext& ctx, Handle file, Rng1U64 rng, void* out);
-    S64 aio_submit_write(AIOContext& ctx, Handle file, Rng1U64 rng, const void* in);
-    S64 aio_submit_sync(AIOContext& ctx, Handle file);
+    // submit async operations. Returns the slot index (completion token),
+    // or INVALID_AIO_SLOT when it has to wait for one in flight to complete.
+    U64 aio_submit_read(AIOContext& ctx, Handle file, Rng1U64 rng, void* out);
+    U64 aio_submit_write(AIOContext& ctx, Handle file, Rng1U64 rng, const void* in);
+    U64 aio_submit_sync(AIOContext& ctx, Handle file);
 
-    // non-blocking, returns the count written to `out`
-    U32 aio_collect_completions(AIOContext& ctx, AIOCompletion* out, U32 max_count);
+    // collect the tokens of completed operations (non-blocking). Returns the count written to `out`.
+    // @note stops the process on one which failed or was cut short
+    U32 aio_collect_completions(AIOContext& ctx, U64* out, U32 max_count);
 }

@@ -2,7 +2,6 @@
 
 #include <plexdb/test_macros/test_macros.h>
 
-#include <cerrno>
 #include <coroutine>
 
 #if defined(__has_feature)
@@ -454,7 +453,7 @@ TEST_CASE("an operation that fails stops the process before it answers a commit"
         SimDisk failed_disk = empty_disk();
         Life    failed;
         failed.io.results = [id = op.id](const SimOp& other) {
-            return other.id == id ? -S64(EIO) : complete_result(other);
+            return other.id == id ? os::FileResult{.error = os::FileError::Device} : complete_result(other);
         };
         {
             // a stopped pager is never closed
@@ -462,7 +461,7 @@ TEST_CASE("an operation that fails stops the process before it answers a commit"
             run_life(failed, failed_disk, w, Promise{}, 0);
         }
         INFO(describe(disk, op).c_str);
-        CHECK(contains(failed.problem, "failed: Input/output error"));
+        CHECK(contains(failed.problem, "failed: the storage device failed"));
         CHECK((failed.commits.length == 0 || newest_acked(failed) <= promise_at(life, Promise{}, at).acked));
     }
 }

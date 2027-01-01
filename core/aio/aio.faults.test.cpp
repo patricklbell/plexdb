@@ -1,15 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <coroutine>
-#include <cerrno>
-#include <cstddef>
-#include <cstring>
-#include <csignal>
-#include <linux/filter.h>
-#include <linux/seccomp.h>
-#include <sys/prctl.h>
-#include <sys/resource.h>
-#include <sys/syscall.h>
 
 import plexdb.base;
 import plexdb.coroutine;
@@ -20,6 +11,8 @@ import plexdb.aio;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.test.io_backends;
+import plexdb.test.os_faults;
+import plexdb.test.pager_helpers;
 import plexdb.test.sim_disk;
 import plexdb.test.sim_io;
 import plexdb.test.throwing_asserts;
@@ -37,22 +30,6 @@ namespace {
         DeviceFull,
         SyncRefused,   // handle cannot be synced
         ResizeRefused, // the handle is not open for writing
-    };
-
-    // caps file growth of this process while alive
-    struct FileSizeLimit {
-        rlimit before{};
-
-        explicit FileSizeLimit(U64 byte_count) {
-            signal(SIGXFSZ, SIG_IGN);
-            getrlimit(RLIMIT_FSIZE, &before);
-            rlimit limit{.rlim_cur = byte_count, .rlim_max = before.rlim_max};
-            setrlimit(RLIMIT_FSIZE, &limit);
-        }
-        ~FileSizeLimit() {
-            setrlimit(RLIMIT_FSIZE, &before);
-            signal(SIGXFSZ, SIG_DFL);
-        }
     };
 
     coroutine::Task<> cause(aio::FileIOContext& ctx, Fault fault, const AutoString8& path, U8* bytes) {
@@ -99,7 +76,7 @@ namespace {
 
     // what stopped the process, empty on success
     AutoString8 failure_of(IoRunner& runner, Fault fault) {
-        AutoString8 path = AutoString8(fmt("plexdb_aio_faults_%llu", (unsigned long long)os::get_process_info()->pid));
+        AutoString8 path = AutoString8(fmt("plexdb_aio_faults_%llu", U64(os::get_process_info()->pid)));
         U8          bytes[BYTES]{};
         {
             os::File file{os::file_open(path)};
@@ -118,7 +95,7 @@ namespace {
         return reason;
     }
 
-    AutoString8 simulated_failure_of(Fault fault, S64 result) {
+    AutoString8 simulated_failure_of(Fault fault, os::FileResult result) {
         SimStorage storage;
         os::Handle file = sim_file(storage.disk);
         U8         bytes[BYTES]{};
@@ -156,18 +133,18 @@ namespace {
 // @invariant an operation that did not do all it was asked never completes: no caller checks
 TEST_CASE("a file operation that fails or is cut short stops the process", "[plexdb.aio][directed][faults]") {
     struct Case {
-        Fault       fault;
-        S64         result; // what the simulator returns in its place
-        const char* reason;
+        Fault          fault;
+        os::FileResult result; // what the simulator returns in its place
+        const char*    reason;
     };
     Case c = GENERATE(
-        Case{Fault::ShortRead, 2048, "file read was cut short: 2048 of 4096 bytes"},
-        Case{Fault::ReadRefused, -EBADF, "file read failed: Bad file descriptor (errno 9)"},
-        Case{Fault::ShortWrite, 2048, "file write was cut short: 2048 of 4096 bytes"},
-        Case{Fault::WriteRefused, -EBADF, "file write failed: Bad file descriptor (errno 9)"},
-        Case{Fault::DeviceFull, -ENOSPC, "file write failed: No space left on device (errno 28)"},
-        Case{Fault::SyncRefused, -EINVAL, "file sync failed: Invalid argument (errno 22)"},
-        Case{Fault::ResizeRefused, -EINVAL, "file resize failed: Invalid argument (errno 22)"}
+        Case{Fault::ShortRead, {.byte_count = 2048}, "file read was cut short: 2048 of 4096 bytes"},
+        Case{Fault::ReadRefused, {.error = os::FileError::InvalidHandle}, "file read failed: the file is not open for this"},
+        Case{Fault::ShortWrite, {.byte_count = 2048}, "file write was cut short: 2048 of 4096 bytes"},
+        Case{Fault::WriteRefused, {.error = os::FileError::InvalidHandle}, "file write failed: the file is not open for this"},
+        Case{Fault::DeviceFull, {.error = os::FileError::NoSpace}, "file write failed: no space left on the device"},
+        Case{Fault::SyncRefused, {.error = os::FileError::InvalidArgument}, "file sync failed: invalid argument"},
+        Case{Fault::ResizeRefused, {.error = os::FileError::InvalidArgument}, "file resize failed: invalid argument"}
     );
     IoBackend backend = GENERATE(IoBackend::Sync, IoBackend::Aio, IoBackend::Uring, IoBackend::Sim);
     INFO(name_of(backend));
@@ -186,31 +163,59 @@ TEST_CASE("a file operation that fails or is cut short stops the process", "[ple
 }
 
 namespace {
-    // makes the kernel refuse a system call to the calling thread, for the rest of its life
-    bool refuse_syscall(U32 number, U32 error) {
-        sock_filter code[] = {
-            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, number, 0, 1),
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | error),
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        };
-        sock_fprog program{.len = 4, .filter = code};
-        return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0;
+    coroutine::Task<> abandon_read(aio::FileIOContext& ctx, os::Handle file, U8* bytes) {
+        coroutine::Job read;
+        coroutine::start(read, aio::file_read(ctx, file, {.start = 0, .end = BYTES}, bytes));
+        co_await settle();
+        coroutine::cancel(read);
+        for (;;) {
+            co_await aio::file_sync(ctx, file);
+        }
     }
+}
 
+TEST_CASE("an operation that fails after its coroutine was cancelled stops the process", "[plexdb.aio][directed][faults]") {
+    IoBackend backend = GENERATE(IoBackend::Aio, IoBackend::Uring, IoBackend::Sim);
+    INFO(name_of(backend));
+    AutoString8 reason;
+    bool        ran = with_backend(backend, [&](IoRunner& runner) {
+        os::File   real{os::file_tmp()};
+        os::Handle file = real;
+        if (runner.sim) {
+            file                   = sim_file(runner.sim->disk);
+            runner.sim->io.results = [](const SimOp& op) {
+                return op.kind == SimOpKind::Read ? os::FileResult{.byte_count = BYTES / 2} : complete_result(op);
+            };
+        }
+        os::file_resize_zero(file, runner.sim ? BYTES : BYTES / 2);
+        U8              bytes[BYTES]{};
+        ThrowingAsserts throwing;
+        try {
+            run_io(runner, abandon_read(runner.ctx, file, bytes));
+        } catch (const AssertFailed& failed) {
+            reason = AutoString8(failed.message);
+        }
+    });
+    if (!ran) {
+        SKIP("unavailable");
+    }
+    CHECK(reason == "file read was cut short: 2048 of 4096 bytes");
+}
+
+namespace {
     struct RefusedSync {
         bool        ran = false;
         AutoString8 reason;
     };
 
-    void sync_refused(IoBackend backend, U32 syscall_number, U32 error, RefusedSync& out) {
+    void sync_refused(IoBackend backend, SystemCall call, os::FileError error, RefusedSync& out) {
         threads::Context thread_ctx{};
         threads::equip(&thread_ctx);
         threads::Scope scratch = threads::scratch();
         os::Poll       poll{};
         os::File       file{os::file_tmp()};
         os::AIOContext aio_ctx{8, os::aio_notifier_create()};
-        if (!aio_ctx || !refuse_syscall(syscall_number, error)) {
+        if (!aio_ctx || !refuse(call, error)) {
             return;
         }
         out.ran              = true;
@@ -227,24 +232,24 @@ namespace {
     }
 }
 
-// @note EAGAIN means "try again", but with nothing in flight no completion ever does
+// @note WouldBlock means "try again", but with nothing in flight no completion ever does
 TEST_CASE("a refused system call stops the process with its error", "[plexdb.aio][faults]") {
     struct Case {
-        IoBackend   backend;
-        U32         syscall_number;
-        U32         error;
-        const char* reason;
+        IoBackend     backend;
+        SystemCall    call;
+        os::FileError error;
+        const char*   reason;
     };
     Case c = GENERATE(
-        Case{IoBackend::Sync, SYS_fdatasync, EIO, "file sync failed: Input/output error (errno 5)"},
-        Case{IoBackend::Sync, SYS_fdatasync, ENOSPC, "file sync failed: No space left on device (errno 28)"},
-        Case{IoBackend::Aio, SYS_io_submit, EIO, "file sync failed: Input/output error (errno 5)"},
-        Case{IoBackend::Aio, SYS_io_submit, EAGAIN, "file sync failed: Resource temporarily unavailable (errno 11)"}
+        Case{IoBackend::Sync, SystemCall::FileSync, os::FileError::Device, "file sync failed: the storage device failed"},
+        Case{IoBackend::Sync, SystemCall::FileSync, os::FileError::NoSpace, "file sync failed: no space left on the device"},
+        Case{IoBackend::Aio, SystemCall::AioSubmit, os::FileError::Device, "file sync failed: the storage device failed"},
+        Case{IoBackend::Aio, SystemCall::AioSubmit, os::FileError::WouldBlock, "file sync failed: temporarily unavailable"}
     );
     RefusedSync result;
     {
         ThrowingAsserts throwing;
-        threads::Thread thread = threads::launch("refused", [&]() { sync_refused(c.backend, c.syscall_number, c.error, result); });
+        threads::Thread thread = threads::launch("refused", [&]() { sync_refused(c.backend, c.call, c.error, result); });
     }
     if (!result.ran) {
         SKIP("Linux AIO or seccomp unavailable");

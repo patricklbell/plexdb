@@ -2,7 +2,7 @@
 
 `sim_disk` models what files hold and what each failure leaves of them. `sim_io` performs file
 operations on such a disk in simulated time. `io_backends` runs one test on every real backend and
-on the simulator.
+on the simulator. `os_faults` makes the real system fail.
 
 The simulator replaces two things:
 
@@ -15,12 +15,12 @@ The simulator replaces two things:
 
 What keeps it honest:
 
-- **Nothing falls through to the real system.** A file call on a simulated handle without a shim, or
-  a clock the simulator does not know, stops the test. Opening, deleting and other calls by path are
-  the exception: they are real.
+- **Nothing falls through to the real system.** A file call on a simulated handle without a shim
+  stops the test. Opening, deleting and other calls by path are the exception: they are real.
 - **Other threads are not simulated**, such as `aio::Worker`.
-- **An error** is the result an operation returns. `os::check_io` stops the process on it whatever
-  returned it, so no list of errors is needed. `SimIo::results` returns any.
+- **Errors** go through `os::check_io`, as in every backend: anything but a complete result stops the
+  process when the operation completes, even if nobody waits for it any more. `SimIo::results` can
+  return any result.
 - **What a disk keeps after a failure** is a model no compiler can check against a real one. When
   an assumption in `sim_disk` changes, or `os::file_*` promises something else, change the other.
 

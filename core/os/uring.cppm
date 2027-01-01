@@ -107,20 +107,19 @@ export namespace plexdb::uring {
         os::Handle client;
     };
 
-    // @note `result` is the count of bytes transferred, or a negated errno
     struct FileReadEvent {
-        S32 result;
-        U32 buffer_idx;
-        U64 token;
+        os::FileResult result;
+        U32            buffer_idx;
+        U64            token;
     };
     struct FileWriteEvent {
-        S32 result;
-        U32 buffer_idx;
-        U64 token;
+        os::FileResult result;
+        U32            buffer_idx;
+        U64            token;
     };
     struct FileSyncEvent {
-        S32 result;
-        U64 token;
+        os::FileResult result;
+        U64            token;
     };
 
     struct AcceptRetryEvent {};
