@@ -74,8 +74,10 @@ namespace plexdb::os {
                 return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) == 0;
             }
             case SocketOption::Reuse: {
-                bool ok = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0;
-                return ok & (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) == 0);
+                return setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0;
+            }
+            case SocketOption::ReusePort: {
+                return setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) == 0;
             }
         }
         return false;
@@ -273,6 +275,10 @@ namespace plexdb::os {
                 return setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&opt, sizeof(opt)) == 0;
             }
             case SocketOption::Reuse: {
+                // @note the default here, SO_REUSEADDR would share the port with other listeners
+                return true;
+            }
+            case SocketOption::ReusePort: {
                 return setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt)) == 0;
             }
         }

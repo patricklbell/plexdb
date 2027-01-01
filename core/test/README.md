@@ -17,7 +17,7 @@ What keeps it honest:
 
 - **Nothing falls through to the real system.** A file call on a simulated handle without a shim
   stops the test. Opening, deleting and other calls by path are the exception: they are real.
-- **Other threads are not simulated**, such as `aio::Worker`.
+- **Other threads are not simulated**, such as `ThreadWorker`.
 - **Errors** go through `os::check_io`, as in every backend: anything but a complete result stops the
   process when the operation completes, even if nobody waits for it any more. `SimIo::results` can
   return any result.

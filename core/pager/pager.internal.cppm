@@ -28,8 +28,8 @@ namespace plexdb::pager {
     void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const WriteState& writer, const CheckpointState& checkpoint);
     // @note node memory is the arena's, released with the pager
     void free_all(PageVersions& versions, WriteState& writer);
-    // ensures `idx` has a committed version, loading the durable copy on a miss
-    coroutine::Task<> ensure_cached(PageVersions& versions, Storage& storage, U64 idx);
+    // the committed versions of `idx`, loading the durable copy on a miss
+    coroutine::Task<CachedPage*> cached_page(PageVersions& versions, Storage& storage, U64 idx);
 
     // ========================================================================
     // pager.readers.cpp
@@ -68,7 +68,9 @@ namespace plexdb::pager {
     // ========================================================================
     // pager.commit.cpp
     // ========================================================================
-    coroutine::Task<>    wait_durable(CommitQueue& commits, const Watermarks& marks, U64 seq);
+    coroutine::Task<> wait_durable(CommitQueue& commits, const Watermarks& marks, U64 seq);
+    // waits until the open batch takes another transaction
+    coroutine::Task<>    wait_for_room(CommitQueue& commits, const Config& config, U64 page_size);
     coroutine::Task<U64> commit_transaction(Pager& pager);
 
     // ========================================================================

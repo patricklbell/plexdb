@@ -40,23 +40,18 @@ namespace {
     coroutine::Task<> sync_many(aio::FileIOContext& ctx, os::Handle file, U64 count) {
         coroutine::JobSet syncs;
         for (U64 i = 0; i < count; i++) {
-            coroutine::spawn(syncs, aio::file_sync(ctx, file));
+            coroutine::start(syncs, aio::file_sync(ctx, file));
         }
-        co_await coroutine::join_all(syncs);
+        co_await coroutine::join(syncs);
     }
 
-    // cancels a short delay, then waits out a longer one
-    coroutine::Task<> cancel_then_delay(aio::FileIOContext& ctx, os::Handle file, U64 short_us, U64 long_us, S64* took_us) {
-        U8 byte = 0;
-        {
-            coroutine::JobSet cancelled;
-            coroutine::spawn(cancelled, ctx.delay(short_us));
-            // @note suspends, so that the delay starts
-            co_await aio::file_read(ctx, file, Rng1U64{.start = 0, .end = 1}, &byte);
-            coroutine::dangerously_cancel_all(cancelled);
-        }
-        S64 start = os::monotonic_us();
-        co_await ctx.delay(long_us);
+    coroutine::Task<> replace_delay(aio::FileIOContext& ctx, U64 short_us, U64 long_us, S64* took_us) {
+        coroutine::WaitQueue replaced;
+        coroutine::WaitQueue due;
+        S64                  start = os::monotonic_us();
+        ctx.wake_after(&replaced, short_us);
+        ctx.wake_after(&due, long_us);
+        co_await coroutine::wait(due);
         *took_us = os::monotonic_us() - start;
     }
 
@@ -94,9 +89,9 @@ namespace {
     coroutine::Task<> random_clients(aio::FileIOContext& ctx, os::Handle file, U64 clients, U64 seed, DynamicArray<U8>& model, AutoString8* problem) {
         coroutine::JobSet running;
         for (U64 c = 0; c < clients; c++) {
-            coroutine::spawn(running, random_client(ctx, file, c, seed * 1000 + c, model.ptr + c * REGION_BYTES, problem));
+            coroutine::start(running, random_client(ctx, file, c, seed * 1000 + c, model.ptr + c * REGION_BYTES, problem));
         }
-        co_await coroutine::join_all(running);
+        co_await coroutine::join(running);
     }
 }
 
@@ -133,15 +128,13 @@ TEST_CASE("more syncs than the queue holds all complete", "[plexdb.aio][directed
     }
 }
 
-TEST_CASE("a cancelled delay does not end the next one", "[plexdb.aio][directed]") {
+TEST_CASE("a replaced delay does not end the next one", "[plexdb.aio][directed]") {
     IoBackend backend = GENERATE(IoBackend::Uring, IoBackend::Sim);
     INFO(name_of(backend));
     bool ran = with_backend(backend, [](IoRunner& runner) {
-        REQUIRE(runner.ctx.delay);
-        TestFile file{runner};
-        os::file_resize_zero(file.handle, 1);
+        REQUIRE(runner.ctx.wake_after);
         S64 took_us = 0;
-        run_io(runner, cancel_then_delay(runner.ctx, file.handle, 20'000, 60'000, &took_us));
+        run_io(runner, replace_delay(runner.ctx, 20'000, 60'000, &took_us));
         CHECK(took_us >= 60'000);
     });
     if (!ran) {

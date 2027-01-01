@@ -94,10 +94,7 @@ namespace plexdb::pager {
         assert_true(bitset[entry_idx] & 1_u64 << bit_idx, "trying to delete page marked as deleted");
         bitset[entry_idx] &= ~(1_u64 << bit_idx);
 
-        // Zero the page so future allocations of the same page index (in the same or a later
-        // transaction) always start with clean state instead of stale node data (e.g. non-zero
-        // key_count). Mark dirty so the zeroed content is committed to the WAL, ensuring cross-
-        // transaction reuse also sees zeroed data (not old file contents).
+        // @invariant a free page is zeroed, in the WAL too, so new_page() always returns zeroes
         // @note goes through writer_page so the pre-delete version stays cached for older snapshots
         os::memory_zero(co_await writer_page(writer, versions, storage, idx, true), versions.page_size);
 

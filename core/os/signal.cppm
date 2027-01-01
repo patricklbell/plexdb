@@ -71,8 +71,8 @@ export namespace plexdb::os {
     }
 
     struct PollEvent {
-        Handle        handle = zero_handle();
-        PollEventMask events = PollEventMask::None;
+        Handle        file_or_socket = zero_handle();
+        PollEventMask events         = PollEventMask::None;
     };
 
     void poll_unblock_on(Poll& poll, const Notifier& notifier);

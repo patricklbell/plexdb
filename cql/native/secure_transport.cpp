@@ -8,8 +8,7 @@ namespace cql::native {
 
     // sends everything encrypted before it was called
     static coroutine::Task<tcp::Error> send_unsent(SecureTransport& t) {
-        co_await coroutine::lock(t.sending);
-        coroutine::LockGuard guard{&t.sending};
+        coroutine::LockGuard guard = co_await coroutine::lock(t.sending);
         while (t.unsent.length > 0) {
             if (t.closed) {
                 co_return tcp::Error::ConnectionClosed;

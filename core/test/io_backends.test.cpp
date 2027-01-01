@@ -5,6 +5,7 @@ module plexdb.test.io_backends;
 
 import plexdb.base;
 import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.arena;
 import plexdb.coroutine;
 import plexdb.os;
@@ -30,10 +31,10 @@ const char* name_of(IoBackend backend) {
 
 bool with_backend(IoBackend backend, AutoFunctor<void(IoRunner&)> body) {
     threads::Scope scratch = threads::scratch();
-    os::Poll       poll{};
+    EventLoop      loop;
     switch (backend) {
         case IoBackend::Sync: {
-            IoRunner runner{.ctx = aio::create_sync_file_io_context(), .poll = &poll};
+            IoRunner runner{.ctx = aio::create_sync_file_io_context(), .loop = &loop};
             body(runner);
             return true;
         }
@@ -42,8 +43,7 @@ bool with_backend(IoBackend backend, AutoFunctor<void(IoRunner&)> body) {
             if (!aio_ctx) {
                 return false;
             }
-            auto [ctx, consumer] = aio::create_aio_async_file_io_context(&aio_ctx, *scratch.arena, poll);
-            IoRunner runner{.ctx = move(ctx), .consumer = move(consumer), .poll = &poll};
+            IoRunner runner{.ctx = aio::create_aio_async_file_io_context(&aio_ctx, *scratch.arena, loop), .loop = &loop};
             body(runner);
             return true;
         }
@@ -55,8 +55,7 @@ bool with_backend(IoBackend backend, AutoFunctor<void(IoRunner&)> body) {
             if (!ring || os::is_zero_handle(ring.event_fd)) {
                 return false;
             }
-            auto [ctx, consumer] = aio::create_uring_async_file_io_context(&ring, *scratch.arena, poll);
-            IoRunner runner{.ctx = move(ctx), .consumer = move(consumer), .poll = &poll};
+            IoRunner runner{.ctx = aio::create_uring_async_file_io_context(&ring, *scratch.arena, loop), .loop = &loop};
             body(runner);
             return true;
         }
@@ -66,7 +65,7 @@ bool with_backend(IoBackend backend, AutoFunctor<void(IoRunner&)> body) {
                 .access = {.start = 1,  .end = 50},
                 .sync   = {.start = 1, .end = 500}
             };
-            IoRunner runner{.ctx = sim_io_context(&storage.io), .poll = &poll, .sim = &storage};
+            IoRunner runner{.ctx = sim_io_context(&storage.io), .loop = &loop, .sim = &storage};
             body(runner);
             return true;
         }
