@@ -18,6 +18,7 @@ namespace plexdb::aio::detail {
     struct Work {
         void (*run)(Work*) = nullptr; // on the worker
         coroutine::WaitQueue finished;
+        bool                 returned = false; // the worker no longer uses it
     };
 
     template<typename T>
@@ -60,6 +61,24 @@ export namespace plexdb::aio {
 
 namespace plexdb::aio::detail {
     void submit(Worker& worker, Work* work);
+    // joins the thread if it may still use `work`, @note the worker then runs nothing more
+    void withdraw(Worker& worker, Work* work);
+
+    struct Submitted {
+        Worker& worker;
+        Work*   work;
+
+        Submitted(Worker& in_worker, Work* in_work)
+            : worker(in_worker)
+            , work(in_work) {
+            submit(worker, work);
+        }
+        Submitted(const Submitted&)            = delete;
+        Submitted& operator=(const Submitted&) = delete;
+        ~Submitted() {
+            withdraw(worker, work);
+        }
+    };
 }
 
 export namespace plexdb::aio {
@@ -74,7 +93,7 @@ export namespace plexdb::aio {
             .fn     = move(fn),
             .result = {},
         };
-        detail::submit(*worker, &typed.work);
+        detail::Submitted submitted{*worker, &typed.work};
         co_await coroutine::wait(typed.work.finished);
         co_return move(*typed.result);
     }

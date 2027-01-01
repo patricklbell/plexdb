@@ -49,13 +49,34 @@ namespace plexdb::aio {
             worker.finished = {};
         }
         for (detail::Work* work : finished) {
+            work->returned = true;
             coroutine::wake_all(work->finished);
         }
+    }
+
+    // finishes what the thread is running, not what is queued
+    static void stop(Worker& worker) {
+        {
+            Lock lock{worker.mutex};
+            worker.stopping = true;
+        }
+        worker.available.signal();
+        worker.thread = {};
+    }
+
+    void detail::withdraw(Worker& worker, Work* work) {
+        if (work->returned) {
+            return;
+        }
+        stop(worker);
+        remove_value(worker.queued, work);
+        remove_value(worker.finished, work);
     }
 
     void detail::submit(Worker& worker, Work* work) {
         {
             Lock lock{worker.mutex};
+            assert_true(!worker.stopping, "work given to a worker that has stopped");
             push_back(worker.queued, work);
         }
         worker.available.signal();
@@ -77,12 +98,7 @@ namespace plexdb::aio {
     }
 
     Worker::~Worker() {
-        {
-            Lock lock{mutex};
-            stopping = true;
-        }
-        available.signal();
-        thread = {};
+        stop(*this);
         assert_true(queued.length == 0 && finished.length == 0, "a coroutine waits for a worker that is destroyed");
         os::mutex_close(mutex);
     }
