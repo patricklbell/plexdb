@@ -279,5 +279,6 @@ namespace plexdb::pager {
 
     Pager::~Pager() {
         assert_true(storage.io == nullptr, "pager destroyed without close()");
+        free_all(versions, writer);
     }
 }

@@ -174,6 +174,30 @@ namespace plexdb::pager {
         versions.count       = 0;
     }
 
+    // a version in no chain yet, freed unless taken
+    struct LoadingVersion {
+        PageVersions& versions;
+        VersionNode*  node;
+
+        explicit LoadingVersion(PageVersions& v)
+            : versions(v)
+            , node(alloc_version(v, 0, false)) {
+        }
+        LoadingVersion(const LoadingVersion&)            = delete;
+        LoadingVersion& operator=(const LoadingVersion&) = delete;
+        ~LoadingVersion() {
+            if (node) {
+                free_version(versions, node);
+            }
+        }
+    };
+
+    static VersionNode* take(LoadingVersion& loading) {
+        VersionNode* node = loading.node;
+        loading.node      = nullptr;
+        return node;
+    }
+
     // @note the durable copy is correct for every active snapshot: a page is only evicted once
     // nothing newer than the oldest snapshot exists, and a WAL's index only holds durable frames
     static coroutine::Task<CachedPage*> load_page(PageVersions& versions, Storage& storage, U64 idx) {
@@ -181,9 +205,9 @@ namespace plexdb::pager {
         ZoneScopedNC("pager::page_miss", 0xC0A040);
         ZoneValue(idx);
 
-        VersionNode* node   = alloc_version(versions, 0, false);
-        U8*          data   = node->value.data;
-        bool         loaded = false;
+        LoadingVersion loading{versions};
+        U8*            data   = loading.node->value.data;
+        bool           loaded = false;
         // the active WAL holds newer frames than one being checkpointed, the only other with any
         for (U32 i = 0; i < storage.wals.cap && !loaded; i++) {
             U32  w   = U32((storage.active + i) % storage.wals.cap);
@@ -206,11 +230,10 @@ namespace plexdb::pager {
 
         // @note a concurrent load of the same page may have finished first
         if (CachedPage* page = find(versions.pages, idx)) {
-            free_version(versions, node);
             co_return page;
         }
         CachedPage* page = insert(versions.pages, idx, CachedPage{});
-        push_front(page->versions, node);
+        push_front(page->versions, take(loading));
         co_return page;
     }
 
