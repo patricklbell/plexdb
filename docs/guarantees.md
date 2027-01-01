@@ -15,36 +15,19 @@ differ.
 | **In order.** Commands on one connection run, and are answered, in the order you sent them. | `KV` |
 | **Stops on disk errors.** If reading or writing a file fails, or the write-ahead log is damaged, the server stops or refuses to start rather than lose saved writes silently. | `CQL` |
 
-These depend on a disk that keeps what it reports as synced, and on no other program changing the
-database's files.
+These depend on a disk that keeps what it reports as synced and returns it undamaged, and on no other
+program changing the database's files.
 
 ## Not guaranteed
 
-For `KV`:
-
-- Copies of your data on other machines. There is no replication.
-- An answer, or a timeout error, within a certain time.
-- Keeping any data once the server stops.
-
-For `CQL`, **Cassandra does not guarantee these either**:
-
-- That the last write wins when the client sets timestamps, as many drivers do by default. The
-  higher timestamp wins, even if that write came first.
-- The order of requests sent without waiting for the answer to the one before, even on one connection.
-- That all pages of a query show the same moment. Rows can change between pages, but a result that
-  fits in one page is consistent in plexdb.
-- That data with a TTL expires on time if the system clock is wrong.
-- That a list keeps the order you added elements in, if the system clock was set back before a restart.
-- That deleted data stays deleted when a write with an older timestamp arrives later than
-  `gc_grace_seconds`.
-- That a counter can be used again after you delete it.
-- Privacy on the network, unless you turn on TLS (`--tls-cert`).
-
-For `CQL`, **Cassandra does better here**:
-
-- Copies of your data on other machines. There is no replication.
-- An answer, or a timeout error, within a certain time. Cassandra returns a timeout error.
-- That damage to the main database file is noticed. Cassandra checks its data files by default. With
-  plexdb, a file system with checksums, such as btrfs or ZFS, adds this.
-- That another version of plexdb can open your database. If it cannot, it refuses to start. Cassandra
-  can read the files of its previous major version.
+| Not guaranteed | Applies to | In Cassandra |
+|----------------|------------|--------------|
+| An answer within a certain time. | all | not guaranteed either |
+| That data is kept once the server stops. | `KV` | |
+| That the last write wins when the client sets timestamps, as many drivers do by default. The higher timestamp wins, even if that write came first. | `CQL` | not guaranteed either |
+| The order of requests sent without waiting for the answer to the one before, even on one connection. | `CQL` | not guaranteed either |
+| That all pages of a query show the same moment. Rows can change between pages. | `CQL` | not guaranteed either |
+| That data with a TTL expires on time if the system clock is wrong. | `CQL` | not guaranteed either |
+| That a list keeps the order you added elements in, if the system clock was set back before a restart. | `CQL` | not guaranteed either |
+| That deleted data stays deleted when a write with an older timestamp arrives later than `gc_grace_seconds`. | `CQL` | not guaranteed either |
+| That a counter can be used again after you delete it. | `CQL` | not guaranteed either |
