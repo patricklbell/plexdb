@@ -172,7 +172,7 @@ export namespace plexdb::tcp {
     void attach(UringListenerState* in_s, const ConnectionHandler auto* in_handler, EventLoop& loop) {
         assert_true(static_cast<bool>(in_s->ring), "cannot listen to invalid uring");
         assert_true(!os::is_zero_handle(in_s->ring.event_fd), "uring ring missing event_fd");
-        assert_true(in_s->ring.buffer_kind == uring::RingBuffers::Provided, "network ring needs provided buffers");
+        assert_true(in_s->ring.buf_ring_vptr != nullptr, "network ring needs receive buffers");
 
         in_s->receive_fn = ReceiveFunctor{[in_s](Connection* conn, DynamicArray<U8>* out) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "receive on closed connection");

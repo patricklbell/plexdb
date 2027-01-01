@@ -198,7 +198,6 @@ jobs:
           install -m755 plexdb-cql-linux-${{ matrix.arch }}               "$pkgroot/usr/bin/plexdb_cql_server"
           install -m755 plexdb-keyvalue-linux-${{ matrix.arch }}          "$pkgroot/usr/bin/plexdb_keyvalue_server"
           install -m644 libplexdb_otel_plugin-linux-${{ matrix.arch }}.so "$pkgroot/usr/lib/plexdb/plugins/libplexdb_otel_plugin.so"
-          install -m755 packaging/deb/postinst "$pkgroot/DEBIAN/postinst"
           sed -e "s/__VERSION__/$version/" -e "s/__ARCH__/${{ matrix.deb_arch }}/" \
             packaging/deb/control.template > "$pkgroot/DEBIAN/control"
           dpkg-deb --build --root-owner-group "$pkgroot" "plexdb-${{ matrix.deb_arch }}.deb"

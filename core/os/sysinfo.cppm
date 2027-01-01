@@ -14,9 +14,7 @@ export namespace plexdb::os {
         U64 allocation_granularity;
         U64 total_memory;
         U64 cache_line_size;
-        U64 mlock_limit;
         U32 vma_limit;
-        U32 disk_queue_depth;
     };
 
     // ========================================================================
@@ -34,7 +32,6 @@ export namespace plexdb::os {
         bool supported;
         U32  max_sq_entries;
         U32  max_cq_entries;
-        U32  max_iovecs;
         bool sqpoll;
         bool iopoll;
         bool registered_buffers;

@@ -21,9 +21,8 @@ export {
     };
     inline constexpr IoBackend IO_BACKENDS[] = {IoBackend::Sync, IoBackend::Aio, IoBackend::Uring, IoBackend::Sim};
 
-    // small, to exhaust them
-    inline constexpr U64 BACKEND_BUFFER_BYTES = 4096;
-    inline constexpr U32 BACKEND_QUEUE_DEPTH  = 8;
+    // small, to exhaust it
+    inline constexpr U32 BACKEND_QUEUE_DEPTH = 8;
 
     struct IoRunner {
         aio::FileIOContext ctx;
