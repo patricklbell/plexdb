@@ -245,7 +245,9 @@ namespace plexdb::os {
             }
 
             struct io_uring_params params = {};
-            int                    fd     = static_cast<int>(syscall(__NR_io_uring_setup, 32, &params));
+            // @note the kernel reports the size it was asked for, so this is the most a ring may use
+            constexpr U32 PROBED_ENTRIES = 1024;
+            int           fd             = static_cast<int>(syscall(__NR_io_uring_setup, PROBED_ENTRIES, &params));
             if (fd < 0) {
                 return;
             }
