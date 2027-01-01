@@ -42,10 +42,20 @@ export namespace plexdb::blob {
     coroutine::Task<void> update(Blob auto& blob, const U8* in_value, U64 size, U64 offset = 0) {
         assert_true(offset + size <= blob.size_bytes, "update fits in blob");
 
+        // @profile a page is logged whole once written, so later blocks that would not change are left
+        // alone. The first is not compared: a small value has no other, and is written to change it
         U64 value_offset = 0;
         while (value_offset < size) {
+            const U8* bytes = in_value + value_offset;
+            if (value_offset > 0) {
+                TArrayView<const U8> stored = co_await rblock(blob, offset + value_offset);
+                if (os::memory_compare(stored.ptr, bytes, min(stored.length, size - value_offset)) == 0) {
+                    value_offset += stored.length;
+                    continue;
+                }
+            }
             TArrayView<U8> block = co_await rwblock(blob, offset + value_offset);
-            os::memory_copy(block.ptr, in_value + value_offset, min(block.length, size - value_offset));
+            os::memory_copy(block.ptr, bytes, min(block.length, size - value_offset));
             value_offset += block.length;
         }
     }

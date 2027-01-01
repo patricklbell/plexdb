@@ -9,7 +9,9 @@ import plexdb.pager;
 import plexdb.blob;
 import plexdb.threads;
 import plexdb.arena;
+import plexdb.dynamic.containers;
 import plexdb.test.pager_helpers;
+import plexdb.test.sim_io;
 
 using namespace plexdb;
 using namespace plexdb::blob;
@@ -397,6 +399,85 @@ PAGER_TEST_CASE("dynamic blob - resize down", "[plexdb.blob.paged]") {
         REQUIRE(TArrayView(read_back, new_size) == TArrayView(data, new_size));
     }
     co_await pager::commit(move(tx));
+    co_await close_test_pager(pager);
+}
+
+static U64 dirty_pages(const Pager& pager) {
+    U64 count = 0;
+    for (const auto& page : pager.writer.pages) {
+        count += page.second.dirty;
+    }
+    return count;
+}
+
+PAGER_TEST_CASE("an update writes its first block and those that change", "[plexdb.blob.paged]") {
+    constexpr U64 PAGE_SIZE = 256;
+
+    os::File pfile(os::file_tmp());
+    os::File pfile_wal{os::file_tmp()};
+    Pager    pager;
+    co_await create_test_pager(pager, pfile, pfile_wal, PAGE_SIZE);
+
+    U64 seed = GENERATE(1_u64, 2_u64, 3_u64, 4_u64, 5_u64, 6_u64, 7_u64, 8_u64);
+    CAPTURE(seed);
+    SimRng           rng{.state = seed * 0x9E3779B97F4A7C15_u64};
+    DynamicArray<U8> model;
+    U64              root = 0;
+    {
+        pager::WriteTx tx = co_await pager::begin_write(pager);
+        root              = co_await create_paged_dynamic(tx.handle);
+        co_await pager::commit(move(tx));
+    }
+
+    // where the block that holds `offset` ends: the first page also holds the size and a page number
+    auto block_end = [](U64 offset) {
+        constexpr U64 RESERVED = 2 * sizeof(U64);
+        return ((offset + RESERVED) / PAGE_SIZE + 1) * PAGE_SIZE - RESERVED;
+    };
+
+    for (U64 round = 0; round < 40; round++) {
+        CAPTURE(round);
+        pager::WriteTx                       tx = co_await pager::begin_write(pager);
+        BlobDynamicPaged<pager::WriteHandle> b;
+        co_await blob::load(b, tx.handle, root);
+        U64 size = round % 4 == 0 ? 1 + below(rng, 12 * PAGE_SIZE) : model.length;
+        co_await resize(b, size);
+        // @note bytes a blob grew by are unspecified, so they count as changed only once written
+        bool resized = size != model.length;
+        resize(model, size);
+
+        DynamicArray<U8> next = model;
+        for (U64 edits = below(rng, 4); edits > 0; edits--) {
+            next[below(rng, size)] ^= U8(1 + below(rng, 255));
+        }
+        U64  offset   = below(rng, 2) * below(rng, size);
+        bool first    = true;
+        U64  expected = 0;
+        for (U64 at = offset; at < size; first = false) {
+            U64 end = min(size, block_end(at));
+            expected += first || os::memory_compare(next.ptr + at, model.ptr + at, end - at) != 0;
+            at = end;
+        }
+        os::memory_copy(model.ptr + offset, next.ptr + offset, size - offset);
+
+        U64 before = dirty_pages(pager);
+        co_await update(b, next.ptr + offset, size - offset, offset);
+        if (!resized) {
+            CHECK(before == 0);
+            CHECK(dirty_pages(pager) == expected);
+        } else {
+            co_await update(b, model.ptr, size);
+        }
+        co_await pager::commit(move(tx));
+
+        pager::ReadTx                       read = co_await pager::begin_read(pager);
+        BlobDynamicPaged<pager::ReadHandle> stored;
+        co_await blob::load(stored, read.handle, root);
+        REQUIRE(stored.size_bytes == size);
+        DynamicArray<U8> bytes(size);
+        co_await get(stored, bytes.ptr, size);
+        REQUIRE(bytes == model);
+    }
     co_await close_test_pager(pager);
 }
 
