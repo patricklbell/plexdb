@@ -95,6 +95,7 @@ export namespace plexdb::aio {
         };
         detail::Submitted submitted{*worker, &typed.work};
         co_await coroutine::wait(typed.work.finished);
+        assert_true_always(typed.work.returned, "the worker stopped before it ran this");
         co_return move(*typed.result);
     }
 }

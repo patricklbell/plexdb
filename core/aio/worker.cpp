@@ -54,7 +54,7 @@ namespace plexdb::aio {
         }
     }
 
-    // finishes what the thread is running, not what is queued
+    // finishes what the thread is running and wakes those whose work is still queued, to fail
     static void stop(Worker& worker) {
         {
             Lock lock{worker.mutex};
@@ -62,6 +62,9 @@ namespace plexdb::aio {
         }
         worker.available.signal();
         worker.thread = {};
+        for (detail::Work* work : worker.queued) {
+            coroutine::wake_all(work->finished);
+        }
     }
 
     void detail::withdraw(Worker& worker, Work* work) {
@@ -76,7 +79,7 @@ namespace plexdb::aio {
     void detail::submit(Worker& worker, Work* work) {
         {
             Lock lock{worker.mutex};
-            assert_true(!worker.stopping, "work given to a worker that has stopped");
+            assert_true_always(!worker.stopping, "work given to a worker that has stopped");
             push_back(worker.queued, work);
         }
         worker.available.signal();
