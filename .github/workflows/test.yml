@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [master]
 
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   format-check:
     runs-on: ubuntu-24.04
@@ -35,11 +39,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: |
-          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
-          sudo apt-get update
-          sudo apt-get install -y ninja-build liburing-dev libsodium-dev libssl-dev clang-19 clang-tools-19 \
-            libgoogle-perftools-dev libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+        uses: ./.github/actions/setup
 
       - name: Configure
         run: |
@@ -56,6 +56,21 @@ jobs:
 
       - name: Build
         run: ninja -C build
+
+      - name: Run tests
+        run: printf '%s\n' core/core_tests cql/cql_tests keyvalue/keyvalue_tests | xargs -P 3 -I{} env ./build/{} --skip-benchmarks
+
+  plugins:
+    needs: format-check
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        uses: ./.github/actions/setup
+        with:
+          packages: libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
 
       - name: Build OTLP plugin
         run: |
@@ -75,15 +90,6 @@ jobs:
           ninja -C build
         working-directory: plugins/log
 
-      - name: Run core tests
-        run: ./build/core/core_tests --skip-benchmarks
-
-      - name: Run cql tests
-        run: ./build/cql/cql_tests --skip-benchmarks
-
-      - name: Run keyvalue tests
-        run: ./build/keyvalue/keyvalue_tests
-
   asan:
     needs: format-check
     runs-on: ubuntu-24.04
@@ -92,10 +98,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: |
-          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
-          sudo apt-get update
-          sudo apt-get install -y ninja-build liburing-dev libsodium-dev libssl-dev clang-19 clang-tools-19
+        uses: ./.github/actions/setup
 
       - name: Configure
         run: |
@@ -114,14 +117,8 @@ jobs:
       - name: Build
         run: ninja -C build-asan core_tests cql_tests keyvalue_tests
 
-      - name: Run core tests
-        run: ./build-asan/core/core_tests --skip-benchmarks
-
-      - name: Run cql tests
-        run: ./build-asan/cql/cql_tests --skip-benchmarks
-
-      - name: Run keyvalue tests
-        run: ./build-asan/keyvalue/keyvalue_tests
+      - name: Run tests
+        run: printf '%s\n' core/core_tests cql/cql_tests keyvalue/keyvalue_tests | xargs -P 3 -I{} env ./build-asan/{} --skip-benchmarks
 
   tsan:
     needs: format-check
@@ -139,10 +136,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: |
-          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
-          sudo apt-get update
-          sudo apt-get install -y ninja-build liburing-dev libsodium-dev libssl-dev clang-19 clang-tools-19
+        uses: ./.github/actions/setup
 
       - name: Configure
         run: |
@@ -161,14 +155,11 @@ jobs:
       - name: Build
         run: ninja -C build-tsan core_tests cql_tests
 
-      - name: Run core tests
-        run: ./build-tsan/core/core_tests --skip-benchmarks
-
-      - name: Run cql tests
-        run: ./build-tsan/cql/cql_tests --skip-benchmarks
+      - name: Run tests
+        run: printf '%s\n' core/core_tests cql/cql_tests | xargs -P 2 -I{} env ./build-tsan/{} --skip-benchmarks
 
   cql-conformance:
-    needs: test
+    needs: format-check
     uses: ./.github/workflows/cql-conformance.yml
 
   # The README badge reads badge.json from the cql-status branch and links to its matrix.
@@ -201,9 +192,9 @@ jobs:
           git push -f "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" cql-status
 
   cql-driver-tests:
-    needs: test
+    needs: format-check
     uses: ./.github/workflows/cql-driver-tests.yml
 
   keyvalue-conformance:
-    needs: test
+    needs: format-check
     uses: ./.github/workflows/keyvalue-conformance.yml
