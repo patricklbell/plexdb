@@ -23,15 +23,24 @@ export namespace plexdb::os {
     // @note safe if notifier is closed
     void signal_notify_safe(Notifier& notifier);
 
-    // @todo wrap int
-    using SignalHandler = void (*)(int);
+    enum class Signal : U8 {
+        Kill, // a request to stop the process
+        SegmentationFault,
+        BusError,
+        IllegalInstruction,
+        ArithmeticError,
+    };
+    const char* signal_name(Signal signal);
+
+    // @note runs in the middle of whatever the thread was doing
+    using SignalHandler = void (*)(Signal);
 
     void signal_register_kill(SignalHandler handler);
-    void signal_register_stop(SignalHandler handler);
     void signal_ignore_pipe();
     void signal_ignore_reload();
     void signal_send_kill(Handle process);
-    void signal_raise(int signal_number);
+    void signal_send_to_thread(Handle thread, Signal signal);
+    void signal_raise(Signal signal);
 
     // Invalid memory access, illegal instruction or arithmetic fault. The handler runs once, with
     // enough stack to report a stack overflow; when it returns the fault recurs with the default

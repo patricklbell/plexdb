@@ -1,6 +1,8 @@
 module;
+#include <new>
 #include <plexdb/macros/macros.h>
 #if PLEXDB_OS_LINUX
+#include <errno.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <sched.h>
@@ -19,51 +21,47 @@ namespace plexdb::os {
     // ========================================================================
     // thread
     // ========================================================================
-    struct ThreadEntity {
-        pthread_t      pthread;
+    struct ThreadStart {
         ThreadFunction fn;
         void*          arg;
     };
 
     static void* thread_entry(void* raw) {
-        auto* entity = static_cast<ThreadEntity*>(raw);
-        entity->fn(entity->arg);
+        ThreadStart start = *static_cast<ThreadStart*>(raw);
+        deallocate(raw, sizeof(ThreadStart));
+        start.fn(start.arg);
         return nullptr;
     }
 
+    static_assert(sizeof(pthread_t) == sizeof(U64));
+    static pthread_t handle_to_pthread(Handle handle) {
+        return static_cast<pthread_t>(handle.u64[0]);
+    }
+
     Handle thread_launch(ThreadFunction fn, void* arg) {
-        auto* entity = reinterpret_cast<ThreadEntity*>(allocate(sizeof(ThreadEntity)));
-        entity->fn   = fn;
-        entity->arg  = arg;
-        pthread_create(&entity->pthread, nullptr, thread_entry, entity);
-        Handle h;
-        h.u64[0] = reinterpret_cast<U64>(entity);
-        return h;
+        auto*     start = new (allocate(sizeof(ThreadStart))) ThreadStart{.fn = fn, .arg = arg};
+        pthread_t thread;
+        assert_true_always(pthread_create(&thread, nullptr, thread_entry, start) == 0, "failed to start a thread");
+        return Handle{.u64 = {static_cast<U64>(thread)}};
     }
 
     void thread_join(Handle handle) {
-        auto* entity = reinterpret_cast<ThreadEntity*>(handle.u64[0]);
-        pthread_join(entity->pthread, nullptr);
-        deallocate(entity, sizeof(*entity));
+        pthread_join(handle_to_pthread(handle), nullptr);
     }
 
     void thread_detach(Handle handle) {
-        auto* entity = reinterpret_cast<ThreadEntity*>(handle.u64[0]);
-        pthread_detach(entity->pthread);
-        deallocate(entity, sizeof(*entity));
+        pthread_detach(handle_to_pthread(handle));
     }
 
     void thread_set_name(Handle handle, const char* name) {
-        auto* entity = reinterpret_cast<ThreadEntity*>(handle.u64[0]);
-        pthread_setname_np(entity->pthread, name);
+        pthread_setname_np(handle_to_pthread(handle), name);
     }
 
     void thread_set_affinity(Handle handle, U32 core_id) {
-        auto*     entity = reinterpret_cast<ThreadEntity*>(handle.u64[0]);
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
         CPU_SET(core_id, &cpuset);
-        pthread_setaffinity_np(entity->pthread, sizeof(cpu_set_t), &cpuset);
+        pthread_setaffinity_np(handle_to_pthread(handle), sizeof(cpu_set_t), &cpuset);
     }
 
     Handle thread_current() {
@@ -97,7 +95,9 @@ namespace plexdb::os {
 
     void semaphore_wait(Handle handle) {
         auto* sem = reinterpret_cast<sem_t*>(handle.u64[0]);
-        sem_wait(sem);
+        // @note a handled signal ends the wait early
+        while (sem_wait(sem) != 0 && errno == EINTR) {
+        }
     }
 
     // ========================================================================
