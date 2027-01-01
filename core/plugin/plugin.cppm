@@ -137,6 +137,15 @@ export namespace plexdb::plugin {
         }
     }
 
+    // false without consumers; check before formatting costly messages
+    inline bool listening() {
+        if constexpr (enabled) {
+            return has_consumers.load(std::memory_order_acquire);
+        } else {
+            return false;
+        }
+    }
+
     // ========================================================================
     // messaging
     //   zero-overhead when disabled via if constexpr.

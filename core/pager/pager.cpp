@@ -144,6 +144,13 @@ namespace plexdb::pager {
         return tx.handle.pager->marks.visible + 1;
     }
 
+    S64 next_timestamp(const WriteTx& tx) {
+        check_writer(tx.handle);
+        WriteState& writer = tx.handle.pager->writer;
+        writer.timestamp   = max(os::unix_us_now(), writer.timestamp + 1);
+        return writer.timestamp;
+    }
+
     U64 oldest_snapshot(const Pager& pager) {
         return horizon(pager.readers, pager.marks);
     }

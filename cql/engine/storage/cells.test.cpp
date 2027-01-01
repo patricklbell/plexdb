@@ -200,7 +200,7 @@ TEST_CASE("equal keys of a client's value become one element, the greater value"
     const type::Type decimal = type::create_basic(type::Basic::decimal);
     const type::Type map     = type::create_map(decimal, type::create_basic(type::Basic::int_));
     // a client may send both, 1.0 and 1.00
-    DynamicMap<NestedColumnValue, NestedColumnValue> sent;
+    DynamicTaggedMap<NestedColumnValue, NestedColumnValue> sent;
     insert(sent, NestedColumnValue{
                      Decimal{.scale = 1, .unscaled = {.magnitude = {10}}}
     },

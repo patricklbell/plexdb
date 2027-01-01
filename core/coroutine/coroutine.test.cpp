@@ -259,13 +259,13 @@ TEST_CASE("Awaitable forgets its waker only if destroyed before being woken", "[
         Job job;
         start(job, task_fn());
         co_await settle();
-        cancel(job);
+        dangerously_cancel(job);
         REQUIRE(deletes == 1);
 
         start(job, task_fn());
         co_await settle();
         wake(stored);
-        cancel(job);
+        dangerously_cancel(job);
         REQUIRE(deletes == 1);
     };
     run(body());
@@ -313,7 +313,7 @@ TEST_CASE("destroying a waiting coroutine takes it off the queue", "[coroutine][
         spawn(set, waiter());
         co_await settle();
         REQUIRE(waiter_count(q) == 2);
-        cancel_all(set);
+        dangerously_cancel_all(set);
         REQUIRE(empty(q));
     };
     run(body());
@@ -334,7 +334,7 @@ TEST_CASE("a waiter destroyed after wake_one passes the wake on", "[coroutine][s
         co_await settle();
 
         wake_one(q);
-        cancel(first);
+        dangerously_cancel(first);
         co_await join(second);
         REQUIRE(order == std::vector<int>{1});
     };
@@ -408,7 +408,7 @@ TEST_CASE("LockGuard releases the lock when its coroutine is destroyed", "[corou
         start(job, holder());
         co_await settle();
         REQUIRE(m.held);
-        cancel(job);
+        dangerously_cancel(job);
         REQUIRE_FALSE(m.held);
     };
     run(body());
@@ -431,7 +431,7 @@ TEST_CASE("a lock waiter destroyed after the handoff passes the lock on", "[coro
         co_await settle();
 
         unlock(m);
-        cancel(first);
+        dangerously_cancel(first);
         co_await join(second);
         REQUIRE(order == std::vector<int>{2});
         REQUIRE_FALSE(m.held);
@@ -497,7 +497,7 @@ TEST_CASE("cancel destroys a job wherever it is suspended", "[coroutine][job]") 
         start(job, outer());
         co_await settle();
         REQUIRE_FALSE(destroyed);
-        cancel(job);
+        dangerously_cancel(job);
         REQUIRE(destroyed);
         REQUIRE_FALSE(running(job));
     };
@@ -526,7 +526,7 @@ TEST_CASE("JobSet jobs free themselves as they finish", "[coroutine][job]") {
     run(body());
 }
 
-TEST_CASE("destroying a JobSet cancels what is still running", "[coroutine][job]") {
+TEST_CASE("dangerously_cancel_all destroys what is still running", "[coroutine][job]") {
     struct Guard {
         int& count;
         ~Guard() {
@@ -545,6 +545,7 @@ TEST_CASE("destroying a JobSet cancels what is still running", "[coroutine][job]
             spawn(set, job_fn(0));
             spawn(set, job_fn(1));
             co_await settle();
+            dangerously_cancel_all(set);
         }
         REQUIRE(destroyed == 2);
     };
@@ -863,7 +864,7 @@ TEST_CASE("tracy fibers: cancelling a suspended job ends its zones in its own fi
 
         ZoneScopedN("killer");
         ZoneProbe probe;
-        cancel(victim);
+        dangerously_cancel(victim);
         ZoneNamedN(after_zone, "killer::after", true);
         ZoneProbe after;
     };
@@ -962,7 +963,7 @@ TEST_CASE("tracy fibers: a fiber's name stays readable after its frame is freed"
                 co_await settle();
                 // a task runs in its job's fiber
                 frame = job.frame.address();
-                cancel(job);
+                dangerously_cancel(job);
             }
             REQUIRE(name != nullptr);
             CHECK(name == fiber::name_for(frame));
@@ -973,7 +974,7 @@ TEST_CASE("tracy fibers: a fiber's name stays readable after its frame is freed"
             co_await settle();
             CHECK(std::string_view(name).size() == 2 + sizeof(void*) * 2);
             CHECK(std::string_view(name).starts_with("0x"));
-            cancel(job);
+            dangerously_cancel(job);
         };
         run(body());
     }

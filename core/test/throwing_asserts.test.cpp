@@ -4,13 +4,13 @@ import plexdb.base;
 
 using namespace plexdb;
 
-static bool g_thrown = false;
+static const char* g_thrown = nullptr;
 
 ThrowingAsserts::ThrowingAsserts() {
-    g_thrown = false;
+    g_thrown = nullptr;
     set_assert_handler([](const char* message, const char*, const char*, unsigned) {
         if (!g_thrown) {
-            g_thrown = true;
+            g_thrown = message;
             throw AssertFailed{message};
         }
     });
@@ -18,4 +18,8 @@ ThrowingAsserts::ThrowingAsserts() {
 
 ThrowingAsserts::~ThrowingAsserts() {
     set_assert_handler(previous);
+}
+
+const char* first_failed_assert() {
+    return g_thrown;
 }

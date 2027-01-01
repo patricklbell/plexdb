@@ -162,8 +162,8 @@ Every real suspension already routes through this one template, so this is
 the entire centralized fix — nothing in `cql/engine` or `cql/native` needs
 to know a suspension happened.
 
-**Container changes.** `DynamicArray<T, Size = U64>`, `DynamicMap<K, V>`,
-`DynamicSet<K>`, `DynamicDeque<T>` (`core/dynamic/containers.cppm`) each
+**Container changes.** `DynamicArray<T, Size = U64>`, `DynamicTaggedMap<K, V>`,
+`DynamicTaggedSet<K>`, `DynamicDeque<T>` (`core/dynamic/containers.cppm`) each
 gain a trailing defaulted `Allocator = HeapAllocator` parameter — every
 existing use keeps compiling against the default. Each free function
 (`reserve`, `resize`, `push_back`, …) reads/writes through a new

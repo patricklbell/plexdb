@@ -40,7 +40,7 @@ namespace {
         }(worker, &started, &finish));
         co_await coroutine::yield();
         started.wait();
-        coroutine::cancel(waiting);
+        coroutine::dangerously_cancel(waiting);
         finish.signal();
         // the worker goes on to the next work
         CHECK(co_await square(worker, 5) == 25);

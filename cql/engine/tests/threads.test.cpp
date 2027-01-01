@@ -46,7 +46,7 @@ namespace {
                 record(succeeded(co_await execute(database, "SELECT * FROM system_schema.tables;", discard_rows())));
             }
         }
-        record(type_matches_tag<prepared::Prepared>(prepared::prepare(cache, database, "SELECT v FROM ks.t WHERE k = ?;", "")));
+        record(type_matches_tag<prepared::PreparedHandle>(prepared::prepare(cache, database, "SELECT v FROM ks.t WHERE k = ?;", "")));
     }
 
     // One complete database, with its own file, pager, schema and event loop.
@@ -66,7 +66,7 @@ namespace {
 
         // @note heap: the prepared cache is large for a thread stack
         auto*            cache = new (os::allocate_zero(sizeof(prepared::PreparedCache))) prepared::PreparedCache{};
-        engine::Database database{.pager = &p, .schemas = {}, .roles = {}, .node = {}, .timestamp_clock = {}, .traces = {}};
+        engine::Database database{.pager = &p, .schemas = {}, .roles = {}, .node = {}, .traces = {}};
         aio::run(poll, engine::load_database(database), consumer);
         aio::run(poll, workload(database, *cache, out), consumer);
 

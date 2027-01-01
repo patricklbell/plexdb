@@ -40,6 +40,7 @@ target_compile_definitions(plexdb_core
     PRIVATE
         CORE_ENABLE_IO_URING=$<IF:$<BOOL:${PLEXDB_CORE_ENABLE_IO_URING}>,1,0>
         CORE_ENABLE_TCMALLOC=$<IF:$<BOOL:${PLEXDB_ENABLE_TCMALLOC}>,1,0>
+        CORE_ENABLE_SHIMS=$<IF:$<BOOL:${PLEXDB_ENABLE_TESTS}>,1,0>
 )
 
 target_include_directories(plexdb_core
@@ -98,6 +99,7 @@ target_sources(plexdb_core
             expected/expected.cppm
             os/aio.cppm
             os/core.cppm
+            os/errors.cppm
             os/os.cppm
             os/signal.cppm
             os/socket.cppm
@@ -129,6 +131,7 @@ target_sources(plexdb_core
         coroutine/sync.cpp
         argparse/argparse.cpp
         arena/arena.cpp
+        base/containers.cpp
         base/math.cpp
         base/string.cpp
         base/types.cpp
@@ -137,9 +140,11 @@ target_sources(plexdb_core
         blob/implementations/blob.paged.detail.cpp
         debug/debug.cpp
         directory/directory.cpp
+        dynamic/containers.cpp
         net/ipv4.cpp
         os/aio.cpp
         os/core.cpp
+        os/errors.cpp
         os/signal.cpp
         os/socket.cpp
         os/sysinfo.cpp
@@ -157,6 +162,7 @@ target_sources(plexdb_core
         pager/pager.wal.cpp
         plugin/plugin.cpp
         tcp/tcp.types.cpp
+        tcp/tcp.cpp
         tcp/tcp.detail.cpp
         threads/threads.cpp
 )
@@ -191,6 +197,16 @@ if(PLEXDB_ENABLE_TESTS)
     )
     FetchContent_MakeAvailable(Catch2)
   endif()
+
+  target_sources(plexdb_core
+      PUBLIC
+          FILE_SET CXX_MODULES TYPE CXX_MODULES
+          BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+          FILES
+              os/shims.cppm
+      PRIVATE
+          os/shims.cpp
+  )
 
   add_executable(core_tests)
 

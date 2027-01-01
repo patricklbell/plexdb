@@ -399,7 +399,7 @@ namespace cql::engine::auth {
                 const ColumnValue values[]{text_value(name), bool_value(role.superuser), text_value("ALL")};
                 sink.row(sink.context, {values, 3});
             } else {
-                const ColumnValue no_options{DynamicMap<NestedColumnValue, NestedColumnValue>{}};
+                const ColumnValue no_options{DynamicTaggedMap<NestedColumnValue, NestedColumnValue>{}};
                 const ColumnValue values[]{
                     text_value(name), bool_value(role.superuser), bool_value(role.can_login), no_options, text_value("ALL")
                 };

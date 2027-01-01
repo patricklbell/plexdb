@@ -9,8 +9,12 @@ import plexdb.dynamic.containers;
 import plexdb.os;
 import plexdb.pager;
 import plexdb.test.pager_helpers;
+import plexdb.test.sim_disk;
+import plexdb.test.sim_io;
 
 import cql.engine;
+import cql.language.statements;
+import cql.prepared;
 
 using namespace plexdb;
 
@@ -29,10 +33,11 @@ export namespace cql::test {
     // the columns' names, joined by ", "
     AutoString8 column_names(const CollectedRows& rows);
 
-    // A database on temporary files, with its catalog loaded.
+    // database on a simulated disk
     struct Database {
-        os::File         db{os::file_tmp()};
-        os::File         wal{os::file_tmp()};
+        SimStorage       storage;
+        os::Handle       db  = sim_file(storage.disk, "db");
+        os::Handle       wal = sim_file(storage.disk, "wal");
         Pager            pager;
         engine::Database database = {};
 
@@ -57,6 +62,10 @@ export namespace cql::test {
     CollectedRows select(Database& d, String8 cql, String8 user = "");
     // the rows `select` returns, joined by " | "
     AutoString8 select_text(Database& d, String8 cql, String8 user = "");
+
+    // prepares on a cache miss
+    engine::ExecutionResult run_prepared(Database& d, prepared::PreparedCache& cache, String8 cql, const DynamicArray<Term>& values, engine::RowSink sink);
+    engine::ExecutionResult run_prepared(Database& d, const prepared::PreparedStatement& prepared, const DynamicArray<Term>& values, engine::RowSink sink);
 
     // creates the keyspace `ks`
     void create_keyspace(Database& d);
