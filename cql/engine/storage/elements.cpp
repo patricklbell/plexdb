@@ -57,8 +57,8 @@ namespace cql::cells {
     // assembly
     // ========================================================================
     using List = DynamicArray<NestedColumnValue>;
-    using Set  = DynamicSet<NestedColumnValue>;
-    using Map  = DynamicMap<NestedColumnValue, NestedColumnValue>;
+    using Set  = DynamicTaggedSet<NestedColumnValue>;
+    using Map  = DynamicTaggedMap<NestedColumnValue, NestedColumnValue>;
 
     struct Assembler {
         const type::Type& type;

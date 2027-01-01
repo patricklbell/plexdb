@@ -82,7 +82,7 @@ export namespace plexdb::coroutine {
     //   scheduler, so it runs once the task's frame is parked at its end and may free the
     //   task's owner.
     //
-    //   @note never cancel() or ~Job a job from inside its own task
+    //   @note never dangerously_cancel() or ~Job a job from inside its own task
     //   @note movable only while not running: the task points back at it
     // ========================================================================
     struct Job {
@@ -94,22 +94,23 @@ export namespace plexdb::coroutine {
         Job& operator=(Job&& other);
         Job(const Job&)            = delete;
         Job& operator=(const Job&) = delete;
-        // asserts it is not running: join() or cancel() it first
+        // asserts it is not running: join() it first
         ~Job();
     };
 
     void   start(Job& job, Task<> task);
     bool   running(const Job& job);
     Task<> join(Job& job);
-    // destroys the task wherever it is suspended
-    void cancel(Job& job);
+    // destroys the task where it is suspended: what follows that await never runs, only destructors
+    // @warn leaks or deadlocks unless the task may be dropped at every await it reaches, callees included.
+    // Tell a task to stop and join() it instead
+    void dangerously_cancel(Job& job);
 
     // ========================================================================
     // JobSet
     //   Any number of started tasks. Each frees itself when it finishes, so the set only
     //   counts what is still running. `changed` is woken whenever one finishes.
-    //   Destroying the set cancels whatever is still running.
-    //   @note never cancel_all() or ~JobSet from inside one of its own tasks
+    //   @note never dangerously_cancel_all() from inside one of its own tasks
     // ========================================================================
     struct JobSet {
         detail::JobFrame::promise_type* head  = nullptr;
@@ -122,13 +123,15 @@ export namespace plexdb::coroutine {
         JobSet()                         = default;
         JobSet(const JobSet&)            = delete;
         JobSet& operator=(const JobSet&) = delete;
+        // asserts nothing is running: join_all() first
         ~JobSet();
     };
 
     void spawn(JobSet& set, Task<> task);
     // rethrows the first exception a task threw
     Task<> join_all(JobSet& set);
-    void   cancel_all(JobSet& set);
+    // @warn as dangerously_cancel
+    void dangerously_cancel_all(JobSet& set);
 
     // ========================================================================
     // when_all
@@ -190,7 +193,7 @@ export namespace plexdb::coroutine {
     //   Block: bool(), called when no coroutine is ready, waits for something that wakes one
     //   and returns true, or false when nothing can (asserts)
     //
-    //   @note other jobs may outlive the root, their owners join or cancel them
+    //   @note other jobs may outlive the root, their owners join them
     // ========================================================================
     template<typename T, typename Block = detail::NoBlock>
     T run(Task<T> task, Block block = {}) {

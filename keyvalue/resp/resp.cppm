@@ -67,7 +67,7 @@ export namespace keyvalue::resp {
                 bool keep_alive = protocol::encode_result(result, write_buf);
 
                 if (write_buf.length > 0) {
-                    co_await tcp::send(req, write_buf.ptr, write_buf.length);
+                    keep_alive &= co_await tcp::send(req, write_buf.ptr, write_buf.length) == Error::None;
                 }
 
                 U64 remaining = read_buf.length - consumed;
@@ -101,7 +101,7 @@ export namespace keyvalue::resp {
 
             auto tcp_server = tcp::create_tcp_server(socket, &connection_handler, io_poll, use_uring);
             on_ready_callback();
-            aio::run(io_poll, coroutine::wait(interrupt.fired), interrupt.consumer, tcp_server.consumer);
+            aio::run(io_poll, tcp::serve_until(tcp_server, interrupt.fired), interrupt.consumer, tcp_server.consumer);
         }
 
         return {};

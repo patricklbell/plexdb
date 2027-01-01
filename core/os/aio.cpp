@@ -13,6 +13,8 @@ module;
 
 module plexdb.os.aio;
 
+import plexdb.os.errors;
+
 import plexdb.base;
 import plexdb.os;
 
@@ -149,7 +151,7 @@ namespace plexdb::os {
             ctx.in_use_ptr[slot] = false;
             // @note only a completion makes the caller try again
             if (error != EAGAIN || !aio_in_flight(ctx)) {
-                check_io(operation_name(*cbp), -error, 0);
+                check_io(operation_name(*cbp), to_file_result(-error), 0);
             }
             return false;
         }
@@ -226,7 +228,7 @@ namespace plexdb::os {
             for (long i = 0; i < n; i++) {
                 U32         slot = static_cast<U32>(events[i].data);
                 const iocb& cb   = *slot_ptr(ctx, slot);
-                check_io(operation_name(cb), events[i].res, S64(cb.aio_nbytes));
+                check_io(operation_name(cb), to_file_result(events[i].res), cb.aio_nbytes);
                 ctx.in_use_ptr[slot]    = false;
                 out[collected + U32(i)] = slot;
             }

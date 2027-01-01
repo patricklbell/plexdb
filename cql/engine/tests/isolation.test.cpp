@@ -3,11 +3,12 @@
 
 import plexdb.base;
 import plexdb.os;
-import plexdb.aio;
 import plexdb.pager;
 import plexdb.pager.types;
 import plexdb.coroutine;
 import plexdb.test.pager_helpers;
+import plexdb.test.sim_disk;
+import plexdb.test.sim_io;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 
@@ -20,37 +21,6 @@ using namespace cql;
 using namespace cql::test;
 
 namespace {
-    // syncs suspend until opened, so a commit can be held between publishing and durability
-    struct SyncGate {
-        bool                 closed = true;
-        coroutine::WaitQueue pending;
-    };
-
-    aio::FileIOContext gated_context(SyncGate* gate) {
-        return test_io_context(
-            aio::FileReadFunctor{[](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<> {
-                os::file_read(f, rng, out);
-                co_return;
-            }},
-            aio::FileWriteFunctor{[](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<> {
-                os::file_write(f, rng, in);
-                co_return;
-            }},
-            aio::FileSyncFunctor{[gate](os::Handle f) -> coroutine::Task<> {
-                while (gate->closed) {
-                    co_await coroutine::wait(gate->pending);
-                }
-                os::file_sync(f);
-            }}
-        );
-    }
-
-    coroutine::Task<> open(SyncGate& gate) {
-        gate.closed = false;
-        coroutine::wake_all(gate.pending);
-        co_await settle();
-    }
-
     struct Outcomes {
         bool drop   = false;
         bool revoke = false;
@@ -63,7 +33,7 @@ namespace {
     }
 
     // an INSERT and a SELECT arrive while a DROP TABLE's commit is held at its fsync
-    coroutine::Task<> drop_while_others_wait(Database& d, SyncGate& gate, Outcomes& outcomes) {
+    coroutine::Task<> drop_while_others_wait(Database& d, Outcomes& outcomes) {
         coroutine::Job drop;
         coroutine::start(drop, execute_into(&d.database, "DROP TABLE ks.t;", &outcomes.drop));
         co_await settle();
@@ -76,14 +46,15 @@ namespace {
         REQUIRE(coroutine::running(insert));
         REQUIRE(!coroutine::running(query));
 
-        co_await open(gate);
+        sim_release(d.storage.io);
+        co_await settle();
         REQUIRE(!coroutine::running(drop));
         REQUIRE(!coroutine::running(insert));
         REQUIRE(!coroutine::running(query));
     }
 
     // alice's INSERT and SELECT arrive while the commit of a REVOKE from alice is held at its fsync
-    coroutine::Task<> revoke_while_others_wait(Database& d, SyncGate& gate, Outcomes& outcomes) {
+    coroutine::Task<> revoke_while_others_wait(Database& d, Outcomes& outcomes) {
         coroutine::Job revoke;
         coroutine::start(revoke, execute_into(&d.database, "REVOKE ALL ON ks.t FROM alice;", &outcomes.revoke, {.timestamp_us = {}, .user = String8("admin")}));
         co_await settle();
@@ -95,7 +66,8 @@ namespace {
         co_await settle();
         REQUIRE(!coroutine::running(query));
 
-        co_await open(gate);
+        sim_release(d.storage.io);
+        co_await settle();
         REQUIRE(!coroutine::running(revoke));
         REQUIRE(!coroutine::running(insert));
     }
@@ -116,33 +88,29 @@ TEST_CASE("a failed statement has no effect", "[cql.engine][isolation]") {
 }
 
 TEST_CASE("a write after DDL uses its schema; a read during it sees the state before it", "[cql.engine][isolation]") {
-    SyncGate           gate{};
-    aio::FileIOContext gated = gated_context(&gate); // outlives the database, which closes through it
-    Database           d({.checkpoint_interval = MAX_U64});
+    Database d({.checkpoint_interval = MAX_U64});
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
-    d.pager.storage.io = &gated;
+    d.storage.io.holds = sim_ops(SimOpKind::Sync);
 
     Outcomes outcomes;
-    run_test_task(drop_while_others_wait(d, gate, outcomes));
+    run_test_task(drop_while_others_wait(d, outcomes));
     CHECK(outcomes.drop);
     CHECK(!outcomes.insert);
     CHECK(outcomes.query);
 }
 
 TEST_CASE("a write after a REVOKE is refused; a read during it sees the permissions before it", "[cql.engine][isolation][auth]") {
-    SyncGate           gate{};
-    aio::FileIOContext gated = gated_context(&gate); // outlives the database, which closes through it
-    Database           d({.checkpoint_interval = MAX_U64});
+    Database d({.checkpoint_interval = MAX_U64});
     run_test_task(engine::create_superuser_if_missing(d.database, "admin", "secret"));
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
     exec(d, "CREATE ROLE alice;", "admin");
     exec(d, "GRANT ALL ON ks.t TO alice;", "admin");
-    d.pager.storage.io = &gated;
+    d.storage.io.holds = sim_ops(SimOpKind::Sync);
 
     Outcomes outcomes;
-    run_test_task(revoke_while_others_wait(d, gate, outcomes));
+    run_test_task(revoke_while_others_wait(d, outcomes));
     CHECK(outcomes.revoke);
     CHECK(!outcomes.insert);
     CHECK(outcomes.query);

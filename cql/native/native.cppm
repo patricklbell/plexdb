@@ -46,6 +46,9 @@ namespace cql::native {
         SchemaChangeSubscribers& subscribers, RequestTasks& requests, const tcp::Request& req
     );
 
+    // serves until `stop`, and returns once no request runs
+    coroutine::Task<void> serve_until(tcp::TcpServer& server, RequestTasks& requests, coroutine::Event& stop);
+
     // each credential becomes a superuser role that may log in, unless a role of its name exists
     coroutine::Task<void> create_login_roles(engine::Database& database, const ServerConfig& config);
 }
@@ -61,7 +64,6 @@ export namespace cql::native {
         uring::IOBudgetOverride network_override = {},
         const ServerConfig&     config           = {}
     ) {
-        // @note declared before the listener: connections and their requests are torn down first
         SchemaChangeSubscribers subscribers;
         RequestTasks            requests;
         const auto              connection_handler = [&database, &cache, &config, &subscribers, &requests](const tcp::Request& req) -> coroutine::Task<> {
@@ -92,7 +94,7 @@ export namespace cql::native {
 
             aio::EventConsumer  no_worker{};
             aio::EventConsumer& worker_consumer = database.worker != nullptr ? database.worker->consumer : no_worker;
-            aio::run(io_poll, coroutine::wait(interrupt.fired), file_io_consumer, worker_consumer, interrupt.consumer, tcp_server.consumer);
+            aio::run(io_poll, serve_until(tcp_server, requests, interrupt.fired), file_io_consumer, worker_consumer, interrupt.consumer, tcp_server.consumer);
         }
 
         return {};

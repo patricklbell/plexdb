@@ -2,6 +2,7 @@ export module cql.prepared;
 
 import plexdb.base;
 import plexdb.dynamic.containers;
+import plexdb.dynamic.shared;
 import plexdb.tagged_union;
 
 import cql.engine;
@@ -21,8 +22,7 @@ export namespace cql::prepared {
         bool operator==(const BindVariable&) const = default;
     };
 
-    // A request's statement before its values are bound. `bind_variables` are in query-text order,
-    // the order bound values arrive in.
+    // `bind_variables`: in query-text order, indexed by the markers of `statement`
     struct ParsedStatement {
         Statement                  statement;
         DynamicArray<BindVariable> bind_variables;
@@ -32,50 +32,46 @@ export namespace cql::prepared {
 
     ParseResult parse(engine::Database& database, String8 query, String8 keyspace);
 
-    // Substitutes `values` into the statement's bind markers in query-text order.
-    Optional<engine::Failure> bind(Statement& statement, DynamicArray<Term>& values);
-
-    // Only INSERT, UPDATE and DELETE belong in a BATCH.
-    Optional<engine::Failure> add_to_batch(Batch& batch, Statement statement);
-
     // ========================================================================
     // prepared statement cache
     // ========================================================================
+    // @note immutable, outlives eviction while in use
     struct PreparedStatement {
+        U64                        id;
         AutoString8                query;
-        AutoString8                keyspace; // unqualified names resolve against it
+        AutoString8                keyspace;            // for unqualified names
+        Statement                  statement      = {}; // qualified
+        DynamicArray<BindVariable> bind_variables = {};
+        engine::StatementPlan      plan           = {}; // refers to `statement`
         AutoString8                table_keyspace = {};
         AutoString8                table          = {};
-        DynamicArray<BindVariable> bind_variables = {};
         // Bind indices of every partition key component, in partition key order; empty unless
         // each component is bound by exactly one marker.
         DynamicArray<U16> pk_indices = {};
-        // a SELECT's result metadata, when it is known without running the statement
+        // SELECT result metadata, if independent of bound values
         Optional<engine::ResultMetadata> result             = {};
         U64                              result_metadata_id = 0;
-        U64                              schema_version     = 0;
     };
 
-    // @todo determine what the correct strategy is here
+    using PreparedHandle = Shared<PreparedStatement>;
+
     constexpr U64 MAX_PREPARED_STATEMENTS = 1024;
-    // @note entries are evicted past this load factor; clients re-prepare on UNPREPARED.
+    // @note evicts the least recently used past this load factor
     constexpr U64 MAX_LIVE_PREPARED_STATEMENTS = MAX_PREPARED_STATEMENTS * 3 / 4;
 
+    struct CachedStatement {
+        PreparedHandle statement;
+        U64            last_used = 0;
+    };
+
     struct PreparedCache {
-        MapFixedChained<U64, PreparedStatement, MAX_PREPARED_STATEMENTS> entries;
-        U64                                                              count = 0;
+        MapFixedChained<U64, CachedStatement, MAX_PREPARED_STATEMENTS> entries;
+        U64                                                            uses = 0; // orders `last_used`
     };
 
-    struct Prepared {
-        U64                id        = 0;
-        PreparedStatement* statement = nullptr;
-    };
-
-    using PrepareResult = TaggedUnion<Prepared, engine::Failure>;
+    using PrepareResult = TaggedUnion<PreparedHandle, engine::Failure>;
 
     PrepareResult prepare(PreparedCache& cache, engine::Database& database, String8 query, String8 keyspace);
-    // Returns nullptr when the id is unknown or was prepared against an older schema; the client
-    // must then re-prepare.
-    PreparedStatement* find(PreparedCache& cache, engine::Database& database, U64 id);
-    ParseResult        reparse(const PreparedStatement& prepared);
+    // empty when unknown, or when a schema change altered its metadata
+    PreparedHandle find(PreparedCache& cache, engine::Database& database, U64 id);
 }
