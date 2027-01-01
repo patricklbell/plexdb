@@ -134,7 +134,7 @@ namespace plexdb::aio {
             co_await one(Chunk{.rng = rng, .offset = 0});
             co_return;
         }
-        U64               count  = (total + buf_size - 1) / buf_size;
+        U64               count  = ceil_div(total, buf_size);
         threads::Scope    sc     = threads::scratch();
         TArrayView<Chunk> chunks = {arena::push_array_no_zero<Chunk>(*sc.arena, count), count};
         for (U64 i = 0; i < count; i++) {

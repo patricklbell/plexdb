@@ -135,13 +135,7 @@ export namespace plexdb::btree {
             p.data_low        = page_cap;
             const auto* slots = p.slots();
             for (CountType i = 0; i < n; i++) {
-                const auto& e = slots[i];
-                if (e.key_off < p.data_low) {
-                    p.data_low = e.key_off;
-                }
-                if (e.val_off < p.data_low) {
-                    p.data_low = e.val_off;
-                }
+                p.data_low = min(p.data_low, slots[i].key_off, slots[i].val_off);
             }
         }
         return p;
@@ -195,9 +189,7 @@ export namespace plexdb::btree {
             p.data_low        = usable_cap;
             const auto* slots = p.slots();
             for (CountType i = 0; i < n; i++) {
-                if (slots[i].key_off < p.data_low) {
-                    p.data_low = slots[i].key_off;
-                }
+                p.data_low = min(p.data_low, slots[i].key_off);
             }
         }
         return p;

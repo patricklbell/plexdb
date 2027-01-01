@@ -1,0 +1,18 @@
+name: Setup
+description: Install the compiler and the libraries plexdb links
+
+inputs:
+  packages:
+    description: "extra apt packages"
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
+        sudo apt-get update
+        sudo apt-get install -y ninja-build clang-19 clang-tools-19 \
+          liburing-dev libsodium-dev libssl-dev libgoogle-perftools-dev ${{ inputs.packages }}

@@ -36,7 +36,7 @@ namespace cql {
 
     S64 s64_from_varint_truncating(const VarInt& v) {
         U64 n    = v.magnitude.length;
-        U64 take = n < 8 ? n : 8;
+        U64 take = min(n, 8_u64);
         U64 mag  = 0;
         for (U64 i = 0; i < take; i++) {
             mag = (mag << 8) | U64(v.magnitude.ptr[n - take + i]);
@@ -183,18 +183,11 @@ namespace cql {
             U32 val     = 0;
             U32 ndigits = 0;
             while (i < s.length && ndigits < 4) {
-                char c = s.data[i];
-                U32  d;
-                if (c >= '0' && c <= '9') {
-                    d = U32(c - '0');
-                } else if (c >= 'a' && c <= 'f') {
-                    d = U32(c - 'a' + 10);
-                } else if (c >= 'A' && c <= 'F') {
-                    d = U32(c - 'A' + 10);
-                } else {
+                Optional<U8> digit = hex_digit(s.data[i]);
+                if (!digit) {
                     break;
                 }
-                val = (val << 4) | d;
+                val = (val << 4) | *digit;
                 i++;
                 ndigits++;
             }

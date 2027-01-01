@@ -13,6 +13,7 @@ export namespace plexdb {
         struct Vtable {
             Ret (*invoke)(void* data, Args... args);
             void (*destroy)(void* data);
+            U64 byte_count;
         };
 
         void*   data   = nullptr;
@@ -31,8 +32,9 @@ export namespace plexdb {
         template<typename F>
         static Vtable* get_vtable() {
             static Vtable vt = {
-                .invoke  = &invoke_impl<F>,
-                .destroy = &destroy_impl<F>
+                .invoke     = &invoke_impl<F>,
+                .destroy    = &destroy_impl<F>,
+                .byte_count = sizeof(F)
             };
             return &vt;
         }
@@ -105,7 +107,7 @@ export namespace plexdb {
         void reset() noexcept {
             if (this->data != nullptr && this->vtable != nullptr) {
                 this->vtable->destroy(this->data);
-                os::deallocate(this->data);
+                os::deallocate(this->data, this->vtable->byte_count);
                 this->data   = nullptr;
                 this->vtable = nullptr;
             }

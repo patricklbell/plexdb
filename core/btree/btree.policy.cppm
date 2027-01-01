@@ -9,7 +9,7 @@ export namespace plexdb::btree {
     // ========================================================================
     struct LexicographicComparator {
         Ordering operator()(TArrayView<const U8, U16> a, TArrayView<const U8, U16> b) const noexcept {
-            U16 min_len = a.length < b.length ? a.length : b.length;
+            U16 min_len = min(a.length, b.length);
             S32 res     = os::memory_compare(a.ptr, b.ptr, min_len);
             if (res < 0) {
                 return Ordering::Less;

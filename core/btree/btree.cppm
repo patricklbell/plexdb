@@ -79,7 +79,7 @@ export namespace plexdb::btree {
     template<BTree BT>
     coroutine::Task<bool> find(BT& t, BTreeKeyType<BT> key, U8* out_value, U16 max_size, U16* out_size = nullptr) {
         if (Search<false> s = co_await search_impl<false>(t, key)) {
-            U16 copy_len = s.value_length < max_size ? s.value_length : max_size;
+            U16 copy_len = min(s.value_length, max_size);
             os::memory_copy(out_value, s.value, copy_len);
             if (out_size) {
                 *out_size = s.value_length;

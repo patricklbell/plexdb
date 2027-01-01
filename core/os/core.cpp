@@ -19,6 +19,10 @@ module;
 #include <linux/fs.h>
 #include <sys/file.h>
 #endif
+#if CORE_ENABLE_TCMALLOC
+#include <gperftools/nallocx.h>
+#include <gperftools/tcmalloc.h>
+#endif
 
 module plexdb.os.core;
 
@@ -57,35 +61,40 @@ namespace plexdb::os {
     // ========================================================================
     // memory
     // ========================================================================
-    U8* allocate(U64 bytes) {
-        void* ptr = malloc(bytes);
-        TracyAlloc(ptr, bytes);
+    U8* allocate(U64 byte_count) {
+        void* ptr = malloc(byte_count);
+        TracyAlloc(ptr, byte_count);
         return reinterpret_cast<U8*>(ptr);
     }
-    void deallocate(void* ptr) {
+    void deallocate(void* ptr, [[maybe_unused]] U64 byte_count) {
         TracyFree(ptr);
+#if CORE_ENABLE_TCMALLOC
+        assert_true(ptr == nullptr || tc_malloc_size(ptr) == tc_nallocx(byte_count, 0), "memory freed with a size it was not allocated with");
+        tc_free_sized(ptr, byte_count);
+#else
         free(ptr);
+#endif
     }
-    U8* allocate_zero(U64 bytes) {
+    U8* allocate_zero(U64 byte_count) {
         // @perf
-        U8* data = allocate(bytes);
-        memory_zero(data, bytes);
+        U8* data = allocate(byte_count);
+        memory_zero(data, byte_count);
         return data;
     }
-    void* memory_copy(void* dst, const void* src, U64 bytes) noexcept {
-        return __builtin_memcpy(dst, src, bytes);
+    void* memory_copy(void* dst, const void* src, U64 byte_count) noexcept {
+        return __builtin_memcpy(dst, src, byte_count);
     }
-    void* memory_move(void* dst, const void* src, U64 bytes) noexcept {
-        return __builtin_memmove(dst, src, bytes);
+    void* memory_move(void* dst, const void* src, U64 byte_count) noexcept {
+        return __builtin_memmove(dst, src, byte_count);
     }
-    void* memory_zero(void* dst, U64 bytes) noexcept {
-        return __builtin_memset(dst, 0, bytes);
+    void* memory_zero(void* dst, U64 byte_count) noexcept {
+        return __builtin_memset(dst, 0, byte_count);
     }
-    void* memory_set(void* dst, U8 value, U64 bytes) noexcept {
-        return __builtin_memset(dst, value, bytes);
+    void* memory_set(void* dst, U8 value, U64 byte_count) noexcept {
+        return __builtin_memset(dst, value, byte_count);
     }
-    S32 memory_compare(const void* a, const void* b, U64 bytes) noexcept {
-        return __builtin_memcmp(a, b, bytes);
+    S32 memory_compare(const void* a, const void* b, U64 byte_count) noexcept {
+        return __builtin_memcmp(a, b, byte_count);
     }
 
     // ========================================================================
