@@ -6,7 +6,7 @@
 #include <string>
 
 import plexdb.aio;
-import plexdb.aio.worker;
+import plexdb.thread_worker;
 import plexdb.base;
 import plexdb.coroutine;
 import plexdb.dynamic.containers;
@@ -17,16 +17,16 @@ import plexdb.test.throwing_asserts;
 using namespace plexdb;
 
 namespace {
-    coroutine::Task<U64> square(aio::Worker* worker, U64 v) {
-        co_return co_await aio::run_on<U64>(worker, AutoFunctor<U64()>{[v] {
-                                                return v * v;
-                                            }});
+    coroutine::Task<U64> square(ThreadWorker* worker, U64 v) {
+        co_return co_await thread_worker::run_on(*worker, [v] {
+            return v * v;
+        });
     }
 
-    coroutine::Task<> square_all(aio::Worker* worker, DynamicArray<U64>& out) {
+    coroutine::Task<> square_all(ThreadWorker* worker, DynamicArray<U64>& out) {
         coroutine::JobSet jobs;
         for (U64 i = 0; i < 50; i++) {
-            coroutine::start(jobs, [](aio::Worker* w, U64 v, DynamicArray<U64>* results) -> coroutine::Task<> {
+            coroutine::start(jobs, [](ThreadWorker* w, U64 v, DynamicArray<U64>* results) -> coroutine::Task<> {
                 push_back(*results, co_await square(w, v));
             }(worker, i, &out));
         }
@@ -34,9 +34,9 @@ namespace {
     }
 }
 
-TEST_CASE("a worker runs functions in order and returns their results", "[plexdb.aio][worker]") {
+TEST_CASE("a worker runs functions in order and returns their results", "[plexdb.thread_worker]") {
     os::Poll          poll{};
-    aio::Worker       worker{poll};
+    ThreadWorker      worker{poll};
     DynamicArray<U64> squares;
     aio::run(poll, square_all(&worker, squares), worker.consumer);
     REQUIRE(squares.length == 50);
@@ -45,17 +45,17 @@ TEST_CASE("a worker runs functions in order and returns their results", "[plexdb
     }
 }
 
-TEST_CASE("an exception waits for what the worker is running and drops what is queued", "[plexdb.aio][worker]") {
+TEST_CASE("an exception waits for what the worker is running and drops what is queued", "[plexdb.thread_worker]") {
     os::Poll           poll{};
-    aio::Worker        worker{poll};
+    ThreadWorker       worker{poll};
     threads::Semaphore running{0};
     std::atomic<U64>   ran    = 0;
     auto               slowly = [&]() -> coroutine::Task<> {
-        co_await aio::run_on<U64>(&worker, AutoFunctor<U64()>{[&] {
+        co_await thread_worker::run_on(worker, [&] {
             running.signal();
             os::sleep_ms(50);
             return ++ran;
-        }});
+        });
     };
     auto fails = [&]() -> coroutine::Task<> {
         coroutine::JobSet jobs;
@@ -69,16 +69,16 @@ TEST_CASE("an exception waits for what the worker is running and drops what is q
     CHECK(ran == 1);
 }
 
-TEST_CASE("work queued on a worker that stops fails, and so does work given to it later", "[plexdb.aio][worker]") {
+TEST_CASE("work queued on a worker that stops fails, and so does work given to it later", "[plexdb.thread_worker]") {
     os::Poll           poll{};
-    aio::Worker        worker{poll};
+    ThreadWorker       worker{poll};
     threads::Semaphore running{0};
     auto               blocks = [&]() -> coroutine::Task<> {
-        co_await aio::run_on<U64>(&worker, AutoFunctor<U64()>{[&] {
+        co_await thread_worker::run_on(worker, [&] {
             running.signal();
             os::sleep_ms(50);
             return 1_u64;
-        }});
+        });
     };
     auto fails = [&]() -> coroutine::Task<> {
         coroutine::JobSet jobs;
@@ -95,7 +95,7 @@ TEST_CASE("work queued on a worker that stops fails, and so does work given to i
         coroutine::start(first, fails());
         co_await coroutine::yield();
         if (!later) {
-            coroutine::start(others, [](aio::Worker* w) -> coroutine::Task<> {
+            coroutine::start(others, [](ThreadWorker* w) -> coroutine::Task<> {
                 co_await square(w, 3);
             }(&worker));
         }

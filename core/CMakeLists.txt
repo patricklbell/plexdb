@@ -54,7 +54,6 @@ target_sources(plexdb_core
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
         FILES
             aio/aio.cppm
-            aio/worker.cppm
             argparse/argparse.cppm
             arena/arena.cppm
             base/base.cppm
@@ -122,10 +121,10 @@ target_sources(plexdb_core
             tcp/tcp.detail.cppm
             tcp/tcp.cppm
             third_party/xxhash/xxhash.cppm
+            thread_worker/thread_worker.cppm
             threads/threads.cppm
     PRIVATE
         aio/aio.cpp
-        aio/worker.cpp
         coroutine/base.cpp
         coroutine/job.cpp
         coroutine/sync.cpp
@@ -165,6 +164,7 @@ target_sources(plexdb_core
         tcp/tcp.types.cpp
         tcp/tcp.cpp
         tcp/tcp.detail.cpp
+        thread_worker/thread_worker.cpp
         threads/threads.cpp
 )
 

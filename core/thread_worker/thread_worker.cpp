@@ -1,9 +1,9 @@
 module;
 #include <plexdb/macros/macros.h>
 
-module plexdb.aio.worker;
+module plexdb.thread_worker;
 
-namespace plexdb::aio {
+namespace plexdb::thread_worker {
     struct Lock {
         os::Handle mutex;
 
@@ -19,19 +19,19 @@ namespace plexdb::aio {
     };
 
     // null once the worker stops
-    static detail::Work* next_work(Worker& worker) {
+    static Work* next_work(ThreadWorker& worker) {
         worker.available.wait();
         Lock lock{worker.mutex};
         if (worker.stopping) {
             return nullptr;
         }
-        detail::Work* work = worker.queued[0];
+        Work* work = worker.queued[0];
         remove_value(worker.queued, work);
         return work;
     }
 
-    static void run_queued(Worker& worker) {
-        while (detail::Work* work = next_work(worker)) {
+    static void run_queued(ThreadWorker& worker) {
+        while (Work* work = next_work(worker)) {
             work->run(work);
             {
                 Lock lock{worker.mutex};
@@ -41,33 +41,33 @@ namespace plexdb::aio {
         }
     }
 
-    static void complete_finished(Worker& worker) {
-        DynamicArray<detail::Work*> finished;
+    static void complete_finished(ThreadWorker& worker) {
+        DynamicArray<Work*> finished;
         {
             Lock lock{worker.mutex};
             finished        = move(worker.finished);
             worker.finished = {};
         }
-        for (detail::Work* work : finished) {
+        for (Work* work : finished) {
             work->returned = true;
             coroutine::wake_all(work->finished);
         }
     }
 
     // finishes what the thread is running and wakes those whose work is still queued, to fail
-    static void stop(Worker& worker) {
+    static void stop(ThreadWorker& worker) {
         {
             Lock lock{worker.mutex};
             worker.stopping = true;
         }
         worker.available.signal();
         worker.thread = {};
-        for (detail::Work* work : worker.queued) {
+        for (Work* work : worker.queued) {
             coroutine::wake_all(work->finished);
         }
     }
 
-    void detail::withdraw(Worker& worker, Work* work) {
+    void withdraw(ThreadWorker& worker, Work* work) {
         if (work->returned) {
             return;
         }
@@ -76,7 +76,7 @@ namespace plexdb::aio {
         remove_value(worker.finished, work);
     }
 
-    void detail::submit(Worker& worker, Work* work) {
+    void submit(ThreadWorker& worker, Work* work) {
         {
             Lock lock{worker.mutex};
             assert_true_always(!worker.stopping, "work given to a worker that has stopped");
@@ -84,24 +84,26 @@ namespace plexdb::aio {
         }
         worker.available.signal();
     }
+}
 
-    Worker::Worker(os::Poll& poll)
+namespace plexdb {
+    ThreadWorker::ThreadWorker(os::Poll& poll)
         : mutex(os::mutex_open()) {
         os::poll_unblock_on(poll, finished_some);
-        consumer = EventConsumer{
+        consumer = aio::EventConsumer{
             .max_events = 1,
-            .on_unblock = OnUnblockFunctor{[this](const TArrayView<os::PollEvent>& events) {
-                if (has_event_for(events, finished_some.read)) {
+            .on_unblock = aio::OnUnblockFunctor{[this](const TArrayView<os::PollEvent>& events) {
+                if (aio::has_event_for(events, finished_some.read)) {
                     os::drain_notifier(finished_some);
-                    complete_finished(*this);
+                    thread_worker::complete_finished(*this);
                 }
             }}
         };
-        thread = threads::launch("worker", [this]() { run_queued(*this); });
+        thread = threads::launch("worker", [this]() { thread_worker::run_queued(*this); });
     }
 
-    Worker::~Worker() {
-        stop(*this);
+    ThreadWorker::~ThreadWorker() {
+        thread_worker::stop(*this);
         assert_true(queued.length == 0 && finished.length == 0, "a coroutine waits for a worker that is destroyed");
         os::mutex_close(mutex);
     }

@@ -17,7 +17,7 @@ import plexdb.argparse;
 import plexdb.threads;
 import plexdb.arena;
 import plexdb.aio;
-import plexdb.aio.worker;
+import plexdb.thread_worker;
 import plexdb.dynamic.tagged_union;
 import plexdb.expected;
 
@@ -137,7 +137,7 @@ int main(int argc, char* argv[]) {
             .wal    = {wal1, wal2},
             .config = options->pager,
         };
-        aio::Worker      worker{io_poll};
+        ThreadWorker     worker{io_poll};
         engine::Database database{
             .pager   = &pager,
             .schemas = {},

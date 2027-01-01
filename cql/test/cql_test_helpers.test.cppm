@@ -6,7 +6,7 @@ export module cql.test_helpers;
 import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
-import plexdb.aio.worker;
+import plexdb.thread_worker;
 import plexdb.tcp;
 import plexdb.threads;
 import plexdb.pager;
@@ -186,9 +186,10 @@ export namespace cql::test {
         auto                            handle_connection = [&](const tcp::Request& req) {
             return native::handle_connection(database, cache, config, subscribers, requests, req);
         };
-        auto               tcp_server = tcp::create_tcp_server(&handle_connection, poll, false);
-        aio::EventConsumer no_worker{};
-        auto               run = [&]() -> coroutine::Task<> {
+        auto         tcp_server = tcp::create_tcp_server(&handle_connection, poll, false);
+        ThreadWorker worker{poll};
+        database.worker = &worker;
+        auto run        = [&]() -> coroutine::Task<> {
             co_await native::create_login_roles(database, config);
             auto error = tcp::listen(tcp_server, os::IPV4_LOOPBACK, port);
             assert_true_always(!error, "the test server cannot listen");
@@ -198,7 +199,8 @@ export namespace cql::test {
             co_await coroutine::join(requests);
             co_await pager::wait_idle(*database.pager);
         };
-        aio::run(poll, run(), g_test_sync_consumer, database.worker != nullptr ? database.worker->consumer : no_worker, tcp_server.consumer, interrupt.consumer);
+        aio::run(poll, run(), g_test_sync_consumer, worker.consumer, tcp_server.consumer, interrupt.consumer);
+        database.worker = nullptr;
     }
 
     // Fixture-based variant (standard single-session tests)
@@ -213,11 +215,7 @@ export namespace cql::test {
     // receives the port so it can open extra connections.
     template<typename ClientFn>
     void run_native_server_with_config(ServerFixture& f, const native::ServerConfig& config, ClientFn&& client_fn) {
-        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) {
-            aio::Worker worker{poll};
-            f.database.worker = &worker;
-            serve(f.database, f.cache, f.port, config, on_ready, server_interrupt, poll);
-            f.database.worker = nullptr; });
+        run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { serve(f.database, f.cache, f.port, config, on_ready, server_interrupt, poll); });
     }
 
     // Variant for multi-session / WAL / crash tests where the caller manages
