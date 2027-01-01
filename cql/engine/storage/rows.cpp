@@ -34,6 +34,40 @@ namespace cql::engine {
         row.deletion = {};
     }
 
+    // The bytes of the stored row at `page`. Where it is longer than a page, `buffer` holds them, and
+    // those of values that are not used are unspecified.
+    static coroutine::Task<TArrayView<const U8>> read_used(
+        pager::ReadHandle tx, U64 page, RowPlace place, const schema::Table* tbl, SlotReads reads, DynamicArray<U8>& buffer
+    ) {
+        blob::Head first = co_await blob::head(tx, page);
+        if (first.bytes.length == first.size_bytes) {
+            co_return first.bytes;
+        }
+        Optional<RowParts> parts = split_row(reader_of(first.bytes), tbl, place);
+        // @note a static row whose key fills the first page looks as if it had no cells
+        if (!parts || parts->column_count == 0 || reads.uses.length == 0) {
+            co_return co_await blob::read_all(tx, page, buffer);
+        }
+        blob::ForwardReader reader;
+        co_await blob::open(reader, tx, page, buffer);
+        co_await blob::read(reader, 0, first.bytes.length);
+        U64 at = U64(parts->cells.ptr - first.bytes.ptr);
+        for (U64 slot = 0; slot < parts->column_count; slot++) {
+            if (!is_stored(*parts, slot)) {
+                continue;
+            }
+            co_await blob::read(reader, at, min(at + CELL_HEAD_BYTES, buffer.length));
+            ByteReader cell{.ptr = buffer.ptr + at, .end = buffer.ptr + buffer.length};
+            skip_cell(cell, tbl->cols[slot].type);
+            U64 end = U64(cell.ptr - buffer.ptr);
+            if (is_used(reads, slot)) {
+                co_await blob::read(reader, at, end);
+            }
+            at = end;
+        }
+        co_return TArrayView<const U8>(buffer.ptr, buffer.length);
+    }
+
     static io::RowHeader take_blob(
         TArrayView<const U8> bytes, RowPlace place, const schema::Table* tbl, S64 now_ms, bool with_elements, SlotReads reads, cells::Row& row
     ) {
@@ -53,12 +87,12 @@ namespace cql::engine {
         }
         take_key_columns(reader_of({at.clustering.ptr, at.clustering.length}), tbl, tbl->clustering_key_col_indices, reads, row);
         if (at.static_page != 0) {
-            take_blob(co_await blob::read_all(tx, at.static_page, buffers.static_cells), RowPlace::StaticBlob, tbl, now_ms, with_elements, reads, row);
+            take_blob(co_await read_used(tx, at.static_page, RowPlace::StaticBlob, tbl, reads, buffers.static_cells), RowPlace::StaticBlob, tbl, now_ms, with_elements, reads, row);
         }
         if (at.row_page == 0) {
             co_return io::RowHeader{};
         }
-        co_return take_blob(co_await blob::read_all(tx, at.row_page, buffers.cells), RowPlace::RowBlob, tbl, now_ms, with_elements, reads, row);
+        co_return take_blob(co_await read_used(tx, at.row_page, RowPlace::RowBlob, tbl, reads, buffers.cells), RowPlace::RowBlob, tbl, now_ms, with_elements, reads, row);
     }
 
     coroutine::Task<io::RowHeader> read_row(

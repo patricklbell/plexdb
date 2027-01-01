@@ -6,6 +6,7 @@ import plexdb.dynamic.containers;
 
 import cql.column_types;
 import cql.engine.schema;
+import cql.language.types;
 export import cql.engine.storage.cells;
 
 using namespace plexdb;
@@ -72,6 +73,14 @@ export namespace cql::engine {
         TArrayView<const U8>             uses{nullptr, 0};   // SlotUse bits per table column; no entries reads every value
         TArrayView<TArrayView<const U8>> bodies{nullptr, 0}; // per table column, set for live SLOT_BODY values
     };
+
+    bool is_used(SlotReads reads, U64 slot);
+
+    // whether the row holds a cell, or elements, for a column
+    bool is_stored(const RowParts& parts, U64 slot);
+    // moves `r` past the cell or elements it starts with, of which it reads at most CELL_HEAD_BYTES
+    constexpr U64 CELL_HEAD_BYTES = sizeof(U8) + 2 * sizeof(S64) + sizeof(U32);
+    void          skip_cell(ByteReader& r, const type::Type& type);
 
     // reads the values of `columns`, or as many as `key` holds, into their slots
     void take_key_columns(ByteReader key, const schema::Table* tbl, const DynamicArray<U64>& columns, SlotReads reads, cells::Row& row);

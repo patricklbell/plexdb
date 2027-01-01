@@ -120,6 +120,22 @@ namespace cql::engine {
         return reads.uses.length == 0 ? U8(SLOT_VALUE) : reads.uses[slot];
     }
 
+    bool is_used(SlotReads reads, U64 slot) {
+        return uses_of(reads, slot) != 0;
+    }
+
+    bool is_stored(const RowParts& parts, U64 slot) {
+        return slot < parts.column_count && is_set(parts.mask, slot);
+    }
+
+    void skip_cell(ByteReader& r, const type::Type& type) {
+        if (type::is_multi_cell(type)) {
+            cells::take_elements(r);
+        } else if (cells::has_stored_value(cells::take_cell_header(r))) {
+            codec::take_stored(r, type);
+        }
+    }
+
     static void read_stored(TArrayView<const U8> stored, const type::Type& type, SlotReads reads, U64 slot, cells::Row& row) {
         U8 uses = uses_of(reads, slot);
         if ((uses & SLOT_VALUE) != 0) {
@@ -137,11 +153,8 @@ namespace cql::engine {
         }
     }
 
-    static void take_elements(ByteReader& r, const type::Type& type, S64 now_ms, bool with_elements, bool wanted, U64 slot, cells::Row& row) {
+    static void take_elements(ByteReader& r, const type::Type& type, S64 now_ms, bool with_elements, U64 slot, cells::Row& row) {
         ByteReader stored = cells::take_elements(r);
-        if (!wanted) {
-            return;
-        }
         if (with_elements) {
             cells::set_elements(row, slot, cells::decode_elements(stored, type), type, now_ms);
             return;
@@ -156,9 +169,6 @@ namespace cql::engine {
         TArrayView<const U8> value{nullptr, 0};
         if (cells::has_stored_value(cell)) {
             value = codec::take_stored(r, type);
-        }
-        if (uses_of(reads, slot) == 0) {
-            return;
         }
         row.cells[slot] = cell;
         if (!cells::is_live(cell, now_ms)) {
@@ -175,12 +185,14 @@ namespace cql::engine {
         row.marker   = parts.header.marker;
         row.deletion = parts.header.deletion;
         for (U64 slot = 0; slot < parts.column_count; slot++) {
-            if (!is_set(parts.mask, slot)) {
+            if (!is_stored(parts, slot)) {
                 continue;
             }
             const type::Type& type = tbl->cols[slot].type;
-            if (type::is_multi_cell(type)) {
-                take_elements(parts.cells, type, now_ms, with_elements, uses_of(reads, slot) != 0, slot, row);
+            if (!is_used(reads, slot)) {
+                skip_cell(parts.cells, type);
+            } else if (type::is_multi_cell(type)) {
+                take_elements(parts.cells, type, now_ms, with_elements, slot, row);
             } else {
                 take_cell(parts.cells, type, now_ms, reads, slot, row);
             }
