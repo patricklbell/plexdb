@@ -3,7 +3,6 @@ module;
 
 module plexdb.tcp;
 
-import plexdb.aio;
 import plexdb.base;
 import plexdb.coroutine;
 import plexdb.os;
@@ -42,8 +41,7 @@ namespace plexdb::tcp {
         return {};
     }
 
-    coroutine::Task<> serve_until(TcpServer& server, aio::Interrupt& interrupt) {
-        co_await aio::wait(interrupt);
-        co_await visit(server.state, [](auto& state) { return close_all(state); });
+    coroutine::Task<> close(TcpServer& server) {
+        return visit(server.state, [](auto& state) { return close_all(state); });
     }
 }

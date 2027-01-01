@@ -89,7 +89,8 @@ export namespace keyvalue::resp {
             if (!error) {
                 log::db_connection_max(128);
                 on_ready_callback();
-                co_await tcp::serve_until(tcp_server, interrupt);
+                co_await aio::wait(interrupt);
+                co_await tcp::close(tcp_server);
             }
             co_return error;
         };

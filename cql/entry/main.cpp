@@ -173,7 +173,8 @@ int main(int argc, char* argv[]) {
                 exit_code = 1;
             } else {
                 println("listening on port ", to_str(options->port));
-                co_await tcp::serve_until(tcp_server, interrupt);
+                co_await aio::wait(interrupt);
+                co_await tcp::close(tcp_server);
                 co_await coroutine::join(requests);
             }
             co_await pager::close(pager);

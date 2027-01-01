@@ -80,11 +80,11 @@ namespace plexdb::tcp {
     }
 
     UringListenerState::~UringListenerState() {
-        assert_true(stats.active_connections == 0, "server destroyed with open connections: stop it through serve_until");
+        assert_true(stats.active_connections == 0, "server destroyed with open connections: close it first");
     }
 
     SocketListenerState::~SocketListenerState() {
-        assert_true(stats.active_connections == 0, "server destroyed with open connections: stop it through serve_until");
+        assert_true(stats.active_connections == 0, "server destroyed with open connections: close it first");
     }
 }
 

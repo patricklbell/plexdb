@@ -40,6 +40,11 @@ namespace {
             signal_notify_safe(interrupt);
         }
     };
+
+    coroutine::Task<> close_after(aio::Interrupt& interrupt, TcpServer& tcp) {
+        co_await aio::wait(interrupt);
+        co_await tcp::close(tcp);
+    }
 }
 
 TEST_CASE("listen reports a port that is taken, and can try another", "[cql.tcp]") {
@@ -85,7 +90,7 @@ TEST_CASE("receives request", "[cql.tcp]") {
     auto tcp = create_tcp_server(&handler, poll, try_uring);
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer);
 
     REQUIRE(received == "HELLO");
 }
@@ -126,7 +131,7 @@ TEST_CASE("receives large request", "[cql.tcp]") {
     auto tcp = create_tcp_server(&handler, poll);
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer);
 
     REQUIRE(total_received >= DATA_SIZE);
 }
@@ -161,7 +166,7 @@ TEST_CASE("handles multiple sequential connections", "[cql.tcp]") {
     auto tcp = create_tcp_server(&handler, poll);
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer);
 
     REQUIRE(connection_count == NUM_CONNECTIONS);
 }
@@ -206,7 +211,7 @@ TEST_CASE("handles concurrent connections", "[cql.tcp]") {
     auto tcp = create_tcp_server(&handler, poll);
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer);
 
     REQUIRE(request_count == NUM_CLIENTS);
 }
@@ -236,7 +241,7 @@ TEST_CASE("handles client disconnect", "[cql.tcp]") {
     auto tcp = create_tcp_server(&handler, poll);
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer);
 }
 
 TEST_CASE("tracks statistics correctly", "[cql.tcp]") {
@@ -265,7 +270,7 @@ TEST_CASE("tracks statistics correctly", "[cql.tcp]") {
     auto tcp = create_tcp_server(&handler, poll);
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer);
 
     REQUIRE(tcp.stats->total_connections >= 1);
     REQUIRE(tcp.stats->total_bytes_read >= 8);
@@ -300,7 +305,7 @@ TEST_CASE("binary data with null bytes", "[cql.tcp]") {
     auto tcp = create_tcp_server(&handler, poll);
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer);
 
     REQUIRE(received.size() >= 10);
     REQUIRE(received[0] == 0x01);
@@ -377,7 +382,7 @@ TEST_CASE("idle connections beyond the receive buffer count do not block others"
     auto tcp     = create_tcp_server(&handler, poll, try_uring, uring::IOBudgetOverride{.buffer_size = {}, .buffer_count = 8, .queue_depth = {}});
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer);
     client_thread = {};
 
     if (try_uring && get_kernel_features()->io_uring.supported) {
@@ -415,7 +420,7 @@ TEST_CASE("echoes a payload much larger than one receive or send", "[cql.tcp]") 
     auto tcp     = create_tcp_server(&handler, poll, try_uring);
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer);
     client_thread = {};
 
     if (try_uring && get_kernel_features()->io_uring.supported) {
@@ -505,7 +510,7 @@ TEST_CASE("unread input on a busy connection does not spin the event loop", "[cq
         }}
     };
 
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer, parking.consumer, counter);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer, parking.consumer, counter);
     client_thread = {};
 
     REQUIRE(replied);
@@ -551,7 +556,7 @@ TEST_CASE("a handler whose client is gone runs to its end", "[cql.tcp]") {
     auto tcp = create_tcp_server(&handler, poll, try_uring);
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer, parking.consumer);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer, parking.consumer);
     CHECK(after != Error::None);
 }
 
@@ -606,7 +611,7 @@ TEST_CASE("a server stops once every handler has returned", "[cql.tcp]") {
     auto tcp = create_tcp_server(&handler, poll, try_uring);
     server.listen(tcp);
     aio::Interrupt interrupt{server.interrupt, poll};
-    aio::run(poll, serve_until(tcp, interrupt), tcp.consumer, interrupt.consumer, parking.consumer);
+    aio::run(poll, close_after(interrupt, tcp), tcp.consumer, interrupt.consumer, parking.consumer);
     CHECK(returned == 3);
     CHECK(tcp.stats->active_connections == 0);
 }

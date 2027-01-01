@@ -193,7 +193,8 @@ export namespace cql::test {
             auto error = tcp::listen(tcp_server, os::IPV4_LOOPBACK, port);
             assert_true_always(!error, "the test server cannot listen");
             on_ready();
-            co_await tcp::serve_until(tcp_server, interrupt);
+            co_await aio::wait(interrupt);
+            co_await tcp::close(tcp_server);
             co_await coroutine::join(requests);
             co_await pager::wait_idle(*database.pager);
         };
