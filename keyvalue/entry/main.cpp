@@ -5,9 +5,10 @@
 
 import plexdb.base;
 import plexdb.debug;
+import plexdb.expected;
 import plexdb.net.ipv4;
 import plexdb.os;
-import plexdb.aio;
+import plexdb.event_loop;
 import plexdb.argparse;
 import plexdb.tagged_union;
 import plexdb.threads;
@@ -22,9 +23,19 @@ using namespace keyvalue;
 os::Notifier                 g_signal_notifier{};
 static volatile sig_atomic_t g_signal_count = 0;
 
-static void assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number);
-static void crash_handler(int signal_number);
-static void signal_handler(int);
+struct Options {
+    os::IPv4Address listen_address;
+    U16             port      = 0;
+    bool            use_uring = true;
+    bool            in_memory = false;
+    AutoString8     db_path; // empty when in memory
+};
+
+// the options, or the code to exit with after printing help or an error
+static Expected<Options, int> parse_options(int argc, char* argv[]);
+static void                   assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number);
+static void                   crash_handler(int signal_number);
+static void                   signal_handler(int);
 
 int main(int argc, char* argv[]) {
     threads::Context main_thread_ctx{.arenas = {}, .is_main = true};
@@ -36,6 +47,32 @@ int main(int argc, char* argv[]) {
     os::signal_ignore_reload();
     os::signal_register_kill(signal_handler);
 
+    auto options = parse_options(argc, argv);
+    if (!options) {
+        return options.error();
+    }
+
+    EventLoop loop;
+    auto      on_ready = [&options]() {
+        println("listening on port ", to_str(options->port), " (RESP)");
+    };
+
+    if (options->in_memory) {
+        engine::InMemoryEngine engine{};
+        Optional<String8>      err = resp::run(options->listen_address, options->port, engine, on_ready, options->use_uring, g_signal_notifier, loop);
+        if (err) {
+            println(*err);
+            return 1;
+        }
+    } else {
+        assert_not_implemented("persistent engine");
+    }
+
+    println("shutting down");
+    return 0;
+}
+
+static Expected<Options, int> parse_options(int argc, char* argv[]) {
     auto arg_parser = argparse::create_parser("resp", "Redis serialization protocol (RESP) compatible key-value server");
 
     U64 port_arg      = argparse::add_option(arg_parser, "--port", "-p", "TCP port to listen on", "6379");
@@ -47,12 +84,12 @@ int main(int argc, char* argv[]) {
     auto args = argparse::parse(arg_parser, argc, argv);
     if (args.help_requested) {
         argparse::print_help(arg_parser);
-        return 0;
+        return Unexpected{0};
     }
     if (!args.ok) {
         println(args.error);
         argparse::print_help(arg_parser);
-        return 1;
+        return Unexpected{1};
     }
 
     bool    in_memory = argparse::has_flag(args, in_memory_arg);
@@ -61,39 +98,27 @@ int main(int argc, char* argv[]) {
     if (!in_memory && db_path.length == 0) {
         println("error: database path required (or use --in-memory)");
         argparse::print_help(arg_parser);
-        return 1;
+        return Unexpected{1};
     }
 
     U16                       port           = u16_from_str(argparse::get_option(args, port_arg));
-    bool                      no_uring       = argparse::has_flag(args, no_uring_arg);
     Optional<os::IPv4Address> listen_address = net::parse_ipv4(argparse::get_option(args, address_arg));
     if (!listen_address) {
         println("Invalid listen address");
-        return 1;
+        return Unexpected{1};
     }
     if (port == 0) {
         println("Invalid port");
-        return 1;
+        return Unexpected{1};
     }
 
-    os::Poll io_poll{};
-    auto     on_ready = [&port]() {
-        println("listening on port ", to_str(port), " (RESP)");
+    return Options{
+        .listen_address = *listen_address,
+        .port           = port,
+        .use_uring      = !argparse::has_flag(args, no_uring_arg),
+        .in_memory      = in_memory,
+        .db_path        = AutoString8(db_path),
     };
-    aio::Interrupt interrupt{g_signal_notifier, io_poll};
-
-    if (in_memory) {
-        engine::InMemoryEngine engine{};
-        Optional<String8>      err = resp::run(*listen_address, port, engine, on_ready, !no_uring, interrupt, io_poll);
-        if (err) {
-            println(*err);
-        }
-    } else {
-        assert_not_implemented("persistent engine");
-    }
-
-    println("shutting down");
-    return 0;
 }
 
 static void assert_handler(const char* msg, const char* file_name, const char* function_name, unsigned line_number) {

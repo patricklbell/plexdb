@@ -19,12 +19,11 @@ import plexdb.os.core;
 // code runs must be the one its zones were opened in. Otherwise the capture stops with
 // "Zone is ended twice." or "Invalid order of zone begin and end events.".
 //
-// A coroutine started on its own (a Job or JobSet task, including run()'s root) gets its own
-// fiber. A coroutine that is co_awaited runs in its caller's fiber: the caller waits for it
-// to finish, so their zones nest.
+// Each job, run()'s main task among them, gets its own fiber. A coroutine that is co_awaited
+// runs in its caller's fiber: the caller waits for it to finish, so their zones nest.
 //
 // Coroutine types report each step of a coroutine's life through the hooks exported below,
-// one call per step. Build new suspension points from coroutine::Awaitable, which already
+// one call per step. Build new suspension points from coroutine::WaitQueue, which already
 // does this.
 // ============================================================================
 namespace plexdb::coroutine::fiber {
@@ -182,24 +181,6 @@ export namespace plexdb::coroutine::fiber {
         enter(parked.fiber);
     }
     inline void unpark(const EmptyParked&) noexcept {
-    }
-
-    // Destroying a paused frame ends its open zones, and those of the frames it owns, so
-    // it is done in the fiber they began in.
-    template<typename Promise>
-    void destroy(std::coroutine_handle<Promise> h) noexcept {
-        if constexpr (enabled) {
-            // a coroutine that never started has no fiber and no zones
-            const char* f = h.promise().fiber_state.runs_in;
-            if (!h.done() && f) {
-                const char* prev = g_current;
-                switch_to(f);
-                h.destroy();
-                switch_to(prev);
-                return;
-            }
-        }
-        h.destroy();
     }
 
     inline const char* current() noexcept {

@@ -8,6 +8,7 @@ import plexdb.coroutine;
 import plexdb.dynamic.containers;
 import plexdb.os;
 import plexdb.pager;
+import plexdb.thread_worker;
 import plexdb.test.pager_helpers;
 import plexdb.test.sim_disk;
 import plexdb.test.sim_io;
@@ -39,6 +40,7 @@ export namespace cql::test {
         os::Handle       db  = sim_file(storage.disk, "db");
         os::Handle       wal = sim_file(storage.disk, "wal");
         Pager            pager;
+        ThreadWorker     worker{g_test_loop};
         engine::Database database = {};
 
         explicit Database(const pager::Config& config = TEST_PAGER_CONFIG);

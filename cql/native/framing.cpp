@@ -163,7 +163,7 @@ namespace cql::native {
 
         if (!coroutine::try_lock(c.write_lock)) {
             ZoneScopedNC("conn::write_lock_wait", 0xC04040);
-            co_await coroutine::lock(c.write_lock);
+            coroutine::leave_locked(co_await coroutine::lock(c.write_lock));
         }
         coroutine::LockGuard guard{&c.write_lock};
         co_await send_bytes(c, out.ptr, out.length);

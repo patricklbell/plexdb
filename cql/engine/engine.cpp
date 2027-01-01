@@ -3,7 +3,7 @@ module;
 
 module cql.engine;
 
-import plexdb.aio.worker;
+import plexdb.thread_worker;
 import plexdb.expected;
 import plexdb.os;
 import plexdb.pager;
@@ -295,9 +295,9 @@ namespace cql::engine {
         if constexpr (SameAs<T, CreateRole> || SameAs<T, AlterRole>) {
             if (Optional<AutoString8> password = auth::plain_password(stmt.options)) {
                 // @note before the transaction begins, which holds up other writers
-                salted_hash = co_await aio::run_on<AutoString8>(database.worker, AutoFunctor<AutoString8()>{[password = move(*password)] {
-                                                                    return password::hash(password);
-                                                                }});
+                salted_hash = co_await thread_worker::run_on(*database.worker, [password = move(*password)] {
+                    return password::hash(password);
+                });
             }
         }
         WriteSnapshot           snapshot   = co_await begin_write(database);
@@ -388,13 +388,13 @@ namespace cql::engine {
         if (stored && stored->can_login) {
             salted_hash = stored->salted_hash;
         }
-        co_return co_await aio::run_on<bool>(database.worker, AutoFunctor<bool()>{[password = AutoString8(password), salted_hash = move(salted_hash)] {
-                                                 if (!salted_hash) {
-                                                     password::verify_nothing(password);
-                                                     return false;
-                                                 }
-                                                 return password::verify(password, *salted_hash);
-                                             }});
+        co_return co_await thread_worker::run_on(*database.worker, [password = AutoString8(password), salted_hash = move(salted_hash)] {
+            if (!salted_hash) {
+                password::verify_nothing(password);
+                return false;
+            }
+            return password::verify(password, *salted_hash);
+        });
     }
 
     coroutine::Task<void> create_superuser_if_missing(Database& database, String8 role, String8 password) {
