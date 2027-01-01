@@ -305,6 +305,7 @@ PAGER_TEST_CASE("random allocations return the lowest free page", "[plexdb.pager
     co_await create_test_pager(*pager, f, f_wal, PAGE_SIZE);
 
     std::set<U64> used;
+    bool          committed   = false;
     auto          lowest_free = [](const std::set<U64>& pages) {
         U64 page = pager::FIRST_BITSET_PAGE;
         for (;; page++) {
@@ -338,9 +339,11 @@ PAGER_TEST_CASE("random allocations return the lowest free page", "[plexdb.pager
             used = move(before);
         } else {
             co_await pager::commit(move(tx));
+            committed = true;
         }
         pager::validate(*pager);
-        if (rng() % 10 == 0) {
+        // @note a database without a commit opens as a new one
+        if (committed && rng() % 10 == 0) {
             co_await close_test_pager(*pager);
             pager = std::make_unique<Pager>();
             co_await open_test_pager(*pager, f, f_wal);
