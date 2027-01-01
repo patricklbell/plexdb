@@ -11,6 +11,7 @@ import plexdb.os;
 import plexdb.os.uring;
 import plexdb.tagged_union;
 import plexdb.pager;
+import plexdb.tcp;
 import plexdb.support.openssl.tls;
 import plexdb.argparse;
 import plexdb.threads;
@@ -153,24 +154,32 @@ int main(int argc, char* argv[]) {
                 println("created new database \"", options->db_path, "\"");
             }
             co_await engine::load_database(database);
+            co_await native::create_login_roles(database, server_config);
             co_await pager::wait_idle(pager);
         };
         aio::run(io_poll, open_database(), file_io_consumer);
 
-        auto on_ready = [&options]() {
-            println("listening on port ", to_str(options->port));
+        native::SchemaChangeSubscribers subscribers;
+        native::RequestTasks            requests;
+        auto                            handle_connection = [&](const tcp::Request& req) {
+            return native::handle_connection(database, prepared_statements, server_config, subscribers, requests, req);
         };
-        aio::Interrupt    interrupt{g_signal_notifier, io_poll};
-        Optional<String8> err = native::run(
-            options->port, database, prepared_statements, on_ready, options->use_uring,
-            file_io_consumer, interrupt, io_poll, options->network_budget, server_config
-        );
-        if (err) {
-            println(*err);
-            exit_code = 1;
-        }
+        auto           tcp_server = tcp::create_tcp_server(&handle_connection, io_poll, options->use_uring, options->network_budget);
+        aio::Interrupt interrupt{g_signal_notifier, io_poll};
 
-        aio::run(io_poll, pager::close(pager), file_io_consumer);
+        auto serve = [&]() -> coroutine::Task<> {
+            if (auto error = tcp::listen(tcp_server, options->listen_address, options->port)) {
+                println(*error);
+                exit_code = 1;
+            } else {
+                println("listening on port ", to_str(options->port));
+                co_await tcp::serve_until(tcp_server, interrupt);
+                co_await coroutine::join(requests);
+            }
+            co_await pager::close(pager);
+        };
+        aio::run(io_poll, serve(), file_io_consumer, worker.consumer, tcp_server.consumer, interrupt.consumer);
+
         os::file_delete(pid_file_path);
     }
 

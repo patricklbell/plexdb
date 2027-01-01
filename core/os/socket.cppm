@@ -17,7 +17,8 @@ export namespace plexdb::os {
     enum class SocketOption {
         NonBlocking = 0,
         NoDelay,
-        Reuse,
+        Reuse,     // bind although connections of an earlier listener linger
+        ReusePort, // share the port with every listener that sets this too, of any process
     };
 
     struct SocketResult {

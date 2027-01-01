@@ -871,7 +871,7 @@ TEST_CASE("crash consistency after SIGKILL during writes", "[cql.native]") {
         Poll           poll{};
         Notifier       interrupt{};
         aio::Interrupt server_interrupt{interrupt, poll};
-        native::run(port1, database, cache, [&ready] { signal_notify_safe(ready); }, false, g_test_sync_consumer, server_interrupt, poll);
+        serve(database, cache, port1, {}, [&ready] { signal_notify_safe(ready); }, server_interrupt, poll);
         process_exit(0);
     }
 

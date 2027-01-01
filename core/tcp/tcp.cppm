@@ -25,6 +25,7 @@ namespace plexdb::tcp {
 export namespace plexdb::tcp {
     // @note non-movable: EventConsumer holds raw pointers into state
     struct TcpServer {
+        os::Socket                                           socket; // once listen() succeeds
         TaggedUnion<UringListenerState, SocketListenerState> state;
         aio::EventConsumer                                   consumer;
         Stats*                                               stats;
@@ -36,24 +37,27 @@ export namespace plexdb::tcp {
 
         TcpServer(UringListenerState s, const ConnectionHandler auto* in_handler, os::Poll& poll)
             : state(move(s)) {
-            consumer = listen_uring_start(&get<UringListenerState>(state), in_handler, poll);
+            consumer = create_uring_consumer(&get<UringListenerState>(state), in_handler, poll);
             stats    = &get<UringListenerState>(state).stats;
         }
 
         TcpServer(SocketListenerState s, const ConnectionHandler auto* in_handler, os::Poll& poll)
             : state(move(s)) {
-            consumer = listen_socket_start(&get<SocketListenerState>(state), in_handler, poll);
+            consumer = create_socket_consumer(&get<SocketListenerState>(state), in_handler, poll);
             stats    = &get<SocketListenerState>(state).stats;
         }
     };
 
-    // accepts connections until the interrupt fires, then closes every connection. Their handlers
+    // binds to the address and starts accepting connections, or returns why it cannot
+    Optional<String8> listen(TcpServer& server, os::IPv4Address address, U16 port);
+
+    // serves connections until the interrupt fires, then closes every connection. Their handlers
     // are cancelled, and other coroutines waiting to send on one are told that it is closed
     coroutine::Task<> serve_until(TcpServer& server, aio::Interrupt& interrupt);
 
+    // accepts nothing before listen()
     // @note relies on copy elision
     TcpServer create_tcp_server(
-        os::Handle                    socket,
         const ConnectionHandler auto* in_handler,
         os::Poll&                     poll,
         bool                          try_uring        = true,
@@ -62,7 +66,7 @@ export namespace plexdb::tcp {
         if (try_uring) {
             uring::NetworkIOBudget budget = uring::compute_network_io_budget(network_override);
             if (budget.buffer_count > 0 && budget.buffer_size > 0) {
-                uring::Ring ring{socket, budget.queue_depth, budget.buffer_size, budget.buffer_count, uring::RingBuffers::Provided};
+                uring::Ring ring{os::zero_handle(), budget.queue_depth, budget.buffer_size, budget.buffer_count, uring::RingBuffers::Provided};
                 if (ring && !os::is_zero_handle(ring.event_fd)) {
                     return TcpServer{UringListenerState{move(ring)}, in_handler, poll};
                 }
@@ -71,7 +75,7 @@ export namespace plexdb::tcp {
 
         plugin::message(producer, plugin::Level::Warn, "io_uring not available, falling back to async sockets");
         return TcpServer{
-            SocketListenerState{socket, &poll},
+            SocketListenerState{&poll},
             in_handler, poll
         };
     }

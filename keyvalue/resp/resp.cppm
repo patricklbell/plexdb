@@ -83,27 +83,16 @@ export namespace keyvalue::resp {
             }
         };
 
-        {
-            os::Socket socket{os::socket_open()};
-            if (!socket) {
-                return {"failed to open server socket"};
+        auto tcp_server = tcp::create_tcp_server(&connection_handler, io_poll, use_uring);
+        auto serve      = [&]() -> coroutine::Task<Optional<String8>> {
+            auto error = tcp::listen(tcp_server, address, port);
+            if (!error) {
+                log::db_connection_max(128);
+                on_ready_callback();
+                co_await tcp::serve_until(tcp_server, interrupt);
             }
-            if (!os::socket_set_option(socket, os::SocketOption::Reuse, true)) {
-                return {"failed to set reuse on server socket"};
-            }
-            if (!os::socket_bind(socket, address, port)) {
-                return {"failed to bind server socket"};
-            }
-            if (!os::socket_listen(socket, 128)) {
-                return {"failed to listen on server socket"};
-            }
-            log::db_connection_max(128);
-
-            auto tcp_server = tcp::create_tcp_server(socket, &connection_handler, io_poll, use_uring);
-            on_ready_callback();
-            aio::run(io_poll, tcp::serve_until(tcp_server, interrupt), interrupt.consumer, tcp_server.consumer);
-        }
-
-        return {};
+            co_return error;
+        };
+        return aio::run(io_poll, serve(), interrupt.consumer, tcp_server.consumer);
     }
 }

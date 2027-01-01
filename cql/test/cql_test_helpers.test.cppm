@@ -7,6 +7,7 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.aio;
 import plexdb.aio.worker;
+import plexdb.tcp;
 import plexdb.threads;
 import plexdb.pager;
 import plexdb.coroutine;
@@ -175,12 +176,36 @@ export namespace cql::test {
     //   server will not shut down and the test will hang.
     // ========================================================================
 
+    // serves until the interrupt fires, and leaves the pager open
+    void serve(
+        engine::Database& database, prepared::PreparedCache& cache, U16 port, const native::ServerConfig& config,
+        const auto& on_ready, aio::Interrupt& interrupt, os::Poll& poll
+    ) {
+        native::SchemaChangeSubscribers subscribers;
+        native::RequestTasks            requests;
+        auto                            handle_connection = [&](const tcp::Request& req) {
+            return native::handle_connection(database, cache, config, subscribers, requests, req);
+        };
+        auto               tcp_server = tcp::create_tcp_server(&handle_connection, poll, false);
+        aio::EventConsumer no_worker{};
+        auto               run = [&]() -> coroutine::Task<> {
+            co_await native::create_login_roles(database, config);
+            auto error = tcp::listen(tcp_server, os::IPV4_LOOPBACK, port);
+            assert_true_always(!error, "the test server cannot listen");
+            on_ready();
+            co_await tcp::serve_until(tcp_server, interrupt);
+            co_await coroutine::join(requests);
+            co_await pager::wait_idle(*database.pager);
+        };
+        aio::run(poll, run(), g_test_sync_consumer, database.worker != nullptr ? database.worker->consumer : no_worker, tcp_server.consumer, interrupt.consumer);
+    }
+
     // Fixture-based variant (standard single-session tests)
     template<typename ClientFn>
     void run_native_server(ServerFixture& f, ClientFn&& client_fn) {
         run_server_test("cql-test-client", [&](Notifier& interrupt) {
                 Socket client = client_connect(f.port);
-                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(f.port, f.database, f.cache, on_ready, false, g_test_sync_consumer, server_interrupt, poll); });
+                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { serve(f.database, f.cache, f.port, {}, on_ready, server_interrupt, poll); });
     }
 
     // Fixture variant with a server configuration (e.g. authentication). The client lambda
@@ -190,7 +215,7 @@ export namespace cql::test {
         run_server_test("cql-test-client", [&](Notifier& interrupt) { client_fn(f.port, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) {
             aio::Worker worker{poll};
             f.database.worker = &worker;
-            native::run(f.port, f.database, f.cache, on_ready, false, g_test_sync_consumer, server_interrupt, poll, {}, config);
+            serve(f.database, f.cache, f.port, config, on_ready, server_interrupt, poll);
             f.database.worker = nullptr; });
     }
 
@@ -200,7 +225,7 @@ export namespace cql::test {
     void run_native_server(engine::Database& database, prepared::PreparedCache& cache, U16 port, ClientFn&& client_fn) {
         run_server_test("cql-test-client", [&](Notifier& interrupt) {
                 Socket client = client_connect(port);
-                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { native::run(port, database, cache, on_ready, false, g_test_sync_consumer, server_interrupt, poll); });
+                client_fn(client, interrupt); }, [&](auto on_ready, auto& server_interrupt, auto& poll) { serve(database, cache, port, {}, on_ready, server_interrupt, poll); });
     }
 
     // Handshake variants (perform STARTUP before handing socket to client_fn).

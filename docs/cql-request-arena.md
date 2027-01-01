@@ -45,7 +45,7 @@ every coroutine. The whole mechanism reuses idioms already in the tree:
 
 1. *Ambient arena, swapped at suspension.* `cql/native`'s single-threaded
    event loop interleaves independent connections across real suspension
-   points (`native::run`, `native.cppm:653`, spawns one
+   points (the TCP server starts one
    `connection_handler` per connection), so a thread-local naming "the
    current request's arena" must be saved and restored across each
    `co_await`. `Suspension` (`core/coroutine/base.cppm`) — the *only*

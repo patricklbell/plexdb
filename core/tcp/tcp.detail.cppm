@@ -93,7 +93,7 @@ export namespace plexdb::tcp {
         static constexpr os::PollEventMask CLIENT_EVENTS =
             os::PollEventMask::Read | os::PollEventMask::Write | os::PollEventMask::Error | os::PollEventMask::HangUp | os::PollEventMask::EdgeTriggered;
 
-        os::Handle               socket;
+        os::Handle               socket = os::zero_handle();
         Stats                    stats;
         os::Poll*                poll;
         ConnectionMap            client_to_connection;
@@ -104,9 +104,8 @@ export namespace plexdb::tcp {
         DynamicArray<os::Handle> closed;
         bool                     accepting = true;
 
-        SocketListenerState(os::Handle s, os::Poll* p)
-            : socket(s)
-            , poll(p) {
+        SocketListenerState(os::Poll* p)
+            : poll(p) {
         }
 
         SocketListenerState(SocketListenerState&& o) noexcept
@@ -168,7 +167,10 @@ export namespace plexdb::tcp {
         coroutine::start(conn.task, serve_connection(handler, &conn, &s.finished));
     }
 
-    aio::EventConsumer listen_uring_start(
+    void start_accepting(UringListenerState& s, os::Handle socket);
+    void start_accepting(SocketListenerState& s, os::Handle socket);
+
+    aio::EventConsumer create_uring_consumer(
         UringListenerState*           in_s,
         const ConnectionHandler auto* in_handler,
         os::Poll&                     poll
@@ -215,8 +217,6 @@ export namespace plexdb::tcp {
             co_return Error::None;
         }};
 
-        assert_true_always(uring::sqe_push_multishot_accept(in_s->ring), "failed to submit io_uring multishot accept SQE");
-        uring::sqe_submit_non_blocking(in_s->ring);
         os::poll_unblock_on(poll, in_s->ring.event_fd);
 
         return aio::EventConsumer{
@@ -317,13 +317,11 @@ export namespace plexdb::tcp {
         };
     }
 
-    aio::EventConsumer listen_socket_start(
+    aio::EventConsumer create_socket_consumer(
         SocketListenerState*          in_s,
         const ConnectionHandler auto* in_handler,
-        os::Poll&                     poll
+        os::Poll&
     ) {
-        os::socket_set_option(in_s->socket, os::SocketOption::NonBlocking, true);
-
         in_s->receive_fn = ReceiveFunctor{[in_s](Connection* conn, DynamicArray<U8>* out) -> coroutine::Task<Error> {
             assert_true(!conn->closed, "receive on closed connection");
             assert_true(coroutine::empty(conn->read_waiter.waiter), "connection already has a receive pending");
@@ -402,8 +400,6 @@ export namespace plexdb::tcp {
             }
             co_return Error::None;
         }};
-
-        os::poll_unblock_on(poll, in_s->socket, SocketListenerState::LISTEN_EVENTS);
 
         return aio::EventConsumer{
             .max_events = U64(MAX_CONCURRENT_CONNECTIONS) + 2,

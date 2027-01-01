@@ -55,6 +55,17 @@ namespace plexdb::tcp {
         clear(closed);
     }
 
+    void start_accepting(UringListenerState& s, os::Handle socket) {
+        s.ring.server = socket;
+        assert_true_always(uring::sqe_push_multishot_accept(s.ring), "failed to submit io_uring multishot accept SQE");
+    }
+
+    void start_accepting(SocketListenerState& s, os::Handle socket) {
+        s.socket = socket;
+        os::socket_set_option(socket, os::SocketOption::NonBlocking, true);
+        os::poll_unblock_on(*s.poll, socket, SocketListenerState::LISTEN_EVENTS);
+    }
+
     UringListenerState::~UringListenerState() {
         if (ring) {
             stop_accepting_and_close_all(*this);

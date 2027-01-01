@@ -393,13 +393,13 @@ namespace cql::native {
         for (const AuthCredential& credential : config.credentials) {
             co_await engine::create_superuser_if_missing(database, credential.username, credential.password);
         }
-        co_await pager::wait_idle(*database.pager);
     }
 
     coroutine::Task<void> handle_connection(
         engine::Database& database, prepared::PreparedCache& cache, const ServerConfig& config,
         SchemaChangeSubscribers& subscribers, RequestTasks& tasks, const tcp::Request& req
     ) {
+        ZoneScopedN("request");
         auto* c          = new (os::allocate_zero(sizeof(ConnectionState))) ConnectionState{};
         c->transport.req = &req;
         if (config.tls != nullptr) {
