@@ -121,7 +121,7 @@ namespace plexdb::pager {
     }
 
     static coroutine::Task<> replay(Storage& storage, Wal& wal) {
-        UniquePtr<U8> buf{os::allocate(storage.page_size)};
+        UniquePtr<U8> buf{os::allocate(storage.page_size), storage.page_size};
         for (auto& pair : wal.wal_index) {
             co_await wal::read_frame(wal, *storage.io, pair.first, pair.second, buf.ptr);
             U64 db_start = storage.page_size * pair.first;
@@ -133,7 +133,7 @@ namespace plexdb::pager {
     static coroutine::Task<> copy_commits(Storage& storage, Wal& from, Wal& to) {
         constexpr U64                COPY_PAGES = 64;
         U64                          page_size  = storage.page_size;
-        UniquePtr<U8>                data{os::allocate(COPY_PAGES * page_size)};
+        UniquePtr<U8>                data{os::allocate(COPY_PAGES * page_size), COPY_PAGES * page_size};
         DynamicArray<wal::PageWrite> writes;
         U64                          copied = 0;
         for (auto& pair : from.wal_index) {

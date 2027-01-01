@@ -241,7 +241,7 @@ namespace cql::test {
         S32 body_len = S32((U32(hdr[5]) << 24) | (U32(hdr[6]) << 16) | (U32(hdr[7]) << 8) | hdr[8]);
 
         DynamicArray<U8> envelope;
-        resize(envelope, 9 + U64(body_len > 0 ? body_len : 0));
+        resize(envelope, 9 + U64(max(body_len, 0)));
         memory_copy(envelope.ptr, hdr, 9);
         if (body_len > 0 && !recv_all(socket, envelope.ptr + 9, U64(body_len))) {
             return Frame{};

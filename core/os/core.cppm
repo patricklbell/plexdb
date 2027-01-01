@@ -29,15 +29,16 @@ export namespace plexdb::os {
     // ========================================================================
     // memory
     // ========================================================================
-    U8*  allocate(U64 bytes);
-    U8*  allocate_zero(U64 bytes);
-    void deallocate(void* ptr);
+    U8* allocate(U64 byte_count);
+    U8* allocate_zero(U64 byte_count);
+    // @precondition `byte_count` matches the allocation
+    void deallocate(void* ptr, U64 byte_count);
 
-    void* memory_copy(void* dst, const void* src, U64 bytes) noexcept;
-    void* memory_move(void* dst, const void* src, U64 bytes) noexcept;
-    void* memory_zero(void* dst, U64 bytes) noexcept;
-    void* memory_set(void* dst, U8 value, U64 bytes) noexcept;
-    S32   memory_compare(const void* a, const void* b, U64 bytes) noexcept;
+    void* memory_copy(void* dst, const void* src, U64 byte_count) noexcept;
+    void* memory_move(void* dst, const void* src, U64 byte_count) noexcept;
+    void* memory_zero(void* dst, U64 byte_count) noexcept;
+    void* memory_set(void* dst, U8 value, U64 byte_count) noexcept;
+    S32   memory_compare(const void* a, const void* b, U64 byte_count) noexcept;
 
     template<class To>
         requires(TriviallyCopyable<To> && TriviallyConstructible<To>)

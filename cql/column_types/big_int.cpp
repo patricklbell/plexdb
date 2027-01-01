@@ -16,7 +16,7 @@ namespace cql::column_types {
     BigInt big_from_varint(const VarInt& v) {
         BigInt out{.negative = v.negative, .limbs = {}};
         U64    n = v.magnitude.length;
-        resize(out.limbs, (n + 3) / 4);
+        resize(out.limbs, ceil_div(n, 4_u64));
         for (U64 i = 0; i < n; i++) {
             U64 shift = i % 4 * 8;
             out.limbs[i / 4] |= U32(v.magnitude.ptr[n - 1 - i]) << shift;

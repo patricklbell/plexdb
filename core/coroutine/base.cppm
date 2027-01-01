@@ -199,6 +199,8 @@ namespace plexdb::coroutine::detail {
     struct TaskPromise : TaskPromiseBase<T> {
         Optional<T> result;
 
+        // @note kept out of its caller, or the captured stack would not name the coroutine
+        PLEXDB_DEBUG_X([[gnu::noinline]])
         Task<T> get_return_object() noexcept;
         void    return_value(T value) {
             result.emplace(move(value));
@@ -207,6 +209,7 @@ namespace plexdb::coroutine::detail {
 
     template<>
     struct TaskPromise<void> : TaskPromiseBase<void> {
+        PLEXDB_DEBUG_X([[gnu::noinline]])
         Task<void> get_return_object() noexcept;
         void       return_void() noexcept {
         }

@@ -15,6 +15,7 @@ import plexdb.dynamic.containers;
 import cql.column_types;
 import cql.engine.storage.io;
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.engine.storage.rows;
 import cql.language.types;
 
@@ -238,21 +239,21 @@ namespace cql::engine {
 
     static Optional<AutoString8> oversized_backfill_entry(
         const schema::Table* tbl, const schema::Index& idx, const DynamicArray<ColumnValue>& values, U64 pk_length,
-        U64 ck_length, U64 max_key_bytes
+        U64 ck_length
     ) {
         U64 length = index_key_length(tbl, idx, values, pk_length, ck_length);
-        if (length <= max_key_bytes) {
+        if (length <= MAX_STORED_KEY_BYTES) {
             return {};
         }
         return fmt(
             "Cannot index value of size %llu for index %s (maximum allowed size=%llu)",
             (unsigned long long)(length - pk_length - ck_length), idx.name.c_str,
-            (unsigned long long)(max(max_key_bytes, pk_length + ck_length) - pk_length - ck_length)
+            (unsigned long long)(max(MAX_STORED_KEY_BYTES, pk_length + ck_length) - pk_length - ck_length)
         );
     }
 
     coroutine::Task<Optional<AutoString8>> backfill_index(
-        pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx, U64 max_key_bytes
+        pager::WriteHandle tx, schema::Table* tbl, schema::Index& idx
     ) {
         const type::Type& col_type    = tbl->cols[idx.col_idx].type;
         bool              whole_value = schema::indexes_whole_value(col_type, idx.kind);
@@ -264,15 +265,10 @@ namespace cql::engine {
         auto part_end   = btree::end<schema::PartitionEntry>(partitions);
 
         while (part_it != part_end) {
-            DynamicArray<U8> pk_bytes;
-            {
-                auto pk_key = part_it.key();
-                resize(pk_bytes, U64(pk_key.length));
-                os::memory_copy(pk_bytes.ptr, pk_key.ptr, pk_key.length);
-            }
-            auto pk_view = TArrayView<const U8, U16>(pk_bytes.ptr, static_cast<U16>(pk_bytes.length));
+            DynamicArray<U8> pk_bytes = partition_tree::key_of(part_it);
+            auto             pk_view  = TArrayView<const U8, U16>(pk_bytes.ptr, static_cast<U16>(pk_bytes.length));
 
-            schema::PartitionEntry entry = *part_it;
+            schema::PartitionEntry entry = partition_tree::entry_of(part_it);
 
             // @note a static column is indexed once per partition, under an empty clustering key
             bool per_row = schema::has_clustering_keys(*tbl) && !tbl->cols[ci].is_static;
@@ -295,7 +291,7 @@ namespace cql::engine {
                     co_await read_row_into(tx, tbl, *ck_it, entry.static_page, cv, present, nullptr, nullptr, ck_bytes);
 
                     if (ci < cv.length && present[ci] && indexable(cv[ci])) {
-                        if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, ck_bytes.length, max_key_bytes)) {
+                        if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, ck_bytes.length)) {
                             co_return error;
                         }
                         schema::IndexEntry entry_value = {entry.static_page, *ck_it};
@@ -325,7 +321,7 @@ namespace cql::engine {
                 co_await read_row_into(tx, tbl, row_page, entry.static_page, cv, present);
 
                 if (ci < cv.length && present[ci] && indexable(cv[ci])) {
-                    if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, 0, max_key_bytes)) {
+                    if (Optional<AutoString8> error = oversized_backfill_entry(tbl, idx, cv, pk_view.length, 0)) {
                         co_return error;
                     }
                     schema::IndexEntry entry_value = {entry.static_page, row_page};

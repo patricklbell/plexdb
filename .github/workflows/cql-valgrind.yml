@@ -21,10 +21,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: |
-          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -f || true
-          sudo apt-get update
-          sudo apt-get install -y ninja-build liburing-dev libsodium-dev clang-19 clang-tools-19 valgrind
+        uses: ./.github/actions/setup
+        with:
+          packages: valgrind
 
       - name: Configure
         # Debug (not Release): valgrind needs unoptimised frames for readable stacks

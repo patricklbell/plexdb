@@ -1,5 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 #include <algorithm>
+#include <deque>
 #include <map>
 #include <vector>
 
@@ -9,6 +12,11 @@ import plexdb.base;
 import plexdb.os;
 import plexdb.arena;
 import plexdb.btree;
+import plexdb.btree.algorithm;
+import plexdb.btree.constraint;
+import plexdb.btree.node;
+import plexdb.btree.slots;
+import plexdb.btree.types;
 import plexdb.pager;
 import plexdb.test.pager_helpers;
 
@@ -125,9 +133,9 @@ PAGER_TEST_CASE("btree stress", "[plexdb.btree.stress]") {
         U32 node_sizes[] = {160, 200, 256, 320};
         for (U32 node_size : node_sizes) {
             CAPTURE(node_size);
-            BTreeInMemory<VarlenKeyPolicy<>, VarlenValuePolicy<>> t(VarlenKeyPolicy<>{}, VarlenValuePolicy<>{}, node_size);
-            std::map<std::vector<U8>, std::vector<U8>>            oracle;
-            Rng                                                   rng{0xbf58476d1ce4e5b9ull ^ node_size};
+            BTreeInMemory<VarlenKeyPolicy<>, VarlenValuePolicy> t(VarlenKeyPolicy<>{}, VarlenValuePolicy{}, node_size);
+            std::map<std::vector<U8>, std::vector<U8>>          oracle;
+            Rng                                                 rng{0xbf58476d1ce4e5b9ull ^ node_size};
 
             auto random_bytes = [&](U64 max_len) {
                 std::vector<U8> bytes(1 + rng.below(max_len));
@@ -236,5 +244,233 @@ PAGER_TEST_CASE("btree stress", "[plexdb.btree.stress]") {
             co_await pager::commit(move(tx));
             co_await close_test_pager(pager);
         }
+    }
+}
+
+// ============================================================================
+// entries of any size
+// ============================================================================
+namespace {
+    using Bytes = std::vector<U8>;
+
+    TArrayView<const U8, U16> view(const Bytes& bytes) {
+        return {const_cast<U8*>(bytes.data()), static_cast<U16>(bytes.size())};
+    }
+
+    Bytes bytes_of(TArrayView<const U8, U16> view) {
+        return Bytes(view.ptr, view.ptr + view.length);
+    }
+    Bytes bytes_of(U64 key) {
+        return Bytes(reinterpret_cast<U8*>(&key), reinterpret_cast<U8*>(&key) + sizeof(key));
+    }
+
+    // Checks the order of every key against the separators around it, the links between siblings
+    // and the fill of the nodes, and returns the count of entries.
+    template<BTree BT>
+    coroutine::Task<U64> checked_size(BT& t) {
+        using Key    = BTreeKeyType<BT>;
+        auto   kp    = key_policy(t);
+        auto   vp    = value_policy(t);
+        U32    ns    = node_size(t);
+        Header h     = *(co_await read_header(t));
+        U64    count = 0;
+
+        struct Subtree {
+            NodeRef      ref;
+            const Bytes* low;
+            const Bytes* high;
+        };
+        std::deque<Bytes>    separators;
+        std::vector<Subtree> level = {
+            {h.root, nullptr, nullptr}
+        };
+        auto key = [&](const Bytes& b) -> Key {
+            return read_key(kp, b.data(), U16(b.size()));
+        };
+        for (U64 depth = 0; depth <= h.depth; depth++) {
+            bool                 is_leaf = depth == h.depth;
+            std::vector<Subtree> below;
+            for (size_t i = 0; i < level.size(); i++) {
+                const Node* node = co_await read_node(t, level[i].ref);
+                CHECK(node->prev == (i > 0 ? level[i - 1].ref : 0));
+                CHECK(node->next == (i + 1 < level.size() ? level[i + 1].ref : 0));
+                REQUIRE((node->key_count > 0 || h.depth == 0));
+
+                const Bytes* low = level[i].low;
+                for (CountType j = 0; j < node->key_count; j++) {
+                    Cell cell;
+                    bool is_overflow = false;
+                    with_page(node, ns, kp, vp, is_leaf, [&](auto page) {
+                        CHECK(used_bytes(page) <= capacity_bytes(page));
+                        cell        = cell_at(page, j);
+                        is_overflow = has_overflow_key(page, cell);
+                    });
+                    Bytes& stored = separators.emplace_back(cell.key_length);
+                    if (is_overflow) {
+                        co_await read_overflow(t, os::memory_cast<NodeRef>(cell.key), stored.data(), cell.key_length);
+                    } else {
+                        os::memory_copy(stored.data(), cell.key, cell.key_length);
+                    }
+                    if (low != nullptr) {
+                        // the first key of a leaf can equal the separator left of it
+                        Ordering o = compare_key(kp, key(*low), key(stored));
+                        REQUIRE((o == Ordering::Less || (is_leaf && j == 0 && o == Ordering::Equal)));
+                    }
+                    if (level[i].high != nullptr) {
+                        REQUIRE(compare_key(kp, key(stored), key(*level[i].high)) == Ordering::Less);
+                    }
+                    if (!is_leaf) {
+                        below.push_back({internal_child(node, ns, kp, vp, j), low, &stored});
+                    }
+                    low = &stored;
+                }
+                if (is_leaf) {
+                    count += node->key_count;
+                } else {
+                    below.push_back({internal_child(node, ns, kp, vp, node->key_count), low, level[i].high});
+                }
+            }
+            level = std::move(below);
+        }
+        co_return count;
+    }
+
+    // compares a tree with a map through random writes, then through every way to read it
+    template<BTree BT>
+    coroutine::Task<void> compare_with_map(BT& t, Rng& rng, auto random_key, auto random_value, auto key_bytes) {
+        using Key   = decltype(random_key());
+        auto as_key = [](const Key& key) -> BTreeKeyType<BT> {
+            if constexpr (SameAs<Key, Bytes>) {
+                return view(key);
+            } else {
+                return key;
+            }
+        };
+
+        std::map<Key, Bytes> oracle;
+        constexpr int        steps = 1500;
+        for (int step = 0; step < steps; step++) {
+            // grows, then shrinks, then grows again
+            bool grow = (step * 3 / steps) % 2 == 0;
+            if (oracle.empty() || rng.below(10) < (grow ? 7u : 2u)) {
+                // overwrites a stored entry now and then
+                Key key = random_key();
+                if (!oracle.empty() && rng.below(4) == 0) {
+                    key = std::next(oracle.begin(), rng.below(oracle.size()))->first;
+                }
+                Bytes value = random_value();
+                co_await insert(t, as_key(key), view(value));
+                oracle[key] = value;
+            } else {
+                auto it = std::next(oracle.begin(), rng.below(oracle.size()));
+                REQUIRE(co_await remove(t, as_key(it->first)));
+                oracle.erase(it);
+            }
+            if (step % 100 == 0) {
+                REQUIRE(co_await checked_size(t) == oracle.size());
+            }
+        }
+        REQUIRE(co_await size(t) == oracle.size());
+        REQUIRE(co_await checked_size(t) == oracle.size());
+
+        for (auto& [key, value] : oracle) {
+            Bytes out(value.size() + 1);
+            U16   length = 0;
+            REQUIRE(co_await find(t, as_key(key), out.data(), U16(out.size()), &length));
+            out.resize(length);
+            REQUIRE(out == value);
+            for (U8& b : value) {
+                b ^= 1;
+            }
+            REQUIRE(co_await update(t, as_key(key), view(value)));
+        }
+
+        auto expected = oracle.begin();
+        for (auto it = co_await begin<U8>(t); it != end<U8>(t); co_await it.advance(), ++expected) {
+            REQUIRE(expected != oracle.end());
+            REQUIRE(bytes_of(it.key()) == key_bytes(expected->first));
+            REQUIRE(bytes_of(it.value()) == expected->second);
+        }
+        REQUIRE(expected == oracle.end());
+        auto reversed = oracle.rbegin();
+        for (auto it = co_await rbegin<U8>(t); it != rend<U8>(t); co_await it.advance(), ++reversed) {
+            REQUIRE(reversed != oracle.rend());
+            REQUIRE(bytes_of(it.key()) == key_bytes(reversed->first));
+        }
+        REQUIRE(reversed == oracle.rend());
+
+        auto check_at = [&](const auto& it, auto expected) {
+            REQUIRE((it == end<U8>(t)) == (expected == oracle.end()));
+            if (expected != oracle.end()) {
+                REQUIRE(bytes_of(it.key()) == key_bytes(expected->first));
+            }
+        };
+        for (int i = 0; i < 200 && !oracle.empty(); i++) {
+            Key  key    = i % 2 == 0 ? random_key() : std::next(oracle.begin(), rng.below(oracle.size()))->first;
+            auto lower  = oracle.lower_bound(key);
+            auto upper  = oracle.upper_bound(key);
+            auto before = [&](auto it) {
+                return it == oracle.begin() ? oracle.end() : std::prev(it);
+            };
+            check_at(co_await find_it<U8, SearchStrategy::RequireEquality>(t, as_key(key)), oracle.find(key));
+            check_at(co_await find_it<U8, SearchStrategy::FirstGreaterEqual>(t, as_key(key)), lower);
+            check_at(co_await find_it<U8, SearchStrategy::FirstGreater>(t, as_key(key)), upper);
+            check_at(co_await find_it<U8, SearchStrategy::LastLess>(t, as_key(key)), before(lower));
+            check_at(co_await find_it<U8, SearchStrategy::LastLessEqual>(t, as_key(key)), before(upper));
+        }
+
+        if (rng.below(2) == 0) {
+            co_await truncate(t);
+            REQUIRE(co_await checked_size(t) == 0);
+        }
+    }
+}
+
+PAGER_TEST_CASE("trees with entries of any size match a map", "[plexdb.btree.stress]") {
+    U64 seed = GENERATE(range(U64(1), U64(16)));
+    U32 node = GENERATE(160, 256, 512, 1024);
+    CAPTURE(seed, node);
+    Rng rng{0x9e3779b97f4a7c15ull * seed + node};
+
+    // mostly short, and otherwise near the longest stored in a node or up to a few pages long
+    auto random_bytes = [&](U16 limit) {
+        U64 length = 1 + rng.below(8);
+        if (rng.below(6) == 0) {
+            length = max(U64(limit), 4_u64) - 3 + rng.below(6);
+        } else if (rng.below(12) == 0) {
+            length = 1 + rng.below(3 * node);
+        }
+        // few distinct leading bytes, so that keys share long prefixes
+        Bytes bytes(length, U8(rng.below(3)));
+        for (size_t i = length > 4 ? length - 4 : 0; i < length; i++) {
+            bytes[i] = U8(rng.next() >> 32);
+        }
+        return bytes;
+    };
+    auto same_bytes = [](const Bytes& key) {
+        return key;
+    };
+    auto fixed_bytes = [](U64 key) {
+        return bytes_of(key);
+    };
+
+    SECTION("varlen keys, varlen values") {
+        BTreeInMemory t(VarlenKeyPolicy<>{}, VarlenValuePolicy{}, node);
+        CellLimits    limits = cell_limits(node, t.kp, t.vp);
+        co_await compare_with_map(t, rng, [&] { return random_bytes(limits.key); }, [&] { return random_bytes(limits.value); }, same_bytes);
+    }
+    SECTION("varlen keys, fixed values") {
+        BTreeInMemory t(VarlenKeyPolicy<>{}, FixedValuePolicy<8>{}, node);
+        CellLimits    limits = cell_limits(node, t.kp, t.vp);
+        co_await compare_with_map(t, rng, [&] { return random_bytes(limits.key); }, [&] { return bytes_of(rng.next()); }, same_bytes);
+    }
+    SECTION("fixed keys, varlen values") {
+        BTreeInMemory t(FixedKeyPolicy<U64>{}, VarlenValuePolicy{}, node);
+        CellLimits    limits = cell_limits(node, t.kp, t.vp);
+        co_await compare_with_map(t, rng, [&] { return rng.below(2000); }, [&] { return random_bytes(limits.value); }, fixed_bytes);
+    }
+    SECTION("fixed keys, fixed values") {
+        BTreeInMemory t(FixedKeyPolicy<U64>{}, FixedValuePolicy<8>{}, node);
+        co_await compare_with_map(t, rng, [&] { return rng.below(2000); }, [&] { return bytes_of(rng.next()); }, fixed_bytes);
     }
 }

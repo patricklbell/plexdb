@@ -17,6 +17,7 @@ import cql.engine.storage.io;
 import cql.language.codec;
 import cql.engine.storage.clustering_compare;
 import cql.engine.storage.key;
+import cql.engine.storage.partition_tree;
 import cql.engine.schema;
 import cql.language.types;
 import cql.language.statements;
@@ -302,7 +303,7 @@ namespace cql {
     }
 
     coroutine::Task<ColumnRange> RowIterator::deref() {
-        auto           partition_entry = *partition_it;
+        auto           partition_entry = engine::partition_tree::entry_of(partition_it);
         ColumnIterator col_it;
         if (schema::has_clustering_keys(*table)) {
             if (static_only_row) {
@@ -406,7 +407,7 @@ namespace cql {
             co_return;
         }
         while (it != stop) {
-            const schema::PartitionEntry entry = *it.partition_it;
+            const schema::PartitionEntry entry = engine::partition_tree::entry_of(it.partition_it);
             it.clustering_btree                = ClusteringBTree{
                 it.tx, entry.data_page, schema::make_clustering_key_policy(*it.table), btree::FixedValuePolicy<sizeof(U64)>{}
             };

@@ -120,7 +120,7 @@ namespace plexdb::aio {
     template<typename OneFn>
     static coroutine::Task<> in_chunks(U64 buf_size, Rng1U64 rng, OneFn one) {
         U64 total = rng.end - rng.start;
-        U64 count = (total + buf_size - 1) / buf_size;
+        U64 count = ceil_div(total, buf_size);
         // @note heap, not scratch: others use the scratch arena while this suspends
         DynamicArray<Chunk> chunks;
         resize(chunks, count);
@@ -156,6 +156,7 @@ namespace plexdb::aio {
             U32                  next_free_buf = 0;
             coroutine::WaitQueue buf_waiters{};
             coroutine::WaitQueue sync_completed[MAX_SYNC_SLOTS]{};
+            bool                 sync_in_use[MAX_SYNC_SLOTS]{};
             U32                  next_sync_slot = 0;
 
             U32 try_acquire_buf() {
@@ -245,8 +246,11 @@ namespace plexdb::aio {
 
         auto sync_fn = FileSyncFunctor{[state](os::Handle file) -> coroutine::Task<> {
             ZoneScopedNC("uring::fsync", 0x4040C0);
-            U32  sync_idx = state->next_sync_slot++ % MAX_SYNC_SLOTS;
-            bool pushed   = uring::sqe_push_file_sync(*state->ring, file, U64(sync_idx));
+            U32 sync_idx = state->next_sync_slot++ % MAX_SYNC_SLOTS;
+            assert_true_always(!state->sync_in_use[sync_idx], "too many syncs in flight");
+            state->sync_in_use[sync_idx] = true;
+
+            bool pushed = uring::sqe_push_file_sync(*state->ring, file, U64(sync_idx));
             assert_true_always(pushed, "failed to submit io_uring file sync SQE");
             co_await coroutine::wait(state->sync_completed[sync_idx]);
         }};
@@ -284,7 +288,8 @@ namespace plexdb::aio {
                             state->release_buf(ev.buffer_idx);
                         } else if constexpr (SameAs<T, uring::FileSyncEvent>) {
                             os::check_io("file sync", ev.result, 0);
-                            coroutine::wake_all(state->sync_completed[U32(ev.token) % MAX_SYNC_SLOTS]);
+                            coroutine::wake_all(state->sync_completed[ev.token]);
+                            state->sync_in_use[ev.token] = false;
                         }
                     });
                 }

@@ -249,10 +249,11 @@ namespace plexdb::blob {
         assert_true(new_header_pages.length == new_header_page_count, "header page view matches calculation");
 
         // @note data_pages and header_pages share a single allocation rooted at data_pages.ptr
-        os::deallocate(blob.data_pages.ptr);
+        os::deallocate(blob.data_pages.ptr, sizeof(U64) * blob.page_capacity);
 
-        blob.data_pages   = new_data_pages;
-        blob.header_pages = new_header_pages;
+        blob.data_pages    = new_data_pages;
+        blob.header_pages  = new_header_pages;
+        blob.page_capacity = new_total_page_count;
     }
 
     template U64                                   size(const BlobStaticPaged<pager::ReadHandle>&);

@@ -51,9 +51,8 @@ namespace plexdb::os {
         }
 
         ctx_ptr    = reinterpret_cast<void*>(raw_ctx);
-        slots_ptr  = ::operator new(sizeof(iocb) * max_ops);
-        in_use_ptr = new bool[max_ops]();
-        ::memset(slots_ptr, 0, sizeof(iocb) * max_ops);
+        slots_ptr  = allocate_zero(sizeof(iocb) * max_ops);
+        in_use_ptr = reinterpret_cast<bool*>(allocate_zero(sizeof(bool) * max_ops));
     }
 
     AIOContext::~AIOContext() {
@@ -62,11 +61,11 @@ namespace plexdb::os {
             ctx_ptr = nullptr;
         }
         if (slots_ptr) {
-            ::operator delete(slots_ptr);
+            deallocate(slots_ptr, sizeof(iocb) * max_ops);
             slots_ptr = nullptr;
         }
         if (in_use_ptr) {
-            delete[] in_use_ptr;
+            deallocate(in_use_ptr, sizeof(bool) * max_ops);
             in_use_ptr = nullptr;
         }
     }
