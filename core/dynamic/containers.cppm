@@ -896,7 +896,6 @@ export namespace plexdb {
         U64 byte_count = 0;
 
         UniquePtr() = default;
-        // @precondition `ptr` was allocated with `byte_count`
         explicit UniquePtr(T* ptr, U64 byte_count)
             : ptr(ptr)
             , byte_count(byte_count) {

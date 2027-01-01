@@ -252,7 +252,7 @@ export namespace plexdb {
             return m;
         }();
 
-        // @note a function since DTs may be incomplete when the class is instantiated
+        // @note a function as DTs may still be incomplete here
         static constexpr size_t dynamic_allocation_size() noexcept {
             size_t m = 1;
             ((m = sizeof(DTs) > m ? sizeof(DTs) : m), ...);
