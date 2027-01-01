@@ -6,6 +6,7 @@
 import plexdb.base;
 import plexdb.coroutine;
 import plexdb.os;
+import plexdb.os.uring;
 import plexdb.aio;
 import plexdb.dynamic.containers;
 import plexdb.test.io_backends;
@@ -55,7 +56,7 @@ namespace {
         *took_us = os::monotonic_us() - start;
     }
 
-    constexpr U64 REGION_BYTES = 16 * BACKEND_BUFFER_BYTES;
+    constexpr U64 REGION_BYTES = 64_kb;
 
     // random reads, writes and syncs in its own part of the file; reports the first wrong read
     coroutine::Task<> random_client(aio::FileIOContext& ctx, os::Handle file, U64 region, U64 seed, U8* model, AutoString8* problem) {
@@ -95,15 +96,15 @@ namespace {
     }
 }
 
-TEST_CASE("file reads and writes larger than one buffer are whole", "[plexdb.aio][directed]") {
+TEST_CASE("file reads and writes larger than one operation are whole", "[plexdb.aio][directed]") {
     IoBackend backend = GENERATE(from_range(IO_BACKENDS));
     INFO(name_of(backend));
     bool ran = with_backend(backend, [](IoRunner& runner) {
         TestFile         file{runner};
         DynamicArray<U8> in;
         DynamicArray<U8> out;
-        // more chunks than buffers, with a partial last chunk
-        resize(in, 2 * BACKEND_QUEUE_DEPTH * BACKEND_BUFFER_BYTES + 100);
+        // io_uring splits at 1 MiB: more pieces than its queue holds, with a partial last one
+        resize(in, 2 * BACKEND_QUEUE_DEPTH * 1_mb + 100);
         resize(out, in.length);
         for (U64 i = 0; i < in.length; i++) {
             in[i] = U8(i * 31 + i / 4096);
@@ -114,6 +115,14 @@ TEST_CASE("file reads and writes larger than one buffer are whole", "[plexdb.aio
     if (!ran) {
         SKIP("unavailable");
     }
+}
+
+TEST_CASE("an io_uring file ring runs enough operations at once to keep an SSD busy", "[plexdb.aio][directed]") {
+    if (!uring::get_ring_settings().available) {
+        SKIP("unavailable");
+    }
+    uring::Ring ring{uring::compute_file_queue_depth()};
+    CHECK(ring.queue_depth >= 128);
 }
 
 TEST_CASE("more syncs than the queue holds all complete", "[plexdb.aio][directed]") {

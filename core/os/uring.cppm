@@ -13,8 +13,6 @@ export namespace plexdb::uring {
     struct RingSettings {
         bool available;
         U32  available_queue_depth;
-        U64  available_buffer_bytes;
-        U32  available_buffer_count;
         U32  available_ring_count;
     };
 
@@ -28,31 +26,24 @@ export namespace plexdb::uring {
     // - IORING_OP_SEND: send operation support
     // - IORING_OP_CLOSE: close operation support
     // - Multishot accept and provided buffer rings (kernel 5.19+)
-    //
-    // Registered: buffers are pinned and registered for *_fixed file I/O; the
-    //   caller picks a buffer per request.
-    // Provided: buffers form a provided buffer ring the kernel picks from only
-    //   once data arrives (sqe_push_recv), so idle receives hold no buffer.
-    //   Not pinned, so not charged against the mlock budget.
-    enum class RingBuffers : U8 {
-        Registered,
-        Provided,
-    };
-
     struct Ring {
-        os::Handle  server        = os::zero_handle();
-        os::Handle  event_fd      = os::zero_handle(); // readable when CQEs are available (for epoll integration)
-        void*       ring_vptr     = nullptr;
-        U8*         buffers       = nullptr;
-        void*       iovecs_vptr   = nullptr;
-        void*       buf_ring_vptr = nullptr;
-        U64         buffer_size   = 0;
-        U32         buffer_count  = 0;
-        RingBuffers buffer_kind   = RingBuffers::Registered;
+        os::Handle server      = os::zero_handle();
+        os::Handle event_fd    = os::zero_handle(); // readable when CQEs are available (for epoll integration)
+        void*      ring_vptr   = nullptr;
+        U32        queue_depth = 0;
+
+        // receive buffers: the kernel picks one only once data arrives (sqe_push_recv), so idle
+        // receives hold none
+        U8*   buffers       = nullptr;
+        void* buf_ring_vptr = nullptr;
+        U64   buffer_size   = 0;
+        U32   buffer_count  = 0;
 
         Ring() = default;
-        // @note Provided requires a power of two buffer_count
-        Ring(os::Handle server, U32 queue_depth, U64 buffer_size, U32 buffer_count, RingBuffers kind = RingBuffers::Registered);
+        // without receive buffers
+        explicit Ring(U32 queue_depth);
+        // @note buffer_count must be a power of two
+        Ring(os::Handle server, U32 queue_depth, U64 buffer_size, U32 buffer_count);
         ~Ring();
 
         Ring(const Ring&)            = delete;
@@ -109,12 +100,10 @@ export namespace plexdb::uring {
 
     struct FileReadEvent {
         os::FileResult result;
-        U32            buffer_idx;
         U64            token;
     };
     struct FileWriteEvent {
         os::FileResult result;
-        U32            buffer_idx;
         U64            token;
     };
     struct FileSyncEvent {
@@ -156,8 +145,9 @@ export namespace plexdb::uring {
     // @note `data` must stay valid until the SendEvent; may complete partially
     bool sqe_push_send(Ring& ring, os::Handle client, const U8* data, U32 byte_count, U64 token);
 
-    bool sqe_push_file_read(Ring& ring, os::Handle file, U32 buffer_idx, U64 file_offset, U32 count, U64 token);
-    bool sqe_push_file_write(Ring& ring, os::Handle file, U32 buffer_idx, U64 file_offset, U32 count, U64 token);
+    // @note `dst` and `src` must stay valid until the event
+    bool sqe_push_file_read(Ring& ring, os::Handle file, void* dst, U64 file_offset, U32 count, U64 token);
+    bool sqe_push_file_write(Ring& ring, os::Handle file, const void* src, U64 file_offset, U32 count, U64 token);
     bool sqe_push_file_sync(Ring& ring, os::Handle file, U64 token);
 
     // completes as a DelayEvent
@@ -190,14 +180,9 @@ export namespace plexdb::uring {
         U32 buffer_count;
     };
 
-    struct FileIOBudget {
-        U32 queue_depth;
-        U64 buffer_size;
-        U32 buffer_count;
-    };
-
     NetworkIOBudget compute_network_io_budget(IOBudgetOverride ring_override = {});
-    FileIOBudget    compute_file_io_budget(U64 page_size, IOBudgetOverride ring_override = {});
+    // operations in flight, 0 if io_uring is not available
+    U32 compute_file_queue_depth(Optional<U32> queue_depth_override = {});
 
     // ========================================================================
     // stats

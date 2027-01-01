@@ -103,18 +103,18 @@ namespace plexdb::aio {
         U64     offset; // of rng.start within the whole range
     };
 
-    // runs `one` on pieces of `rng` of at most `buf_size` bytes, concurrently
+    // runs `one` on pieces of `rng` of at most `chunk_size` bytes, concurrently
     template<typename OneFn>
-    static coroutine::Task<> in_chunks(U64 buf_size, Rng1U64 rng, OneFn one) {
+    static coroutine::Task<> in_chunks(U64 chunk_size, Rng1U64 rng, OneFn one) {
         U64 total = rng.end - rng.start;
-        U64 count = ceil_div(total, buf_size);
+        U64 count = ceil_div(total, chunk_size);
         // @note heap, not scratch: others use the scratch arena while this suspends
         DynamicArray<Chunk> chunks;
         resize(chunks, count);
         for (U64 i = 0; i < count; i++) {
-            U64 start = rng.start + i * buf_size;
+            U64 start = rng.start + i * chunk_size;
             chunks[i] = Chunk{
-                .rng    = Rng1U64{.start = start, .end = min(start + buf_size, rng.end)},
+                .rng    = Rng1U64{.start = start, .end = min(start + chunk_size, rng.end)},
                 .offset = start - rng.start
             };
         }
@@ -124,137 +124,107 @@ namespace plexdb::aio {
     FileIOContext create_uring_async_file_io_context(uring::Ring* ring, arena::Arena& arena, EventLoop& loop) {
         assert_true(ring && static_cast<bool>(*ring) && !os::is_zero_handle(ring->event_fd), "invalid ring for async file io context");
 
-        static constexpr U32 MAX_SYNC_SLOTS = 64;
+        static constexpr U64 MAX_OP_BYTE_COUNT = 1_mb; // larger transfers are split
 
-        // @note the completion copies a read out and releases the buffer itself: the woken
-        // coroutine only runs later
         struct PendingOp {
             coroutine::WaitQueue completed;
-            void*                dst;
-            U32                  byte_count;
+            U32                  byte_count = 0;
+            bool                 in_use     = false;
         };
 
+        // @note the kernel uses the caller's memory, which stays valid: a coroutine that waits for
+        // an operation always runs to its end
         struct State {
             uring::Ring*          ring;
-            U64                   buf_size;
-            U32                   buf_count;
-            PendingOp*            ops;        // arena[buf_count]
-            bool*                 buf_in_use; // arena[buf_count]
-            U32                   next_free_buf = 0;
-            coroutine::WaitQueue  buf_waiters{};
-            coroutine::WaitQueue  sync_completed[MAX_SYNC_SLOTS]{};
-            bool                  sync_in_use[MAX_SYNC_SLOTS]{};
-            coroutine::WaitQueue  sync_waiters{};
+            PendingOp*            ops;      // arena[op_count]
+            U32                   op_count; // at most the completion queue holds
+            U32                   next_op = 0;
+            coroutine::WaitQueue  op_waiters{};
             uring::DelayDuration  delay{};
             coroutine::WaitQueue* delayed     = nullptr;
             U64                   delay_token = 0; // latest delay
 
-            U32 try_acquire_buf() {
-                U32 cur = next_free_buf;
-                for (U32 i = 0; i < buf_count; ++i) {
-                    if (!buf_in_use[cur]) {
-                        buf_in_use[cur] = true;
-                        next_free_buf   = (cur + 1) % buf_count;
-                        return cur;
+            U32 try_acquire_op(U32 byte_count) {
+                for (U32 i = 0; i < op_count; i++) {
+                    U32 idx = (next_op + i) % op_count;
+                    if (!ops[idx].in_use) {
+                        ops[idx].in_use     = true;
+                        ops[idx].byte_count = byte_count;
+                        next_op             = (idx + 1) % op_count;
+                        return idx;
                     }
-                    cur = (cur + 1) % buf_count;
                 }
                 return MAX_U32;
             }
 
-            coroutine::Task<U32> acquire_buf() {
-                U32 idx = try_acquire_buf();
-                return idx != MAX_U32 ? coroutine::finished_task(idx) : wait_for_buf();
+            coroutine::Task<U32> acquire_op(U32 byte_count) {
+                U32 idx = try_acquire_op(byte_count);
+                return idx != MAX_U32 ? coroutine::finished_task(idx) : wait_for_op(byte_count);
             }
 
-            coroutine::Task<U32> wait_for_buf() {
+            coroutine::Task<U32> wait_for_op(U32 byte_count) {
                 U32 idx;
-                while ((idx = try_acquire_buf()) == MAX_U32) {
-                    ZoneScopedNC("uring::file_buf_wait", 0xC04040);
-                    co_await coroutine::wait(buf_waiters);
+                while ((idx = try_acquire_op(byte_count)) == MAX_U32) {
+                    ZoneScopedNC("uring::file_op_wait", 0xC04040);
+                    co_await coroutine::wait(op_waiters);
                 }
                 co_return idx;
             }
 
-            void release_buf(U32 idx) {
-                buf_in_use[idx] = false;
-                coroutine::wake_one(buf_waiters);
-            }
-
-            coroutine::Task<U32> acquire_sync_slot() {
-                for (;;) {
-                    for (U32 i = 0; i < MAX_SYNC_SLOTS; i++) {
-                        if (!sync_in_use[i]) {
-                            sync_in_use[i] = true;
-                            co_return i;
-                        }
-                    }
-                    co_await coroutine::wait(sync_waiters);
-                }
-            }
-
-            void release_sync_slot(U32 idx) {
-                sync_in_use[idx] = false;
-                coroutine::wake_one(sync_waiters);
+            void complete(const char* name, U64 idx, os::FileResult result) {
+                os::check_io(name, result, ops[idx].byte_count);
+                ops[idx].in_use = false;
+                coroutine::wake_all(ops[idx].completed);
+                coroutine::wake_one(op_waiters);
             }
         };
 
-        U32 buf_count = ring->buffer_count;
-        U64 buf_size  = ring->buffer_size;
+        U32   op_count = ring->queue_depth;
+        auto* ops      = default_construct_placement_array(arena::push_array_no_zero<PendingOp>(arena, op_count), op_count);
+        auto* state    = new (arena::push_array_no_zero<State>(arena, 1)) State{ring, ops, op_count};
 
-        auto* ops    = default_construct_placement_array(arena::push_array_no_zero<PendingOp>(arena, buf_count), buf_count);
-        auto* in_use = arena::push_array<bool>(arena, buf_count);
-        auto* state  = new (arena::push_array_no_zero<State>(arena, 1)) State{ring, buf_size, buf_count, ops, in_use};
-
-        auto read_one_buffer = [state](os::Handle file, Rng1U64 rng, void* dst) -> coroutine::Task<> {
-            U32 buf_idx                    = co_await state->acquire_buf();
-            state->ops[buf_idx].dst        = dst;
-            state->ops[buf_idx].byte_count = U32(rng.end - rng.start);
-
+        auto read_one = [state](os::Handle file, Rng1U64 rng, void* dst) -> coroutine::Task<> {
             ZoneScopedN("uring::file_read");
-            bool pushed = uring::sqe_push_file_read(*state->ring, file, buf_idx, rng.start, U32(rng.end - rng.start), U64(buf_idx));
+            U32  count  = U32(rng.end - rng.start);
+            U32  op     = co_await state->acquire_op(count);
+            bool pushed = uring::sqe_push_file_read(*state->ring, file, dst, rng.start, count, op);
             assert_true_always(pushed, "failed to submit io_uring file read SQE");
-            co_await coroutine::wait(state->ops[buf_idx].completed);
+            co_await coroutine::wait(state->ops[op].completed);
         };
 
-        auto read_fn = FileReadFunctor{[state, read_one_buffer](os::Handle file, Rng1U64 rng, void* dst) -> coroutine::Task<> {
-            if (rng.end - rng.start <= state->buf_size) {
-                return read_one_buffer(file, rng, dst);
+        auto read_fn = FileReadFunctor{[read_one](os::Handle file, Rng1U64 rng, void* dst) -> coroutine::Task<> {
+            if (rng.end - rng.start <= MAX_OP_BYTE_COUNT) {
+                return read_one(file, rng, dst);
             }
-            return in_chunks(state->buf_size, rng, [file, dst, &read_one_buffer](const Chunk& c) -> coroutine::Task<> {
-                co_await read_one_buffer(file, c.rng, static_cast<U8*>(dst) + c.offset);
+            return in_chunks(MAX_OP_BYTE_COUNT, rng, [file, dst, &read_one](const Chunk& c) -> coroutine::Task<> {
+                co_await read_one(file, c.rng, static_cast<U8*>(dst) + c.offset);
             });
         }};
 
-        auto write_one_buffer = [state](os::Handle file, Rng1U64 rng, const void* src) -> coroutine::Task<> {
-            U32 buf_idx = co_await state->acquire_buf();
-
-            U32 count = U32(rng.end - rng.start);
-            os::memory_copy(state->ring->buffers + U64(buf_idx) * state->buf_size, src, count);
-            state->ops[buf_idx].dst        = nullptr;
-            state->ops[buf_idx].byte_count = count;
-
+        auto write_one = [state](os::Handle file, Rng1U64 rng, const void* src) -> coroutine::Task<> {
             ZoneScopedN("uring::file_write");
-            bool pushed = uring::sqe_push_file_write(*state->ring, file, buf_idx, rng.start, count, U64(buf_idx));
+            U32  count  = U32(rng.end - rng.start);
+            U32  op     = co_await state->acquire_op(count);
+            bool pushed = uring::sqe_push_file_write(*state->ring, file, src, rng.start, count, op);
             assert_true_always(pushed, "failed to submit io_uring file write SQE");
-            co_await coroutine::wait(state->ops[buf_idx].completed);
+            co_await coroutine::wait(state->ops[op].completed);
         };
 
-        auto write_fn = FileWriteFunctor{[state, write_one_buffer](os::Handle file, Rng1U64 rng, const void* src) -> coroutine::Task<> {
-            if (rng.end - rng.start <= state->buf_size) {
-                return write_one_buffer(file, rng, src);
+        auto write_fn = FileWriteFunctor{[write_one](os::Handle file, Rng1U64 rng, const void* src) -> coroutine::Task<> {
+            if (rng.end - rng.start <= MAX_OP_BYTE_COUNT) {
+                return write_one(file, rng, src);
             }
-            return in_chunks(state->buf_size, rng, [file, src, &write_one_buffer](const Chunk& c) -> coroutine::Task<> {
-                co_await write_one_buffer(file, c.rng, static_cast<const U8*>(src) + c.offset);
+            return in_chunks(MAX_OP_BYTE_COUNT, rng, [file, src, &write_one](const Chunk& c) -> coroutine::Task<> {
+                co_await write_one(file, c.rng, static_cast<const U8*>(src) + c.offset);
             });
         }};
 
         auto sync_fn = FileSyncFunctor{[state](os::Handle file) -> coroutine::Task<> {
             ZoneScopedNC("uring::fsync", 0x4040C0);
-            U32  sync_idx = co_await state->acquire_sync_slot();
-            bool pushed   = uring::sqe_push_file_sync(*state->ring, file, U64(sync_idx));
+            U32  op     = co_await state->acquire_op(0);
+            bool pushed = uring::sqe_push_file_sync(*state->ring, file, op);
             assert_true_always(pushed, "failed to submit io_uring file sync SQE");
-            co_await coroutine::wait(state->sync_completed[sync_idx]);
+            co_await coroutine::wait(state->ops[op].completed);
         }};
 
         auto wake_after_fn = WakeAfterFunctor{[state](coroutine::WaitQueue* queue, U64 microseconds) {
@@ -281,21 +251,11 @@ namespace plexdb::aio {
                     visit(cqe, [state](const auto& ev) {
                         using T = RemoveCVRef<decltype(ev)>;
                         if constexpr (SameAs<T, uring::FileReadEvent>) {
-                            auto& op = state->ops[ev.buffer_idx];
-                            os::check_io("file read", ev.result, op.byte_count);
-                            if (op.dst) {
-                                os::memory_copy(op.dst, state->ring->buffers + U64(ev.buffer_idx) * state->buf_size, op.byte_count);
-                            }
-                            coroutine::wake_all(op.completed);
-                            state->release_buf(ev.buffer_idx);
+                            state->complete("file read", ev.token, ev.result);
                         } else if constexpr (SameAs<T, uring::FileWriteEvent>) {
-                            os::check_io("file write", ev.result, state->ops[ev.buffer_idx].byte_count);
-                            coroutine::wake_all(state->ops[ev.buffer_idx].completed);
-                            state->release_buf(ev.buffer_idx);
+                            state->complete("file write", ev.token, ev.result);
                         } else if constexpr (SameAs<T, uring::FileSyncEvent>) {
-                            os::check_io("file sync", ev.result, 0);
-                            coroutine::wake_all(state->sync_completed[ev.token]);
-                            state->release_sync_slot(U32(ev.token));
+                            state->complete("file sync", ev.token, ev.result);
                         } else if constexpr (SameAs<T, uring::DelayEvent>) {
                             // @note a replaced delay still completes
                             if (ev.token == state->delay_token && state->delayed) {

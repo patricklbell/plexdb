@@ -16,7 +16,7 @@ install -Dm755 %{_sourcedir}/plexdb_keyvalue_server   %{buildroot}%{_bindir}/ple
 install -Dm755 %{_sourcedir}/libplexdb_otel_plugin.so %{buildroot}%{_libdir}/plexdb/plugins/libplexdb_otel_plugin.so
 
 %files
-%caps(cap_ipc_lock=ep) %attr(0755,root,root) %{_bindir}/plexdb_cql_server
+%attr(0755,root,root) %{_bindir}/plexdb_cql_server
 %attr(0755,root,root) %{_bindir}/plexdb_keyvalue_server
 %{_libdir}/plexdb/plugins/libplexdb_otel_plugin.so
 

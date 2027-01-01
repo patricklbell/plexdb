@@ -4,7 +4,6 @@ module;
 #if PLEXDB_OS_LINUX
 #include <unistd.h>
 #include <sys/utsname.h>
-#include <sys/resource.h>
 #include <sys/statvfs.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -13,7 +12,6 @@ module;
 #include <dirent.h>
 #include <linux/aio_abi.h>
 #include <linux/io_uring.h>
-#include <linux/capability.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -222,34 +220,6 @@ namespace plexdb::os {
             return read_meminfo_field("MemTotal");
         }
 
-        bool has_ipc_lock_capability() {
-            __user_cap_header_struct header{.version = _LINUX_CAPABILITY_VERSION_3, .pid = 0};
-            __user_cap_data_struct   data[_LINUX_CAPABILITY_U32S_3]{};
-            if (syscall(SYS_capget, &header, data) != 0) {
-                return false;
-            }
-            return (data[CAP_TO_INDEX(CAP_IPC_LOCK)].effective & CAP_TO_MASK(CAP_IPC_LOCK)) != 0;
-        }
-
-        // raises the soft limit to the hard one, which needs no privilege
-        // @note io_uring does not charge registered buffers to RLIMIT_MEMLOCK under CAP_IPC_LOCK
-        U64 get_mlock_limit() {
-            if (has_ipc_lock_capability()) {
-                return MAX_U64;
-            }
-            struct rlimit rl;
-            if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0) {
-                return 0;
-            }
-            if (rl.rlim_cur != rl.rlim_max) {
-                struct rlimit raised{.rlim_cur = rl.rlim_max, .rlim_max = rl.rlim_max};
-                if (setrlimit(RLIMIT_MEMLOCK, &raised) == 0) {
-                    rl = raised;
-                }
-            }
-            return (rl.rlim_cur == RLIM_INFINITY) ? MAX_U64 : static_cast<U64>(rl.rlim_cur);
-        }
-
         U32 get_vma_limit() {
             FILE* f = fopen("/proc/sys/vm/max_map_count", "r");
             if (!f) {
@@ -261,37 +231,6 @@ namespace plexdb::os {
             return MAX_U32;
         }
 
-        U32 get_disk_queue_depth() {
-            constexpr U32 DEFAULT_QUEUE_DEPTH    = 32;
-            constexpr U32 ROTATIONAL_QUEUE_DEPTH = 8;
-
-            DIR* sys_block = opendir("/sys/block");
-            if (sys_block) {
-                struct dirent* entry;
-                while ((entry = readdir(sys_block)) != nullptr) {
-                    if (entry->d_name[0] == '.') {
-                        continue;
-                    }
-
-                    if (strncmp(entry->d_name, "loop", 4) == 0) {
-                        continue;
-                    }
-                    if (strncmp(entry->d_name, "nvme", 4) == 0) {
-                        continue;
-                    }
-
-                    auto rotational_path = fmt("/sys/block/%s/queue/rotational", entry->d_name);
-                    if (read_sysfs_u64(rotational_path, 1) == 1) {
-                        closedir(sys_block);
-                        return ROTATIONAL_QUEUE_DEPTH;
-                    }
-                }
-                closedir(sys_block);
-            }
-
-            return DEFAULT_QUEUE_DEPTH;
-        }
-
         void probe_io_uring(IoUringFeatures* f) {
             f->supported          = 0;
             f->max_sq_entries     = 0;
@@ -300,14 +239,15 @@ namespace plexdb::os {
             f->iopoll             = 0;
             f->registered_buffers = 0;
             f->registered_files   = 0;
-            f->max_iovecs         = 0;
 
             if (!kernel_at_least(5, 1)) {
                 return;
             }
 
             struct io_uring_params params = {};
-            int                    fd     = static_cast<int>(syscall(__NR_io_uring_setup, 32, &params));
+            // @note the kernel reports the size it was asked for, so this is the most a ring may use
+            constexpr U32 PROBED_ENTRIES = 1024;
+            int           fd             = static_cast<int>(syscall(__NR_io_uring_setup, PROBED_ENTRIES, &params));
             if (fd < 0) {
                 return;
             }
@@ -315,9 +255,6 @@ namespace plexdb::os {
             f->supported      = 1;
             f->max_sq_entries = params.sq_entries;
             f->max_cq_entries = params.cq_entries;
-
-            long max_iovecs = sysconf(_SC_IOV_MAX);
-            f->max_iovecs   = (max_iovecs > 0) ? static_cast<U32>(max_iovecs) : 0;
 
             if (params.features & IORING_FEAT_SQPOLL_NONFIXED) {
                 f->sqpoll = 1;
@@ -399,9 +336,7 @@ namespace plexdb::os {
             g_system_info.allocation_granularity   = g_system_info.page_size;
             g_system_info.total_memory             = get_total_memory();
             g_system_info.cache_line_size          = get_cache_line_size();
-            g_system_info.mlock_limit              = get_mlock_limit();
             g_system_info.vma_limit                = get_vma_limit();
-            g_system_info.disk_queue_depth         = get_disk_queue_depth();
 
             // process info
             g_process_info.pid                 = static_cast<U32>(getpid());

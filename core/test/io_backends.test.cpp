@@ -51,7 +51,7 @@ bool with_backend(IoBackend backend, AutoFunctor<void(IoRunner&)> body) {
             if (!uring::get_ring_settings().available) {
                 return false;
             }
-            uring::Ring ring{os::zero_handle(), BACKEND_QUEUE_DEPTH, BACKEND_BUFFER_BYTES, BACKEND_QUEUE_DEPTH};
+            uring::Ring ring{BACKEND_QUEUE_DEPTH};
             if (!ring || os::is_zero_handle(ring.event_fd)) {
                 return false;
             }
