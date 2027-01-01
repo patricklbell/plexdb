@@ -40,6 +40,7 @@ target_compile_definitions(plexdb_core
     PRIVATE
         CORE_ENABLE_IO_URING=$<IF:$<BOOL:${PLEXDB_CORE_ENABLE_IO_URING}>,1,0>
         CORE_ENABLE_TCMALLOC=$<IF:$<BOOL:${PLEXDB_ENABLE_TCMALLOC}>,1,0>
+        CORE_ENABLE_SHIMS=$<IF:$<BOOL:${PLEXDB_ENABLE_TESTS}>,1,0>
 )
 
 target_include_directories(plexdb_core
@@ -193,6 +194,16 @@ if(PLEXDB_ENABLE_TESTS)
     )
     FetchContent_MakeAvailable(Catch2)
   endif()
+
+  target_sources(plexdb_core
+      PUBLIC
+          FILE_SET CXX_MODULES TYPE CXX_MODULES
+          BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+          FILES
+              os/shims.cppm
+      PRIVATE
+          os/shims.cpp
+  )
 
   add_executable(core_tests)
 

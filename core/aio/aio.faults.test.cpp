@@ -91,7 +91,7 @@ namespace {
             }
             case Fault::ResizeRefused: {
                 os::File file{os::file_open(path, os::READ)};
-                aio::file_resize(ctx, file, BYTES);
+                os::file_resize_zero(file, BYTES);
                 break;
             }
         }
@@ -143,7 +143,7 @@ namespace {
                     coroutine::run(aio::file_sync(storage.ctx, file));
                     break;
                 case Fault::ResizeRefused:
-                    aio::file_resize(storage.ctx, file, BYTES);
+                    os::file_resize_zero(file, BYTES);
                     break;
             }
         } catch (const AssertFailed& failed) {

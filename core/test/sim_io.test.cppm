@@ -5,6 +5,7 @@ export module plexdb.test.sim_io;
 
 import plexdb.base;
 import plexdb.os;
+import plexdb.os.shims;
 import plexdb.aio;
 import plexdb.coroutine;
 import plexdb.dynamic.containers;
@@ -65,6 +66,13 @@ export {
         bool                    forgets = false; // drops history when idle
     };
 
+    // makes this thread's clock and file metadata those of `io`
+    struct SimShims {
+        os::Shims shims;
+
+        explicit SimShims(SimIo* io);
+    };
+
     // @note `io` and its disk must outlive the context
     aio::FileIOContext sim_io_context(SimIo * io);
 
@@ -73,6 +81,7 @@ export {
         SimDisk            disk;
         SimIo              io{.disk = &disk};
         aio::FileIOContext ctx = sim_io_context(&io);
+        SimShims           shims{&io};
 
         SimStorage()                             = default;
         SimStorage(const SimStorage&)            = delete;

@@ -67,8 +67,8 @@ namespace plexdb::wal {
         return x.hash();
     }
 
-    static U64 next_salt(aio::FileIOContext& ctx, U64 salt) {
-        U64 seed = static_cast<U64>(ctx.now_us());
+    static U64 next_salt(U64 salt) {
+        U64 seed = static_cast<U64>(os::monotonic_us());
         U64 next = XXHash64::hash(&salt, sizeof(salt), seed);
         return next + U64(next == salt);
     }
@@ -178,7 +178,7 @@ namespace plexdb::wal {
         assert_true(!os::is_zero_handle(wal.file), "wal::create requires valid file handle");
         assert_true(page_size >= sizeof(Header) && page_size >= sizeof(RecordHeader), "wal: page size too small for a header block");
 
-        aio::file_resize(ctx, wal.file, 0);
+        os::file_resize_zero(wal.file, 0);
 
         wal.header = Header{
             .magic       = MAGIC,
@@ -186,7 +186,7 @@ namespace plexdb::wal {
             .reserved    = {},
             .page_size   = page_size,
             .database_id = database_id,
-            .salt        = next_salt(ctx, wal.file.u64[0]),
+            .salt        = next_salt(wal.file.u64[0]),
             .generation  = generation,
             .checksum    = 0,
         };
@@ -201,7 +201,7 @@ namespace plexdb::wal {
     coroutine::Task<LoadResult> load(Wal& wal, aio::FileIOContext& ctx, U64 expected_page_size) {
         assert_true(!os::is_zero_handle(wal.file), "wal::load requires valid file handle");
         U64 page_size  = expected_page_size;
-        U64 file_bytes = aio::file_size(ctx, wal.file);
+        U64 file_bytes = os::file_get_stats(wal.file).byte_count;
         if (file_bytes == 0) {
             co_return LoadResult::Empty;
         }
@@ -382,7 +382,7 @@ namespace plexdb::wal {
         assert_true(!os::is_zero_handle(wal.file), "wal::reset requires valid file handle");
         assert_true(generation > wal.header.generation, "wal::reset: generations only increase");
         U64 used_blocks       = wal.end_block;
-        wal.header.salt       = next_salt(ctx, wal.header.salt);
+        wal.header.salt       = next_salt(wal.header.salt);
         wal.header.generation = generation;
         wal.header.checksum   = header_checksum(wal.header);
         co_await write_header_slot(wal, ctx, wal.header_slot ^ 1);
@@ -396,7 +396,7 @@ namespace plexdb::wal {
         }
         if (4 * used_blocks < wal.capacity_blocks && target < wal.capacity_blocks) {
             ZoneScopedN("wal::shrink");
-            aio::file_resize(ctx, wal.file, target * wal.header.page_size);
+            os::file_resize_zero(wal.file, target * wal.header.page_size);
             co_await aio::file_sync(ctx, wal.file);
             wal.capacity_blocks = target;
         }

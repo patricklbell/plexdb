@@ -6,9 +6,18 @@ module;
 
 module plexdb.os.time;
 
+#if CORE_ENABLE_SHIMS
+import plexdb.os.shims;
+#endif
+
 namespace plexdb::os {
 #if PLEXDB_OS_LINUX
     S64 monotonic_us() {
+#if CORE_ENABLE_SHIMS
+        if (Shims* shims = current_shims()) {
+            return shims->monotonic_us();
+        }
+#endif
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         return S64(ts.tv_sec) * 1000000 + S64(ts.tv_nsec) / 1000;

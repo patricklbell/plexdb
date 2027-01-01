@@ -131,41 +131,45 @@ static coroutine::Task<S64> run_op(SimIo* io, SimOp op, void* out, const void* i
     co_return result;
 }
 
+static U64 size_of(const SimIo& io, os::Handle file) {
+    assert_true_always(file_of(file) < io.disk->files.length, "no such simulated file");
+    return io.disk->files[file_of(file)].current.length;
+}
+
+SimShims::SimShims(SimIo* io)
+    : shims(
+          [io]() { return io->now_us; },
+          [io](os::Handle f, U64 byte_count) {
+              size_of(*io, f);
+              SimOp op{
+                  .kind = SimOpKind::Resize, .file = file_of(f), .range = {.start = 0, .end = byte_count},
+                          .bytes = {}
+              };
+              return end(*io, SimParked{.op = begin(*io, move(op))});
+          },
+          [io](os::Handle f) { return size_of(*io, f); }
+      ) {
+}
+
 aio::FileIOContext sim_io_context(SimIo* io) {
-    auto size_of = [io](os::Handle f) {
-        assert_true_always(f.u64[0] < io->disk->files.length, "not a simulated file");
-        return io->disk->files[f.u64[0]].current.length;
-    };
     return aio::FileIOContext{
-        aio::FileReadFunctor{[io, size_of](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<S64> {
-            assert_true_always(rng.end <= size_of(f), "read past the end of a simulated file");
-            co_return co_await run_op(io, SimOp{.kind = SimOpKind::Read, .file = f.u64[0], .range = rng, .bytes = {}}, out, nullptr);
+        aio::FileReadFunctor{[io](os::Handle f, Rng1U64 rng, void* out) -> coroutine::Task<S64> {
+            assert_true_always(rng.end <= size_of(*io, f), "read past the end of a simulated file");
+            co_return co_await run_op(io, SimOp{.kind = SimOpKind::Read, .file = file_of(f), .range = rng, .bytes = {}}, out, nullptr);
         }},
-        aio::FileWriteFunctor{[io, size_of](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<S64> {
-            size_of(f);
-            SimOp op{.kind = SimOpKind::Write, .file = f.u64[0], .range = rng, .bytes = {}};
+        aio::FileWriteFunctor{[io](os::Handle f, Rng1U64 rng, const void* in) -> coroutine::Task<S64> {
+            size_of(*io, f);
+            SimOp op{.kind = SimOpKind::Write, .file = file_of(f), .range = rng, .bytes = {}};
             resize(op.bytes, rng.end - rng.start);
             os::memory_copy(op.bytes.ptr, in, op.bytes.length);
             co_return co_await run_op(io, move(op), nullptr, in);
         }},
-        aio::FileSyncFunctor{[io, size_of](os::Handle f) -> coroutine::Task<S64> {
-            size_of(f);
-            co_return co_await run_op(io, SimOp{.kind = SimOpKind::Sync, .file = f.u64[0], .range = {}, .bytes = {}}, nullptr, nullptr);
+        aio::FileSyncFunctor{[io](os::Handle f) -> coroutine::Task<S64> {
+            size_of(*io, f);
+            co_return co_await run_op(io, SimOp{.kind = SimOpKind::Sync, .file = file_of(f), .range = {}, .bytes = {}}, nullptr, nullptr);
         }},
-        aio::FileResizeFunctor{[io, size_of](os::Handle f, U64 byte_count) {
-            size_of(f);
-            SimOp op{
-                .kind = SimOpKind::Resize, .file = f.u64[0], .range = {.start = 0, .end = byte_count},
-                        .bytes = {}
-            };
-            return end(*io, SimParked{.op = begin(*io, move(op))});
-        }},
-        aio::FileSizeFunctor{size_of},
         aio::DelayFunctor{[io](U64 microseconds) {
             return sim_delay(io, microseconds);
-        }},
-        aio::ClockFunctor{[io]() {
-            return io->now_us;
         }},
     };
 }
@@ -231,7 +235,7 @@ SimOpFilter sim_ops(SimOpKind kind) {
 
 SimOpFilter sim_ops(SimOpKind kind, os::Handle file) {
     return [kind, file](const SimOp& op) {
-        return op.kind == kind && op.file == file.u64[0];
+        return op.kind == kind && op.file == file_of(file);
     };
 }
 

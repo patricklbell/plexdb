@@ -55,8 +55,11 @@ export {
         U64                    op_count = 0; // next id; never reused
     };
 
-    // handle is the file's index, valid on copies of the disk
+    // handles are valid on copies of the disk
     os::Handle sim_file(SimDisk & disk, const char* name = "file");
+    // of the nth file
+    os::Handle sim_handle(U64 file);
+    U64        file_of(os::Handle handle);
 
     void issue(SimDisk & disk, const SimOp& op);
     void complete(SimDisk & disk, const SimOp& op);

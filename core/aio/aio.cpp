@@ -15,28 +15,11 @@ import plexdb.tagged_union;
 import plexdb.dynamic.containers;
 
 namespace plexdb::aio {
-    static FileResizeFunctor os_file_resize() {
-        return FileResizeFunctor{[](os::Handle file, U64 byte_count) {
-            return os::file_try_resize_zero(file, byte_count);
-        }};
-    }
-
-    static FileSizeFunctor os_file_size() {
-        return FileSizeFunctor{[](os::Handle file) {
-            return os::file_get_stats(file).byte_count;
-        }};
-    }
-
-    FileIOContext::FileIOContext(
-        FileReadFunctor read, FileWriteFunctor write, FileSyncFunctor sync, FileResizeFunctor resize, FileSizeFunctor size, DelayFunctor delay, ClockFunctor now_us
-    )
+    FileIOContext::FileIOContext(FileReadFunctor read, FileWriteFunctor write, FileSyncFunctor sync, DelayFunctor delay)
         : read(plexdb::move(read))
         , write(plexdb::move(write))
         , sync(plexdb::move(sync))
-        , resize(plexdb::move(resize))
-        , size(plexdb::move(size))
-        , delay(plexdb::move(delay))
-        , now_us(plexdb::move(now_us)) {
+        , delay(plexdb::move(delay)) {
     }
 
     coroutine::Task<> file_read(FileIOContext& ctx, os::Handle file, Rng1U64 rng, void* dst) {
@@ -57,14 +40,6 @@ namespace plexdb::aio {
         assert_true(!!ctx.sync, "Invalid io ctx for sync");
         ZoneScopedNC("io::file_sync", 0x4040C0);
         os::check_io("file sync", co_await ctx.sync(file), 0);
-    }
-
-    void file_resize(FileIOContext& ctx, os::Handle file, U64 byte_count) {
-        os::check_io("file resize", ctx.resize(file, byte_count), 0);
-    }
-
-    U64 file_size(FileIOContext& ctx, os::Handle file) {
-        return ctx.size(file);
     }
 
     // an operation in flight, and where its coroutine expects the result
@@ -160,7 +135,7 @@ namespace plexdb::aio {
         };
 
         return {
-            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), os_file_resize(), os_file_size(), DelayFunctor{}, ClockFunctor{&os::monotonic_us}},
+            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), DelayFunctor{}},
             plexdb::move(consumer)
         };
     }
@@ -398,7 +373,7 @@ namespace plexdb::aio {
         };
 
         return {
-            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), os_file_resize(), os_file_size(), plexdb::move(delay_fn), ClockFunctor{&os::monotonic_us}},
+            FileIOContext{plexdb::move(read_fn), plexdb::move(write_fn), plexdb::move(sync_fn), plexdb::move(delay_fn)},
             plexdb::move(consumer)
         };
     }
@@ -414,10 +389,7 @@ namespace plexdb::aio {
             FileSyncFunctor{[](os::Handle f) -> coroutine::Task<S64> {
                 co_return os::file_try_sync(f);
             }},
-            os_file_resize(),
-            os_file_size(),
             DelayFunctor{},
-            ClockFunctor{&os::monotonic_us},
         };
     }
 

@@ -137,7 +137,7 @@ namespace plexdb::pager {
         }
 
         // the db file now holds the extent as of the checkpoint's snapshot
-        aio::file_resize(*storage.io, storage.db, co_await read_extent(storage) * page_size);
+        os::file_resize_zero(storage.db, co_await read_extent(storage) * page_size);
         co_await aio::file_sync(*storage.io, storage.db);
         // later misses read the db file, which now holds every page of the WAL; wait out reads
         // already in flight against it before its frames can be discarded

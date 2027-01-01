@@ -26,6 +26,10 @@ module;
 
 module plexdb.os.core;
 
+#if CORE_ENABLE_SHIMS
+import plexdb.os.shims;
+#endif
+
 import plexdb.base;
 
 namespace plexdb::os {
@@ -197,7 +201,12 @@ namespace plexdb::os {
     S64 file_try_sync(Handle file) {
         return result_of(fdatasync(handle_to_fd(file)));
     }
-    S64 file_try_resize_zero(Handle file, U64 new_byte_count) {
+    static S64 try_resize_zero(Handle file, U64 new_byte_count) {
+#if CORE_ENABLE_SHIMS
+        if (Shims* shims = current_shims()) {
+            return shims->file_resize(file, new_byte_count);
+        }
+#endif
         assert_true(static_cast<U64>((S64)new_byte_count) == new_byte_count, "range overflow");
         return result_of(ftruncate(handle_to_fd(file), off_t{(S64)new_byte_count}));
     }
@@ -237,7 +246,7 @@ namespace plexdb::os {
         check_io("file seek", try_seek(file, offset), S64(offset));
     }
     void file_resize_zero(Handle file, U64 new_byte_count) {
-        check_io("file resize", file_try_resize_zero(file, new_byte_count), 0);
+        check_io("file resize", try_resize_zero(file, new_byte_count), 0);
     }
     bool file_try_disable_cow(Handle file) {
         int fd    = handle_to_fd(file);
@@ -253,6 +262,11 @@ namespace plexdb::os {
         return static_cast<U64>(lseek(fd, 0, SEEK_CUR));
     }
     FileStats file_get_stats(Handle file) {
+#if CORE_ENABLE_SHIMS
+        if (Shims* shims = current_shims()) {
+            return FileStats{.byte_count = shims->file_size(file)};
+        }
+#endif
         int fd = handle_to_fd(file);
 
         struct stat stat;

@@ -40,7 +40,19 @@ static void apply(DynamicArray<U8>& bytes, const SimOp& op) {
 
 os::Handle sim_file(SimDisk& disk, const char* name) {
     push_back(disk.files, SimFile{.name = name, .current = {}, .durable = {}});
-    return os::Handle{.u64 = {disk.files.length - 1}};
+    return sim_handle(disk.files.length - 1);
+}
+
+// @invariant never an open descriptor, so a system call that is not simulated fails
+static constexpr U64 FIRST_HANDLE = 1_u64 << 30;
+
+os::Handle sim_handle(U64 file) {
+    return os::Handle{.u64 = {FIRST_HANDLE + file}};
+}
+
+U64 file_of(os::Handle handle) {
+    assert_true_always(handle.u64[0] >= FIRST_HANDLE, "not a simulated file");
+    return handle.u64[0] - FIRST_HANDLE;
 }
 
 void issue(SimDisk& disk, const SimOp& op) {

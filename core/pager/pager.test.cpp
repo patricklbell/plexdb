@@ -2128,7 +2128,7 @@ TEST_CASE("benchmark: checkpoint serial vs concurrent page writes", "[plexdb.pag
                     U64 db_start = page_size * pair.first;
                     co_await aio::file_write(ctx, pager.storage.db, Rng1U64{.start = db_start, .end = db_start + page_size}, writes[pair.first - 1].data);
                 }
-                aio::file_resize(ctx, pager.storage.db, pager.writer.extent * page_size);
+                os::file_resize_zero(pager.storage.db, pager.writer.extent * page_size);
                 co_await aio::file_sync(ctx, pager.storage.db);
                 co_await wal::reset(pager.storage.wals[pager.storage.active], ctx, pager.storage.wals[pager.storage.active].header.generation + 1);
                 clear(pager.storage.wals[pager.storage.active].wal_index);
@@ -2205,7 +2205,7 @@ PAGER_TEST_CASE("checkpoint writes correct per-page content when completions arr
     sim_release(storage.io);
 
     for (U64 i = 0; i < 3; i++) {
-        const U8* stored_page = storage.disk.files[db.u64[0]].current.ptr + page_size * writes[i].page_idx;
+        const U8* stored_page = storage.disk.files[file_of(db)].current.ptr + page_size * writes[i].page_idx;
         REQUIRE(os::memory_compare(stored_page, writes[i].data, page_size) == 0);
     }
 
@@ -2231,7 +2231,7 @@ namespace {
 
     void require_db_page(const SimDisk& disk, os::Handle db, U64 idx, U8 expected) {
         for (U64 i = 0; i < SEGMENT_TEST_PAGE_SIZE; i++) {
-            REQUIRE(disk.files[db.u64[0]].current[idx * SEGMENT_TEST_PAGE_SIZE + i] == expected);
+            REQUIRE(disk.files[file_of(db)].current[idx * SEGMENT_TEST_PAGE_SIZE + i] == expected);
         }
     }
 }
@@ -2470,7 +2470,7 @@ PAGER_TEST_CASE("during a background checkpoint the active WAL doubles, the cach
     }
     REQUIRE(p.marks.durable == 1 + COMMITS);
     // 30 records of 1 header and 4 data blocks (plus the header frame) cannot fit in 8 blocks
-    U64 active_bytes = storage.ctx.size(p.storage.wals[active].file);
+    U64 active_bytes = os::file_get_stats(p.storage.wals[active].file).byte_count;
     REQUIRE(active_bytes >= 128 * SEGMENT_TEST_PAGE_SIZE);
     REQUIRE(active_bytes == p.storage.wals[active].capacity_blocks * SEGMENT_TEST_PAGE_SIZE);
     // eviction keeps running; only the sealed segment's pages are held for the checkpoint

@@ -64,7 +64,7 @@ namespace plexdb::pager {
 
     // groups writers that would otherwise alternate flushes; waits at most one flush
     static coroutine::Task<> wait_for_returning_writers(CommitQueue& commits, const Config& config, Storage& storage) {
-        S64 since_answer_us = storage.io->now_us() - commits.answered_us;
+        S64 since_answer_us = os::monotonic_us() - commits.answered_us;
         if (!storage.io->delay || since_answer_us >= commits.flush_us) {
             co_return;
         }
@@ -102,7 +102,7 @@ namespace plexdb::pager {
 
             co_await wait_for_returning_writers(commits, pager.config, storage);
 
-            S64         started    = storage.io->now_us();
+            S64         started    = os::monotonic_us();
             CommitBatch batch      = move(commits.open);
             commits.open           = CommitBatch{};
             commits.open_first_seq = pager.marks.visible + 1;
@@ -138,7 +138,7 @@ namespace plexdb::pager {
             assert_true(batch.tx_count > 0, "a flush answers someone");
             commits.answered_before = move(commits.answered);
             commits.answered        = AnsweredWriters{.count = batch.tx_count, .return_us = {}};
-            commits.answered_us     = storage.io->now_us();
+            commits.answered_us     = os::monotonic_us();
             S64 flush_us            = commits.answered_us - started;
             commits.flush_us        = min(commits.last_flush_us, flush_us);
             commits.last_flush_us   = flush_us;
@@ -183,7 +183,7 @@ namespace plexdb::pager {
         commits.open.tx_count++;
         commits.open.max_seq = seq;
         if (commits.answered.return_us.length < commits.answered.count) {
-            push_back(commits.answered.return_us, pager.storage.io->now_us() - commits.answered_us);
+            push_back(commits.answered.return_us, os::monotonic_us() - commits.answered_us);
         }
         coroutine::wake_all(commits.arrivals);
 

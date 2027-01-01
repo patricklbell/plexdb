@@ -67,8 +67,8 @@ namespace {
 
     pager::PagerOptions options_of(const Workload& w) {
         pager::PagerOptions options{
-            .db     = {.u64 = {0}},
-            .wal    = {os::Handle{.u64 = {1}}},
+            .db     = sim_handle(0),
+            .wal    = {sim_handle(1)},
             .config = {
                        .page_size                       = PAGE_SIZE,
                        .checkpoint_interval             = w.checkpoint_every,
@@ -79,7 +79,7 @@ namespace {
                        },
         };
         if (w.two_wals) {
-            push_back(options.wal, os::Handle{.u64 = {2}});
+            push_back(options.wal, sim_handle(2));
         }
         return options;
     }
@@ -263,6 +263,7 @@ namespace {
         life.io.rng     = rng_of(~w.seed);
         life.io.now_us  = S64((depth + 1) * LIFE_US);
         struct Stopped {};
+        SimShims        shims{&life.io};
         ThrowingAsserts throwing;
         try {
             coroutine::run(live(&life, w, &promise), [&life]() {

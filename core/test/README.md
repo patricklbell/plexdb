@@ -4,12 +4,19 @@
 operations on such a disk in simulated time. `io_backends` runs one test on every real backend and
 on the simulator.
 
-The simulator is an `aio::FileIOContext` like the real backends:
+The simulator replaces two things:
 
-- **A new operation** is a new constructor argument of `FileIOContext`, and a new `SimOpKind` is
-  missing from every `switch`. Neither compiles until the simulator handles it.
-- **An error** is the result an operation returns. `aio::file_*` checks it for every backend and stops
-  the process on all of them alike, so no list of errors is needed. `SimIo::results` returns any.
+- **The I/O backend**, which production also chooses at startup. It is an `aio::FileIOContext` like
+  the real ones, and does not compile without every operation.
+- **System calls that never vary in production**: the clock, resizing a file and its size. Callers use
+  `os::` directly. Builds with tests compile a check for `os::Shims` into those functions, other
+  builds do not. `SimStorage` installs them for its thread, `SimShims` does so for a bare `SimIo`.
+
+What keeps it honest:
+
+- **A system call nobody shimmed** fails: simulated handles are never open descriptors.
+- **An error** is the result an operation returns. `os::check_io` stops the process on it whatever
+  returned it, so no list of errors is needed. `SimIo::results` returns any.
 - **What a disk keeps after a failure** is a model no compiler can check against a real one. When
   an assumption in `sim_disk` changes, or `os::file_*` promises something else, change the other.
 

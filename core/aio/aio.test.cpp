@@ -54,9 +54,9 @@ namespace {
             // @note suspends, so that the delay starts
             co_await aio::file_read(ctx, file, Rng1U64{.start = 0, .end = 1}, &byte);
         }
-        S64 start = ctx.now_us();
+        S64 start = os::monotonic_us();
         co_await ctx.delay(long_us);
-        *took_us = ctx.now_us() - start;
+        *took_us = os::monotonic_us() - start;
     }
 
     constexpr U64 REGION_BYTES = 16 * BACKEND_BUFFER_BYTES;
@@ -138,7 +138,7 @@ TEST_CASE("a cancelled delay does not end the next one", "[plexdb.aio][directed]
     bool ran = with_backend(backend, [](IoRunner& runner) {
         REQUIRE(runner.ctx.delay);
         TestFile file{runner};
-        aio::file_resize(runner.ctx, file.handle, 1);
+        os::file_resize_zero(file.handle, 1);
         S64 took_us = 0;
         run_io(runner, cancel_then_delay(runner.ctx, file.handle, 20'000, 60'000, &took_us));
         CHECK(took_us >= 60'000);
@@ -162,7 +162,7 @@ TEST_CASE("concurrent file operations agree with memory", "[plexdb.aio][random]"
             AutoString8      problem;
             resize(model, CLIENTS * REGION_BYTES);
             resize(stored, model.length);
-            aio::file_resize(runner.ctx, file.handle, model.length);
+            os::file_resize_zero(file.handle, model.length);
             run_io(runner, random_clients(runner.ctx, file.handle, CLIENTS, seed, model, &problem));
             REQUIRE(problem == "");
             run_io(runner, aio::file_read(runner.ctx, file.handle, {.start = 0, .end = model.length}, stored.ptr));
