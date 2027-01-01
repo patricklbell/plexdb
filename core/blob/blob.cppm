@@ -16,14 +16,21 @@ import plexdb.pager;
 
 namespace plexdb::blob {
     // `first` is the block at `offset`
+    // @profile a page is logged whole once written, so later blocks that would not change are left
+    // alone. The first is not compared: a small value has no other, and is written to change it
     coroutine::Task<void> update_blocks(Blob auto& blob, coroutine::Task<TArrayView<U8>> first, const U8* in_value, U64 size, U64 offset) {
         TArrayView<U8> block = co_await first;
         os::memory_copy(block.ptr, in_value, min(block.length, size));
         U64 value_offset = block.length;
         while (value_offset < size) {
-            block = co_await rwblock(blob, offset + value_offset);
-            os::memory_copy(block.ptr, in_value + value_offset, min(block.length, size - value_offset));
-            value_offset += block.length;
+            const U8*            bytes  = in_value + value_offset;
+            TArrayView<const U8> stored = co_await rblock(blob, offset + value_offset);
+            U64                  length = min(stored.length, size - value_offset);
+            if (os::memory_compare(stored.ptr, bytes, length) != 0) {
+                block = co_await rwblock(blob, offset + value_offset);
+                os::memory_copy(block.ptr, bytes, length);
+            }
+            value_offset += length;
         }
     }
 
