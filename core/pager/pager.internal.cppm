@@ -64,6 +64,8 @@ namespace plexdb::pager {
     // ========================================================================
     coroutine::Task<U64> allocate_page(WriteState& writer, PageVersions& versions, Storage& storage);
     coroutine::Task<>    free_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx);
+    // after a rollback, blocks the transaction filled may have free pages again
+    void reopen_written_blocks(WriteState& writer, const PageVersions& versions);
 
     // ========================================================================
     // pager.commit.cpp
