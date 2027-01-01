@@ -1,10 +1,12 @@
 # trace_io
 
-Shows where plexdb spends time on file I/O, from [Tracy](https://github.com/wolfpld/tracy) traces.
+Answers questions about a [Tracy](https://github.com/wolfpld/tracy) trace from the command line. It reports times and draws no conclusions.
 
-## Setup
+## Get events.csv
 
-From the repository root, build the server with tracing, and Tracy's tools from the same source so that their versions match:
+From a trace you have: `tracy-csvexport -u -s '|' trace.tracy > events.csv`.
+
+To record one, from the repository root, with Tracy's tools built from the source the server uses:
 
 ```sh
 cmake -S . -B build/tracy -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLEXDB_ENABLE_TRACY_PROFILER=ON
@@ -15,40 +17,25 @@ for tool in capture csvexport; do
 done
 mkdir -p build/tracy/tools && cp build/tracy/capture/tracy-capture build/tracy/csvexport/tracy-csvexport build/tracy/tools
 export TRACY_TOOLS=$PWD/build/tracy/tools
+
+tools/trace_io/capture.sh build/tracy/cql/plexdb_cql_server out/run1 <any load command>
 ```
 
-## Get the CSVs
+The load command finds the server on `$PORT` (19042). `out/run1` must not exist. `DB` places the database elsewhere, `SERVER_ARGS` adds server flags.
 
-Either capture script writes them to `<out_dir>`, which it **wipes first**. Extra arguments go to the server, e.g. `--sync-io`.
-
-| script | load | needs |
-|---|---|---|
-| `capture_phases.sh <build_dir> <out_dir> [requests] [server flags]` | small distinct phases: inserts, selects, pipelined, many connections, scan | |
-| `capture_writes.sh <build_dir> <out_dir> <db_dir> [server flags]` | `cassandra-stress`; also samples the disk | docker image `cassandra-stress-apache`, from `tools/cql/cassandra_stress`; `<db_dir>`, **also wiped**, on the disk to test |
-
-`capture_writes.sh` reads `OPS`, `THREADS`, `STRESS` (`write`, `read`, ...), `DEV` (the block device) and `NOCOW=1` (btrfs without copy on write) from the environment.
-
-From a trace you already have:
-
-```sh
-$TRACY_TOOLS/tracy-csvexport -u -s '|' trace.tracy > events.csv   # every event
-$TRACY_TOOLS/tracy-csvexport -s '|' trace.tracy > zones.csv       # totals per zone
-```
-
-## Read them
+## Ask
 
 ```sh
 cd tools/trace_io
-uv run trace-io bottleneck events.csv   # start here: CPU, file I/O or the clients?
+uv run trace-io zones events.csv                                 # every zone: count, durations, share of time active
+uv run trace-io zones events.csv 'wal::|io::' --during checkpoint  # matching zones, while a checkpoint runs
+uv run trace-io overlap events.csv epoll_wait io::file_          # time in each alone, both and neither
 ```
 
-| command | input | shows |
-|---|---|---|
-| `bottleneck` | `events.csv` | whether the event loop runs, waits for the disk, or waits for clients |
-| `commits` | `events.csv` | where a durable write spends its time |
-| `phases` | `events.csv` | waits in each phase of `capture_phases.sh` |
-| `zones` | `zones.csv` | the zones with the most total time |
-| `disk` | `disk.csv` | what the block device did |
-| `sync-probe` | a directory and its device | cost of a write and sync without plexdb |
+Patterns are regular expressions. `--during`, `--start` and `--end` narrow the window of either command.
 
-`uv run trace-io <command> --help` lists the options. Tests: `uv run python -m unittest discover tests`.
+- `sum` adds up concurrent events, so it can exceed the window; `active` counts time once.
+- Two zones active at once does not mean one waits for the other.
+- Tracing adds time to short zones.
+
+Tests: `uv run python -m unittest discover tests`.
