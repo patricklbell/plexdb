@@ -31,13 +31,13 @@ namespace plexdb::pager {
     }
 
     static coroutine::Task<U64*> rwbitset(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx) {
-        co_return reinterpret_cast<U64*>(co_await writer_page(writer, versions, storage, idx, true));
+        co_return reinterpret_cast<U64*>(co_await write_page(writer, versions, storage, idx));
     }
 
     static coroutine::Task<> set_extent(WriteState& writer, PageVersions& versions, Storage& storage, U64 page_count) {
         writer.extent = page_count;
         Extent extent = make_extent(page_count);
-        os::memory_copy(co_await writer_page(writer, versions, storage, EXTENT_PAGE, true), &extent, sizeof(extent));
+        os::memory_copy(co_await write_page(writer, versions, storage, EXTENT_PAGE), &extent, sizeof(extent));
     }
 
     coroutine::Task<U64> allocate_page(WriteState& writer, PageVersions& versions, Storage& storage) {
@@ -58,7 +58,7 @@ namespace plexdb::pager {
                     if (free_page >= extent) {
                         co_await set_extent(writer, versions, storage, free_page + 1);
                     }
-                    private_page_zeroed(writer, versions, free_page);
+                    write_zeroed_page(writer, versions, free_page);
                     co_return free_page;
                 }
             }
@@ -70,11 +70,11 @@ namespace plexdb::pager {
         U64 free_page   = extent + 1;
         co_await set_extent(writer, versions, storage, extent + 2);
 
-        private_page_zeroed(writer, versions, bitset_page);
+        write_zeroed_page(writer, versions, bitset_page);
         U64* bitset = co_await rwbitset(writer, versions, storage, bitset_page);
         bitset[0] |= 1_u64;
 
-        private_page_zeroed(writer, versions, free_page);
+        write_zeroed_page(writer, versions, free_page);
         co_return free_page;
     }
 
@@ -95,8 +95,8 @@ namespace plexdb::pager {
         bitset[entry_idx] &= ~(1_u64 << bit_idx);
 
         // @invariant a free page is zeroed, in the WAL too, so new_page() always returns zeroes
-        // @note goes through writer_page so the pre-delete version stays cached for older snapshots
-        os::memory_zero(co_await writer_page(writer, versions, storage, idx, true), versions.page_size);
+        // @note goes through write_page so the pre-delete version stays cached for older snapshots
+        os::memory_zero(co_await write_page(writer, versions, storage, idx), versions.page_size);
 
         if (idx != writer.extent - 1) {
             co_return;
@@ -122,7 +122,7 @@ namespace plexdb::pager {
                 break;
             }
             bitset_page -= STRIDE;
-            bitset_r  = reinterpret_cast<const U64*>(co_await writer_page(writer, versions, storage, bitset_page, false));
+            bitset_r  = reinterpret_cast<const U64*>(co_await read_page(writer, versions, storage, bitset_page));
             entry_idx = ENTRIES - 1;
         }
         assert_true(extent < writer.extent, "trimming actually trimmed");
