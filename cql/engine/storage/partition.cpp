@@ -573,6 +573,25 @@ namespace cql::engine {
         co_await reconcile_partition(p, write, false);
     }
 
+    static coroutine::Task<void> preload_rows(pager::ReadHandle tx, const schema::Table* tbl, KeyView pk, KeyView ck) {
+        UniquePtr<U8> overflow;
+        co_await find_row(tx, *tbl, pk, ck, overflow);
+    }
+
+    static coroutine::Task<void> preload_deletions(pager::ReadHandle tx, const schema::Table* tbl, KeyView pk) {
+        UniquePtr<U8> overflow;
+        auto          deletions = schema::deletions_btree(*tbl, tx);
+        co_await partition_tree::find(deletions, *tbl, pk, overflow);
+    }
+
+    coroutine::Task<void> preload_partition(pager::ReadHandle tx, const schema::Table* tbl, KeyView pk, KeyView ck) {
+        if (tbl->deletions_page == 0) {
+            co_await preload_rows(tx, tbl, pk, ck);
+        } else {
+            co_await coroutine::when_all(preload_rows(tx, tbl, pk, ck), preload_deletions(tx, tbl, pk));
+        }
+    }
+
     coroutine::Task<cells::Row> read_live_row(pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, TArrayView<const U8, U16> ck, S64 now_ms) {
         cells::Row    row;
         UniquePtr<U8> overflow;

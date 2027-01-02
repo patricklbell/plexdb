@@ -349,6 +349,31 @@ namespace cql::engine {
         co_return Optional<AutoString8>{};
     }
 
+    static KeyView key_view(const DynamicArray<U8>& key) {
+        return {key.ptr, U16(key.length)};
+    }
+
+    coroutine::Task<void> preload_write(pager::ReadHandle tx, const WritePlan& plan, EvalContext ctx) {
+        ZoneScopedN("engine::preload_write");
+        auto bound = bind_write(plan, ctx, WriteTime{});
+        if (!bound) {
+            co_return;
+        }
+        const BoundWrite& write = *bound;
+        if (type_matches_tag<PartitionWrite>(write.change)) {
+            const PartitionWrite& partition = get<PartitionWrite>(write.change);
+            KeyView               ck        = partition.rows.length > 0 ? key_view(partition.rows[0].ck) : KeyView{};
+            co_await preload_partition(tx, write.table, key_view(partition.pk), ck);
+            co_return;
+        }
+        const RowLocator& locator = get<planner::BoundMutation>(write.change).locator;
+        for (const DynamicArray<U8>& pk : *locator.partitions) {
+            for (const KeyBounds& range : locator.clustering) {
+                co_await preload_partition(tx, write.table, key_view(pk), key_view(range.begin));
+            }
+        }
+    }
+
     coroutine::Task<Optional<Failure>> apply_write(pager::WriteHandle tx, const BoundWrite& write) {
         ZoneScopedN("engine::apply_write");
         Optional<AutoString8> error;
