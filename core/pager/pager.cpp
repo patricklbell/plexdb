@@ -100,7 +100,10 @@ namespace plexdb::pager {
         end_reader(pager.readers, tx.handle.slot);
         tx.handle = {};
         release_retired(pager.versions, pager.readers);
-        evict_if_needed(pager.versions, pager.readers, pager.marks, pager.writer, pager.checkpoint);
+        // @note a writer evicts when it ends, and until then reads cached pages in place
+        if (!pager.writer.lock.held) {
+            evict_if_needed(pager.versions, pager.readers, pager.marks, pager.checkpoint);
+        }
     }
 
     coroutine::Task<WriteTx> begin_write(Pager& pager) {
@@ -167,7 +170,7 @@ namespace plexdb::pager {
         check_writer(tx);
         Pager& pager = *tx.pager;
         assert_true(idx > 0 && idx < pager.writer.extent, "page out of range");
-        return coroutine::map_result(writer_page(pager.writer, pager.versions, pager.storage, idx, false), [](const U8* data) { return data; });
+        return read_page(pager.writer, pager.versions, pager.storage, idx);
     }
 
     // @note once per transaction, which often reads a page several times in a row
@@ -196,7 +199,7 @@ namespace plexdb::pager {
         check_writer(tx);
         Pager& pager = *tx.pager;
         assert_true(idx > 0 && idx < pager.writer.extent, "page out of range");
-        return writer_page(pager.writer, pager.versions, pager.storage, idx, true);
+        return write_page(pager.writer, pager.versions, pager.storage, idx);
     }
 
     coroutine::Task<U64> new_page(WriteHandle tx) {

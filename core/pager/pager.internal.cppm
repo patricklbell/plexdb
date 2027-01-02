@@ -25,7 +25,7 @@ namespace plexdb::pager {
     void trim(PageVersions& versions, CachedPage& page, U64 idx, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint);
     // frees evicted versions no reader can still hold
     void release_retired(PageVersions& versions, const Readers& readers);
-    void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const WriteState& writer, const CheckpointState& checkpoint);
+    void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint);
     // @note node memory is the arena's, released with the pager
     void free_all(PageVersions& versions, WriteState& writer);
     // `idx` with its first version, which the cache takes over
@@ -49,10 +49,11 @@ namespace plexdb::pager {
     // pager.write.cpp
     // ========================================================================
     coroutine::Task<> lock_writer(WriteState& writer, const Watermarks& marks);
-    // the writer's private copy of `idx`; every access in the transaction returns it
-    coroutine::Task<U8*> writer_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx, bool write);
+    // `idx` as the writer sees it; the first access with `write` moves it to a private copy
+    coroutine::Task<const U8*> read_page(const WriteState& writer, PageVersions& versions, Storage& storage, U64 idx);
+    coroutine::Task<U8*>       write_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx);
     // gives `idx` a zeroed, dirty private copy without reading it
-    void private_page_zeroed(WriteState& writer, PageVersions& versions, U64 idx);
+    void write_zeroed_page(WriteState& writer, PageVersions& versions, U64 idx);
     U64  written_page_count(const WriteState& writer);
     // publishes the writer's pages as versions `seq`, adding them to the open batch if given
     void publish(WriteState& writer, PageVersions& versions, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint, U64 seq, CommitQueue* commits);
