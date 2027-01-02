@@ -5,6 +5,24 @@ import plexdb.os;
 
 export namespace plexdb::btree {
     // ========================================================================
+    // key heads
+    // ========================================================================
+    // The leading bits of a key, in an order that agrees with compare_key: a key with a smaller head
+    // is smaller, and equal heads tell nothing. Keys that compare equal have equal heads.
+    // A search key that is a prefix of stored keys knows only the bits in `mask`; the others are 0.
+    struct KeyHead {
+        U64 bits = 0;
+        U64 mask = 0;
+    };
+
+    // the first bytes as a big-endian number, zeroes past the end
+    inline U64 leading_bits(const U8* bytes, U64 length) noexcept {
+        U64 bits = 0;
+        os::memory_copy(&bits, bytes, min(length, U64(sizeof(bits))));
+        return __builtin_bswap64(bits);
+    }
+
+    // ========================================================================
     // default varlen comparator
     // ========================================================================
     struct LexicographicComparator {
@@ -25,6 +43,10 @@ export namespace plexdb::btree {
             }
             return Ordering::Equal;
         }
+
+        KeyHead head(TArrayView<const U8, U16> key) const noexcept {
+            return {.bits = leading_bits(key.ptr, key.length), .mask = MAX_U64};
+        }
     };
 
     // ========================================================================
@@ -38,6 +60,7 @@ export namespace plexdb::btree {
         { stored_key_size(p, a) } -> SameAs<U16>;
         { read_key(p, src, len) } -> SameAs<typename P::key_type>;
         { compare_key(p, a, b) } -> SameAs<Ordering>;
+        { key_head(p, a) } -> SameAs<KeyHead>;
     };
 
     template<typename P>
@@ -70,6 +93,16 @@ export namespace plexdb::btree {
             return a < b ? Ordering::Less : a > b ? Ordering::Greater
                                                   : Ordering::Equal;
         }
+        // a type other than an unsigned integer gives its own with `head_bits`
+        friend KeyHead key_head(FixedKeyPolicy, T k) noexcept {
+            if constexpr (requires { { head_bits(k) } -> SameAs<U64>; }) {
+                return {.bits = head_bits(k), .mask = MAX_U64};
+            } else if constexpr (requires { U64{k}; }) {
+                return {.bits = U64{k}, .mask = MAX_U64};
+            } else {
+                return {};
+            }
+        }
     };
 
     // @note lengths are 16-bit, so a key has at most 65535 bytes, as does a value
@@ -87,6 +120,13 @@ export namespace plexdb::btree {
         }
         friend Ordering compare_key(const VarlenKeyPolicy& p, TArrayView<const U8, U16> a, TArrayView<const U8, U16> b) noexcept {
             return p.comparator(a, b);
+        }
+        friend KeyHead key_head(const VarlenKeyPolicy& p, TArrayView<const U8, U16> k) noexcept {
+            if constexpr (requires { p.comparator.head(k); }) {
+                return p.comparator.head(k);
+            } else {
+                return {};
+            }
         }
     };
 

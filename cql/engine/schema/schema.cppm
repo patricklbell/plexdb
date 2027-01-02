@@ -30,6 +30,9 @@ export namespace cql::schema {
         U64 tie; // tells apart partitions that share a token
 
         friend auto operator<=>(const PartitionKey&, const PartitionKey&) = default;
+        friend U64  head_bits(const PartitionKey& key) {
+            return U64(key.token) ^ 1_u64 << 63;
+        }
     };
 
     // Every tree of a table and its indexes maps a key to a record; see cql.engine.storage.records.
@@ -53,7 +56,7 @@ export namespace cql::schema {
 // ============================================================================
 export namespace cql::schema {
     // The layout of stored keys, rows and schema rows.
-    constexpr U64 SCHEMA_FORMAT_VERSION = 11;
+    constexpr U64 SCHEMA_FORMAT_VERSION = 12;
 
     enum class KeyKind : U8 {
         None = 0,

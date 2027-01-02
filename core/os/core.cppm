@@ -39,6 +39,10 @@ export namespace plexdb::os {
     void* memory_zero(void* dst, U64 byte_count) noexcept;
     void* memory_set(void* dst, U8 value, U64 byte_count) noexcept;
     S32   memory_compare(const void* a, const void* b, U64 byte_count) noexcept;
+    // starts to load the cache line of `p`, which need not be valid
+    inline void prefetch(const void* p) noexcept {
+        __builtin_prefetch(p);
+    }
 
     template<class To>
         requires(TriviallyCopyable<To> && TriviallyConstructible<To>)

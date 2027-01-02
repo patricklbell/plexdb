@@ -2,6 +2,7 @@ export module cql.engine.storage.clustering_compare;
 
 import plexdb.base;
 import plexdb.os;
+import plexdb.btree.policy;
 import plexdb.dynamic.containers;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
@@ -23,5 +24,7 @@ export namespace cql::clustering_compare {
         TArrayView<const ClusteringColumnSpec, U64> columns{nullptr, 0};
 
         Ordering operator()(TArrayView<const U8, U16> a, TArrayView<const U8, U16> b) const noexcept;
+        // The leading columns, up to the first of a type without an order on its bits.
+        btree::KeyHead head(TArrayView<const U8, U16> key) const noexcept;
     };
 }

@@ -18,6 +18,7 @@ export namespace plexdb::btree {
         U16       value_length;
         const U8* key;
         const U8* value;
+        U64       head = 0; // only in a slotted page
     };
 
     // ========================================================================
@@ -149,15 +150,17 @@ export namespace plexdb::btree {
     }
 
     // ========================================================================
-    // SlottedPage: entries of any size, each a key directly followed by its value
+    // SlottedPage: an array of key heads, an array of slots, and entries of any size, each a key
+    // directly followed by its value
     // ========================================================================
     struct Slot {
         U16 off;
         U16 key_length;
         U16 value_length;
     };
+    inline constexpr U32 DIRECTORY_ENTRY_BYTES = sizeof(U64) + sizeof(Slot);
 
-    // The slot directory grows up from `base` and the entries grow down from the end of the page.
+    // The heads and slots grow up from `base` and the entries grow down from the end of the page.
     // The entries are packed: the only free space is between the two.
     // A key or value longer than its limit is stored in overflow pages, and the entry holds a
     // reference to the first of them instead.
@@ -167,26 +170,36 @@ export namespace plexdb::btree {
         U16        page_size;
         U16        key_limit;
         U16        value_limit;
-
-        Slot* slots() const noexcept {
-            return reinterpret_cast<Slot*>(base);
-        }
     };
+
+    inline U64* heads(const SlottedPage& p) noexcept {
+        return reinterpret_cast<U64*>(p.base);
+    }
+    // @note the slots follow the heads, so they move when `count` changes
+    inline Slot* slots(const SlottedPage& p) noexcept {
+        return reinterpret_cast<Slot*>(p.base + p.count * sizeof(U64));
+    }
 
     inline U16 local_bytes(U16 length, U16 limit) noexcept {
         return length > limit ? U16(sizeof(NodeRef)) : length;
     }
 
     inline Cell cell_at(const SlottedPage& p, CountType i) noexcept {
-        const Slot& s   = p.slots()[i];
+        const Slot& s   = slots(p)[i];
         const U8*   key = p.base + s.off;
-        return {.key_length = s.key_length, .value_length = s.value_length, .key = key, .value = key + local_bytes(s.key_length, p.key_limit)};
+        return {
+            .key_length   = s.key_length,
+            .value_length = s.value_length,
+            .key          = key,
+            .value        = key + local_bytes(s.key_length, p.key_limit),
+            .head         = heads(p)[i],
+        };
     }
     inline U32 entry_bytes(const SlottedPage& p, U16 key_length, U16 value_length) noexcept {
         return U32(local_bytes(key_length, p.key_limit)) + local_bytes(value_length, p.value_limit);
     }
     U32 cell_bytes(const SlottedPage& p, const Cell& cell) noexcept {
-        return sizeof(Slot) + entry_bytes(p, cell.key_length, cell.value_length);
+        return DIRECTORY_ENTRY_BYTES + entry_bytes(p, cell.key_length, cell.value_length);
     }
 
     // the lowest byte used by an entry
@@ -194,22 +207,34 @@ export namespace plexdb::btree {
     inline U32 entries_start(const SlottedPage& p) noexcept {
         U16 start = p.page_size;
         for (CountType i = 0; i < p.count; i++) {
-            start = min(start, p.slots()[i].off);
+            start = min(start, slots(p)[i].off);
         }
         return start;
     }
     U32 used_bytes(const SlottedPage& p) noexcept {
-        return p.page_size - entries_start(p) + p.count * sizeof(Slot);
+        return p.page_size - entries_start(p) + p.count * DIRECTORY_ENTRY_BYTES;
     }
     U32 capacity_bytes(const SlottedPage& p) noexcept {
         return p.page_size;
     }
 
-    // stores the entry of the slot `i` so that it ends at `end`, and returns where it starts
+    // adds `n` entries before the entry `i`, which are not set yet
+    inline void open_directory(const SlottedPage& p, CountType i, CountType n) noexcept {
+        CountType after     = static_cast<CountType>(p.count - i);
+        Slot*     old_slots = slots(p);
+        p.count             = static_cast<CountType>(p.count + n);
+        Slot* new_slots     = slots(p);
+        os::memory_move(new_slots + i + n, old_slots + i, after * sizeof(Slot));
+        os::memory_move(new_slots, old_slots, i * sizeof(Slot));
+        os::memory_move(heads(p) + i + n, heads(p) + i, after * sizeof(U64));
+    }
+
+    // stores the entry `i` so that it ends at `end`, and returns where it starts
     inline U32 store_entry(const SlottedPage& p, CountType i, U32 end, const Cell& cell) noexcept {
         U16 key_bytes = local_bytes(cell.key_length, p.key_limit);
         U32 start     = end - entry_bytes(p, cell.key_length, cell.value_length);
-        p.slots()[i]  = Slot{.off = U16(start), .key_length = cell.key_length, .value_length = cell.value_length};
+        heads(p)[i]   = cell.head;
+        slots(p)[i]   = Slot{.off = U16(start), .key_length = cell.key_length, .value_length = cell.value_length};
         os::memory_copy(p.base + start, cell.key, key_bytes);
         os::memory_copy(p.base + start + key_bytes, cell.value, local_bytes(cell.value_length, p.value_limit));
         return start;
@@ -218,33 +243,40 @@ export namespace plexdb::btree {
     // @precondition the cell fits and does not point into the page
     void insert(const SlottedPage& p, CountType i, const Cell& cell) {
         U32 end = entries_start(p);
-        assert_true_always(p.count * sizeof(Slot) + cell_bytes(p, cell) <= end, "the page has no room for the entry");
+        assert_true_always(p.count * DIRECTORY_ENTRY_BYTES + cell_bytes(p, cell) <= end, "the page has no room for the entry");
         assert_true(cell.key < p.base || cell.key >= p.base + p.page_size, "the entry points into the page");
-        os::memory_move(p.slots() + i + 1, p.slots() + i, (p.count - i) * sizeof(Slot));
+        open_directory(p, i, 1);
         store_entry(p, i, end, cell);
-        p.count++;
     }
 
     void remove(const SlottedPage& p, CountType i) noexcept {
-        Slot* slots = p.slots();
-        U32   start = entries_start(p);
-        U16   off   = slots[i].off;
-        U16   size  = U16(entry_bytes(p, slots[i].key_length, slots[i].value_length));
+        Slot* old_slots = slots(p);
+        U32   start     = entries_start(p);
+        U16   off       = old_slots[i].off;
+        U16   size      = U16(entry_bytes(p, old_slots[i].key_length, old_slots[i].value_length));
+        U32   after     = p.count - i - 1;
         os::memory_move(p.base + start + size, p.base + start, off - start);
-        os::memory_move(slots + i, slots + i + 1, (p.count - i - 1) * sizeof(Slot));
+        os::memory_move(heads(p) + i, heads(p) + i + 1, after * sizeof(U64));
         p.count--;
+        Slot* new_slots = slots(p);
+        os::memory_move(new_slots, old_slots, i * sizeof(Slot));
+        os::memory_move(new_slots + i, old_slots + i + 1, after * sizeof(Slot));
         for (CountType j = 0; j < p.count; j++) {
-            slots[j].off += slots[j].off < off ? size : U16(0);
+            new_slots[j].off += new_slots[j].off < off ? size : U16(0);
         }
     }
 
     inline void append_range(const SlottedPage& dst, const SlottedPage& src, CountType from, CountType to) {
-        U32 end = entries_start(dst);
+        U32       end   = entries_start(dst);
+        CountType first = dst.count;
+        U32       bytes = 0;
         for (CountType i = from; i < to; i++) {
-            Cell cell = cell_at(src, i);
-            assert_true_always(dst.count * sizeof(Slot) + cell_bytes(dst, cell) <= end, "the page has no room for the entry");
-            end = store_entry(dst, dst.count, end, cell);
-            dst.count++;
+            bytes += cell_bytes(src, cell_at(src, i));
+        }
+        assert_true_always(dst.count * DIRECTORY_ENTRY_BYTES + bytes <= end, "the page has no room for the entries");
+        open_directory(dst, first, static_cast<CountType>(to - from));
+        for (CountType i = from; i < to; i++) {
+            end = store_entry(dst, static_cast<CountType>(first + i - from), end, cell_at(src, i));
         }
     }
 
@@ -264,7 +296,7 @@ export namespace plexdb::btree {
         };
         append_range(kept, p, 0, count);
         U32 start = entries_start(kept);
-        os::memory_copy(p.base, kept.base, count * sizeof(Slot));
+        os::memory_copy(p.base, kept.base, count * DIRECTORY_ENTRY_BYTES);
         os::memory_copy(p.base + start, kept.base + start, p.page_size - start);
         p.count = count;
     }
