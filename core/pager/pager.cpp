@@ -182,16 +182,23 @@ namespace plexdb::pager {
         return coroutine::map_result(writer_page(pager.writer, pager.versions, pager.storage, idx, false), [](const U8* data) { return data; });
     }
 
+    // @note once per transaction, which often reads a page several times in a row
+    static void count_use(CachedPage& page, U64 ticket) {
+        bool again       = page.last_reader != 0 && page.last_reader != ticket;
+        page.uses        = min(page.uses + U32(again), MAX_PAGE_USES);
+        page.last_reader = ticket;
+    }
+
     coroutine::Task<const U8*> rpage(ReadHandle tx, U64 idx) {
         if (tx.slot == WRITER_SLOT) {
             return rpage(WriteHandle{.pager = tx.pager, .generation = tx.generation}, idx);
         }
         Pager& pager = *tx.pager;
         assert_true(idx > 0, "page index must be > 0");
-        U64 snap = reader_at(pager.readers, tx.slot, tx.generation).snap;
-        return coroutine::map_result(cached_page(pager.versions, pager.storage, idx), [snap](CachedPage* page) -> const U8* {
-            page->referenced = true;
-            VersionNode* v   = version_at(*page, snap);
+        const ReaderSlot& reader = reader_at(pager.readers, tx.slot, tx.generation);
+        return coroutine::map_result(cached_page(pager.versions, pager.storage, idx), [snap = reader.snap, ticket = reader.ticket](CachedPage* page) -> const U8* {
+            count_use(*page, ticket);
+            VersionNode* v = version_at(*page, snap);
             assert_true(v != nullptr, "no page version visible to reader snapshot");
             return v->value.data;
         });
@@ -259,7 +266,8 @@ namespace plexdb::pager {
         for (const RetiredVersions& retired : versions.retired) {
             count += chain_length(retired.versions, marks.visible);
         }
-        count += length(pager.writer.pages);
+        assert_true_always(versions.eviction.probation.length + versions.eviction.kept.length == length(versions.pages), "a cached page is not in one eviction queue");
+        count += length(pager.writer.pages) + length(versions.loads);
         assert_true_always(count == versions.count, "the cache's version count does not match its versions");
 
         assert_true_always(pager.writer.lock.held || length(pager.writer.pages) == 0, "private pages without a write transaction");

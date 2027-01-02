@@ -1250,14 +1250,14 @@ PAGER_TEST_CASE("pages that cannot be evicted yet do not slow down later transac
 
     for (U64 i = 0; i < 20; i++) {
         for (auto& pair : p.versions.pages) {
-            pair.second.referenced = true;
+            pair.second.uses = 1;
         }
         pager::ReadTx tx = co_await pager::begin_read(p);
         pager::end(tx);
-        // the sweep clears the flag of each page it inspects
+        // the sweep takes a use from each page it inspects
         U64 inspected = 0;
         for (const auto& pair : p.versions.pages) {
-            inspected += U64(!pair.second.referenced);
+            inspected += U64(pair.second.uses == 0);
         }
         CHECK(inspected < 100);
     }
@@ -1785,6 +1785,52 @@ PAGER_TEST_CASE("group commit: checkpoint during concurrent transactions keeps d
 // ============================================================================
 // Concurrent readers
 // ============================================================================
+PAGER_TEST_CASE("a scan does not evict the pages other transactions use", "[plexdb.pager.cache]") {
+    constexpr U64 LIMIT = 40;
+    constexpr U64 HOT   = 20;
+    constexpr U64 COLD  = 400;
+    os::File      db{os::file_tmp()};
+    os::File      wal_f{os::file_tmp()};
+    Pager         p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{.page_cache_pages = LIMIT});
+    auto pages  = co_await gc_setup(p, HOT + COLD);
+    auto cached = [&] {
+        U64 count = 0;
+        for (U64 i = 0; i < HOT; i++) {
+            count += U64(find(p.versions.pages, pages[i]) != nullptr);
+        }
+        return count;
+    };
+    for (U64 round = 0; round < 4; round++) {
+        for (U64 i = 0; i < HOT; i++) {
+            co_await cache_test_read(p, pages[i], Via::ReadTx);
+        }
+    }
+    REQUIRE(cached() == HOT);
+
+    SECTION("read by one transaction, several times each") {
+        pager::ReadTx scan = co_await pager::begin_read(p);
+        for (U64 i = 0; i < COLD; i++) {
+            co_await rpage(scan.handle, pages[HOT + i]);
+            co_await rpage(scan.handle, pages[HOT + i]);
+        }
+        pager::end(scan);
+    }
+    SECTION("read by a transaction each") {
+        for (U64 i = 0; i < COLD; i++) {
+            co_await cache_test_read(p, pages[HOT + i], Via::ReadTx);
+        }
+    }
+    for (U64 i = 0; i < COLD; i++) {
+        pager::ReadTx tx = co_await pager::begin_read(p);
+        pager::end(tx);
+    }
+    CHECK(length(p.versions.pages) <= LIMIT);
+    CHECK(cached() == HOT);
+    pager::validate(p);
+    co_await close_test_pager(p);
+}
+
 PAGER_TEST_CASE("read transactions keep their own snapshot while writers commit and evict", "[plexdb.pager.readers]") {
     os::File db{os::file_tmp()};
     os::File wal_f{os::file_tmp()};
@@ -2520,7 +2566,7 @@ PAGER_TEST_CASE("background checkpoint lets commits become durable while it writ
     co_await close_test_pager(reopened);
 }
 
-PAGER_TEST_CASE("a db read that a checkpoint overwrites is not cached over the newer page", "[plexdb.pager.cache]") {
+PAGER_TEST_CASE("transactions that need a page while it is read from disk wait for that read", "[plexdb.pager.cache]") {
     SimStorage storage;
     os::Handle db = sim_file(storage.disk, "db");
     os::Handle w1 = sim_file(storage.disk, "wal0");
@@ -2545,15 +2591,22 @@ PAGER_TEST_CASE("a db read that a checkpoint overwrites is not cached over the n
     REQUIRE(storage.io.parked.length == 1);
     storage.io.holds = {};
 
-    co_await cache_test_write(p, page, 0x02);
+    Started<U8> other;
+    start_into(other, gc_read(&p, page, Via::ReadTx));
+    Started<U64> writer;
+    start_into(writer, cache_test_write(p, page, 0x02));
     co_await settle();
-    REQUIRE(!p.checkpoint.in_progress);
-    REQUIRE(storage.io.parked[0].raced);
+    CHECK(storage.io.parked.length == 1);
+    CHECK(!finished(other.job));
+    CHECK(!finished(writer.job));
 
     sim_release(storage.io);
     co_await settle();
     REQUIRE(finished(reader.job));
+    REQUIRE(finished(other.job));
+    REQUIRE(finished(writer.job));
     CHECK(reader.value == 0x01);
+    CHECK(other.value == 0x01);
     CHECK(co_await gc_read(&p, page, Via::ReadTx) == 0x02);
     co_await close_test_pager(p);
 }
