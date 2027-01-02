@@ -426,6 +426,35 @@ PAGER_TEST_CASE("search by a key many keys compare equal to", "[plexdb.btree.in-
     CHECK(*before == 39);
 }
 
+namespace plexdb::btree {
+    // counts the nodes that are read
+    struct CountingTree : BTreeInMemory<FixedKeyPolicy<U64>, FixedValuePolicy<sizeof(int)>> {
+        using BTreeInMemory::BTreeInMemory;
+        std::vector<NodeRef> read;
+    };
+
+    static coroutine::Task<const Node*> read_node(CountingTree& t, const NodeRef& ref) {
+        t.read.push_back(ref);
+        return coroutine::finished_task(reinterpret_cast<const Node*>(ref));
+    }
+}
+
+PAGER_TEST_CASE("a seek to a stored fixed-size key reads one node per level", "[plexdb.btree.in-memory]") {
+    CountingTree t(FixedKeyPolicy<U64>{}, FixedValuePolicy<sizeof(int)>{}, 128u);
+    for (U64 key = 0; key < 500; key++) {
+        co_await tinsert(t, key, int(key));
+    }
+    for (U64 key = 0; key < 500; key++) {
+        t.read.clear();
+        auto it = co_await find_it<int, SearchStrategy::FirstGreaterEqual>(t, key);
+        REQUIRE(it != end<int>(t));
+        CHECK(it.key() == key);
+        std::ranges::sort(t.read);
+        auto repeated = std::ranges::unique(t.read);
+        CHECK(U64(repeated.begin() - t.read.begin()) == t.header.depth + 1);
+    }
+}
+
 // ============================================================================
 // entries that do not fit
 // ============================================================================
