@@ -24,6 +24,7 @@ import plexdb.pager.types;
 import plexdb.pager.wal;
 import xxhash;
 import plexdb.test.pager_helpers;
+import plexdb.test.random;
 import plexdb.test.sim_disk;
 import plexdb.test.sim_io;
 
@@ -1004,6 +1005,134 @@ PAGER_TEST_CASE("WAL torn record within the last sync group is a tail, not corru
     REQUIRE(co_await wal_test_load(wal_f, w) == wal::LoadResult::Loaded);
     REQUIRE(length(w.wal_index) == 1);
     REQUIRE(find(w.wal_index, U64(1)) != nullptr);
+}
+
+static coroutine::Task<> require_logged_changes(U64 seed) {
+    CAPTURE(seed);
+    constexpr U64 PAGE_BYTES = 1024;
+    constexpr U64 PAGES      = 6;
+    SimRng        rng        = rng_of(seed);
+    os::File      wal_f{os::file_tmp()};
+    Wal           w = co_await create_test_wal(wal_f, PAGE_BYTES);
+
+    using Page = std::array<U8, PAGE_BYTES>;
+    std::vector<Page> committed(PAGES, Page{});
+    std::vector<bool> logged(PAGES, false);
+    auto              require_pages = [&](Wal& wal) -> coroutine::Task<> {
+        for (U64 i = 0; i < PAGES; i++) {
+            if (!logged[i]) {
+                continue;
+            }
+            wal::LoggedPage* page = find(wal.wal_index, i);
+            REQUIRE(page != nullptr);
+            REQUIRE(page->changes.length <= wal::MAX_CHANGES);
+            Page read;
+            co_await wal::read_page(wal, g_test_sync_file_io_ctx, i, *page, read.data());
+            REQUIRE(read == committed[i]);
+        }
+    };
+
+    U64 small_records = 0;
+    for (U64 round = 0; round < 300; round++) {
+        std::vector<Page>           pages = committed;
+        std::vector<wal::PageWrite> writes;
+        for (U64 i = 0; i < PAGES; i++) {
+            if (!one_in(rng, 3)) {
+                continue;
+            }
+            // none, a few, or many changed ranges; some of them change nothing
+            for (U64 left = below(rng, 4); left > 0; left--) {
+                U64 offset = below(rng, PAGE_BYTES);
+                U64 length = min(one_in(rng, 6) ? below(rng, PAGE_BYTES) : below(rng, 40), PAGE_BYTES - offset);
+                os::memory_set(pages[i].data() + offset, U8(below(rng, 3)), length);
+            }
+            writes.push_back({.page_idx = i, .data = pages[i].data(), .committed = one_in(rng, 20) ? nullptr : committed[i].data()});
+            logged[i] = true;
+        }
+        if (writes.empty()) {
+            continue;
+        }
+        U64 before = w.end_block;
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{writes.data(), writes.size()}, 0);
+        small_records += U64(w.end_block - before < wal::record_blocks(PAGE_BYTES, writes.size()));
+        committed = pages;
+        if (one_in(rng, 20)) {
+            co_await require_pages(w);
+        }
+    }
+    CHECK(small_records > 100);
+    co_await require_pages(w);
+
+    Wal loaded{.file = wal_f, .sizing = TEST_WAL_SIZING};
+    REQUIRE(co_await wal::load(loaded, g_test_sync_file_io_ctx, PAGE_BYTES) == wal::LoadResult::Loaded);
+    REQUIRE(loaded.end_block == w.end_block);
+    co_await require_pages(loaded);
+}
+
+PAGER_TEST_CASE("WAL logs what changed in a page after logging it whole", "[plexdb.pager.wal]") {
+    Seeds seeds = seeds_to_run(8);
+    for (U64 seed = seeds.first; seed < seeds.first + seeds.count; seed++) {
+        co_await require_logged_changes(seed);
+    }
+}
+
+PAGER_TEST_CASE("WAL changes that were damaged are a tail, or corruption before a later commit", "[plexdb.pager.wal]") {
+    os::File wal_f{os::file_tmp()};
+    U8       pages[3][WAL_TEST_PAGE_SIZE]{};
+    Wal      w = co_await create_test_wal(wal_f, WAL_TEST_PAGE_SIZE);
+    for (U64 i = 0; i < 3; i++) {
+        os::memory_copy(pages[i], pages[i - U64(i > 0)], WAL_TEST_PAGE_SIZE);
+        pages[i][8 * i]         = U8(i + 1);
+        wal::PageWrite write[1] = {
+            {.page_idx = 1, .data = pages[i], .committed = i > 0 ? pages[i - 1] : nullptr}
+        };
+        co_await wal::commit(w, g_test_sync_file_io_ctx, TArrayView<const wal::PageWrite>{write, 1}, 0);
+    }
+    wal::LoggedPage* page = find(w.wal_index, U64(1));
+    REQUIRE(page->changes.length == 2);
+
+    SECTION("the last") {
+        wal_test_flip_byte(wal_f, page->changes[1].offset + page->changes[1].byte_count - 1);
+        Wal loaded;
+        REQUIRE(co_await wal_test_load(wal_f, loaded) == wal::LoadResult::Loaded);
+        U8 read[WAL_TEST_PAGE_SIZE];
+        co_await wal::read_page(loaded, g_test_sync_file_io_ctx, 1, *find(loaded.wal_index, U64(1)), read);
+        REQUIRE(os::memory_compare(read, pages[1], WAL_TEST_PAGE_SIZE) == 0);
+    }
+    SECTION("one before") {
+        wal_test_flip_byte(wal_f, page->changes[0].offset + page->changes[0].byte_count - 1);
+        Wal loaded;
+        REQUIRE(co_await wal_test_load(wal_f, loaded) == wal::LoadResult::Corrupt);
+    }
+}
+
+PAGER_TEST_CASE("a page is logged whole again after a checkpoint", "[plexdb.pager.wal]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    Pager    p;
+    co_await create_test_pager(p, {
+                                      .db = db, .wal = {wal_f},
+                                           .config = {.page_size = 1024, .checkpoint_interval = MAX_U64}
+    },
+                               g_test_sync_file_io_ctx);
+    U64 page = 0;
+    {
+        pager::WriteTx tx = co_await pager::begin_write(p);
+        page              = co_await new_page(tx.handle);
+        co_await pager::commit(move(tx));
+    }
+    auto frames_of_small_write = [&](U8 value) -> coroutine::Task<U64> {
+        U64            before                   = p.storage.wals[0].frame_count;
+        pager::WriteTx tx                       = co_await pager::begin_write(p);
+        (co_await rwpage(tx.handle, page))[100] = value;
+        co_await pager::commit(move(tx));
+        co_return p.storage.wals[0].frame_count - before;
+    };
+    CHECK(co_await frames_of_small_write(1) == 0);
+    co_await pager::checkpoint(p);
+    CHECK(co_await frames_of_small_write(2) == 1);
+    CHECK(co_await frames_of_small_write(3) == 0);
+    co_await close_test_pager(p);
 }
 
 PAGER_TEST_CASE("WAL header copies survive a torn reset and report a damaged current copy", "[plexdb.pager.wal]") {
@@ -2245,7 +2374,7 @@ PAGER_TEST_CASE("concurrent begin_transaction serializes second writer via queue
 // WAL frame coalescing (append_frames)
 // ============================================================================
 
-PAGER_TEST_CASE("wal::append_frames coalesces a multi-page batch and round-trips through read_frame", "[plexdb.pager.wal]") {
+PAGER_TEST_CASE("wal::append_frames coalesces a multi-page batch and round-trips through read_page", "[plexdb.pager.wal]") {
     os::File f{os::file_tmp()};
     REQUIRE(!os::is_zero_handle(f));
 
@@ -2278,10 +2407,9 @@ PAGER_TEST_CASE("wal::append_frames coalesces a multi-page batch and round-trips
     REQUIRE(wal.frame_count == 5);
 
     for (U64 write_idx = 0; write_idx < 5; write_idx++) {
-        wal::FrameRef* ref = find(wal.pending, writes[write_idx].page_idx);
-        REQUIRE(ref != nullptr);
+        REQUIRE(wal.pending[write_idx].page_idx == writes[write_idx].page_idx);
         U8 buf[64] = {};
-        co_await wal::read_frame(wal, ctx, writes[write_idx].page_idx, *ref, buf);
+        co_await wal::read_page(wal, ctx, writes[write_idx].page_idx, wal::LoggedPage{.frame = wal.pending[write_idx].frame, .changes = {}}, buf);
         REQUIRE(os::memory_compare(buf, writes[write_idx].data, page_size) == 0);
     }
 }

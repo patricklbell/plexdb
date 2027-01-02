@@ -98,7 +98,13 @@ namespace plexdb::pager {
             // @note heap, not scratch: other transactions run while this suspends
             DynamicArray<wal::PageWrite> writes;
             for (auto& pair : batch.pages) {
-                push_back(writes, wal::PageWrite{.page_idx = pair.first, .data = pair.second->value.data});
+                const CachedPage*  page      = find(pager.versions.pages, pair.first);
+                const VersionNode* committed = page != nullptr ? version_at(*page, pager.marks.durable) : nullptr;
+                push_back(writes, wal::PageWrite{
+                                      .page_idx  = pair.first,
+                                      .data      = pair.second->value.data,
+                                      .committed = committed != nullptr ? committed->value.data : nullptr,
+                                  });
             }
 
             Wal& wal = storage.wals[storage.active];
