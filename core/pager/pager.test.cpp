@@ -275,11 +275,7 @@ PAGER_TEST_CASE("an allocation writes only the free map page of its own block", 
         // the new page, its block's free map page and the extent
         pager::WriteTx tx = co_await pager::begin_write(used);
         co_await new_page(tx.handle);
-        U64 written = 0;
-        for (const auto& pair : used.writer.pages) {
-            written += U64(pair.second.dirty);
-        }
-        CHECK(written == 3);
+        CHECK(length(used.writer.pages) == 3);
         co_await pager::commit(move(tx));
     }
     {
@@ -1357,7 +1353,7 @@ PAGER_TEST_CASE("a write transaction copies a page only once it writes it", "[pl
     co_await close_test_pager(pager);
 }
 
-PAGER_TEST_CASE("a page read by the writer stays readable while others evict the cache", "[plexdb.pager.cache]") {
+PAGER_TEST_CASE("pages read by the writer stay cached until it ends", "[plexdb.pager.cache]") {
     constexpr U64 PAGES = 64;
     os::File      f{os::file_tmp()};
     os::File      f_wal{os::file_tmp()};
@@ -1388,13 +1384,14 @@ PAGER_TEST_CASE("a page read by the writer stays readable while others evict the
         }
         pager::end(read);
     }
-    CHECK(length(pager.versions.pages) < PAGES);
     for (U64 i = 0; i < PAGES / 2; i++) {
         CHECK(held[i][0] == U8(i));
         CHECK(co_await rpage(tx.handle, pages[i]) == held[i]);
     }
     pager::validate(pager);
+    U64 cached = length(pager.versions.pages);
     pager::rollback(tx);
+    CHECK(length(pager.versions.pages) < cached);
     co_await close_test_pager(pager);
 }
 

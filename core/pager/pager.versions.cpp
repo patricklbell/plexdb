@@ -151,7 +151,7 @@ namespace plexdb::pager {
 
     // @note inspects in proportion to the pages added since the last call, not to the excess: pages
     // pinned by a checkpoint keep the cache over its limit for as long as it runs
-    void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const WriteState& writer, const CheckpointState& checkpoint) {
+    void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint) {
         const U64 added      = max(length(versions.pages), versions.swept_count) - versions.swept_count;
         versions.swept_count = length(versions.pages);
         if (length(versions.pages) <= versions.limit) {
@@ -175,8 +175,7 @@ namespace plexdb::pager {
                 continue;
             }
             trim(versions, page, idx, readers, marks, checkpoint);
-            bool pinned = page.versions.length > 1 || page.versions.top->value.seq > oldest || find(writer.pages, idx) != nullptr
-                       || checkpoint_holds(checkpoint, idx);
+            bool pinned = page.versions.length > 1 || page.versions.top->value.seq > oldest || checkpoint_holds(checkpoint, idx);
             if (pinned) {
                 push_back(queue, entry);
                 continue;
@@ -197,9 +196,7 @@ namespace plexdb::pager {
 
     void free_all(PageVersions& versions, WriteState& writer) {
         for (auto& pair : writer.pages) {
-            if (pair.second.dirty) {
-                os::deallocate(pair.second.node->value.data, versions.page_size);
-            }
+            os::deallocate(pair.second->value.data, versions.page_size);
         }
         for (RetiredVersions& retired : versions.retired) {
             deallocate_pages(retired.versions, versions.page_size);

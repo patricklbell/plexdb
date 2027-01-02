@@ -29,66 +29,60 @@ namespace plexdb::pager {
         writer.base_seq     = marks.visible;
     }
 
-    static U8* access(PrivatePage& page, PageVersions& versions, bool write) {
-        if (write && !page.dirty) {
-            VersionNode* node = alloc_version(versions, 0, false);
-            os::memory_copy(node->value.data, page.node->value.data, versions.page_size);
-            page = {.node = node, .dirty = true};
+    // @note a committed version is read in place: nothing is evicted while a writer is active
+    coroutine::Task<const U8*> read_page(const WriteState& writer, PageVersions& versions, Storage& storage, U64 idx) {
+        if (VersionNode* const* node = find(writer.pages, idx)) {
+            return coroutine::finished_task<const U8*>((*node)->value.data);
         }
-        return page.node->value.data;
+        return coroutine::map_result(cached_page(versions, storage, idx), [](CachedPage* cached) -> const U8* { return cached->versions.top->value.data; });
     }
 
-    coroutine::Task<U8*> writer_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx, bool write) {
-        if (PrivatePage* page = find(writer.pages, idx)) {
-            return coroutine::finished_task(access(*page, versions, write));
+    coroutine::Task<U8*> write_page(WriteState& writer, PageVersions& versions, Storage& storage, U64 idx) {
+        if (VersionNode** node = find(writer.pages, idx)) {
+            return coroutine::finished_task((*node)->value.data);
         }
-        return coroutine::map_result(cached_page(versions, storage, idx), [&writer, &versions, idx, write](CachedPage* cached) {
-            // @note another access may have added the page while this one waited for it
-            PrivatePage* page = find(writer.pages, idx);
-            if (!page) {
-                page = insert(writer.pages, idx, PrivatePage{.node = cached->versions.top});
+        return coroutine::map_result(cached_page(versions, storage, idx), [&writer, &versions, idx](CachedPage* cached) {
+            // @note another access may have copied the page while this one waited for it
+            if (VersionNode** node = find(writer.pages, idx)) {
+                return (*node)->value.data;
             }
-            return access(*page, versions, write);
+            VersionNode* node = alloc_version(versions, 0, false);
+            os::memory_copy(node->value.data, cached->versions.top->value.data, versions.page_size);
+            insert(writer.pages, idx, node);
+            return node->value.data;
         });
     }
 
-    void private_page_zeroed(WriteState& writer, PageVersions& versions, U64 idx) {
-        PrivatePage* page = find(writer.pages, idx);
-        if (page && page->dirty) {
-            os::memory_zero(page->node->value.data, versions.page_size);
+    void write_zeroed_page(WriteState& writer, PageVersions& versions, U64 idx) {
+        if (VersionNode** node = find(writer.pages, idx)) {
+            os::memory_zero((*node)->value.data, versions.page_size);
             return;
         }
-        insert(writer.pages, idx, PrivatePage{.node = alloc_version(versions, 0, true), .dirty = true});
+        insert(writer.pages, idx, alloc_version(versions, 0, true));
     }
 
-    // a page the transaction wrote that still exists at commit (deleted trailing pages do not)
-    static bool is_written(const WriteState& writer, U64 idx, const PrivatePage& page) {
-        return page.dirty && idx < writer.extent;
+    // deleted trailing pages do not exist at commit
+    static bool still_exists(const WriteState& writer, U64 idx) {
+        return idx < writer.extent;
     }
 
     U64 written_page_count(const WriteState& writer) {
         U64 count = 0;
         for (const auto& pair : writer.pages) {
-            count += U64(is_written(writer, pair.first, pair.second));
+            count += U64(still_exists(writer, pair.first));
         }
         return count;
-    }
-
-    static void free_private_copy(PageVersions& versions, const PrivatePage& page) {
-        if (page.dirty) {
-            free_version(versions, page.node);
-        }
     }
 
     // @note a version from the still-open batch is replaced in place: no snapshot can see it
     // (seq > durable) and no writer holds it, so the batch writes one frame per page
     void publish(WriteState& writer, PageVersions& versions, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint, U64 seq, CommitQueue* commits) {
         for (auto& pair : writer.pages) {
-            if (!is_written(writer, pair.first, pair.second)) {
-                free_private_copy(versions, pair.second);
+            if (!still_exists(writer, pair.first)) {
+                free_version(versions, pair.second);
                 continue;
             }
-            VersionNode* node = pair.second.node;
+            VersionNode* node = pair.second;
             node->value.seq   = seq;
             CachedPage* page  = find(versions.pages, pair.first);
             if (!page) {
@@ -115,13 +109,13 @@ namespace plexdb::pager {
 
     void release_private_pages(WriteState& writer, PageVersions& versions) {
         for (auto& pair : writer.pages) {
-            free_private_copy(versions, pair.second);
+            free_version(versions, pair.second);
         }
         clear(writer.pages);
     }
 
     void unlock_writer(WriteState& writer, PageVersions& versions, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint) {
-        evict_if_needed(versions, readers, marks, writer, checkpoint);
+        evict_if_needed(versions, readers, marks, checkpoint);
         coroutine::unlock(writer.lock);
     }
 

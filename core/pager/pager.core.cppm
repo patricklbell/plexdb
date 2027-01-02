@@ -118,13 +118,6 @@ namespace plexdb::pager {
     // ========================================================================
     // the write transaction
     // ========================================================================
-    // A page the transaction accessed.
-    // @invariant `node` is the newest committed version until the first write, then a private copy
-    struct PrivatePage {
-        VersionNode* node  = nullptr;
-        bool         dirty = false;
-    };
-
     // What is known of the free-map pages without reading them.
     // @invariant a set bit's block has no free page, as the write transaction sees it
     struct FreeMap {
@@ -132,14 +125,14 @@ namespace plexdb::pager {
     };
 
     struct WriteState {
-        coroutine::Mutex                   lock; // held by the active write transaction
-        U32                                generation   = 0;
-        U64                                base_seq     = 0; // newest commit at begin
-        U64                                extent       = 0; // pages, as the transaction sees it
-        U64                                saved_extent = 0; // restored on rollback
-        S64                                timestamp    = 0; // newest handed out, also before a restart; written with every commit
-        DynamicTaggedMap<U64, PrivatePage> pages;
-        FreeMap                            free_map;
+        coroutine::Mutex                    lock; // held by the active write transaction
+        U32                                 generation   = 0;
+        U64                                 base_seq     = 0; // newest commit at begin
+        U64                                 extent       = 0; // pages, as the transaction sees it
+        U64                                 saved_extent = 0; // restored on rollback
+        S64                                 timestamp    = 0; // newest handed out, also before a restart; written with every commit
+        DynamicTaggedMap<U64, VersionNode*> pages;            // private copies of the pages it wrote
+        FreeMap                             free_map;
     };
 
     // ========================================================================
