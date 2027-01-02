@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <coroutine>
+#include <string>
 
 import plexdb.base;
 import plexdb.os;
@@ -148,4 +149,44 @@ TEST_CASE("a read transaction keeps the schema of its snapshot across later DDL"
     create_keyspace(d);
     exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v int);");
     run_test_task(read_across_ddl(d));
+}
+
+namespace {
+    // `overtaking` arrives while `waiting` still reads its pages from disk
+    coroutine::Task<> write_while_another_reads(Database& d, String8 waiting, String8 overtaking) {
+        bool              waited = false;
+        coroutine::JobSet first;
+        coroutine::start(first, execute_into(&d.database, waiting, &waited));
+        co_await settle();
+        REQUIRE(coroutine::running(first));
+        CHECK(succeeded(co_await execute(d.database, overtaking, discard_rows())));
+        REQUIRE(coroutine::running(first));
+
+        sim_release(d.storage.io);
+        co_await coroutine::join(first);
+        CHECK(waited);
+    }
+}
+
+TEST_CASE("a write that reads from disk does not hold up others, and keeps commit order when overtaken", "[cql.engine][isolation]") {
+    Database d;
+    create_keyspace(d);
+    exec(d, "CREATE TABLE ks.t (k int PRIMARY KEY, v text, pad text);");
+    const std::string pad(800, 'x');
+    for (int k = 0; k < 40; k++) {
+        exec(d, fmt("INSERT INTO ks.t (k, v, pad) VALUES (%d, 'old', '%s');", k, pad.c_str()));
+    }
+    reopen(d);
+    exec(d, "UPDATE ks.t SET v = 'cached' WHERE k = 0;");
+
+    d.storage.io.holds = sim_ops(SimOpKind::Read, d.db);
+    // @note of two writes with the same timestamp, the one with the larger value would win
+    AutoString8 all = "BEGIN BATCH "_as;
+    for (int k = 0; k < 40; k++) {
+        all = all + fmt("UPDATE ks.t SET v = 'a' WHERE k = %d; ", k);
+    }
+    all += "APPLY BATCH;";
+    run_test_task(write_while_another_reads(d, all, "UPDATE ks.t SET v = 'b' WHERE k = 0;"));
+    CHECK(select_text(d, "SELECT v FROM ks.t WHERE k = 0;") == "a");
+    CHECK(select_text(d, "SELECT v FROM ks.t WHERE k = 39;") == "a");
 }

@@ -4,6 +4,7 @@ module;
 export module cql.engine.storage.records;
 
 import plexdb.base;
+import plexdb.btree.types;
 import plexdb.coroutine;
 import plexdb.dynamic.containers;
 import plexdb.pager;
@@ -40,6 +41,11 @@ export namespace cql::engine {
     // @note valid until the tree is next written or the transaction ends
     template<pager::Handle H>
     coroutine::Task<StoredRecord> find_record(schema::RecordBTree<H>& tree, KeyView key);
+
+    // the same, and where it is or would be added
+    coroutine::Task<StoredRecord> find_record(schema::RecordBTree<pager::WriteHandle>& tree, KeyView key, btree::Place& place);
+    // adds the record or replaces it, at the place find_record() gave for `key`
+    coroutine::Task<void> put_record(schema::RecordBTree<pager::WriteHandle>& tree, btree::Place& place, KeyView key, const DynamicArray<U8>& record);
 
     // adds the record or replaces it
     coroutine::Task<void> put_record(schema::RecordBTree<pager::WriteHandle>& tree, KeyView key, const DynamicArray<U8>& record);

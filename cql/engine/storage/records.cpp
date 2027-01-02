@@ -85,13 +85,31 @@ namespace cql::engine {
         co_return stored ? *stored : StoredRecord(nullptr, 0);
     }
 
+    static coroutine::Task<StoredRecord> record_at(schema::RecordBTree<pager::WriteHandle>& tree, const btree::Place& place) {
+        UniquePtr<U8>          overflow;
+        Optional<StoredRecord> stored = co_await btree::view_at(tree, place, overflow);
+        assert_true_always(overflow.ptr == nullptr, "a record is longer than its leaf holds");
+        co_return stored ? *stored : StoredRecord(nullptr, 0);
+    }
+
+    coroutine::Task<StoredRecord> find_record(schema::RecordBTree<pager::WriteHandle>& tree, KeyView key, btree::Place& place) {
+        co_await btree::locate(tree, key, place);
+        co_return co_await record_at(tree, place);
+    }
+
     template coroutine::Task<StoredRecord> find_record(schema::RecordBTree<pager::ReadHandle>&, KeyView);
     template coroutine::Task<StoredRecord> find_record(schema::RecordBTree<pager::WriteHandle>&, KeyView);
 
-    coroutine::Task<void> put_record(schema::RecordBTree<pager::WriteHandle>& tree, KeyView key, const DynamicArray<U8>& record) {
-        StoredRecord     replaced = co_await find_record(tree, key);
+    coroutine::Task<void> put_record(schema::RecordBTree<pager::WriteHandle>& tree, btree::Place& place, KeyView key, const DynamicArray<U8>& record) {
+        StoredRecord     replaced = co_await record_at(tree, place);
         DynamicArray<U8> stored   = co_await store_record(tree.tx, replaced, record, btree::max_leaf_value_bytes(tree));
-        co_await btree::insert(tree, key, {stored.ptr, U16(stored.length)});
+        co_await btree::insert_at(tree, place, key, {stored.ptr, U16(stored.length)});
+    }
+
+    coroutine::Task<void> put_record(schema::RecordBTree<pager::WriteHandle>& tree, KeyView key, const DynamicArray<U8>& record) {
+        btree::Place place;
+        co_await btree::locate(tree, key, place);
+        co_await put_record(tree, place, key, record);
     }
 
     coroutine::Task<bool> remove_record(schema::RecordBTree<pager::WriteHandle>& tree, KeyView key) {

@@ -123,19 +123,6 @@ export namespace plexdb::btree {
         co_return compare_key(kp, read_key(kp, bytes.ptr, key_length), key) == Ordering::Equal;
     }
 
-    struct PathItem {
-        NodeRef   node;
-        CountType child_idx;
-    };
-
-    // the internal nodes from the root down to a node, and the child taken in each
-    struct Path {
-        static constexpr U64 MAX_DEPTH = 64;
-
-        PathItem items[MAX_DEPTH];
-        U64      length = 0;
-    };
-
     inline void push(Path& path, PathItem item) {
         assert_true_always(path.length < Path::MAX_DEPTH, "the tree is too deep");
         path.items[path.length++] = item;
@@ -194,12 +181,6 @@ export namespace plexdb::btree {
         co_return compare_key(kp, read_key(kp, cell.key, cell.key_length), key) == Ordering::Equal;
     }
 
-    struct Position {
-        NodeRef   leaf;
-        CountType idx;
-        bool      found;
-    };
-
     template<BTree BT>
     coroutine::Task<Position> find_key(BT& t, BTreeKeyType<BT> key, Path* path = nullptr) {
         constexpr auto policy = BinarySearchPolicy::GreaterEqual;
@@ -224,6 +205,13 @@ export namespace plexdb::btree {
     }
 
     template<BTree BT>
+    coroutine::Task<void> locate_impl(BT& t, BTreeKeyType<BT> key, Place& place) {
+        ZoneScopedN("btree::locate");
+        place.path.length = 0;
+        place.at          = co_await find_key(t, key, &place.path);
+    }
+
+    template<BTree BT>
     coroutine::Task<bool> find_impl(BT& t, BTreeKeyType<BT> key, U8* out_value, U16 max_size, U16* out_size) {
         ZoneScopedN("btree::find");
         Position at = co_await find_key(t, key);
@@ -245,9 +233,7 @@ export namespace plexdb::btree {
     }
 
     template<BTree BT>
-    coroutine::Task<Optional<TArrayView<const U8, U16>>> find_view_impl(BT& t, BTreeKeyType<BT> key, UniquePtr<U8>& overflow) {
-        ZoneScopedN("btree::find_view");
-        Position at = co_await find_key(t, key);
+    coroutine::Task<Optional<TArrayView<const U8, U16>>> view_at_impl(BT& t, Position at, UniquePtr<U8>& overflow) {
         if (!at.found) {
             co_return Optional<TArrayView<const U8, U16>>{};
         }
@@ -259,6 +245,12 @@ export namespace plexdb::btree {
             co_return TArrayView<const U8, U16>{overflow.ptr, cell.value_length};
         }
         co_return TArrayView<const U8, U16>{cell.value, cell.value_length};
+    }
+
+    template<BTree BT>
+    coroutine::Task<Optional<TArrayView<const U8, U16>>> find_view_impl(BT& t, BTreeKeyType<BT> key, UniquePtr<U8>& overflow) {
+        ZoneScopedN("btree::find_view");
+        co_return co_await view_at_impl(t, co_await find_key(t, key), overflow);
     }
 
     // @note compiled out unless PLEXDB_DEBUG, and skips keys in overflow pages
@@ -423,9 +415,9 @@ export namespace plexdb::btree {
         }
     }
 
-    // false when the key was present, and only its value changed
+    // `place` is where `key` was located
     template<BTree BT>
-    coroutine::Task<bool> insert_impl(BT& t, BTreeKeyType<BT> key, TArrayView<const U8, U16> value) {
+    coroutine::Task<void> insert_at_impl(BT& t, Place& place, BTreeKeyType<BT> key, TArrayView<const U8, U16> value) {
         ZoneScopedN("btree::insert");
         using KP = BTreeKP<BT>;
         auto kp  = key_policy(t);
@@ -435,8 +427,11 @@ export namespace plexdb::btree {
         U16 key_length   = stored_key_size(kp, key);
         U16 value_length = stored_value_size(vp, value);
 
-        Path     path;
-        Position at = co_await find_key(t, key, &path);
+        const Position at = place.at;
+        if constexpr (k_debug) {
+            Position now = co_await find_key(t, key);
+            assert_true(now.leaf == at.leaf && now.idx == at.idx && now.found == at.found, "the tree was written since the key was located");
+        }
         // @note keys that compare equal can differ in bytes, and the one that is stored stays
         UniquePtr<U8> stored_key{};
         if (at.found) {
@@ -444,7 +439,7 @@ export namespace plexdb::btree {
             Cell cell = cell_at(page, at.idx);
             if (cell.value_length == value_length) {
                 co_await overwrite_value(t, at.leaf, at.idx, value);
-                co_return false;
+                co_return;
             }
             if constexpr (!KP::is_fixed_size) {
                 U16 stored_bytes = has_overflow_key(page, cell) ? U16(sizeof(NodeRef)) : cell.key_length;
@@ -485,11 +480,17 @@ export namespace plexdb::btree {
                 cell.value = reinterpret_cast<const U8*>(&value_ref);
             }
         }
-        co_await insert_cell(t, path, at.leaf, at.idx, cell, true);
+        co_await insert_cell(t, place.path, at.leaf, at.idx, cell, true);
         if (!at.found) {
             (co_await update_header(t))->size++;
         }
-        co_return !at.found;
+    }
+
+    template<BTree BT>
+    coroutine::Task<void> insert_impl(BT& t, BTreeKeyType<BT> key, TArrayView<const U8, U16> value) {
+        Place place;
+        co_await locate_impl(t, key, place);
+        co_await insert_at_impl(t, place, key, value);
     }
 
     template<BTree BT>
