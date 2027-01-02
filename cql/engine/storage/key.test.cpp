@@ -5,6 +5,8 @@ import plexdb.os;
 import plexdb.tagged_union;
 import plexdb.dynamic.tagged_union;
 import plexdb.dynamic.containers;
+import plexdb.btree.policy;
+import plexdb.test.random;
 
 import cql.engine.storage.clustering_compare;
 import cql.language.column_value;
@@ -15,6 +17,7 @@ import cql.engine.storage.key;
 import cql.engine.schema;
 import cql.language.statements;
 import cql.language.types;
+import cql.language.codec;
 
 using namespace plexdb;
 using namespace cql;
@@ -132,6 +135,95 @@ namespace {
         push_back(tbl.partition_key_col_indices, 0_u64);
         return tbl;
     }
+}
+
+TEST_CASE("the heads of clustering keys order like the keys", "[cql.key]") {
+    using B                     = type::Basic;
+    constexpr U64 SEED          = 0x5EED;
+    constexpr U8  BYTES[]       = {0x00, 0x01, 0x61, 0x7F, 0x80, 0xFF};
+    SimRng        rng           = rng_of(SEED);
+    auto          append_random = [&](DynamicArray<U8>& key, B type) {
+        U64 width = codec::fixed_width(type);
+        U64 size  = width != 0 ? width : 4 + below(rng, 8);
+        if (type == B::inet) {
+            size = below(rng, 2) == 0 ? 4 : 16;
+        }
+        if (width == 0) {
+            for (U8 byte : {U8(0), U8(0), U8(0), U8(size)}) {
+                push_back(key, byte);
+            }
+        }
+        for (U64 i = 0; i < size; i++) {
+            push_back(key, type == B::boolean ? U8(below(rng, 2)) : BYTES[below(rng, 6)]);
+        }
+    };
+    auto view = [](const DynamicArray<U8>& key, U64 length) {
+        return TArrayView<const U8, U16>{key.ptr, U16(length)};
+    };
+
+    for (U64 round = 0; round < 4000; round++) {
+        DynamicArray<clustering_compare::ClusteringColumnSpec> specs;
+        for (U64 i = 0, count = 1 + below(rng, 3); i < count; i++) {
+            B type = B(below(rng, U64(B::COUNT)));
+            type   = type == B::duration ? B::bigint : type;
+            push_back(specs, clustering_compare::ClusteringColumnSpec{.type = {type}, .direction = below(rng, 2) == 0 ? Sort::ASC : Sort::DESC});
+        }
+        clustering_compare::ClusteringKeyComparator compare{
+            {specs.ptr, specs.length}
+        };
+        // the keys share their leading columns up to a random one
+        DynamicArray<U8> a, b;
+        U64              shared  = below(rng, specs.length + 1);
+        U64              columns = below(rng, specs.length + 1);
+        U64              prefix  = 0;
+        for (U64 i = 0; i < specs.length; i++) {
+            B   type  = get<B>(specs[i].type.value);
+            U64 start = a.length;
+            append_random(a, type);
+            if (i < shared) {
+                for (U64 j = start; j < a.length; j++) {
+                    push_back(b, a[j]);
+                }
+            } else {
+                append_random(b, type);
+            }
+            prefix = i < columns ? a.length : prefix;
+        }
+        INFO("round " << round << " of seed " << SEED << ", first type " << int(get<B>(specs[0].type.value)) << ", prefix of " << columns << " of " << specs.length);
+
+        btree::KeyHead b_head = compare.head(view(b, b.length));
+        CHECK(b_head.mask == MAX_U64);
+        for (U64 length : {a.length, prefix}) {
+            btree::KeyHead head   = compare.head(view(a, length));
+            U64            stored = b_head.bits & head.mask;
+            CHECK((head.bits & ~head.mask) == 0);
+            switch (compare(view(a, length), view(b, b.length))) {
+                case Ordering::Less:
+                    CHECK(head.bits <= stored);
+                    break;
+                case Ordering::Greater:
+                    CHECK(head.bits >= stored);
+                    break;
+                case Ordering::Equal:
+                    CHECK(head.bits == stored);
+                    break;
+            }
+        }
+    }
+}
+
+TEST_CASE("keys that differ early have different heads", "[cql.key]") {
+    using B  = type::Basic;
+    auto tbl = make_two_ck_table(B::int_, Sort::DESC, B::text, Sort::ASC);
+    auto key = [&](S64 first, String8 second) {
+        return ser_ck_pair(tbl, Evaluated{Literal{first}}, Evaluated{Literal{AutoString8(second)}});
+    };
+    auto head = [&](const DynamicArray<U8>& k) {
+        return schema::make_clustering_key_policy(tbl).comparator.head({k.ptr, U16(k.length)}).bits;
+    };
+    CHECK(head(key(2, "a")) < head(key(1, "a")));
+    CHECK(head(key(1, "a")) < head(key(1, "b")));
+    CHECK(head(key(1, "abcd")) == head(key(1, "abcde")));
 }
 
 TEST_CASE("clustering key round-trip and comparator order for fixed-width types", "[cql.key]") {

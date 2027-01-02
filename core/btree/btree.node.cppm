@@ -18,8 +18,8 @@ export namespace plexdb::btree {
     // one more
     template<KeyPolicy KP, ValuePolicy VP>
     constexpr CellLimits cell_limits(U32 node_size, KP, VP) noexcept {
-        constexpr U32 leaf_overhead     = sizeof(Slot);
-        constexpr U32 internal_overhead = sizeof(Slot) + sizeof(NodeRef);
+        constexpr U32 leaf_overhead     = DIRECTORY_ENTRY_BYTES;
+        constexpr U32 internal_overhead = DIRECTORY_ENTRY_BYTES + sizeof(NodeRef);
 
         U32 leaf     = max(static_cast<U32>((node_size - sizeof(Node)) / 4), leaf_overhead) - leaf_overhead;
         U32 internal = max(static_cast<U32>((node_size - sizeof(Node) - sizeof(NodeRef)) / 4), internal_overhead) - internal_overhead;
@@ -185,9 +185,54 @@ export namespace plexdb::btree {
         }
     }
 
-    // Searches until one position is left, or until the middle key is in overflow pages.
+    // the first position in `r` for which `is_before` is false
+    // @profile no branch depends on the keys, and both next probes are fetched ahead
+    inline CountType partition_point(SearchRange r, auto&& address_of, auto&& is_before) noexcept {
+        U32 lo     = r.lo;
+        U32 length = r.hi - r.lo;
+        while (length > 1) {
+            U32 half = length / 2;
+            U32 next = (length - half) / 2;
+            os::prefetch(address_of(lo + next));
+            os::prefetch(address_of(lo + half + next));
+            lo += is_before(lo + half - 1) ? half : 0;
+            length -= half;
+        }
+        return static_cast<CountType>(lo + (length == 1 && is_before(lo) ? 1 : 0));
+    }
+
+    // leaves the positions whose head equals that of `key`
+    inline void narrow_by_head(const SlottedPage& page, KeyHead key, SearchRange& r) noexcept {
+        const U64* stored  = heads(page);
+        auto       address = [&](U32 i) {
+            return stored + i;
+        };
+        r.lo        = partition_point(r, address, [&](U32 i) { return (stored[i] & key.mask) < key.bits; });
+        bool is_one = r.lo + 1 >= r.hi || (stored[r.lo + 1] & key.mask) > key.bits;
+        if (is_one) {
+            r.hi = static_cast<CountType>(r.lo + (r.lo < r.hi && (stored[r.lo] & key.mask) == key.bits ? 1 : 0));
+        } else {
+            r.hi = partition_point(r, address, [&](U32 i) { return (stored[i] & key.mask) <= key.bits; });
+        }
+    }
+
+    // the position in a page whose keys are an array
     template<BinarySearchPolicy Policy, KeyPolicy KP>
     void search_page(const auto& page, const KP& kp, typename KP::key_type key, SearchRange& r) noexcept {
+        r.lo = partition_point(
+            r, [&](U32 i) { return key_ptr(page, i); },
+            [&](U32 i) {
+                typename KP::key_type stored = read_key(kp, key_ptr(page, i), page.key_stride);
+                return Policy == BinarySearchPolicy::GreaterEqual ? stored < key : stored <= key;
+            }
+        );
+        r.hi = r.lo;
+    }
+
+    // Searches until one position is left, or until the middle key is in overflow pages.
+    template<BinarySearchPolicy Policy, KeyPolicy KP>
+    void search_page(const SlottedPage& page, const KP& kp, typename KP::key_type key, SearchRange& r) noexcept {
+        narrow_by_head(page, key_head(kp, key), r);
         while (r.lo < r.hi) {
             CountType mid  = middle(r);
             Cell      cell = cell_at(page, mid);
