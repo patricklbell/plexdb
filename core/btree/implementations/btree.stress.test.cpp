@@ -300,16 +300,21 @@ namespace {
                 for (CountType j = 0; j < node->key_count; j++) {
                     Cell cell;
                     bool is_overflow = false;
+                    bool is_slotted  = false;
                     with_page(node, ns, kp, vp, is_leaf, [&](auto page) {
                         CHECK(used_bytes(page) <= capacity_bytes(page));
                         cell        = cell_at(page, j);
                         is_overflow = has_overflow_key(page, cell);
+                        is_slotted  = SameAs<decltype(page), SlottedPage>;
                     });
                     Bytes& stored = separators.emplace_back(cell.key_length);
                     if (is_overflow) {
                         co_await read_overflow(t, os::memory_cast<NodeRef>(cell.key), stored.data(), cell.key_length);
                     } else {
                         os::memory_copy(stored.data(), cell.key, cell.key_length);
+                    }
+                    if (is_slotted) {
+                        REQUIRE(cell.head == key_head(kp, key(stored)).bits);
                     }
                     if (low != nullptr) {
                         // the first key of a leaf can equal the separator left of it

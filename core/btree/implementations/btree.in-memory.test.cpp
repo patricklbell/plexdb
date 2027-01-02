@@ -395,7 +395,7 @@ namespace {
 
 PAGER_TEST_CASE("search by a key many keys compare equal to", "[plexdb.btree.in-memory]") {
     using Keys = VarlenKeyPolicy<PrefixComparator>;
-    BTreeInMemory<Keys, FixedValuePolicy<sizeof(int)>> t(Keys{}, FixedValuePolicy<sizeof(int)>{}, 128u);
+    BTreeInMemory<Keys, FixedValuePolicy<sizeof(int)>> t(Keys{}, FixedValuePolicy<sizeof(int)>{}, 192u);
 
     std::vector<std::array<U8, 3>> keys;
     for (U8 group : {'a', 'b', 'c'}) {

@@ -497,8 +497,26 @@ namespace cql::codec {
     // ========================================================================
     // compare
     // ========================================================================
+    template<typename T>
+    static S32 compare_be(const U8* a, const U8* b) {
+        T x = load_be<T>(a);
+        T y = load_be<T>(b);
+        return S32(x > y) - S32(x < y);
+    }
+
     S32 compare_stored(const U8* a, U64 a_size, const U8* b, U64 b_size, type::Basic t) {
         switch (t) {
+            case type::Basic::bigint:
+            case type::Basic::timestamp:
+            case type::Basic::counter:
+            case type::Basic::time:
+                return compare_be<S64>(a, b);
+            case type::Basic::int_:
+                return compare_be<S32>(a, b);
+            case type::Basic::date:
+                return compare_be<U32>(a, b);
+            case type::Basic::smallint:
+                return compare_be<S16>(a, b);
             case type::Basic::ascii:
             case type::Basic::text:
             case type::Basic::varchar:

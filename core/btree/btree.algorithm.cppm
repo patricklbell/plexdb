@@ -278,20 +278,22 @@ export namespace plexdb::btree {
     struct OwnedKey {
         UniquePtr<U8> bytes{};
         U16           length = 0;
+        U64           head   = 0;
     };
 
     OwnedKey copy_key(const auto& page, const Cell& cell) {
         U32      size = has_overflow_key(page, cell) ? U32(sizeof(NodeRef)) : U32(cell.key_length);
         OwnedKey key{
             .bytes  = UniquePtr<U8>{os::allocate(max(size, 1u)), max(size, 1u)},
-            .length = cell.key_length
+            .length = cell.key_length,
+            .head   = cell.head,
         };
         os::memory_copy(key.bytes.ptr, cell.key, size);
         return key;
     }
 
     inline Cell internal_cell(const OwnedKey& key, const NodeRef& child) noexcept {
-        return {.key_length = key.length, .value_length = sizeof(NodeRef), .key = key.bytes.ptr, .value = reinterpret_cast<const U8*>(&child)};
+        return {.key_length = key.length, .value_length = sizeof(NodeRef), .key = key.bytes.ptr, .value = reinterpret_cast<const U8*>(&child), .head = key.head};
     }
 
     // the separator left of a leaf: a copy of its first key, with its own overflow pages
@@ -459,7 +461,7 @@ export namespace plexdb::btree {
             write_value(vp, padded.ptr, value);
             value = {padded.ptr, value_length};
         }
-        Cell cell{.key_length = key_length, .value_length = value_length, .key = nullptr, .value = value.ptr};
+        Cell cell{.key_length = key_length, .value_length = value_length, .key = nullptr, .value = value.ptr, .head = key_head(kp, key).bits};
         if constexpr (KP::is_fixed_size) {
             cell.key = reinterpret_cast<const U8*>(&key);
         } else {
@@ -872,12 +874,18 @@ export namespace plexdb::btree {
         constexpr Policy in_leaf      = after_equal ? Policy::Greater : Policy::GreaterEqual;
 
         IteratorOf<BT> it{};
-        NodeRef        ref = co_await find_leaf<descent>(t, key);
-        CountType      idx = co_await find_in_leaf<in_leaf>(t, ref, key);
+        NodeRef        ref = 0;
+        CountType      idx = 0;
         if constexpr (Strategy == SearchStrategy::RequireEquality) {
-            if (!co_await is_key_at(t, ref, idx, key)) {
+            Position at = co_await find_key(t, key);
+            if (!at.found) {
                 co_return move(it);
             }
+            ref = at.leaf;
+            idx = at.idx;
+        } else {
+            ref = co_await find_leaf<descent>(t, key);
+            idx = co_await find_in_leaf<in_leaf>(t, ref, key);
         }
         const Node* node = co_await read_node(t, ref);
         if (is_last && idx == 0) {

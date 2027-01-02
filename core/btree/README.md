@@ -7,7 +7,11 @@ Keys and values are each fixed-size or varlen, chosen by the key and value polic
 | leaf     | arrays                 | slotted page            | slotted page |
 | internal | arrays                 | arrays                  | slotted page |
 
-- **Slotted page:** a directory of slots grows up and the entries grow down, packed without gaps.
+- **Search keys first:** every node starts with an array to search, and the rest follows it. Arrays
+  hold whole keys. A slotted page holds the *head* of each key: its leading 64 bits in an order that
+  agrees with the comparator (`key_head`). The search compares whole keys only where heads are equal,
+  so keys with a long common prefix gain nothing from them.
+- **Slotted page:** the heads and then the slots grow up and the entries grow down, packed without gaps.
   An entry is a key followed by its value. In an internal node the value is the child right of the
   key, and the first child is stored before the page.
 - **Separators:** every key in the subtree right of an internal key is at or after it. The key
