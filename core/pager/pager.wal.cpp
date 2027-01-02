@@ -23,12 +23,79 @@ namespace plexdb::wal {
     static plugin::Stat     stat_write_bytes{&wal_producer, "write.bytes"};
     static plugin::Stat     stat_sync_us{&wal_producer, "sync.duration_us"};
 
-    static U64 header_blocks(U64 page_size, U64 frame_count) {
-        return ceil_div(sizeof(RecordHeader) + frame_count * sizeof(Descriptor), page_size);
+    static U64 header_blocks(U64 page_size, U64 page_count, U64 change_bytes) {
+        return ceil_div(sizeof(RecordHeader) + page_count * sizeof(Descriptor) + change_bytes, page_size);
     }
 
     U64 record_blocks(U64 page_size, U64 frame_count) {
-        return header_blocks(page_size, frame_count) + frame_count;
+        return header_blocks(page_size, frame_count, 0) + frame_count;
+    }
+
+    // ========================================================================
+    // changes
+    // ========================================================================
+    // the first word at or after `i` that differs
+    static U64 next_difference(const U8* a, const U8* b, U64 i, U64 page_size) {
+        constexpr U64 STEP = 64;
+        auto          word = [](const U8* p) {
+            return os::memory_cast<U64>(p);
+        };
+        while (i < page_size && i % STEP != 0) {
+            if (word(a + i) != word(b + i)) {
+                return i;
+            }
+            i += sizeof(U64);
+        }
+        for (; i < page_size; i += STEP) {
+            U64 difference = 0;
+            for (U64 j = 0; j < STEP; j += sizeof(U64)) {
+                difference |= word(a + i + j) ^ word(b + i + j);
+            }
+            if (difference != 0) {
+                break;
+            }
+        }
+        while (i < page_size && word(a + i) == word(b + i)) {
+            i += sizeof(U64);
+        }
+        return i;
+    }
+
+    // Appends the extents in which `after` differs from `before`, at least one. False when they
+    // take more than `limit` bytes, and nothing is appended.
+    static bool append_changes(DynamicArray<U8>& out, const U8* before, const U8* after, U64 page_size, U64 limit) {
+        constexpr U64 MAX_GAP = 2 * sizeof(Extent); // extents closer than this become one
+        U64           start   = out.length;
+        U64           first   = next_difference(before, after, 0, page_size);
+        do {
+            U64 end  = min(first + sizeof(U64), page_size);
+            U64 next = next_difference(before, after, end, page_size);
+            while (next < page_size && next - end <= MAX_GAP) {
+                end  = next + sizeof(U64);
+                next = next_difference(before, after, end, page_size);
+            }
+            Extent extent{.offset = U32(first), .length = U32(end - first)};
+            U64    at = out.length;
+            if (at - start + sizeof(extent) + extent.length > limit) {
+                resize(out, start);
+                return false;
+            }
+            resize(out, at + sizeof(extent) + extent.length);
+            os::memory_copy(out.ptr + at, &extent, sizeof(extent));
+            os::memory_copy(out.ptr + at + sizeof(extent), after + first, extent.length);
+            first = next;
+        } while (first < page_size);
+        return true;
+    }
+
+    static void apply_changes(U8* page, U64 page_size, const U8* changes, U64 byte_count) {
+        for (U64 at = 0; at < byte_count;) {
+            Extent extent = os::memory_cast<Extent>(changes + at);
+            at += sizeof(extent);
+            assert_true_always(at + extent.length <= byte_count && U64(extent.offset) + extent.length <= page_size, "WAL changes reach past their page");
+            os::memory_copy(page + extent.offset, changes + at, extent.length);
+            at += extent.length;
+        }
     }
 
     static U64 header_checksum(const Header& h) {
@@ -54,18 +121,21 @@ namespace plexdb::wal {
         x.add(&rh.generation, sizeof(rh.generation));
         x.add(&rh.seq, sizeof(rh.seq));
         x.add(&rh.group_seq, sizeof(rh.group_seq));
+        x.add(&rh.page_count, sizeof(rh.page_count));
+        x.add(&rh.change_bytes, sizeof(rh.change_bytes));
         x.add(&rh.frame_count, sizeof(rh.frame_count));
         x.add(&rh.flags, sizeof(rh.flags));
         x.add(&rh.timestamp, sizeof(rh.timestamp));
-        x.add(descriptors, rh.frame_count * sizeof(Descriptor));
+        x.add(descriptors, rh.page_count * sizeof(Descriptor));
         return x.hash();
     }
 
-    static U64 frame_checksum(U64 salt, U64 block, U64 page_idx, const U8* data, U64 page_size) {
+    // `position`: the data block of a frame, or the file offset of changes
+    static U64 data_checksum(U64 salt, U64 position, U64 page_idx, const U8* data, U64 byte_count) {
         XXHash64 x{salt};
-        x.add(&block, sizeof(block));
+        x.add(&position, sizeof(position));
         x.add(&page_idx, sizeof(page_idx));
-        x.add(data, page_size);
+        x.add(data, byte_count);
         return x.hash();
     }
 
@@ -116,6 +186,46 @@ namespace plexdb::wal {
         wal.capacity_blocks = blocks;
     }
 
+    // calls `fn` with each page of the record at `block`, whose descriptors are valid
+    static void for_each_page(const Wal& wal, U64 block, const RecordHeader& rh, const Descriptor* descriptors, auto&& fn) {
+        U64 page_size = wal.header.page_size;
+        U64 frame     = block + header_blocks(page_size, rh.page_count, rh.change_bytes);
+        U64 offset    = block * page_size + sizeof(RecordHeader) + rh.page_count * sizeof(Descriptor);
+        for (U64 i = 0; i < rh.page_count; i++) {
+            const Descriptor& d = descriptors[i];
+            if (d.change_bytes == 0) {
+                fn(Wal::Written{
+                    .page_idx = d.page_idx, .frame = {.block = frame, .checksum = d.checksum},
+                         .changes = {}
+                });
+                frame++;
+            } else {
+                fn(Wal::Written{
+                    .page_idx = d.page_idx, .frame = {},
+                         .changes = {.offset = offset, .byte_count = d.change_bytes, .checksum = d.checksum}
+                });
+                offset += d.change_bytes;
+            }
+        }
+    }
+
+    // moves the pending pages to the index; false when there are changes to a page without a frame
+    static bool index_pending(Wal& wal) {
+        bool valid = true;
+        for (const Wal::Written& written : wal.pending) {
+            if (written.changes.byte_count == 0) {
+                insert(wal.wal_index, written.page_idx, LoggedPage{.frame = written.frame, .changes = {}});
+            } else if (LoggedPage* page = find(wal.wal_index, written.page_idx)) {
+                push_back(page->changes, written.changes);
+                page->change_bytes += written.changes.byte_count;
+            } else {
+                valid = false;
+            }
+        }
+        clear(wal.pending);
+        return valid;
+    }
+
     // reads the record at `block` into buf and checks it against its own salt; with_data also
     // checks every data block
     static coroutine::Task<bool> read_record(Wal& wal, aio::FileIOContext& ctx, U64 block, bool with_data, RecordHeader& rh, DynamicArray<U8>& buf) {
@@ -126,10 +236,11 @@ namespace plexdb::wal {
         resize(buf, page_size);
         co_await aio::file_read(ctx, wal.file, Rng1U64{.start = block * page_size, .end = (block + 1) * page_size}, buf.ptr);
         os::memory_copy(&rh, buf.ptr, sizeof(RecordHeader));
-        if (rh.frame_count == 0 || rh.frame_count > wal.capacity_blocks) {
+        U64 capacity_bytes = wal.capacity_blocks * page_size;
+        if (rh.page_count == 0 || rh.page_count > capacity_bytes || rh.change_bytes > capacity_bytes || rh.frame_count > rh.page_count) {
             co_return false;
         }
-        U64 hb = header_blocks(page_size, rh.frame_count);
+        U64 hb = header_blocks(page_size, rh.page_count, rh.change_bytes);
         if (block + hb + rh.frame_count > wal.capacity_blocks) {
             co_return false;
         }
@@ -142,13 +253,19 @@ namespace plexdb::wal {
         if (rh.checksum != record_checksum(block, rh, descriptors)) {
             co_return false;
         }
-        for (U64 i = 0; with_data && i < rh.frame_count; i++) {
-            const U8* data = buf.ptr + (hb + i) * page_size;
-            if (descriptors[i].checksum != frame_checksum(rh.salt, block + hb + i, descriptors[i].page_idx, data, page_size)) {
-                co_return false;
+        bool valid = true;
+        for_each_page(wal, block, rh, descriptors, [&](const Wal::Written& page) {
+            if (!with_data) {
+                return;
             }
-        }
-        co_return true;
+            bool is_frame = page.changes.byte_count == 0;
+            U64  position = is_frame ? page.frame.block : page.changes.offset;
+            U64  offset   = (is_frame ? position * page_size : position) - block * page_size;
+            U64  bytes    = is_frame ? page_size : page.changes.byte_count;
+            U64  expected = is_frame ? page.frame.checksum : page.changes.checksum;
+            valid         = valid && expected == data_checksum(rh.salt, position, page.page_idx, buf.ptr + offset, bytes);
+        });
+        co_return valid;
     }
 
     // a valid record of this generation written in a sync group after `bad_seq`: the group holding
@@ -262,19 +379,16 @@ namespace plexdb::wal {
             if (rh.salt != wal.header.salt || rh.generation != wal.header.generation || rh.seq != seq || rh.group_seq > seq) {
                 break;
             }
-            U64         hb          = header_blocks(page_size, rh.frame_count);
             const auto* descriptors = reinterpret_cast<const Descriptor*>(buf.ptr + sizeof(RecordHeader));
-            for (U64 i = 0; i < rh.frame_count; i++) {
-                insert(wal.pending, descriptors[i].page_idx, FrameRef{.block = block + hb + i, .checksum = descriptors[i].checksum});
-            }
-            block += hb + rh.frame_count;
+            for_each_page(wal, block, rh, descriptors, [&](const Wal::Written& page) { push_back(wal.pending, page); });
+            block += header_blocks(page_size, rh.page_count, rh.change_bytes) + rh.frame_count;
             frames += rh.frame_count;
             seq++;
             if (rh.flags & RECORD_FLAG_COMMIT) {
-                for (auto& pair : wal.pending) {
-                    insert(wal.wal_index, pair.first, pair.second);
+                if (!index_pending(wal)) {
+                    clear(wal.wal_index);
+                    co_return LoadResult::Corrupt;
                 }
-                clear(wal.pending);
                 committed_block = block;
                 committed_seq   = seq;
                 committed_count = frames;
@@ -295,9 +409,9 @@ namespace plexdb::wal {
         co_return LoadResult::Loaded;
     }
 
-    // doubles the file until a record of `frame_count` frames fits after the end
-    static coroutine::Task<> reserve(Wal& wal, aio::FileIOContext& ctx, U64 frame_count) {
-        U64 need   = wal.end_block + record_blocks(wal.header.page_size, frame_count);
+    // doubles the file until `blocks` fit after the end
+    static coroutine::Task<> reserve(Wal& wal, aio::FileIOContext& ctx, U64 blocks) {
+        U64 need   = wal.end_block + blocks;
         U64 target = max(wal.capacity_blocks, FIRST_RECORD_BLOCK + 1);
         while (target < need) {
             target *= 2;
@@ -305,53 +419,87 @@ namespace plexdb::wal {
         co_await grow_to(wal, ctx, target);
     }
 
+    // appends what changed in the page to `changes` and returns its size, or 0 to log all of it
+    static U64 encode_page(const Wal& wal, const PageWrite& write, DynamicArray<U8>& changes) {
+        U64               page_size = wal.header.page_size;
+        const LoggedPage* logged    = write.committed != nullptr ? find(wal.wal_index, write.page_idx) : nullptr;
+        if (logged == nullptr || logged->changes.length >= MAX_CHANGES || logged->change_bytes >= MAX_CHANGE_BYTES_FACTOR * page_size) {
+            return 0;
+        }
+        U64 before = changes.length;
+        append_changes(changes, write.committed, write.data, page_size, page_size / 2);
+        return changes.length - before;
+    }
+
     static coroutine::Task<> write_record(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> page_writes, bool commit, S64 timestamp) {
         assert_true(!os::is_zero_handle(wal.file), "wal: writing frames requires valid file handle");
         U64 page_size = wal.header.page_size;
         U64 n         = page_writes.length;
-        U64 hb        = header_blocks(page_size, n);
-        co_await reserve(wal, ctx, n);
 
-        U64 block      = wal.end_block;
-        U64 byte_count = (hb + n) * page_size;
         // @note heap, not scratch: the write suspends while other transactions run
-        UniquePtr<U8> record{os::allocate(byte_count), byte_count};
-        os::memory_zero(record.ptr, hb * page_size);
-        auto* descriptors = reinterpret_cast<Descriptor*>(record.ptr + sizeof(RecordHeader));
+        DynamicArray<Descriptor> descriptors;
+        DynamicArray<U8>         changes;
+        reserve(descriptors, n);
+        U64 frame_count = 0;
         {
             ZoneScopedN("wal::encode");
             ZoneValue(n);
-            for (U64 i = 0; i < n; i++) {
-                U64 page_idx = page_writes[i].page_idx;
-                U8* data     = record.ptr + (hb + i) * page_size;
-                os::memory_copy(data, page_writes[i].data, page_size);
-                descriptors[i] = Descriptor{.page_idx = page_idx, .checksum = frame_checksum(wal.header.salt, block + hb + i, page_idx, data, page_size)};
+            for (const PageWrite& write : page_writes) {
+                assert_true(write.committed == nullptr || wal.pending.length == 0, "changes are relative to the last commit");
+                U64 change_bytes = encode_page(wal, write, changes);
+                push_back(descriptors, Descriptor{.page_idx = write.page_idx, .change_bytes = change_bytes, .checksum = 0});
+                frame_count += U64(change_bytes == 0);
             }
         }
+        U64 hb = header_blocks(page_size, n, changes.length);
+        co_await reserve(wal, ctx, hb + frame_count);
+
         RecordHeader rh{
-            .salt        = wal.header.salt,
-            .generation  = wal.header.generation,
-            .seq         = wal.next_seq,
-            .group_seq   = wal.group_seq,
-            .frame_count = n,
-            .flags       = commit ? RECORD_FLAG_COMMIT : 0,
-            .timestamp   = timestamp,
-            .checksum    = 0,
+            .salt         = wal.header.salt,
+            .generation   = wal.header.generation,
+            .seq          = wal.next_seq,
+            .group_seq    = wal.group_seq,
+            .page_count   = U32(n),
+            .change_bytes = U32(changes.length),
+            .frame_count  = U32(frame_count),
+            .flags        = U32(commit ? RECORD_FLAG_COMMIT : 0),
+            .timestamp    = timestamp,
+            .checksum     = 0,
         };
-        rh.checksum = record_checksum(block, rh, descriptors);
-        os::memory_copy(record.ptr, &rh, sizeof(RecordHeader));
+        U64           block      = wal.end_block;
+        U64           byte_count = (hb + frame_count) * page_size;
+        U64           head_bytes = sizeof(rh) + n * sizeof(Descriptor);
+        UniquePtr<U8> record{os::allocate(byte_count), byte_count};
+        os::memory_copy(record.ptr + head_bytes, changes.ptr, changes.length);
+        os::memory_zero(record.ptr + head_bytes + changes.length, hb * page_size - head_bytes - changes.length);
+        {
+            ZoneScopedN("wal::checksum");
+            U64 i = 0;
+            for_each_page(wal, block, rh, descriptors.ptr, [&](const Wal::Written& page) {
+                if (page.changes.byte_count == 0) {
+                    U8* data = record.ptr + (page.frame.block - block) * page_size;
+                    os::memory_copy(data, page_writes[i].data, page_size);
+                    descriptors[i].checksum = data_checksum(rh.salt, page.frame.block, page.page_idx, data, page_size);
+                } else {
+                    const U8* data          = record.ptr + (page.changes.offset - block * page_size);
+                    descriptors[i].checksum = data_checksum(rh.salt, page.changes.offset, page.page_idx, data, page.changes.byte_count);
+                }
+                i++;
+            });
+        }
+        rh.checksum = record_checksum(block, rh, descriptors.ptr);
+        os::memory_copy(record.ptr, &rh, sizeof(rh));
+        os::memory_copy(record.ptr + sizeof(rh), descriptors.ptr, n * sizeof(Descriptor));
 
         S64 write_start = os::monotonic_us();
         co_await aio::file_write(ctx, wal.file, Rng1U64{.start = block * page_size, .end = block * page_size + byte_count}, record.ptr);
         plugin::stat(stat_write_us, os::monotonic_us() - write_start);
         plugin::stat(stat_write_bytes, byte_count);
 
-        for (U64 i = 0; i < n; i++) {
-            insert(wal.pending, descriptors[i].page_idx, FrameRef{.block = block + hb + i, .checksum = descriptors[i].checksum});
-        }
-        wal.end_block += hb + n;
+        for_each_page(wal, block, rh, descriptors.ptr, [&](const Wal::Written& page) { push_back(wal.pending, page); });
+        wal.end_block += hb + frame_count;
         wal.next_seq++;
-        wal.frame_count += n;
+        wal.frame_count += frame_count;
     }
 
     coroutine::Task<> append_frames(Wal& wal, aio::FileIOContext& ctx, TArrayView<const PageWrite> page_writes) {
@@ -370,19 +518,29 @@ namespace plexdb::wal {
         ZoneScopedN("wal::index");
         wal.group_seq = wal.next_seq;
         wal.timestamp = max(wal.timestamp, timestamp);
-        for (auto& pair : wal.pending) {
-            insert(wal.wal_index, pair.first, pair.second);
-        }
-        clear(wal.pending);
+        bool indexed  = index_pending(wal);
+        assert_true_always(indexed, "logged changes to a page the WAL does not hold");
     }
 
-    coroutine::Task<> read_frame(Wal& wal, aio::FileIOContext& ctx, U64 page_idx, FrameRef ref, U8* data_out) {
-        assert_true(!os::is_zero_handle(wal.file), "wal::read_frame requires valid file handle");
+    coroutine::Task<> read_page(Wal& wal, aio::FileIOContext& ctx, U64 page_idx, LoggedPage page, U8* data_out) {
+        assert_true(!os::is_zero_handle(wal.file), "wal::read_page requires valid file handle");
         U64 page_size = wal.header.page_size;
         // @note a reset can rotate the salt while this read is in flight
-        U64 salt = wal.header.salt;
-        co_await aio::file_read(ctx, wal.file, Rng1U64{.start = ref.block * page_size, .end = (ref.block + 1) * page_size}, data_out);
-        assert_true_always(frame_checksum(salt, ref.block, page_idx, data_out, page_size) == ref.checksum, "WAL frame checksum mismatch: a committed frame was damaged after it was written");
+        U64      salt  = wal.header.salt;
+        FrameRef frame = page.frame;
+        co_await aio::file_read(ctx, wal.file, Rng1U64{.start = frame.block * page_size, .end = (frame.block + 1) * page_size}, data_out);
+        assert_true_always(data_checksum(salt, frame.block, page_idx, data_out, page_size) == frame.checksum, "WAL frame checksum mismatch: a committed frame was damaged after it was written");
+
+        DynamicArray<U8> buf;
+        for (const ChangesRef& changes : page.changes) {
+            U64 start = changes.offset / page_size * page_size;
+            U64 end   = ceil_div(changes.offset + changes.byte_count, page_size) * page_size;
+            resize(buf, end - start);
+            co_await aio::file_read(ctx, wal.file, Rng1U64{.start = start, .end = end}, buf.ptr);
+            const U8* data = buf.ptr + (changes.offset - start);
+            assert_true_always(data_checksum(salt, changes.offset, page_idx, data, changes.byte_count) == changes.checksum, "WAL changes checksum mismatch: committed changes were damaged after they were written");
+            apply_changes(data_out, page_size, data, changes.byte_count);
+        }
     }
 
     coroutine::Task<> reset(Wal& wal, aio::FileIOContext& ctx, U64 generation, S64 timestamp) {

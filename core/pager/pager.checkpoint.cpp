@@ -24,9 +24,9 @@ namespace plexdb::pager {
     static plugin::Stat stat_checkpoint_pages{&pager_producer, "checkpoint.pages"};
 
     struct CheckpointPage {
-        U64           page_idx;
-        wal::FrameRef frame;
-        const U8*     data; // cached version at the snapshot, or nullptr to read the frame back
+        U64                    page_idx;
+        const wal::LoggedPage* logged; // in the index of the WAL, which does not change meanwhile
+        const U8*              data;   // cached version at the snapshot, or nullptr to read it back from the WAL
     };
 
     struct CheckpointRun {
@@ -44,7 +44,7 @@ namespace plexdb::pager {
                 if (page.data) {
                     os::memory_copy(dst, page.data, page_size);
                 } else {
-                    co_await wal::read_frame(*wal, *storage->io, page.page_idx, page.frame, dst);
+                    co_await wal::read_page(*wal, *storage->io, page.page_idx, *page.logged, dst);
                 }
             }
             U64 start = page_size * pages[run.first].page_idx;
@@ -106,7 +106,7 @@ namespace plexdb::pager {
                     data = v->value.data;
                 }
             }
-            push_back(pages, CheckpointPage{.page_idx = pair.first, .frame = pair.second, .data = data});
+            push_back(pages, CheckpointPage{.page_idx = pair.first, .logged = &pair.second, .data = data});
         }
         sort::sort<CheckpointPage, U64>(pages, [](const CheckpointPage& a, const CheckpointPage& b) {
             return a.page_idx < b.page_idx;

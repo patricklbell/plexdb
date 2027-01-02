@@ -151,12 +151,12 @@ namespace plexdb::pager {
     // @note copies cached versions across suspensions: each page of its WAL keeps the version
     // visible at `snap`, and is not evicted, until it ends
     struct CheckpointState {
-        bool                                        in_progress   = false;
-        bool                                        requested     = false; // by checkpoint()
-        U32                                         segment       = 0;     // segment being copied
-        U64                                         snap          = 0;
-        const DynamicTaggedMap<U64, wal::FrameRef>* pages         = nullptr; // WAL index of that segment
-        U64                                         commits_since = 0;       // write transactions since the last checkpoint
+        bool                                          in_progress   = false;
+        bool                                          requested     = false; // by checkpoint()
+        U32                                           segment       = 0;     // segment being copied
+        U64                                           snap          = 0;
+        const DynamicTaggedMap<U64, wal::LoggedPage>* pages         = nullptr; // WAL index of that segment
+        U64                                           commits_since = 0;       // write transactions since the last checkpoint
 
         coroutine::JobSet    job; // a checkpoint started in the background; the flusher's own run in its job
         coroutine::WaitQueue done_waiters;

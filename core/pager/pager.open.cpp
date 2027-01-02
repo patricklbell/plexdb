@@ -123,7 +123,7 @@ namespace plexdb::pager {
     static coroutine::Task<> replay(Storage& storage, Wal& wal) {
         UniquePtr<U8> buf{os::allocate(storage.page_size), storage.page_size};
         for (auto& pair : wal.wal_index) {
-            co_await wal::read_frame(wal, *storage.io, pair.first, pair.second, buf.ptr);
+            co_await wal::read_page(wal, *storage.io, pair.first, pair.second, buf.ptr);
             U64 db_start = storage.page_size * pair.first;
             co_await aio::file_write(*storage.io, storage.db, Rng1U64{.start = db_start, .end = db_start + storage.page_size}, buf.ptr);
         }
@@ -138,7 +138,7 @@ namespace plexdb::pager {
         U64                          copied = 0;
         for (auto& pair : from.wal_index) {
             U8* page = data.ptr + writes.length * page_size;
-            co_await wal::read_frame(from, *storage.io, pair.first, pair.second, page);
+            co_await wal::read_page(from, *storage.io, pair.first, pair.second, page);
             push_back(writes, wal::PageWrite{.page_idx = pair.first, .data = page});
             copied++;
             TArrayView<const wal::PageWrite> batch{writes.ptr, writes.length};
