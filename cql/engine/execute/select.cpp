@@ -572,6 +572,25 @@ namespace cql::engine {
         co_return true;
     }
 
+    // reads the partition of a table without clustering keys, returns like scan_range
+    static coroutine::Task<bool> read_single_row(
+        pager::ReadHandle tx, const schema::Table* tbl, const DynamicArray<U8>& partition_key, SelectPipeline& p, StoredRow& row
+    ) {
+        UniquePtr<U8> overflow;
+        KeyView       pk{partition_key.ptr, U16(partition_key.length)};
+        RowSource     source = co_await find_row(tx, *tbl, pk, KeyView{}, overflow);
+        clear(row.clustering_key);
+        if (!co_await read_if_live(tx, source, p, row) || accept_row(p, row)) {
+            co_return true;
+        }
+        if (p.page_full) {
+            p.resume.source     = PageCursor::Source::Rows;
+            p.resume.partition  = partition_key;
+            p.resume.clustering = {};
+        }
+        co_return false;
+    }
+
     // what is left to read of `ranges` from `cursor` on
     // @note a cursor always holds a full clustering key
     static DynamicArray<KeyBounds> ranges_from(
@@ -616,6 +635,11 @@ namespace cql::engine {
         pager::ReadHandle tx, schema::Table* tbl, const DynamicArray<U8>& partition_key, const DynamicArray<KeyBounds>& ranges,
         bool reverse, bool distinct, const PageCursor* cursor, SelectPipeline& p, StoredRow& row
     ) {
+        if (!schema::has_clustering_keys(*tbl)) {
+            // @note a cursor that is not inclusive is past the only row
+            const bool is_past = cursor != nullptr && !cursor->inclusive;
+            co_return is_past || co_await read_single_row(tx, tbl, partition_key, p, row);
+        }
         const KeyBounds partition = exactly(partition_key);
         if (cursor == nullptr) {
             co_return co_await scan_range(co_await create_table_range_it(tx, tbl, partition, ranges, reverse), distinct, p, row);
