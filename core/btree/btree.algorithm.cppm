@@ -861,9 +861,10 @@ export namespace plexdb::btree {
     template<SearchStrategy Strategy, BTree BT>
     coroutine::Task<IteratorOf<BT>> search_iterator_impl(BT& t, BTreeKeyType<BT> key) {
         using Policy = BinarySearchPolicy;
-        // @note a comparator may rank many keys equal to the search key (a prefix), so a search for
-        // the first of them, or for the last key before them, descends left of an equal separator
-        constexpr bool   descend_left = Strategy == SearchStrategy::FirstGreaterEqual || Strategy == SearchStrategy::LastLess;
+        // @note a varlen comparator may rank many keys equal to the search key (a prefix), and the
+        // first of them can be left of an equal separator, as the last key before it always is
+        constexpr bool   has_prefixes = !BTreeKP<BT>::is_fixed_size;
+        constexpr bool   descend_left = Strategy == SearchStrategy::LastLess || (Strategy == SearchStrategy::FirstGreaterEqual && has_prefixes);
         constexpr bool   after_equal  = Strategy == SearchStrategy::FirstGreater || Strategy == SearchStrategy::LastLessEqual;
         constexpr bool   is_last      = Strategy == SearchStrategy::LastLess || Strategy == SearchStrategy::LastLessEqual;
         constexpr Policy descent      = descend_left ? Policy::GreaterEqual : Policy::Greater;
