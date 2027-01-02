@@ -31,6 +31,9 @@ Rather than picking a single isolation level and baking it in, this plan layers 
 Within a shard:
 - Committed page versions are immutable and tagged with their commit sequence. A read
   transaction takes no lock and reads the snapshot that was durable when it began.
+- Before it takes the write lock, a write binds its values and reads the pages it will look at into
+  the cache, through a read snapshot. It binds again under the lock if the schema or roles changed or
+  another write overtook it.
 - Writers run one at a time on private page copies. A writer publishes its versions into the
   open commit batch and releases the lock before any I/O; one WAL write and one fsync make the
   whole batch durable.
@@ -41,8 +44,8 @@ Within a shard:
 Isolation provided:
 - Reads: **Snapshot Isolation** — a SELECT sees a consistent point-in-time view; it never
   observes partial writes from a concurrent writer.
-- Writes: **Serializable** within a shard — writers execute one at a time, and the critical
-  section holds no I/O.
+- Writes: **Serializable** within a shard — writers execute one at a time. The critical section reads
+  from disk only what the preload leaves out (index pages, rows in blobs, pages evicted since).
 - Cross-shard: **Read Committed** — scatter-gather SELECTs fan out per-shard snapshot reads.
   No global snapshot across shards (see Phase 3 for causal reads).
 

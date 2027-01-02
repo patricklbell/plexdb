@@ -52,6 +52,9 @@ export namespace cql::engine {
         const WritePlan& plan, const EvalContext& ctx, WriteTime time, Optional<S64> batch_timestamp_us = {}
     );
 
+    // reads the pages in which apply_write() will look for the write's partitions and rows
+    coroutine::Task<void> preload_write(pager::ReadHandle tx, const BoundWrite& write);
+
     // the error the stored row gives a change that needs an element it does not hold, or empty
     // @note a failed write may leave some of its rows written, for the caller to abort
     coroutine::Task<Optional<Failure>> apply_write(pager::WriteHandle tx, const BoundWrite& write);
