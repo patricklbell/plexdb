@@ -27,9 +27,15 @@ namespace {
     constexpr U64 DIRECTORY_PAGE = pager::FIRST_BITSET_PAGE + 1;
     constexpr U64 LIFE_US        = 1'000'000'000;
 
-    // expected contents: one page per slot, filled with a stamp. The directory page maps slots to
-    // pages
-    using Stamps = Array<U64, SLOTS>;
+    // expected contents: one page per slot, with one stamp in its first and last word and one in all
+    // others, so a write of the first is two small changes. The directory page maps slots to pages
+    struct Stamp {
+        U64  edge                           = 0;
+        U64  body                           = 0;
+        bool operator==(const Stamp&) const = default;
+    };
+    using Stamps             = Array<Stamp, SLOTS>;
+    constexpr U64 PAGE_WORDS = PAGE_SIZE / sizeof(U64);
 
     struct Workload {
         U64        seed              = 1;
@@ -118,17 +124,19 @@ namespace {
         os::memory_copy(&pages, co_await pager::rpage(tx, DIRECTORY_PAGE), sizeof(pages));
         for (U64 slot = 0; slot < SLOTS; slot++) {
             const U64* words = reinterpret_cast<const U64*>(co_await pager::rpage(tx, pages[slot]));
-            (*out)[slot]     = words[0];
+            (*out)[slot]     = Stamp{.edge = words[0], .body = words[1]};
             if (think_us > 0) {
                 co_await sim_delay(&life->io, think_us);
             }
-            for (U64 i = 0; i < PAGE_SIZE / sizeof(U64); i++) {
-                assert_true_always(words[i] == words[0], "a page holds parts of two writes, or changed while it was read");
+            for (U64 i = 0; i < PAGE_WORDS; i++) {
+                bool is_edge = i == 0 || i == PAGE_WORDS - 1;
+                assert_true_always(words[i] == (is_edge ? words[0] : words[1]), "a page holds parts of two writes, or changed while it was read");
             }
         }
     }
 
-    // writes one to three slots, sometimes to a new page; sometimes rolls back
+    // writes one to three slots, in whole or only their edges, sometimes to a new page; sometimes
+    // rolls back
     coroutine::Task<> run_tx(Life* life, Pager* p, SimRng* rng) {
         pager::WriteTx    tx     = co_await pager::begin_write(*p);
         Stamps            stamps = life->commits[life->commits.length - 1].stamps;
@@ -144,11 +152,14 @@ namespace {
                 os::memory_copy(co_await pager::rwpage(tx.handle, DIRECTORY_PAGE), &pages, sizeof(pages));
             }
             U64* words = reinterpret_cast<U64*>(co_await pager::rwpage(tx.handle, pages[slot]));
-            assert_true_always(moves || words[0] == stamps[slot], "a writer does not see the newest commit");
-            for (U64 i = 0; i < PAGE_SIZE / sizeof(U64); i++) {
+            assert_true_always(moves || (words[0] == stamps[slot].edge && words[1] == stamps[slot].body), "a writer does not see the newest commit");
+            bool whole = moves || one_in(*rng, 2);
+            for (U64 i = 1; whole && i < PAGE_WORDS - 1; i++) {
                 words[i] = stamp;
             }
-            stamps[slot] = stamp;
+            words[0]              = stamp;
+            words[PAGE_WORDS - 1] = stamp;
+            stamps[slot]          = Stamp{.edge = stamp, .body = whole ? stamp : stamps[slot].body};
         }
         U64 end = below(*rng, 10);
         if (end == 0) {
@@ -224,8 +235,8 @@ namespace {
         assert_true_always(known, "recovery lost an answered commit, or left a state no commit did");
         assert_true_always(p.writer.timestamp >= promise->timestamp, "recovery forgot the timestamp of an answered commit");
         for (const Stamps& state : promise->states) {
-            for (U64 stamp : state) {
-                life->last_stamp = max(life->last_stamp, stamp);
+            for (const Stamp& stamp : state) {
+                life->last_stamp = max(life->last_stamp, stamp.edge);
             }
         }
         life->opened_at = life->io.history.events.length;
@@ -784,12 +795,15 @@ TEST_CASE("a database that keeps failing keeps every answered commit", "[plexdb.
 // files that open() refuses
 // ============================================================================
 namespace {
-    // a valid database
+    // a valid database, with nothing left to recover from its WALs
     SimDisk used_disk(U64 seed) {
         SimDisk disk = empty_disk();
         Life    life;
         run_life(life, disk, {.seed = seed, .writers = 1, .txs_per_writer = 3}, Promise{}, seed);
         REQUIRE(life.problem == "");
+        Life recovery;
+        run_life(recovery, disk, {}, promise_at(life, Promise{}, life.io.history.events.length), seed + 1);
+        REQUIRE(recovery.problem == "");
         return disk;
     }
 

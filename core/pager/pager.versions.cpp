@@ -212,10 +212,10 @@ namespace plexdb::pager {
         for (U32 i = 0; i < storage.wals.cap && !loaded; i++) {
             U32  w   = U32((storage.active + i) % storage.wals.cap);
             Wal& wal = storage.wals[w];
-            if (wal::FrameRef* ref = find(wal.wal_index, idx)) {
+            if (wal::LoggedPage* logged = find(wal.wal_index, idx)) {
                 // keeps a checkpoint from resetting the WAL under the read
                 storage.reads_in_flight[w]++;
-                co_await wal::read_frame(wal, *storage.io, idx, *ref, data);
+                co_await wal::read_page(wal, *storage.io, idx, *logged, data);
                 storage.reads_in_flight[w]--;
                 if (storage.reads_in_flight[w] == 0) {
                     coroutine::wake_all(storage.read_waiters);
