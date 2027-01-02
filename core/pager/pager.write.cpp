@@ -47,8 +47,7 @@ namespace plexdb::pager {
             if (U8* data = find_private(writer, idx, write)) {
                 return data;
             }
-            cached->referenced = true;
-            VersionNode* node  = alloc_version(versions, 0, false);
+            VersionNode* node = alloc_version(versions, 0, false);
             os::memory_copy(node->value.data, cached->versions.top->value.data, versions.page_size);
             insert(writer.pages, idx, PrivatePage{.node = node, .dirty = write});
             return node->value.data;
@@ -79,15 +78,21 @@ namespace plexdb::pager {
 
     // @note a version from the still-open batch is replaced in place: no snapshot can see it
     // (seq > durable) and no writer holds it, so the batch writes one frame per page
-    void publish(WriteState& writer, PageVersions& versions, const CheckpointState& checkpoint, U64 horizon, U64 seq, CommitQueue* commits) {
+    void publish(WriteState& writer, PageVersions& versions, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint, U64 seq, CommitQueue* commits) {
         for (auto& pair : writer.pages) {
             if (!is_written(writer, pair.first, pair.second)) {
                 free_version(versions, pair.second.node);
                 continue;
             }
-            CachedPage* page = find(versions.pages, pair.first);
+            VersionNode* node = pair.second.node;
+            node->value.seq   = seq;
+            CachedPage* page  = find(versions.pages, pair.first);
             if (!page) {
-                page = insert(versions.pages, pair.first, CachedPage{});
+                add_page(versions, pair.first, node);
+                if (commits) {
+                    insert(commits->open.pages, pair.first, node);
+                }
+                continue;
             }
             VersionNode* replaced = page->versions.top;
             if (commits && replaced && replaced->value.seq >= commits->open_first_seq) {
@@ -95,11 +100,8 @@ namespace plexdb::pager {
                 free_version(versions, replaced);
                 plugin::stat(stat_commit_coalesced, 1);
             }
-            VersionNode* node = pair.second.node;
-            node->value.seq   = seq;
             push_front(page->versions, node);
-            page->referenced = true;
-            trim(versions, *page, page_horizon(checkpoint, horizon, pair.first));
+            trim(versions, *page, pair.first, readers, marks, checkpoint);
             if (commits) {
                 insert(commits->open.pages, pair.first, node);
             }

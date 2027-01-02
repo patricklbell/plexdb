@@ -51,7 +51,23 @@ namespace plexdb::pager {
 
     struct CachedPage {
         VersionChain versions;
-        bool         referenced = false;
+        U32          uses        = 0; // by read transactions after the one that loaded it, up to MAX_PAGE_USES
+        U64          last_reader = 0; // ticket, 0 before the first
+    };
+    inline constexpr U32 MAX_PAGE_USES = 3;
+
+    struct PageLoad;
+
+    // Which page to evict, after S3-FIFO. New pages wait in `probation`, a tenth of the cache: one used
+    // again by the time it reaches the front moves to `kept`, any other is evicted and remembered for a
+    // while. One loaded again while remembered goes to `kept` directly. At the front of `kept` a page
+    // goes around once more per use.
+    // @invariant every cached page is in exactly one of the two queues
+    struct EvictionQueues {
+        Deque<U64>        probation;
+        Deque<U64>        kept;
+        Deque<U64>        free_nodes;
+        DynamicArray<U64> remembered; // by hash, a later page takes the place of an earlier one
     };
 
     struct RetiredVersions {
@@ -65,7 +81,8 @@ namespace plexdb::pager {
         U64                               page_size = 0;
         U64                               limit     = 0; // cached pages before eviction
         DynamicTaggedMap<U64, CachedPage> pages;
-        U64                               clock_hand  = 0; // next entry of `pages` to sweep
+        EvictionQueues                    eviction;
+        DynamicTaggedMap<U64, PageLoad*>  loads;           // pages being read from disk
         U64                               swept_count = 0; // pages left by the last sweep
         DynamicDeque<RetiredVersions>     retired;         // evicted but visible to older readers, oldest ticket first
         VersionChain                      free;
