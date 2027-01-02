@@ -28,6 +28,8 @@ namespace plexdb::pager {
     void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const WriteState& writer, const CheckpointState& checkpoint);
     // @note node memory is the arena's, released with the pager
     void free_all(PageVersions& versions, WriteState& writer);
+    // `idx` with its first version, which the cache takes over
+    CachedPage* add_page(PageVersions& versions, U64 idx, VersionNode* node);
     // the committed versions of `idx`, loading the durable copy on a miss
     coroutine::Task<CachedPage*> cached_page(PageVersions& versions, Storage& storage, U64 idx);
 
