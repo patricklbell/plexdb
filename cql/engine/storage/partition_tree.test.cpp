@@ -93,7 +93,14 @@ PAGER_TEST_CASE("partitions sharing tokens match a map", "[cql.partition_tree]")
             // short, around the longest a leaf holds, or longer than a page
             U64 lengths[] = {below(50), 950 + below(60), below(9000)};
             oracle[key]   = std::string(lengths[below(3)], char('0' + step % 10));
-            co_await partition_tree::put(tree, tbl, bytes, to_array(oracle[key]));
+            if (below(2) == 0) {
+                co_await partition_tree::put(tree, tbl, bytes, to_array(oracle[key]));
+            } else {
+                partition_tree::Place place;
+                UniquePtr<U8>         overflow;
+                co_await partition_tree::find(tree, tbl, bytes, overflow, place);
+                co_await partition_tree::put(tree, place, bytes, to_array(oracle[key]));
+            }
         } else {
             bool removed = co_await partition_tree::remove(tree, tbl, bytes);
             REQUIRE(removed == (oracle.erase(key) == 1));

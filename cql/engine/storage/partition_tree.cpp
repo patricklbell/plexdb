@@ -74,33 +74,39 @@ namespace cql::engine::partition_tree {
     // ========================================================================
     // one record
     // ========================================================================
-    struct Place {
-        schema::PartitionKey key;
-        Optional<KeyView>    value; // what the tree holds there
-        bool                 found; // whether that is the partition's
-    };
-
-    // where the partition is, or where it would be added
+    // finds where the partition is, or where it would be added, and returns the value there
     template<pager::Handle H>
-    static coroutine::Task<Place> locate(Tree<H>& tree, const schema::Table& tbl, KeyView pk, UniquePtr<U8>& overflow) {
+    static coroutine::Task<Optional<KeyView>> locate(Tree<H>& tree, const schema::Table& tbl, KeyView pk, UniquePtr<U8>& overflow, Place& place) {
         KeyView columns = columns_of(pk);
-        for (schema::PartitionKey key{.token = token_of(pk), .tie = 0};; key.tie++) {
-            Optional<KeyView> value = co_await btree::find_view(tree, key, overflow);
+        for (place.key = {.token = token_of(pk), .tie = 0};; place.key.tie++) {
+            co_await btree::locate(tree, place.key, place.in_tree);
+            Optional<KeyView> value = co_await btree::view_at(tree, place.in_tree, overflow);
             Ordering          order = value ? compare_columns(tbl, stored_columns(*value), columns) : Ordering::Greater;
             if (order != Ordering::Less) {
-                co_return Place{.key = key, .value = value, .found = order == Ordering::Equal};
+                place.found = order == Ordering::Equal;
+                co_return value;
             }
         }
     }
 
     template<pager::Handle H>
+    static coroutine::Task<StoredRecord> find_at(Tree<H>& tree, const schema::Table& tbl, KeyView pk, UniquePtr<U8>& overflow, Place& place) {
+        Optional<KeyView> value = co_await locate(tree, tbl, pk, overflow, place);
+        co_return place.found ? stored_record(*value) : StoredRecord(nullptr, 0);
+    }
+
+    template<pager::Handle H>
     coroutine::Task<StoredRecord> find(Tree<H>& tree, const schema::Table& tbl, KeyView pk, UniquePtr<U8>& overflow) {
-        Place at = co_await locate(tree, tbl, pk, overflow);
-        co_return at.found ? stored_record(*at.value) : StoredRecord(nullptr, 0);
+        Place place;
+        co_return co_await find_at(tree, tbl, pk, overflow, place);
     }
 
     template coroutine::Task<StoredRecord> find(Tree<pager::ReadHandle>&, const schema::Table&, KeyView, UniquePtr<U8>&);
     template coroutine::Task<StoredRecord> find(Tree<pager::WriteHandle>&, const schema::Table&, KeyView, UniquePtr<U8>&);
+
+    coroutine::Task<StoredRecord> find(Tree<pager::WriteHandle>& tree, const schema::Table& tbl, KeyView pk, UniquePtr<U8>& overflow, Place& place) {
+        return find_at(tree, tbl, pk, overflow, place);
+    }
 
     static DynamicArray<U8> copy_value(KeyView value) {
         DynamicArray<U8> out;
@@ -109,43 +115,50 @@ namespace cql::engine::partition_tree {
         return out;
     }
 
-    coroutine::Task<void> put(Tree<pager::WriteHandle>& tree, const schema::Table& tbl, KeyView pk, const DynamicArray<U8>& record) {
+    coroutine::Task<void> put(Tree<pager::WriteHandle>& tree, Place& place, KeyView pk, const DynamicArray<U8>& record) {
         assert_true_always(pk.length <= MAX_STORED_KEY_BYTES, "the partition key is too long");
-        KeyView       columns = columns_of(pk);
-        UniquePtr<U8> overflow;
-        Place         at       = co_await locate(tree, tbl, pk, overflow);
-        StoredRecord  replaced = at.found ? stored_record(*at.value) : StoredRecord(nullptr, 0);
+        KeyView           columns = columns_of(pk);
+        UniquePtr<U8>     overflow;
+        Optional<KeyView> value    = co_await btree::view_at(tree, place.in_tree, overflow);
+        StoredRecord      replaced = place.found ? stored_record(*value) : StoredRecord(nullptr, 0);
         // the values that were here and after move up by one tie
-        bool             displaces = at.value && !at.found;
-        DynamicArray<U8> displaced = displaces ? copy_value(*at.value) : DynamicArray<U8>{};
+        bool             displaces = value && !place.found;
+        DynamicArray<U8> displaced = displaces ? copy_value(*value) : DynamicArray<U8>{};
         DynamicArray<U8> placed    = make_value(columns, co_await store_record(tree.tx, replaced, record, record_room(tree, columns)));
-        co_await btree::insert(tree, at.key, placed);
-        while (displaces) {
-            at.key.tie++;
-            Optional<KeyView> next = co_await btree::find_view(tree, at.key, overflow);
+        co_await btree::insert_at(tree, place.in_tree, place.key, placed);
+        for (schema::PartitionKey key = place.key; displaces;) {
+            key.tie++;
+            Optional<KeyView> next = co_await btree::find_view(tree, key, overflow);
             placed                 = move(displaced);
             displaces              = next.has_value();
             displaced              = displaces ? copy_value(*next) : DynamicArray<U8>{};
-            co_await btree::insert(tree, at.key, placed);
+            co_await btree::insert(tree, key, placed);
         }
     }
 
-    coroutine::Task<bool> remove(Tree<pager::WriteHandle>& tree, const schema::Table& tbl, KeyView pk) {
+    coroutine::Task<void> put(Tree<pager::WriteHandle>& tree, const schema::Table& tbl, KeyView pk, const DynamicArray<U8>& record) {
+        Place         place;
         UniquePtr<U8> overflow;
-        Place         at = co_await locate(tree, tbl, pk, overflow);
-        if (!at.found) {
+        co_await locate(tree, tbl, pk, overflow, place);
+        co_await put(tree, place, pk, record);
+    }
+
+    coroutine::Task<bool> remove(Tree<pager::WriteHandle>& tree, const schema::Table& tbl, KeyView pk) {
+        Place             place;
+        UniquePtr<U8>     overflow;
+        Optional<KeyView> value = co_await locate(tree, tbl, pk, overflow, place);
+        if (!place.found) {
             co_return false;
         }
-        co_await free_record(tree.tx, stored_record(*at.value));
+        co_await free_record(tree.tx, stored_record(*value));
         // the values after it move down by one tie
-        while (true) {
-            schema::PartitionKey next{.token = at.key.token, .tie = at.key.tie + 1};
-            Optional<KeyView>    value = co_await btree::find_view(tree, next, overflow);
-            if (!value) {
-                co_return co_await btree::remove(tree, at.key);
+        for (schema::PartitionKey key = place.key;; key.tie++) {
+            schema::PartitionKey next{.token = key.token, .tie = key.tie + 1};
+            Optional<KeyView>    moved = co_await btree::find_view(tree, next, overflow);
+            if (!moved) {
+                co_return co_await btree::remove(tree, key);
             }
-            co_await btree::insert(tree, at.key, copy_value(*value));
-            at.key = next;
+            co_await btree::insert(tree, key, copy_value(*moved));
         }
     }
 }

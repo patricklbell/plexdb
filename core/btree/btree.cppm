@@ -96,6 +96,24 @@ export namespace plexdb::btree {
         return find_view_impl(t, key, overflow);
     }
 
+    // Looks a key up once for reading its value and then writing it, with view_at() and insert_at().
+    template<BTree BT>
+    coroutine::Task<void> locate(BT& t, BTreeKeyType<BT> key, Place& place) {
+        return locate_impl(t, key, place);
+    }
+
+    // the value there as find_view() returns it, if there is one
+    template<BTree BT>
+    coroutine::Task<Optional<TArrayView<const U8, U16>>> view_at(BT& t, const Place& place, UniquePtr<U8>& overflow) {
+        return view_at_impl(t, place.at, overflow);
+    }
+
+    // insert() for the key that was located at `place`
+    template<BTree BT>
+    coroutine::Task<void> insert_at(BT& t, Place& place, BTreeKeyType<BT> key, TArrayView<const U8, U16> value) {
+        return insert_at_impl(t, place, key, value);
+    }
+
     // the longest value a leaf holds without overflow pages
     template<BTree BT>
     U16 max_leaf_value_bytes(const BT& t) {
