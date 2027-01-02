@@ -79,7 +79,7 @@ namespace plexdb::pager {
 
     // @note a version from the still-open batch is replaced in place: no snapshot can see it
     // (seq > durable) and no writer holds it, so the batch writes one frame per page
-    void publish(WriteState& writer, PageVersions& versions, const CheckpointState& checkpoint, U64 horizon, U64 seq, CommitQueue* commits) {
+    void publish(WriteState& writer, PageVersions& versions, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint, U64 seq, CommitQueue* commits) {
         for (auto& pair : writer.pages) {
             if (!is_written(writer, pair.first, pair.second)) {
                 free_version(versions, pair.second.node);
@@ -99,7 +99,7 @@ namespace plexdb::pager {
             node->value.seq   = seq;
             push_front(page->versions, node);
             page->referenced = true;
-            trim(versions, *page, page_horizon(checkpoint, horizon, pair.first));
+            trim(versions, *page, pair.first, readers, marks, checkpoint);
             if (commits) {
                 insert(commits->open.pages, pair.first, node);
             }
