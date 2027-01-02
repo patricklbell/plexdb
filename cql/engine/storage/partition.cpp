@@ -294,12 +294,15 @@ namespace cql::engine {
         bool           ck_less = !schema::has_clustering_keys(*tbl);
         UniquePtr<U8>  overflow;
         StoredRecord   record{nullptr, 0};
-        // @note a table without clustering keys keeps its rows in the partition tree
+        // where the row is, in the partition tree of a table without clustering keys
+        partition_tree::Place partition_place;
+        btree::Place          row_place;
         if (ck_less) {
-            record = co_await find_partition(p, overflow);
+            auto partitions = schema::partition_btree(*tbl, p.tx);
+            record          = co_await partition_tree::find(partitions, *tbl, key_view(p.pk), overflow, partition_place);
         } else if (p.clustering_page) {
             auto rows = clustering_tree(p);
-            record    = co_await find_record(rows, ck);
+            record    = co_await find_record(rows, ck, row_place);
         }
         bool       stored = record.length > 0;
         cells::Row row;
@@ -320,13 +323,15 @@ namespace cql::engine {
         cells::Liveness alive = cells::row_liveness(row, TArrayView<const U64, U64>(p.live_slots.ptr, p.live_slots.length), p.now_ms);
 
         if (alive.live) {
-            if (!ck_less && !p.clustering_page) {
-                co_await create_partition(p);
-            }
             DynamicArray<U8> updated = encode_row(tbl, row, io::make_row_header(row, alive));
             if (ck_less) {
-                co_await put_partition(p, updated);
+                auto partitions = schema::partition_btree(*tbl, p.tx);
+                co_await partition_tree::put(partitions, partition_place, key_view(p.pk), updated);
+            } else if (p.clustering_page) {
+                auto rows = clustering_tree(p);
+                co_await put_record(rows, row_place, ck, updated);
             } else {
+                co_await create_partition(p);
                 auto rows = clustering_tree(p);
                 co_await put_record(rows, ck, updated);
             }

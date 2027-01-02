@@ -57,6 +57,19 @@ export namespace cql::engine::partition_tree {
     template<pager::Handle H>
     coroutine::Task<StoredRecord> find(Tree<H>& tree, const schema::Table& tbl, KeyView pk, UniquePtr<U8>& overflow);
 
+    // where a partition's record is, or where it would be added
+    // @note valid until the tree is next written
+    struct Place {
+        schema::PartitionKey key;
+        btree::Place         in_tree;
+        bool                 found;
+    };
+
+    // find(), and where the record is
+    coroutine::Task<StoredRecord> find(Tree<pager::WriteHandle>& tree, const schema::Table& tbl, KeyView pk, UniquePtr<U8>& overflow, Place& place);
+    // adds a record, or replaces the one with the same key, at the place find() gave for `pk`
+    coroutine::Task<void> put(Tree<pager::WriteHandle>& tree, Place& place, KeyView pk, const DynamicArray<U8>& record);
+
     // adds a record, or replaces the one with the same key
     coroutine::Task<void> put(Tree<pager::WriteHandle>& tree, const schema::Table& tbl, KeyView pk, const DynamicArray<U8>& record);
     // false when there is none

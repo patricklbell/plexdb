@@ -359,7 +359,17 @@ namespace {
                     key = std::next(oracle.begin(), rng.below(oracle.size()))->first;
                 }
                 Bytes value = random_value();
-                co_await insert(t, as_key(key), view(value));
+                if (rng.below(2) == 0) {
+                    co_await insert(t, as_key(key), view(value));
+                } else {
+                    Place         place;
+                    UniquePtr<U8> overflow;
+                    co_await locate(t, as_key(key), place);
+                    auto stored = co_await view_at(t, place, overflow);
+                    REQUIRE(stored.has_value() == oracle.contains(key));
+                    REQUIRE((!stored || bytes_of(*stored) == oracle[key]));
+                    co_await insert_at(t, place, as_key(key), view(value));
+                }
                 oracle[key] = value;
             } else {
                 auto it = std::next(oracle.begin(), rng.below(oracle.size()));
