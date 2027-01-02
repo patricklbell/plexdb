@@ -108,6 +108,8 @@ export namespace plexdb::pager {
     // microseconds of the clock, but always above every timestamp of an earlier committed transaction,
     // also across restarts
     S64 next_timestamp(const WriteTx& tx);
+    // `wanted` if it is later than every one before it, otherwise the first that is
+    S64 next_timestamp(const WriteTx& tx, S64 wanted);
     // returns once the transaction is durable, with the seq of the state it is part of
     coroutine::Task<U64> commit(WriteTx&& tx);
     void                 rollback(WriteTx& tx); // no-op when already ended

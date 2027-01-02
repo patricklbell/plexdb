@@ -353,13 +353,8 @@ namespace cql::engine {
         return {key.ptr, U16(key.length)};
     }
 
-    coroutine::Task<void> preload_write(pager::ReadHandle tx, const WritePlan& plan, EvalContext ctx) {
+    coroutine::Task<void> preload_write(pager::ReadHandle tx, const BoundWrite& write) {
         ZoneScopedN("engine::preload_write");
-        auto bound = bind_write(plan, ctx, WriteTime{});
-        if (!bound) {
-            co_return;
-        }
-        const BoundWrite& write = *bound;
         if (type_matches_tag<PartitionWrite>(write.change)) {
             const PartitionWrite& partition = get<PartitionWrite>(write.change);
             KeyView               ck        = partition.rows.length > 0 ? key_view(partition.rows[0].ck) : KeyView{};

@@ -146,9 +146,13 @@ namespace plexdb::pager {
     }
 
     S64 next_timestamp(const WriteTx& tx) {
+        return next_timestamp(tx, os::unix_us_now());
+    }
+
+    S64 next_timestamp(const WriteTx& tx, S64 wanted) {
         check_writer(tx.handle);
         WriteState& writer = tx.handle.pager->writer;
-        writer.timestamp   = max(os::unix_us_now(), writer.timestamp + 1);
+        writer.timestamp   = max(wanted, writer.timestamp + 1);
         return writer.timestamp;
     }
 
