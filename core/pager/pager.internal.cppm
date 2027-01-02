@@ -21,8 +21,8 @@ namespace plexdb::pager {
     VersionNode* alloc_version(PageVersions& versions, U64 seq, bool zero);
     void         free_version(PageVersions& versions, VersionNode* node);
     VersionNode* version_at(const CachedPage& page, U64 snap);
-    // drops versions older than the newest one visible at `horizon`
-    void trim(PageVersions& versions, CachedPage& page, U64 horizon);
+    // drops the versions of `idx` that no snapshot, current or future, selects
+    void trim(PageVersions& versions, CachedPage& page, U64 idx, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint);
     // frees evicted versions no reader can still hold
     void release_retired(PageVersions& versions, const Readers& readers);
     void evict_if_needed(PageVersions& versions, const Readers& readers, const Watermarks& marks, const WriteState& writer, const CheckpointState& checkpoint);
@@ -39,8 +39,8 @@ namespace plexdb::pager {
     void        end_reader(Readers& readers, U32 slot);
     // the oldest snapshot any reader, current or future, can select a version for
     U64 horizon(const Readers& readers, const Watermarks& marks);
-    // the oldest snapshot that can select a version of page `idx`
-    U64  page_horizon(const CheckpointState& checkpoint, U64 horizon, U64 idx);
+    // whether a reader may have a snapshot in [from, to)
+    bool has_snapshot_within(const Readers& readers, U64 from, U64 to);
     bool checkpoint_holds(const CheckpointState& checkpoint, U64 idx);
 
     // ========================================================================
@@ -53,7 +53,7 @@ namespace plexdb::pager {
     void private_page_zeroed(WriteState& writer, PageVersions& versions, U64 idx);
     U64  written_page_count(const WriteState& writer);
     // publishes the writer's pages as versions `seq`, adding them to the open batch if given
-    void publish(WriteState& writer, PageVersions& versions, const CheckpointState& checkpoint, U64 horizon, U64 seq, CommitQueue* commits);
+    void publish(WriteState& writer, PageVersions& versions, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint, U64 seq, CommitQueue* commits);
     void release_private_pages(WriteState& writer, PageVersions& versions);
     // ends the write transaction once its pages are published or released
     void unlock_writer(WriteState& writer, PageVersions& versions, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint);

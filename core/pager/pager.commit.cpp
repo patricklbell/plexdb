@@ -112,10 +112,9 @@ namespace plexdb::pager {
 
             pager.marks.durable = batch.max_seq;
             // versions this batch superseded are garbage once no reader snapshot predates it
-            U64 oldest = horizon(pager.readers, pager.marks);
             for (auto& pair : batch.pages) {
                 if (CachedPage* page = find(pager.versions.pages, pair.first)) {
-                    trim(pager.versions, *page, page_horizon(checkpoint, oldest, pair.first));
+                    trim(pager.versions, *page, pair.first, pager.readers, pager.marks, checkpoint);
                 }
             }
             plugin::stat(stat_commit_batch_tx, batch.tx_count);
@@ -166,7 +165,7 @@ namespace plexdb::pager {
         }
 
         U64 seq = ++pager.marks.visible;
-        publish(writer, pager.versions, pager.checkpoint, horizon(pager.readers, pager.marks), seq, &commits);
+        publish(writer, pager.versions, pager.readers, pager.marks, pager.checkpoint, seq, &commits);
         commits.open.tx_count++;
         commits.open.max_seq = seq;
         if (commits.answered.return_us.length < commits.answered.count) {

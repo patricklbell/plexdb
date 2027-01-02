@@ -1718,6 +1718,38 @@ PAGER_TEST_CASE("read transactions keep their own snapshot while writers commit 
     co_await close_test_pager(p);
 }
 
+PAGER_TEST_CASE("only the versions a snapshot selects are kept while old readers run", "[plexdb.pager.readers]") {
+    os::File db{os::file_tmp()};
+    os::File wal_f{os::file_tmp()};
+    Pager    p;
+    co_await cache_test_pager(p, db, wal_f, pager::Config{});
+    auto pages  = co_await gc_setup(p, 1);
+    U64  before = p.versions.count;
+
+    std::vector<pager::ReadTx> readers;
+    for (U8 round = 0; round < 3; round++) {
+        readers.push_back(co_await pager::begin_read(p));
+        for (U8 i = 1; i <= 20; i++) {
+            co_await cache_test_write(p, pages[0], U8(round * 20 + i));
+        }
+    }
+    CHECK(p.versions.count <= before + readers.size());
+    for (U8 round = 0; round < 3; round++) {
+        CHECK((co_await rpage(readers[round].handle, pages[0]))[0] == round * 20);
+    }
+    // the one in the middle first
+    pager::end(readers[1]);
+    co_await cache_test_write(p, pages[0], 61);
+    CHECK(p.versions.count <= before + readers.size() - 1);
+    CHECK((co_await rpage(readers[0].handle, pages[0]))[0] == 0);
+    CHECK((co_await rpage(readers[2].handle, pages[0]))[0] == 40);
+    readers.clear();
+    co_await cache_test_write(p, pages[0], 62);
+    CHECK(p.versions.count == before);
+    pager::validate(p);
+    co_await close_test_pager(p);
+}
+
 // ============================================================================
 // Transactions
 // ============================================================================
