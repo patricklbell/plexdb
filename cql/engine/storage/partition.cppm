@@ -46,6 +46,11 @@ export namespace cql::engine {
     // Merges `write` into the stored partition and maintains the table's secondary indexes.
     coroutine::Task<void> apply_partition_write(pager::WriteHandle tx, schema::Table* tbl, const PartitionWrite& write, S64 now_ms);
 
+    // Reads the pages in which apply_partition_write() will look for the partition and, when `ck` is
+    // not empty, for that row.
+    // @note leaves out the pages of a row in a blob, and those of the secondary indexes
+    coroutine::Task<void> preload_partition(pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, TArrayView<const U8, U16> ck);
+
     // The values of a row and its partition's static row live at `now_ms`, every slot filled; cells
     // hold their write metadata. An absent row reads as an empty one.
     coroutine::Task<cells::Row> read_live_row(pager::ReadHandle tx, const schema::Table* tbl, TArrayView<const U8, U16> pk, TArrayView<const U8, U16> ck, S64 now_ms);

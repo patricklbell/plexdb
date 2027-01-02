@@ -121,12 +121,15 @@ namespace cql::engine {
         }
     }
 
-    // the statement's plan if made for `schema`, otherwise a new one in `replanned`
+    // the statement's plan, or the one in `replanned`, if made for `schema`, otherwise a new one there
     static Expected<const StatementPlan*, Failure> current_plan(
         const BoundStatement& bound, const schema::Schema& schema, String8 keyspace, Optional<StatementPlan>& replanned
     ) {
         if (bound.plan != nullptr && bound.plan->schema_version == schema.version) {
             return bound.plan;
+        }
+        if (replanned && replanned->schema_version == schema.version) {
+            return &*replanned;
         }
         auto plan = plan_statement(schema, *bound.statement, keyspace);
         if (!plan) {
@@ -158,31 +161,71 @@ namespace cql::engine {
         );
     }
 
-    // without `kind`, runs the only statement
-    static coroutine::Task<ExecutionResult> run_writes(
-        const schema::Schema& schema, pager::WriteHandle tx, Optional<Batch::Kind> kind,
-        TArrayView<const BoundStatement> statements, String8 keyspace, EvalContext ctx, WriteTime time, RowSink sink
+    // The writes of `statements`. Plans made on the way are kept in `replanned`, one per statement,
+    // and used again while the schema stays the same.
+    static Expected<DynamicArray<BatchedWrite>, Failure> plan_writes(
+        const schema::Schema& schema, Optional<Batch::Kind> kind, TArrayView<const BoundStatement> statements, String8 keyspace,
+        DynamicArray<Optional<StatementPlan>>& replanned
     ) {
-        DynamicArray<Optional<StatementPlan>> replanned;
-        DynamicArray<BatchedWrite>            batched;
-        resize(replanned, statements.length);
+        DynamicArray<BatchedWrite> writes;
         for (U64 i = 0; i < statements.length; i++) {
             const BoundStatement& bound = statements.ptr[i];
             auto                  plan  = current_plan(bound, schema, keyspace, replanned[i]);
             if (!plan) {
-                co_return move(plan.error());
+                return Unexpected<Failure>{move(plan.error())};
             }
             const auto& planned = (*plan)->value;
             if (type_matches_tag<WritePlan>(planned)) {
-                push_back(batched, BatchedWrite{.plan = &get<WritePlan>(planned), .values = bound.values});
+                push_back(writes, BatchedWrite{.plan = &get<WritePlan>(planned), .values = bound.values});
             } else if (!kind && type_matches_tag<DynamicArray<WritePlan>>(planned)) {
                 for (const WritePlan& write : get<DynamicArray<WritePlan>>(planned)) {
-                    push_back(batched, BatchedWrite{.plan = &write, .values = bound.values});
+                    push_back(writes, BatchedWrite{.plan = &write, .values = bound.values});
                 }
             } else {
-                co_return invalid("BATCH children must be INSERT, UPDATE, or DELETE"_as);
+                return Unexpected<Failure>{invalid("BATCH children must be INSERT, UPDATE, or DELETE"_as)};
             }
         }
+        return writes;
+    }
+
+    // Brings the pages the writes will look at into the cache, before the write transaction begins:
+    // a page it has to read holds up every other writer.
+    // @note a failure is left for the write transaction to report, which sees the newest state
+    static coroutine::Task<void> preload_writes(
+        Database& database, Optional<Batch::Kind> kind, TArrayView<const BoundStatement> statements, String8 keyspace,
+        DynamicArray<Optional<StatementPlan>>& replanned
+    ) {
+        constexpr U64 MAX_CONCURRENT = 32;
+
+        ReadSnapshot snapshot = co_await begin_read(database);
+        auto         planned  = plan_writes(snapshot.schema.version->value, kind, statements, keyspace, replanned);
+        if (!planned) {
+            co_return;
+        }
+        auto preload = [tx = snapshot.tx.handle](const BatchedWrite& write) -> coroutine::Task<> {
+            return preload_write(tx, *write.plan, EvalContext{.values = write.values});
+        };
+        for (U64 i = 0; i < planned->length; i += MAX_CONCURRENT) {
+            TArrayView<const BatchedWrite> writes{planned->ptr + i, min(MAX_CONCURRENT, planned->length - i)};
+            if (writes.length == 1) {
+                co_await preload(writes.ptr[0]);
+            } else {
+                co_await coroutine::when_all(writes, preload);
+            }
+        }
+    }
+
+    // without `kind`, runs the only statement
+    static coroutine::Task<ExecutionResult> run_writes(
+        const schema::Schema& schema, pager::WriteHandle tx, Optional<Batch::Kind> kind,
+        TArrayView<const BoundStatement> statements, String8 keyspace, DynamicArray<Optional<StatementPlan>>& replanned,
+        EvalContext ctx, WriteTime time, RowSink sink
+    ) {
+        auto planned = plan_writes(schema, kind, statements, keyspace, replanned);
+        if (!planned) {
+            co_return move(planned.error());
+        }
+        const DynamicArray<BatchedWrite>& batched = *planned;
         if (kind) {
             const UsingParameters none;
             co_return co_await execute_batch(tx, *kind, none, batched, ctx, time, sink);
@@ -200,6 +243,9 @@ namespace cql::engine {
         Database& database, Optional<Batch::Kind> kind, TArrayView<const BoundStatement> statements, String8 keyspace,
         RowSink sink, RequestOptions options
     ) {
+        DynamicArray<Optional<StatementPlan>> replanned;
+        resize(replanned, statements.length);
+        co_await preload_writes(database, kind, statements, keyspace, replanned);
         WriteSnapshot snapshot = co_await begin_write(database);
         for (const BoundStatement& bound : statements) {
             if (Optional<Failure> failure = authorize(snapshot, *bound.statement, keyspace, options.user)) {
@@ -214,7 +260,7 @@ namespace cql::engine {
         };
         Optional<AutoString8> call_error;
         ExecutionResult       result = co_await run_writes(
-            snapshot.schema.version->value, snapshot.tx.handle, kind, statements, keyspace,
+            snapshot.schema.version->value, snapshot.tx.handle, kind, statements, keyspace, replanned,
             EvalContext{.call_error = &call_error}, time, sink
         );
         if (call_error && !type_matches_tag<Failure>(result)) {
