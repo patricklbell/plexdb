@@ -80,18 +80,21 @@ namespace plexdb::pager {
         return node;
     }
 
-    void trim(PageVersions& versions, CachedPage& page, U64 horizon) {
-        VersionNode* keep = version_at(page, horizon);
-        if (!keep) {
-            return;
-        }
-        VersionNode* node = keep->next;
-        keep->next        = nullptr;
-        while (node) {
-            VersionNode* next = node->next;
+    void trim(PageVersions& versions, CachedPage& page, U64 idx, const Readers& readers, const Watermarks& marks, const CheckpointState& checkpoint) {
+        const bool   held  = page.versions.length > 1 && checkpoint_holds(checkpoint, idx);
+        VersionNode* newer = page.versions.top;
+        while (newer != nullptr && newer->next != nullptr) {
+            VersionNode* node     = newer->next;
+            U64          from     = node->value.seq;
+            U64          to       = newer->value.seq;
+            bool         selected = to > marks.durable || (held && from <= checkpoint.snap && checkpoint.snap < to) || has_snapshot_within(readers, from, to);
+            if (selected) {
+                newer = node;
+                continue;
+            }
+            newer->next = node->next;
             page.versions.length--;
             free_version(versions, node);
-            node = next;
         }
     }
 
@@ -139,7 +142,7 @@ namespace plexdb::pager {
                 versions.clock_hand++;
                 continue;
             }
-            trim(versions, page, page_horizon(checkpoint, oldest, idx));
+            trim(versions, page, idx, readers, marks, checkpoint);
             bool pinned = page.versions.length > 1 || page.versions.top->value.seq > oldest || find(writer.pages, idx) != nullptr
                        || checkpoint_holds(checkpoint, idx);
             if (pinned) {

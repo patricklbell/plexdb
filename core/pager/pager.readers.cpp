@@ -52,7 +52,15 @@ namespace plexdb::pager {
         return checkpoint.pages != nullptr && find(*checkpoint.pages, idx) != nullptr;
     }
 
-    U64 page_horizon(const CheckpointState& checkpoint, U64 horizon, U64 idx) {
-        return checkpoint_holds(checkpoint, idx) ? min(horizon, checkpoint.snap) : horizon;
+    // @profile bounded, as it runs for every page of every commit: few readers are much older than
+    // the rest, and past them the answer is yes
+    bool has_snapshot_within(const Readers& readers, U64 from, U64 to) {
+        constexpr U64 MAX_INSPECTED = 8;
+
+        const Deque<ReaderSlot*>::Node* node = readers.active.head;
+        for (U64 i = 0; i < MAX_INSPECTED && node != nullptr && node->value->snap < from; i++) {
+            node = node->next;
+        }
+        return node != nullptr && node->value->snap < to;
     }
 }
