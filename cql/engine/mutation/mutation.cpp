@@ -15,26 +15,22 @@ import cql.engine.mutation.write;
 import cql.engine.schema;
 
 namespace cql::engine {
-    coroutine::Task<ExecutionResult> execute_write(
-        pager::WriteHandle tx, const WritePlan& plan, const EvalContext& ctx, WriteTime time, RowSink sink
-    ) {
+    Expected<BoundWrites, Failure> bind_statement(const WritePlan& plan, const EvalContext& ctx, WriteTime time) {
+        BoundWrites out;
         if (is_conditional(plan)) {
             auto bound = bind_conditional(plan, ctx, time);
             if (!bound) {
-                co_return move(bound.error());
+                return Unexpected<Failure>{move(bound.error())};
             }
-            DynamicArray<ConditionalWrite> writes;
-            push_back(writes, move(*bound));
-            co_return co_await execute_conditional(tx, sink, time.now_ms, ConditionalForm::Statement, writes);
+            push_back(out.checked, move(*bound));
+            return out;
         }
         auto bound = bind_write(plan, ctx, time);
         if (!bound) {
-            co_return move(bound.error());
+            return Unexpected<Failure>{move(bound.error())};
         }
-        if (Optional<Failure> failure = co_await apply_write(tx, *bound)) {
-            co_return move(*failure);
-        }
-        co_return Done{};
+        push_back(out.writes, move(*bound));
+        return out;
     }
 
     // ========================================================================
@@ -96,56 +92,85 @@ namespace cql::engine {
         return {};
     }
 
-    coroutine::Task<ExecutionResult> execute_batch(
-        pager::WriteHandle tx, Batch::Kind kind, const UsingParameters& params, const DynamicArray<BatchedWrite>& batched,
-        const EvalContext& ctx, WriteTime time, RowSink sink
+    Expected<BoundWrites, Failure> bind_batch(
+        Batch::Kind kind, const UsingParameters& params, const DynamicArray<BatchedWrite>& batched, const EvalContext& ctx, WriteTime time
     ) {
-        ZoneScopedN("engine::batch");
+        ZoneScopedN("engine::bind_batch");
         bool conditional = false;
         for (const BatchedWrite& write : batched) {
             conditional = conditional || is_conditional(*write.plan);
         }
         if (Optional<Failure> failure = batch_parameters_failure(kind, params, batched, conditional)) {
-            co_return move(*failure);
+            return Unexpected<Failure>{move(*failure)};
         }
         if (conditional && kind == Batch::Kind::COUNTER) {
-            co_return invalid("Cannot provide conditions on counter BATCH"_as);
+            return fail("Cannot provide conditions on counter BATCH"_as);
         }
         if (Optional<Failure> failure = batch_kind_failure(batched, kind)) {
-            co_return move(*failure);
+            return Unexpected<Failure>{move(*failure)};
         }
         auto bound_params = bind_parameters(params, ctx);
         if (!bound_params) {
-            co_return invalid(move(bound_params.error()));
+            return fail(move(bound_params.error()));
         }
 
-        DynamicArray<BoundWrite>       writes;
-        DynamicArray<ConditionalWrite> conditional_writes;
+        BoundWrites out{.writes = {}, .checked = {}, .form = ConditionalForm::Batch};
         for (const BatchedWrite& write : batched) {
             EvalContext write_ctx = ctx;
             write_ctx.values      = write.values;
             if (conditional) {
                 auto bound = bind_conditional(*write.plan, write_ctx, time);
                 if (!bound) {
-                    co_return move(bound.error());
+                    return Unexpected<Failure>{move(bound.error())};
                 }
-                push_back(writes, bound->write);
-                push_back(conditional_writes, move(*bound));
+                push_back(out.writes, bound->write);
+                push_back(out.checked, move(*bound));
                 continue;
             }
             auto bound = bind_write(*write.plan, write_ctx, time, bound_params->timestamp_us);
             if (!bound) {
-                co_return move(bound.error());
+                return Unexpected<Failure>{move(bound.error())};
             }
-            push_back(writes, move(*bound));
+            push_back(out.writes, move(*bound));
         }
-        if (Optional<Failure> failure = batch_size_failure(writes, sink)) {
+        return out;
+    }
+
+    // ========================================================================
+    // applying
+    // ========================================================================
+    coroutine::Task<void> preload_writes(pager::ReadHandle tx, const BoundWrites& bound) {
+        constexpr U64 MAX_CONCURRENT = 32;
+
+        if (bound.writes.length == 1) {
+            co_return co_await preload_write(tx, bound.writes[0]);
+        }
+        DynamicArray<const BoundWrite*> writes;
+        for (const BoundWrite& write : bound.writes) {
+            push_back(writes, &write);
+        }
+        for (U64 i = 0; bound.writes.length == 0 && i < bound.checked.length; i++) {
+            push_back(writes, &bound.checked[i].write);
+        }
+        for (U64 i = 0; i < writes.length; i += MAX_CONCURRENT) {
+            TArrayView<const BoundWrite*> some{writes.ptr + i, min(MAX_CONCURRENT, writes.length - i)};
+            co_await coroutine::when_all(some, [tx](const BoundWrite* write) { return preload_write(tx, *write); });
+        }
+    }
+
+    coroutine::Task<ExecutionResult> apply_writes(pager::WriteHandle tx, BoundWrites& bound, S64 now_ms, RowSink sink) {
+        ZoneScopedN("engine::apply_writes");
+        if (Optional<Failure> failure = batch_size_failure(bound.writes, sink)) {
             co_return move(*failure);
         }
-        if (conditional) {
-            co_return co_await execute_conditional(tx, sink, time.now_ms, ConditionalForm::Batch, conditional_writes);
+        if (bound.checked.length > 0) {
+            for (ConditionalWrite& write : bound.checked) {
+                write.write.stamp.now_ms = now_ms;
+            }
+            co_return co_await execute_conditional(tx, sink, now_ms, bound.form, bound.checked);
         }
-        for (const BoundWrite& write : writes) {
+        for (BoundWrite& write : bound.writes) {
+            write.stamp.now_ms = now_ms;
             if (Optional<Failure> failure = co_await apply_write(tx, write)) {
                 co_return move(*failure);
             }

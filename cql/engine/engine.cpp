@@ -121,12 +121,15 @@ namespace cql::engine {
         }
     }
 
-    // the statement's plan if made for `schema`, otherwise a new one in `replanned`
+    // the statement's plan, or the one in `replanned`, if made for `schema`, otherwise a new one there
     static Expected<const StatementPlan*, Failure> current_plan(
         const BoundStatement& bound, const schema::Schema& schema, String8 keyspace, Optional<StatementPlan>& replanned
     ) {
         if (bound.plan != nullptr && bound.plan->schema_version == schema.version) {
             return bound.plan;
+        }
+        if (replanned && replanned->schema_version == schema.version) {
+            return &*replanned;
         }
         auto plan = plan_statement(schema, *bound.statement, keyspace);
         if (!plan) {
@@ -158,68 +161,106 @@ namespace cql::engine {
         );
     }
 
-    // without `kind`, runs the only statement
-    static coroutine::Task<ExecutionResult> run_writes(
-        const schema::Schema& schema, pager::WriteHandle tx, Optional<Batch::Kind> kind,
-        TArrayView<const BoundStatement> statements, String8 keyspace, EvalContext ctx, WriteTime time, RowSink sink
+    // The writes of `statements`. Plans made on the way are kept in `replanned`, one per statement,
+    // and used again while the schema stays the same.
+    static Expected<DynamicArray<BatchedWrite>, Failure> plan_writes(
+        const schema::Schema& schema, Optional<Batch::Kind> kind, TArrayView<const BoundStatement> statements, String8 keyspace,
+        DynamicArray<Optional<StatementPlan>>& replanned
     ) {
-        DynamicArray<Optional<StatementPlan>> replanned;
-        DynamicArray<BatchedWrite>            batched;
-        resize(replanned, statements.length);
+        DynamicArray<BatchedWrite> writes;
         for (U64 i = 0; i < statements.length; i++) {
             const BoundStatement& bound = statements.ptr[i];
             auto                  plan  = current_plan(bound, schema, keyspace, replanned[i]);
             if (!plan) {
-                co_return move(plan.error());
+                return Unexpected<Failure>{move(plan.error())};
             }
             const auto& planned = (*plan)->value;
             if (type_matches_tag<WritePlan>(planned)) {
-                push_back(batched, BatchedWrite{.plan = &get<WritePlan>(planned), .values = bound.values});
+                push_back(writes, BatchedWrite{.plan = &get<WritePlan>(planned), .values = bound.values});
             } else if (!kind && type_matches_tag<DynamicArray<WritePlan>>(planned)) {
                 for (const WritePlan& write : get<DynamicArray<WritePlan>>(planned)) {
-                    push_back(batched, BatchedWrite{.plan = &write, .values = bound.values});
+                    push_back(writes, BatchedWrite{.plan = &write, .values = bound.values});
                 }
             } else {
-                co_return invalid("BATCH children must be INSERT, UPDATE, or DELETE"_as);
+                return Unexpected<Failure>{invalid("BATCH children must be INSERT, UPDATE, or DELETE"_as)};
             }
         }
-        if (kind) {
-            const UsingParameters none;
-            co_return co_await execute_batch(tx, *kind, none, batched, ctx, time, sink);
-        }
-        const BoundStatement& bound = statements.ptr[0];
-        ctx.values                  = bound.values;
-        if (type_matches_tag<Batch>(bound.statement->value)) {
-            const Batch& batch = get<Batch>(bound.statement->value);
-            co_return co_await execute_batch(tx, batch.kind, batch.using_parameters, batched, ctx, time, sink);
-        }
-        co_return co_await execute_write(tx, *batched[0].plan, ctx, time, sink);
+        return writes;
     }
 
+    // without `kind`, binds the only statement
+    static Expected<BoundWrites, Failure> bind_writes(
+        const auto& snapshot, Optional<Batch::Kind> kind, TArrayView<const BoundStatement> statements, String8 keyspace,
+        Optional<String8> user, DynamicArray<Optional<StatementPlan>>& replanned, WriteTime time
+    ) {
+        for (const BoundStatement& bound : statements) {
+            if (Optional<Failure> failure = authorize(snapshot, *bound.statement, keyspace, user)) {
+                return Unexpected<Failure>{move(*failure)};
+            }
+        }
+        auto planned = plan_writes(snapshot.schema.version->value, kind, statements, keyspace, replanned);
+        if (!planned) {
+            return Unexpected<Failure>{move(planned.error())};
+        }
+        Optional<AutoString8> call_error;
+        EvalContext           ctx{.call_error = &call_error};
+        auto                  bind = [&]() -> Expected<BoundWrites, Failure> {
+            if (kind) {
+                return bind_batch(*kind, UsingParameters{}, *planned, ctx, time);
+            }
+            const BoundStatement& bound = statements.ptr[0];
+            ctx.values                  = bound.values;
+            if (type_matches_tag<Batch>(bound.statement->value)) {
+                const Batch& batch = get<Batch>(bound.statement->value);
+                return bind_batch(batch.kind, batch.using_parameters, *planned, ctx, time);
+            }
+            return bind_statement(*(*planned)[0].plan, ctx, time);
+        };
+        auto bound = bind();
+        if (bound && call_error) {
+            return Unexpected<Failure>{
+                Failure{.kind = FailureKind::Invalid, .message = move(*call_error)}
+            };
+        }
+        return bound;
+    }
+
+    // @note writers run one at a time, so as much as possible happens before the transaction begins:
+    // the writes are bound, and the pages they look at are read into the cache
     static coroutine::Task<ExecutionResult> execute_writes(
         Database& database, Optional<Batch::Kind> kind, TArrayView<const BoundStatement> statements, String8 keyspace,
         RowSink sink, RequestOptions options
     ) {
-        WriteSnapshot snapshot = co_await begin_write(database);
-        for (const BoundStatement& bound : statements) {
-            if (Optional<Failure> failure = authorize(snapshot, *bound.statement, keyspace, options.user)) {
-                co_await pager::abort(move(snapshot.tx));
-                co_return move(*failure);
-            }
-        }
-        // @note taken once the transaction begins, so server timestamps follow commit order
-        WriteTime time{
-            .timestamp_us = options.timestamp_us ? *options.timestamp_us : pager::next_timestamp(snapshot.tx),
+        DynamicArray<Optional<StatementPlan>> replanned;
+        resize(replanned, statements.length);
+        const WriteTime expected{
+            .timestamp_us = options.timestamp_us ? *options.timestamp_us : os::unix_us_now(),
             .now_ms       = S64(os::unix_ms_now()),
         };
-        Optional<AutoString8> call_error;
-        ExecutionResult       result = co_await run_writes(
-            snapshot.schema.version->value, snapshot.tx.handle, kind, statements, keyspace,
-            EvalContext{.call_error = &call_error}, time, sink
-        );
-        if (call_error && !type_matches_tag<Failure>(result)) {
-            result = Failure{.kind = FailureKind::Invalid, .message = move(*call_error)};
+        ReadSnapshot before = co_await begin_read(database);
+        auto         bound  = bind_writes(before, kind, statements, keyspace, options.user, replanned, expected);
+        if (!bound) {
+            co_return move(bound.error());
         }
+        co_await preload_writes(before.tx.handle, *bound);
+        pager::end(before.tx);
+
+        WriteSnapshot snapshot = co_await begin_write(database);
+        // @note server timestamps follow commit order, so a write that others overtook gets a later one
+        const WriteTime time{
+            .timestamp_us = options.timestamp_us ? *options.timestamp_us : pager::next_timestamp(snapshot.tx, expected.timestamp_us),
+            .now_ms       = S64(os::unix_ms_now()),
+        };
+        const bool is_current = before.schema.version == snapshot.schema.version && before.roles.version == snapshot.roles.version
+                             && time.timestamp_us == expected.timestamp_us;
+        if (!is_current) {
+            bound = bind_writes(snapshot, kind, statements, keyspace, options.user, replanned, time);
+            if (!bound) {
+                co_await pager::abort(move(snapshot.tx));
+                co_return move(bound.error());
+            }
+        }
+        ExecutionResult result = co_await apply_writes(snapshot.tx.handle, *bound, time.now_ms, sink);
         if (type_matches_tag<Failure>(result)) {
             co_await pager::abort(move(snapshot.tx));
         } else {
